@@ -45,7 +45,7 @@ impl PubsubDeliveryWorkload {
             Topic::try_new(
                 CreateTopicRequest {
                     name,
-                    attributes: HashMap::new(),
+                    attributes: HashMap::from([("MaximumMessageSize".into(), "1048576".into())]),
                     tags: std::collections::BTreeMap::new(),
                 },
                 &storage_types::MessagingIdentity::default(),
@@ -75,11 +75,11 @@ impl PubsubDeliveryWorkload {
                 attributes: HashMap::new(),
                 extra_json: serde_json::Value::Null,
             };
-            let subscription = match Subscription::try_new(
+            let subscription = match pubsub_provider::SubscriptionAcceptanceInput::from_request(
                 request,
                 &storage_types::MessagingIdentity::default(),
             ) {
-                Ok(subscription) => provider.create_subscription(subscription).await,
+                Ok(input) => provider.create_subscription(input).await,
                 Err(err) => Err(err),
             };
             let subscription = match subscription {
@@ -105,13 +105,12 @@ impl PubsubDeliveryWorkload {
             self.trace_error("start", "missing setup topic arn".to_string());
             return;
         };
-        let subscription_arns = self.subscription_arns.clone();
-        if subscription_arns.len() != 2 {
+        if self.subscription_arns.len() != 2 {
             self.trace_error(
                 "start",
                 format!(
                     "expected two setup subscription arns, found {}",
-                    subscription_arns.len()
+                    self.subscription_arns.len()
                 ),
             );
             return;
@@ -131,12 +130,27 @@ impl PubsubDeliveryWorkload {
                 return;
             }
         };
+        if let Err(error) = self
+            .check_duplicate_publish_identity(provider.as_ref(), &topic_arn, &message_id)
+            .await
+        {
+            self.trace_error("duplicate_publish_identity", error);
+            return;
+        }
         self.message_id = Some(message_id);
         if let Err(error) = self
             .audit_publish_effects(db.clone(), PublishAuditPhase::Accepted)
             .await
         {
             self.trace_error("publish_acceptance_audit", error);
+            return;
+        }
+
+        if let Err(error) = self
+            .change_accepted_audience(&provider, db.clone(), &topic_arn)
+            .await
+        {
+            self.trace_error("change_accepted_audience", error);
             return;
         }
 
@@ -166,23 +180,167 @@ impl PubsubDeliveryWorkload {
                 return;
             }
         };
-        let delivery_record_ids = materialized
+        if materialized.iter().any(|record| {
+            record.subscription.as_ref().is_none_or(|subscription| {
+                subscription.raw_message_delivery
+                    || self
+                        .subscription_arns
+                        .iter()
+                        .position(|arn| arn == &subscription.subscription_arn)
+                        .is_none_or(|index| {
+                            subscription.endpoint != self.endpoint_for(index as u64)
+                        })
+            })
+        }) {
+            self.trace_error(
+                "accepted_settings",
+                "later subscription settings replaced accepted settings".into(),
+            );
+            return;
+        }
+        // A second worker must not regenerate consumed publication positions.
+        if let Err(error) = self
+            .materialize_for_delivery_audit(&provider, db.clone())
+            .await
+        {
+            self.trace_error("repeat_materialization", error);
+            return;
+        }
+        let repeated = match self
+            .audit_publish_effects(db.clone(), PublishAuditPhase::Materialized)
+            .await
+        {
+            Ok(records) => records,
+            Err(error) => {
+                self.trace_error("repeat_materialization_audit", error);
+                return;
+            }
+        };
+        if repeated != materialized {
+            self.trace_error(
+                "repeat_materialization_audit",
+                "repeated materialization changed deliveries".into(),
+            );
+            return;
+        }
+        if let Err(error) = self.sweep_audience_versions(provider.as_ref()).await {
+            self.trace_error("completed_audience_cleanup", error);
+            return;
+        }
+        let cleanup_audit = async {
+            let current = if self.recreate_topic {
+                1
+            } else {
+                self.subscription_arns.len()
+            };
+            super::pubsub_snapshot::check_audience_member_count(self.driver(db.clone())?, current)
+                .await
+        }
+        .await;
+        if let Err(error) = cleanup_audit {
+            self.trace_error("completed_audience_cleanup", error);
+            return;
+        }
+        self.delivery_record_ids = materialized
             .iter()
             .map(|record| record.id.clone())
             .collect::<Vec<_>>();
-        self.delivery_record_ids = delivery_record_ids.clone();
 
         if let Err(error) = self
             .deliver_and_fail(&provider, db.clone(), &materialized)
             .await
         {
             self.trace_error("deliver", error);
-            return;
         }
+    }
 
-        self.topic_arn = Some(topic_arn);
-        self.subscription_arns = subscription_arns;
-        self.delivery_record_ids = delivery_record_ids;
+    /// A publication keeps the old settings and topic incarnation after edits,
+    /// deletion, cleanup and recreation under the same public topic ARN.
+    async fn change_accepted_audience(
+        &mut self,
+        provider: &Arc<kv_backend::KvStore<kv_backend::foundationdb::FoundationDbBackend>>,
+        db: SimDatabase,
+        topic_arn: &TopicArn,
+    ) -> Result<(), String> {
+        let attributes = pubsub_provider::SubscriptionAttributes::parse(
+            &HashMap::from([("RawMessageDelivery".into(), "true".into())]),
+            &storage_types::MessagingIdentity::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        for subscription in &self.subscription_arns {
+            self.retry_catalog_change(|| {
+                provider.set_subscription_attributes(subscription, attributes.clone())
+            })
+            .await?;
+        }
+        self.sweep_audience_versions(provider.as_ref()).await?;
+        self.audit_publish_effects(db.clone(), PublishAuditPhase::Accepted)
+            .await?;
+        if !self.recreate_topic {
+            // Both versions must survive until the accepted publication is
+            // consumed.
+            return super::pubsub_snapshot::check_audience_member_count(
+                self.driver(db)?,
+                self.subscription_arns.len() * 2,
+            )
+            .await;
+        }
+        self.retry_catalog_change(|| provider.delete_topic(topic_arn))
+            .await?;
+        let topic = Topic::try_new(
+            CreateTopicRequest {
+                name: TopicName::new(self.topic_name()).map_err(|error| error.to_string())?,
+                attributes: HashMap::new(),
+                tags: std::collections::BTreeMap::new(),
+            },
+            &storage_types::MessagingIdentity::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        let recreated = self
+            .retry_catalog_change(|| provider.create_topic(topic.clone()))
+            .await?;
+        if &recreated.topic_arn != topic_arn {
+            return Err("recreated topic changed its public ARN".into());
+        }
+        let replacement = pubsub_provider::SubscriptionAcceptanceInput::from_request(
+            SubscribeRequest {
+                topic_arn: topic_arn.clone(),
+                protocol: SubscriptionProtocol::Queue,
+                endpoint: self.endpoint_for(2),
+                attributes: HashMap::new(),
+                extra_json: serde_json::Value::Null,
+            },
+            &storage_types::MessagingIdentity::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        self.retry_catalog_change(|| provider.create_subscription(replacement.clone()))
+            .await?;
+        self.sweep_audience_versions(provider.as_ref()).await?;
+        self.audit_publish_effects(db.clone(), PublishAuditPhase::Accepted)
+            .await?;
+        super::pubsub_snapshot::check_audience_member_count(self.driver(db)?, 5).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn sweep_audience_versions(
+        &self,
+        provider: &impl PubsubProvider,
+    ) -> Result<(), String> {
+        let mut cursor = None;
+        // Repeated edits after lost commit replies can retire extra versions.
+        // A one-row page exercises continuation past referenced versions;
+        // 32 pages cover both six-attempt edits and the incarnation marker.
+        for _ in 0..32 {
+            cursor = self
+                .retry_catalog_change(|| {
+                    provider.sweep_retired_audiences(cursor, std::num::NonZeroU32::MIN)
+                })
+                .await?;
+            if cursor.is_none() {
+                return Ok(());
+            }
+        }
+        Err("retired audience cleanup exceeded its expected page count".into())
     }
 
     pub(super) async fn check_phase(&mut self, db: SimDatabase) {
@@ -294,52 +452,26 @@ impl PubsubDeliveryWorkload {
             }
             failing = Some(record.state.destination.clone());
             let failure = DeliveryAttemptResult::Transient(DeliveryFailureCode::HttpConnect);
-            self.settle(provider.as_ref(), &record, failure, SettleOutcome::Retried)
-                .await?;
-            self.retry_reschedule_count += 1;
+            if self.recreate_topic {
+                // The accepted delivery can run once. Deletion cancels further
+                // retries.
+                let expected = SettleOutcome::Dropped(pubsub::DropReason::SubscriptionDeleted);
+                self.settle(provider.as_ref(), &record, failure, expected)
+                    .await?;
+                self.failed_count += 1;
+            } else {
+                self.settle(provider.as_ref(), &record, failure, SettleOutcome::Retried)
+                    .await?;
+                self.retry_reschedule_count += 1;
+            }
         }
         let failing = failing.ok_or("no failing destination")?;
-        // R1: the retry wrote the state only; every payload is unchanged.
-        // The audit read has no retry of its own; a simulated fault can
-        // reject it, so it is tried again.
-        let mut snapshot =
-            super::pubsub_snapshot::read_pubsub_snapshot(self.driver(db.clone())?).await;
-        for _ in 0..5 {
-            if snapshot.is_ok() {
-                break;
-            }
-            snapshot = super::pubsub_snapshot::read_pubsub_snapshot(self.driver(db.clone())?).await;
-        }
-        let (_, payloads) = snapshot?;
-        for payload in payloads {
-            if !materialized.contains(&payload) {
-                return Err("a payload changed after materialization".into());
-            }
-        }
-        let (early, _) = self
-            .claim_for_audit(
-                provider,
-                "fdb-chaos-pubsub-worker-terminal",
-                &failing,
-                now + 4,
-            )
-            .await?;
-        if !early.is_empty() {
-            return Err("a retry was claimed before its back-off".into());
-        }
-        self.terminal_duplicate_reject_count += 1;
-        let later = now + RETRY_WAIT_MS;
-        let (retried, at) = self
-            .claim_for_audit(provider, "fdb-chaos-pubsub-worker-retry", &failing, later)
-            .await?;
-        self.retry_claim_count += retried.len() as u64;
-        for record in retried {
-            let failure = DeliveryAttemptResult::Permanent(DeliveryFailureCode::HttpStatus(400));
-            let expected = SettleOutcome::Dropped(pubsub::DropReason::PermanentNoDeadLetter);
-            self.settle(provider.as_ref(), &record, failure, expected)
-                .await?;
-            self.failed_count += 1;
-        }
+        let at = if self.recreate_topic {
+            now + RETRY_WAIT_MS
+        } else {
+            self.check_retry(provider.as_ref(), db, materialized, &failing, now)
+                .await?
+        };
         for destination in &destinations {
             let (left, _) = self
                 .claim_for_audit(
@@ -357,6 +489,50 @@ impl PubsubDeliveryWorkload {
         Ok(())
     }
 
+    async fn check_retry(
+        &mut self,
+        provider: &kv_backend::KvStore<kv_backend::foundationdb::FoundationDbBackend>,
+        db: SimDatabase,
+        materialized: &[DeliveryPayload],
+        failing: &DestinationKey,
+        now: TimestampMillis,
+    ) -> Result<TimestampMillis, String> {
+        // Rescheduling changes only the state. The original payload must
+        // survive.
+        let (_, payloads) = super::pubsub_snapshot::read_pubsub_snapshot(self.driver(db)?).await?;
+        if !matches!(payloads.as_slice(), [payload] if &payload.destination == failing && materialized.contains(payload))
+        {
+            return Err("the pending retry lost or changed its payload".into());
+        }
+        let (early, _) = self
+            .claim_for_audit(
+                provider,
+                "fdb-chaos-pubsub-worker-terminal",
+                failing,
+                now + 4,
+            )
+            .await?;
+        if !early.is_empty() {
+            return Err("a retry was claimed before its back-off".into());
+        }
+        self.terminal_duplicate_reject_count += 1;
+        let later = now + RETRY_WAIT_MS;
+        let (retried, at) = self
+            .claim_for_audit(provider, "fdb-chaos-pubsub-worker-retry", failing, later)
+            .await?;
+        if retried.len() != 1 {
+            return Err("expected exactly one retry after its back-off".into());
+        }
+        self.retry_claim_count += retried.len() as u64;
+        for record in retried {
+            let failure = DeliveryAttemptResult::Permanent(DeliveryFailureCode::HttpStatus(400));
+            let expected = SettleOutcome::Dropped(pubsub::DropReason::PermanentNoDeadLetter);
+            self.settle(provider, &record, failure, expected).await?;
+            self.failed_count += 1;
+        }
+        Ok(at)
+    }
+
     /// Settle one synthetic outcome and check what the commit did. An
     /// unknown commit is settled again through the fence: `ClaimLost` then
     /// means the first commit applied.
@@ -368,6 +544,11 @@ impl PubsubDeliveryWorkload {
         expected: SettleOutcome,
     ) -> Result<(), String> {
         let input = SettleInput {
+            http_policy: record
+                .payload
+                .subscription
+                .as_ref()
+                .and_then(|subscription| subscription.effective_http_policy.clone()),
             claimed: record.state.clone(),
             fence: record.fence.clone(),
             message_id: record.payload.message_id.clone(),
@@ -423,6 +604,8 @@ impl PubsubDeliveryWorkload {
                     fence: record.fence.clone(),
                     message_id: record.payload.message_id.clone(),
                     message: RenderedQueueMessage {
+                        message_group_id: None,
+                        publication_bytes: 0,
                         body: record.payload.message_id.to_string(),
                         attributes: None,
                     },
@@ -572,35 +755,10 @@ impl PubsubDeliveryWorkload {
         db: SimDatabase,
         copies: &[fdb_chaos_model::QueueCopyAudit],
     ) -> Result<(), String> {
-        let (candidates, records) =
+        let (intents, records) =
             super::pubsub_snapshot::read_pubsub_snapshot(self.driver(db)?).await?;
         self.direct_scan_count += 1;
-        let intents = candidates
-            .into_iter()
-            .map(|candidate| fdb_chaos_model::PublishIntentAudit {
-                message_id: candidate.intent.acceptance.message_id.to_string(),
-                message_body: candidate.intent.acceptance.request.message,
-                subscription_arns: candidate
-                    .subscriptions
-                    .iter()
-                    .map(|subscription| subscription.subscription_arn.to_string())
-                    .collect(),
-            })
-            .collect::<Vec<_>>();
-        let deliveries = records
-            .iter()
-            .map(|record| fdb_chaos_model::PublishDeliveryAudit {
-                record_id: record.id.0.clone(),
-                message_id: record.message_id.to_string(),
-                subscription_arn: record
-                    .subscription
-                    .as_ref()
-                    .map(|subscription| subscription.subscription_arn.to_string())
-                    .unwrap_or_default(),
-                message_body: record.message_body.clone(),
-                terminal: false,
-            })
-            .collect::<Vec<_>>();
+        let deliveries = super::pubsub_snapshot::delivery_audits(&records);
         let delivered = self
             .subscription_arns
             .iter()

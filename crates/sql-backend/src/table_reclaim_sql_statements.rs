@@ -3,7 +3,7 @@
 use storage_provider::TableReclaimTarget;
 use storage_types::{StorageResult, TableHistoryId, storage_serde};
 
-use crate::{SqlLayout, SqlStatement, SqlValue};
+use crate::{SqlLayout, SqlStatement, SqlValue, sql_template::sql_template};
 
 pub(crate) fn schema(engine: impl SqlLayout) -> SqlStatement {
     SqlStatement::new(
@@ -18,13 +18,25 @@ pub(crate) fn schema(engine: impl SqlLayout) -> SqlStatement {
     )
 }
 
-pub(crate) fn load_target(engine: impl SqlLayout) -> SqlStatement {
+pub(crate) fn load_target(engine: impl SqlLayout, after: Option<TableHistoryId>) -> SqlStatement {
+    let sql = if after.is_some() {
+        sql_template!(engine,
+            "SELECT history_id, payload FROM " ["sys_table_reclaim"],
+            " WHERE history_id > " {1}, " ORDER BY history_id LIMIT 1",
+        )
+    } else {
+        sql_template!(
+            engine,
+            "SELECT history_id, payload FROM "["sys_table_reclaim"],
+            " ORDER BY history_id LIMIT 1",
+        )
+    };
     SqlStatement::new(
-        format!(
-            "SELECT history_id, payload FROM {} ORDER BY history_id LIMIT 1",
-            engine.relation_name("sys_table_reclaim")
-        ),
-        vec![],
+        sql,
+        after
+            .map(|history| SqlValue::Text(uuid::Uuid::from_bytes(*history.as_ref()).to_string()))
+            .into_iter()
+            .collect(),
     )
 }
 
@@ -33,11 +45,9 @@ pub(crate) fn store_target(
     target: &TableReclaimTarget,
 ) -> StorageResult<SqlStatement> {
     Ok(SqlStatement::new(
-        format!(
-            "UPDATE {} SET payload = {} WHERE history_id = {}",
-            engine.relation_name("sys_table_reclaim"),
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2)
+        sql_template!(engine,
+            "UPDATE " ["sys_table_reclaim"], " SET payload = " {1},
+            " WHERE history_id = " {2},
         ),
         vec![
             SqlValue::Blob(storage_serde::to_bytes(target)?),
@@ -50,18 +60,15 @@ pub(crate) fn finish_target(engine: impl SqlLayout, history: TableHistoryId) -> 
     let id = uuid::Uuid::from_bytes(*history.as_ref()).to_string();
     [
         SqlStatement::new(
-            format!(
-                "DELETE FROM {} WHERE id = {} AND table_status = 'DELETING'",
-                engine.relation_name("tables"),
-                engine.engine().placeholder(1)
+            sql_template!(engine,
+                "DELETE FROM " ["tables"], " WHERE id = " {1},
+                " AND table_status = 'DELETING'",
             ),
             vec![SqlValue::Text(id.clone())],
         ),
         SqlStatement::new(
-            format!(
-                "DELETE FROM {} WHERE history_id = {}",
-                engine.relation_name("sys_table_reclaim"),
-                engine.engine().placeholder(1)
+            sql_template!(engine,
+                "DELETE FROM " ["sys_table_reclaim"], " WHERE history_id = " {1},
             ),
             vec![SqlValue::Text(id)],
         ),
@@ -73,10 +80,9 @@ pub(crate) fn load_external_cleanup_requirement(
     history: TableHistoryId,
 ) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "SELECT external_cleanup_required FROM {} WHERE id = {} AND table_status <> 'DELETING'",
-            engine.relation_name("tables"),
-            engine.engine().placeholder(1)
+        sql_template!(engine,
+            "SELECT external_cleanup_required FROM " ["tables"], " WHERE id = " {1},
+            " AND table_status <> 'DELETING'",
         ),
         vec![SqlValue::Text(
             uuid::Uuid::from_bytes(*history.as_ref()).to_string(),

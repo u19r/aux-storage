@@ -28,10 +28,22 @@ impl storage_types::AttemptDeadlineSource for Node {
     }
 }
 
+struct NodeClock(Arc<SqlStore<SqliteBackend>>, i64);
+
+impl Clock for NodeClock {
+    fn now(&self) -> TimestampMillis {
+        self.0.now() + self.1
+    }
+}
+
 impl QueuePort for Node {
     type Attempt<'native>
         = <SqlStore<SqliteBackend> as QueuePort>::Attempt<'native>
     where Self: 'native;
+
+    fn shared_clock(&self) -> Arc<dyn Clock> {
+        Arc::new(NodeClock(Arc::clone(&self.store), self.ahead_millis))
+    }
 
     async fn with_attempt<R, F>(&self, request: AttemptRequest, operation: F) -> StorageResult<R>
     where

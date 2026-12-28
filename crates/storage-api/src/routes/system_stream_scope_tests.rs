@@ -6,15 +6,16 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
 };
 use serde_json::{Value, json};
+#[cfg(any(feature = "rocksdb", feature = "sqlite", feature = "remote"))]
 use storage::DatabaseManager;
-#[cfg(feature = "rocksdb")]
+#[cfg(any(feature = "rocksdb", feature = "sqlite"))]
 use storage::DatabaseManagerRuntimeOptions;
 #[cfg(feature = "rocksdb")]
 use storage_provider::RocksdbSettings;
 #[cfg(feature = "sqlite")]
 use storage_provider::SqliteSettings;
-#[cfg(feature = "remote")]
-use storage_provider::{RemoteCredentialStrategy, RemoteStorageSettings};
+#[cfg(all(feature = "remote", feature = "sqlite"))]
+use storage_provider::{RemoteCredentialStrategy, RemoteStaticCredentials, RemoteStorageSettings};
 #[cfg(any(feature = "sqlite", feature = "rocksdb"))]
 use storage_provider::{StorageBackend, StorageConfig};
 
@@ -97,6 +98,11 @@ async fn given_terminal_system_stream_page_when_resuming_then_checkpoint_prevent
             )
             .await
             .expect("create streamed table");
+            crate::dynamodb_test_support::wait_for_table_active(
+                &crate::server_router(state.clone(), false),
+                table,
+            )
+            .await;
             for key in ["first", "second"] {
                 put_terminal_poll_item(state.clone(), table, key).await;
             }
@@ -172,7 +178,8 @@ async fn put_terminal_poll_item(state: Arc<AppState>, table: &str, key: &str) {
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn public_system_stream_scope_action_is_stable_after_sqlite_reopen() {
-    let path = crate::storage_api_test_support_tests::unique_path("system-stream-scope-api");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("scope.sqlite");
     let config = StorageConfig {
         initial_stream_lineages: None,
         backend_type: StorageBackend::SQLite,
@@ -186,23 +193,14 @@ async fn public_system_stream_scope_action_is_stable_after_sqlite_reopen() {
         remote: None,
     };
 
-    let first = DatabaseManager::new_for_test_with_config(config.clone())
-        .await
-        .expect("first SQLite manager");
-    let first_scope = discover_scope(Arc::new(first)).await;
-
-    let second = DatabaseManager::new_for_test_with_config(config)
-        .await
-        .expect("reopened SQLite manager");
-    let second_scope = discover_scope(Arc::new(second)).await;
-
-    assert_eq!(first_scope, second_scope);
+    assert_scope_survives_reopen(config).await;
 }
 
 #[cfg(feature = "rocksdb")]
 #[tokio::test]
 async fn public_system_stream_scope_action_returns_scope_for_rocksdb() {
-    let path = crate::storage_api_test_support_tests::unique_path("system-stream-scope-rocks");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("rocksdb");
     let config = StorageConfig {
         initial_stream_lineages: None,
         backend_type: StorageBackend::RocksDB,
@@ -215,46 +213,43 @@ async fn public_system_stream_scope_action_returns_scope_for_rocksdb() {
         foundationdb: None,
         remote: None,
     };
-    let runtime_options = DatabaseManagerRuntimeOptions::builder()
-        // The provider's legacy maintenance timers own provider clones and
-        // are intentionally not part of this persistence/reopen assertion.
-        .enable_database_jobs(false)
-        .build();
-    let first = DatabaseManager::new_with_config_and_runtime_options(
-        config.clone(),
-        runtime_options.clone(),
-    )
-    .await
-    .expect("first RocksDB manager");
-    let first_scope = discover_scope(Arc::new(first)).await;
-    let second = DatabaseManager::new_with_config_and_runtime_options(config, runtime_options)
-        .await
-        .expect("reopened RocksDB manager");
-    let db = Arc::new(second);
-    let app_state = Arc::new(AppState::new(db));
-    let scope = execute_json(
-        app_state.clone(),
-        "DynamoDB_20120810.DescribeSystemStream",
-        json!({}),
-    )
-    .await
-    .expect("RocksDB scope discovery should succeed");
-    let source_scope = scope["SourceScope"].clone();
-    assert_eq!(source_scope, first_scope);
-    assert_eq!(source_scope["Version"], 1);
+    assert_scope_survives_reopen(config).await;
+}
+
+#[cfg(any(feature = "rocksdb", feature = "sqlite"))]
+async fn assert_scope_survives_reopen(config: StorageConfig) {
+    async fn open(config: StorageConfig) -> Arc<DatabaseManager> {
+        let options = DatabaseManagerRuntimeOptions::builder()
+            .enable_database_jobs(false)
+            .build();
+        Arc::new(
+            DatabaseManager::new_with_config_and_runtime_options(config, options)
+                .await
+                .expect("open persistent store"),
+        )
+    }
+
+    let first_scope = {
+        let first = open(config.clone()).await;
+        let scope = discover_scope(first.clone()).await;
+        // Table lifecycle workers can still hold the RocksDB directory lock.
+        first.shutdown_background_services().await.unwrap();
+        scope
+    };
+    let second = open(config).await;
+    let scope = discover_scope(second.clone()).await;
+    assert_eq!(scope, first_scope);
+    assert_eq!(scope["Version"], 1);
 
     let page = execute_json(
-        app_state,
+        Arc::new(AppState::new(second.clone())),
         "DynamoDB_20120810.GetStreamRecords",
-        json!({
-            "SystemStream": true,
-            "SourceScope": source_scope,
-            "Limit": 1,
-        }),
+        json!({"SystemStream": true, "SourceScope": scope, "Limit": 1}),
     )
     .await
-    .expect("RocksDB scope should authorize a SystemStream page");
+    .expect("reopened scope should authorize a SystemStream page");
     assert_eq!(page["Records"], json!([]));
+    second.shutdown_background_services().await.unwrap();
 }
 
 #[tokio::test]
@@ -275,33 +270,88 @@ async fn public_system_stream_page_without_scope_remains_a_bad_request() {
     .await;
 }
 
-#[cfg(feature = "remote")]
+#[cfg(all(feature = "remote", feature = "sqlite"))]
 #[tokio::test]
-async fn public_system_stream_scope_action_reports_typed_unsupported_backend_error() {
+async fn given_remote_connection_when_reading_system_stream_then_scope_and_errors_are_preserved() {
+    let native = Arc::new(DatabaseManager::new_for_test().await.unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            crate::server_router(Arc::new(AppState::new(native)), false),
+        )
+        .await
+        .unwrap();
+    });
     let db = Arc::new(
         DatabaseManager::new_for_test_with_remote(RemoteStorageSettings {
-            endpoint_urls: vec!["http://127.0.0.1:1".to_string()],
+            endpoint_urls: vec![endpoint],
             region: None,
             tls: false,
-            credentials: RemoteCredentialStrategy::DefaultChain,
+            credentials: RemoteCredentialStrategy::Static(RemoteStaticCredentials {
+                access_key_id: "test-access".into(),
+                secret_access_key: "test-secret".into(),
+                session_token: None,
+            }),
             timeouts: None,
         })
         .await
         .expect("construct remote manager"),
     );
-    let error = execute_json(
-        Arc::new(AppState::new(db)),
+    let state = Arc::new(AppState::new(db));
+    let scope = execute_json(
+        state.clone(),
         "DynamoDB_20120810.DescribeSystemStream",
         json!({}),
     )
     .await
-    .expect_err("remote SystemStream scope must fail closed");
+    .expect("remote scope discovery must succeed")["SourceScope"]
+        .clone();
+    let page = execute_json(
+        state.clone(),
+        "DynamoDB_20120810.GetStreamRecords",
+        json!({
+            "SystemStream": true, "SourceScope": scope.clone(), "Limit": 1
+        }),
+    )
+    .await
+    .expect("remote stream page must succeed");
+    assert_eq!(page["Records"], json!([]));
+    assert!(page["Checkpoint"].is_string());
+    let mut foreign_scope = scope;
+    foreign_scope["Generation"] = json!(foreign_scope["Generation"].as_u64().unwrap() + 1);
+    let error = execute_json(
+        state.clone(),
+        "DynamoDB_20120810.GetStreamRecords",
+        json!({
+            "SystemStream": true, "SourceScope": foreign_scope, "Limit": 1
+        }),
+    )
+    .await
+    .expect_err("foreign scope must be rejected by remote storage");
+    assert!(error.contains("400 Bad Request"), "{error}");
+    let error = execute_json(
+        state.clone(),
+        "DynamoDB_20120810.GetStreamRecords",
+        json!({
+            "SystemStream": true, "Limit": 1
+        }),
+    )
+    .await
+    .expect_err("missing scope must be rejected");
+    assert!(error.contains("SourceScope is required"), "{error}");
+    server.abort();
+    let error = execute_json(state, "DynamoDB_20120810.DescribeSystemStream", json!({}))
+        .await
+        .expect_err("unavailable remote storage must fail");
     assert!(
-        error == "500 Internal Server Error: stream operations are unavailable",
-        "unexpected error: {error}"
+        !error.contains("stream operations are unavailable"),
+        "{error}"
     );
 }
 
+#[cfg(any(feature = "rocksdb", feature = "sqlite"))]
 async fn discover_scope(db: Arc<DatabaseManager>) -> Value {
     execute_json(
         Arc::new(AppState::new(db)),

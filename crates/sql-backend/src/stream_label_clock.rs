@@ -10,10 +10,7 @@ use crate::{
 
 impl<A: SqlAttempt, L: SqlLayout> StreamLabelClockAttempt for SqlCatalogAttempt<'_, A, L> {
     async fn load_stream_label_clock(&mut self) -> StorageResult<Option<TimestampMillis>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let page = catalog
                 .attempt
                 .query(
@@ -22,11 +19,7 @@ impl<A: SqlAttempt, L: SqlLayout> StreamLabelClockAttempt for SqlCatalogAttempt<
                     CATALOG_READ_BYTES,
                 )
                 .await?;
-            if page.more || page.rows.len() > 1 {
-                return Err(StorageError::internal("SQL stream label clock is invalid"));
-            }
-            page.rows
-                .first()
+            page.optional_row("SQL stream label clock is invalid")?
                 .map(|row| match row.value(ColumnIndex::new(0))? {
                     SqlValue::Integer(value) => Ok(TimestampMillis::from_timestamp(*value)),
                     _ => Err(StorageError::internal(
@@ -34,20 +27,16 @@ impl<A: SqlAttempt, L: SqlLayout> StreamLabelClockAttempt for SqlCatalogAttempt<
                     )),
                 })
                 .transpose()
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn store_stream_label_clock(&mut self, stamp: TimestampMillis) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = catalog
-            .attempt
-            .execute(sql_statements::store_clock(catalog.engine, stamp))
-            .await
-            .map(|_| ());
-        settlement.complete(result)
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            catalog
+                .attempt
+                .execute(sql_statements::store_clock(catalog.engine, stamp))
+                .await
+                .map(|_| ())
+        })
     }
 }

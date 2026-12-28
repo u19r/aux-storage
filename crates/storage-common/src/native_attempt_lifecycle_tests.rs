@@ -231,6 +231,14 @@ fn given_concurrent_abandon_and_submit_when_racing_then_exactly_one_wins() {
     }
 }
 
+#[test]
+fn given_large_settlement_when_waiting_then_the_waiter_does_not_embed_the_work() {
+    let work = std::future::ready(Ok([0_u8; 4096]));
+    let size = std::mem::size_of_val(&work);
+    let waiter = await_settle(&SystemClock, deadline(), work, LateSettle::Expired);
+    assert!(std::mem::size_of_val(&waiter) < size);
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_work_done_before_bound_when_awaiting_settle_then_its_result() {
     let value = await_settle(

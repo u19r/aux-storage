@@ -1,16 +1,20 @@
 //! SystemStream history bounds on the caller's native KV snapshot.
 
-use std::{collections::HashMap, num::NonZeroU64};
+use std::{
+    collections::HashSet,
+    num::{NonZeroU32, NonZeroU64},
+};
 
 use futures::future::try_join;
 use serde::{Deserialize, Serialize};
 use storage_provider::{SYSTEM_STREAM_SNAPSHOT_BYTES, SYSTEM_STREAM_SNAPSHOT_ROWS};
 use storage_types::{
     SYSTEM_STREAM_CHECKPOINT_MAX_ENTRIES, StorageEnum, StorageError, StorageResult,
-    SystemStreamCheckpoint, SystemStreamPosition, SystemStreamScope, storage_serde,
+    SystemStreamCheckpoint, SystemStreamScope, storage_serde,
 };
 use stream_provider::{
-    SystemStreamHistory, SystemStreamHistoryBounds, SystemStreamLineage, SystemStreamLineageCatalog,
+    SystemStreamHistory, SystemStreamHistoryBounds, SystemStreamHistoryOrdering,
+    SystemStreamLineage, SystemStreamLineageCatalog,
 };
 
 use crate::{
@@ -66,7 +70,13 @@ pub(crate) async fn initialize_system_stream<A: KvAttempt>(
         .try_into()
         .map_err(|_| unavailable())?;
     if scope.is_none() {
-        if epoch.is_some() {
+        // As the SQL backend does, refuse to invent a scope over the remains
+        // of another history.
+        let schema = attempt.get(SCHEMA_KEY, ReadProtection::Conflict).await?;
+        let mut lineages = prefix_range(LINEAGE_PREFIX)?;
+        lineages.limit = NonZeroU32::MIN;
+        let lineages = attempt.scan(lineages, ReadProtection::Conflict).await?;
+        if epoch.is_some() || schema.is_some() || lineages.more || !lineages.entries.is_empty() {
             return Err(unavailable());
         }
         let rows = initial_rows(initial_stream_lineages)?;
@@ -82,7 +92,7 @@ pub(crate) async fn initialize_system_stream<A: KvAttempt>(
         .ok_or_else(unavailable)?;
     let schema: SchemaRow = storage_serde::from_bytes(&schema)?;
     if schema.version != storage_types::SYSTEM_STREAM_SCOPE_VERSION
-        || schema.record_format != STREAM_ENTRY_RECORD_FORMAT
+        || schema.record_format != STREAM_HISTORY_RECORD_FORMAT
     {
         return Err(unavailable());
     }
@@ -108,7 +118,7 @@ fn initial_rows(
         (
             SCHEMA_KEY.to_vec(),
             storage_serde::to_bytes(&SchemaRow {
-                record_format: STREAM_ENTRY_RECORD_FORMAT,
+                record_format: STREAM_HISTORY_RECORD_FORMAT,
                 version: scope.version(),
             })?,
         ),
@@ -275,31 +285,32 @@ async fn read_history_with_protection<A: KvAttempt>(
             Ok((entry.key, row))
         })
         .collect::<StorageResult<Vec<_>>>()?;
-    let history = if is_versionstamped(attempt) {
-        if pages.next().is_some() {
-            return Err(unavailable());
-        }
-        decode_native_history(scope, lineages, native_version.ok_or_else(unavailable)?)?
+    if pages.next().is_some() {
+        return Err(unavailable());
+    }
+    let ordering = if is_versionstamped(attempt) {
+        SystemStreamHistoryOrdering::Versionstamped
     } else {
-        if pages.next().is_some() {
-            return Err(unavailable());
-        }
-        decode_sparse_history(scope, lineages, native_version.ok_or_else(unavailable)?)?
+        SystemStreamHistoryOrdering::SparseNumeric
     };
+    let history = decode_history(
+        scope,
+        lineages,
+        native_version.ok_or_else(unavailable)?,
+        ordering,
+    )?;
     Ok((epoch, history))
 }
 
 pub(crate) fn prefix_range(prefix: &[u8]) -> StorageResult<KvRange> {
     let mut end = prefix.to_vec();
     *end.last_mut().ok_or_else(unavailable)? += 1;
-    Ok(KvRange {
-        entry_bounds: None,
-        begin: prefix.to_vec(),
+    Ok(KvRange::forward(
+        prefix.to_vec(),
         end,
-        reverse: false,
-        limit: SYSTEM_STREAM_SNAPSHOT_ROWS,
-        max_bytes: SYSTEM_STREAM_SNAPSHOT_BYTES,
-    })
+        SYSTEM_STREAM_SNAPSHOT_ROWS,
+        SYSTEM_STREAM_SNAPSHOT_BYTES,
+    ))
 }
 
 fn decode_scope(bytes: &[u8]) -> StorageResult<SystemStreamScope> {
@@ -342,32 +353,6 @@ fn decode_lineage_metadata(
     .map_err(|_| unavailable())
 }
 
-fn decode_lineage(
-    scope: &SystemStreamScope,
-    key: Vec<u8>,
-    row: LineageRow,
-    by_shard: &HashMap<String, u64>,
-) -> StorageResult<(SystemStreamLineage, SystemStreamHistoryBounds)> {
-    let next_sequence = by_shard
-        .get(&row.shard_id)
-        .copied()
-        .and_then(NonZeroU64::new)
-        .ok_or_else(unavailable)?;
-    let sealed_after = row
-        .sealed_after_offset
-        .map(|value| NonZeroU64::new(value).ok_or_else(unavailable))
-        .transpose()?;
-    let initial_sequence = row.initial_sequence;
-    let lineage = decode_lineage_metadata(scope, &key, row)?;
-    let bounds = SystemStreamHistoryBounds {
-        lineage_id: lineage.lineage_id().clone(),
-        initial_sequence,
-        next_sequence,
-        sealed_after,
-    };
-    Ok((lineage, bounds))
-}
-
 pub(crate) fn segmented_key(prefix: &[u8], value: &str) -> StorageResult<Vec<u8>> {
     let length = u32::try_from(value.len()).map_err(|_| unavailable())?;
     let mut key = Vec::with_capacity(prefix.len() + 4 + value.len());
@@ -381,11 +366,13 @@ fn unavailable() -> StorageError {
     StorageEnum::HistoryUnavailable.into()
 }
 
-const STREAM_ENTRY_RECORD_FORMAT: u8 = 8;
+// Format two requires the compact, atomically maintained table visibility
+// records. An older catalog cannot be read as absent/reclaimed history.
+const STREAM_HISTORY_RECORD_FORMAT: u8 = 2;
 pub(crate) const ORDINARY_LINEAGE: u8 = 0;
 pub(crate) const NATIVE_SEALED_LINEAGE: u8 = 1;
 
-fn is_versionstamped<A: KvAttempt>(attempt: &A) -> bool {
+pub(crate) fn is_versionstamped<A: KvAttempt>(attempt: &A) -> bool {
     matches!(
         attempt.backend_engine(),
         storage_common::diagnostics::NativeEngine::FoundationDb
@@ -433,80 +420,50 @@ pub(crate) fn decode_lineage_row(bytes: &[u8]) -> StorageResult<LineageRow> {
     }
 }
 
-pub(crate) fn decode_native_history(
+pub(crate) fn decode_history(
     scope: SystemStreamScope,
-    lineages: Vec<(Vec<u8>, LineageRow)>,
-    version: u64,
+    rows: Vec<(Vec<u8>, LineageRow)>,
+    snapshot: u64,
+    ordering: SystemStreamHistoryOrdering,
 ) -> StorageResult<SystemStreamHistory> {
-    let next = version.checked_add(1).ok_or_else(unavailable)?;
-    let mut by_shard = HashMap::with_capacity(lineages.len());
-    let mut frontiers = Vec::with_capacity(lineages.len());
+    let next = snapshot.checked_add(1).ok_or_else(unavailable)?;
     let next_sequence = NonZeroU64::new(next).ok_or_else(unavailable)?;
-    for (_, row) in &lineages {
+    let mut lineages = Vec::with_capacity(rows.len());
+    let mut bounds = Vec::with_capacity(rows.len());
+    let mut frontiers = Vec::with_capacity(rows.len());
+    for (key, row) in rows {
+        let initial_sequence = row.initial_sequence;
         let high = stream_provider::lineage_frontier_high(
-            row.initial_sequence,
+            initial_sequence,
             next_sequence,
             row.sealed_after_offset,
             next,
         )?;
-        if by_shard.insert(row.shard_id.clone(), high + 1).is_some() {
-            return Err(unavailable());
-        }
+        let sealed_after = row.sealed_after_offset.and_then(NonZeroU64::new);
+        let lineage = decode_lineage_metadata(&scope, &key, row)?;
         frontiers.push(
-            SystemStreamPosition::try_new(
-                &row.shard_id,
-                &row.lineage_id,
-                format!("{high:020}-vsffffffff"),
-            )
-            .map_err(|_| unavailable())?,
-        );
-    }
-    let mut catalog = Vec::with_capacity(lineages.len());
-    let mut bounds = Vec::with_capacity(lineages.len());
-    for (key, row) in lineages {
-        let (lineage, bound) = decode_lineage(&scope, key, row, &by_shard)?;
-        catalog.push(lineage);
-        bounds.push(bound);
-    }
-    let catalog = SystemStreamLineageCatalog::try_new(scope, catalog).map_err(|_| unavailable())?;
-    Ok(SystemStreamHistory::try_new(catalog, bounds)
-        .map_err(|_| unavailable())?
-        .with_commit_ordering(frontiers, NonZeroU64::new(next).ok_or_else(unavailable)?))
-}
-
-pub(crate) fn decode_sparse_history(
-    scope: SystemStreamScope,
-    lineages: Vec<(Vec<u8>, LineageRow)>,
-    sequence: u64,
-) -> StorageResult<SystemStreamHistory> {
-    let next = sequence.checked_add(1).ok_or_else(unavailable)?;
-    let mut by_shard = HashMap::with_capacity(lineages.len());
-    let mut frontiers = Vec::with_capacity(lineages.len());
-    let next_sequence = NonZeroU64::new(next).ok_or_else(unavailable)?;
-    for (_, row) in &lineages {
-        let high = stream_provider::lineage_frontier_high(
-            row.initial_sequence,
-            next_sequence,
-            row.sealed_after_offset,
-            next,
-        )?;
-        if by_shard.insert(row.shard_id.clone(), high + 1).is_some() {
-            return Err(unavailable());
-        }
-        frontiers.push(
-            SystemStreamPosition::try_new(&row.shard_id, &row.lineage_id, format!("{high:020}"))
+            ordering
+                .frontier_position(&lineage, high)
                 .map_err(|_| unavailable())?,
         );
+        bounds.push(SystemStreamHistoryBounds {
+            lineage_id: lineage.lineage_id().clone(),
+            initial_sequence,
+            next_sequence: NonZeroU64::new(high + 1).ok_or_else(unavailable)?,
+            sealed_after,
+        });
+        lineages.push(lineage);
     }
-    let mut catalog = Vec::with_capacity(lineages.len());
-    let mut bounds = Vec::with_capacity(lineages.len());
-    for (key, row) in lineages {
-        let (lineage, bound) = decode_lineage(&scope, key, row, &by_shard)?;
-        catalog.push(lineage);
-        bounds.push(bound);
+    // The physical stream has one sequence per shard, including sealed shards.
+    let mut shards = HashSet::with_capacity(lineages.len());
+    if !lineages
+        .iter()
+        .all(|lineage| shards.insert(lineage.shard_id()))
+    {
+        return Err(unavailable());
     }
-    let catalog = SystemStreamLineageCatalog::try_new(scope, catalog).map_err(|_| unavailable())?;
-    Ok(SystemStreamHistory::try_new(catalog, bounds)
-        .map_err(|_| unavailable())?
-        .with_sparse_numeric_ordering(frontiers, NonZeroU64::new(next).ok_or_else(unavailable)?))
+    let catalog =
+        SystemStreamLineageCatalog::try_new(scope, lineages).map_err(|_| unavailable())?;
+    SystemStreamHistory::try_new_with_frontiers(catalog, bounds, ordering, frontiers, next_sequence)
+        .map_err(|_| unavailable())
 }

@@ -47,7 +47,7 @@ impl DeliveryWake {
         self.0.notify_one();
     }
 
-    async fn notified(&self) {
+    pub(crate) async fn notified(&self) {
         self.0.notified().await;
     }
 }
@@ -163,12 +163,9 @@ async fn run_materializer(
 ) {
     let wake = manager.delivery_wake();
     while !*stop.borrow() {
-        let wait = match materialize_step(&manager, &config, &stats).await {
-            Ok(MaterializeStep::Wrote(destinations)) => {
-                let _ = written.try_send(destinations);
-                continue;
-            }
-            Ok(MaterializeStep::Idle(wait)) => wait,
+        let wait = match materialize_step(&manager, &config, &stats, &written).await {
+            Ok(None) => continue,
+            Ok(Some(wait)) => wait,
             Err(_) => {
                 tracing::warn!("pubsub materializer failed; retrying");
                 config.error_backoff
@@ -182,49 +179,45 @@ async fn run_materializer(
     }
 }
 
-enum MaterializeStep {
-    Wrote(Written),
-    Idle(Duration),
-}
-
-/// Probe with one read; claim and commit chunks only when an intent is due.
-/// The materializer continues while chunks commit, also when the filter
-/// excluded every subscription of a chunk (review D3).
+/// A read-only probe avoids acquiring a SQL writer when no work is due.
 async fn materialize_step(
-    manager: &PubsubManager,
+    manager: &Arc<PubsubManager>,
     config: &DeliveryRunnerConfig,
     stats: &DeliveryRunnerStats,
-) -> PubsubResult<MaterializeStep> {
+    written: &mpsc::Sender<Written>,
+) -> PubsubResult<Option<Duration>> {
     let due = manager.provider.next_publish_due().await?;
     let now = manager.provider.now();
     let age = overdue_millis(due, now);
     stats.oldest_intent_age_ms.store(age, Ordering::Relaxed);
     metrics::gauge!("pubsub.publish.oldest_intent_age_ms").set(age as f64);
     if !due.is_some_and(|due| due <= now) {
-        return Ok(MaterializeStep::Idle(until_due(
-            due,
-            now,
-            config.idle_probe,
-        )));
+        return Ok(Some(until_due(due, now, config.idle_probe)));
     }
+    let request = pubsub_provider::PublishChunkClaimRequest {
+        limit: pubsub_provider::PublishChunkClaimLimit::try_from(config.materialize_batch.get())?,
+        now,
+    };
     let report = manager
         .provider
-        .materialize_publish_intents(config.materialize_batch.get())
+        .materialize_publish_chunks(request, Some(manager.clone()))
         .await?;
+    if let Some(url) = report.sent_to_queue {
+        let sent = report.records - report.written.len();
+        DeliveryRunnerStats::count(&stats.delivered, sent);
+        metrics::counter!("pubsub.delivery.outcome", "outcome" => "delivered", "reason" => "none")
+            .increment(sent as u64);
+        if let Some(wake) = &manager.queue_wake {
+            wake.signal_committed_send(&url, Duration::ZERO);
+        }
+    }
     DeliveryRunnerStats::count(&stats.materialized_chunks, report.chunks);
-    if let Some(error) = report.first_error {
-        tracing::warn!(
-            failed_chunks = report.failed_chunks,
-            error_type = error.aws_query_error_type(),
-            "pubsub chunks failed to commit; their leases return them"
-        );
+    if !report.written.is_empty() {
+        let _ = written.try_send(report.written);
     }
-    if report.chunks > 0 {
-        Ok(MaterializeStep::Wrote(report.written))
-    } else {
-        // Another node holds the intents: probe again later.
-        Ok(MaterializeStep::Idle(config.idle_probe))
-    }
+    // A pending local wake is retained while we commit. Once the observed
+    // page is drained, leave new publications to their publishing node.
+    Ok((!report.more).then_some(config.idle_probe))
 }
 
 /// What one task did. The task map keeps its destination and slots, so a
@@ -232,7 +225,7 @@ async fn materialize_step(
 enum Completion {
     Attempt(PubsubResult<DeliveryPass>),
     /// One batch of records for one queue of this store (review E1).
-    Local(PubsubResult<LocalBatchPass>),
+    Local(LocalBatchPass),
 }
 
 /// The slots of one running task.
@@ -266,6 +259,10 @@ impl Deliverer {
                 self.scheduler.on_materialized(&written, now);
             }
             self.sweep().await;
+            // A stop during the sweep must not start another claim.
+            if *stop.borrow() {
+                break;
+            }
             let now = self.manager.provider.now();
             let rotation = storage_types::ambient::random_u64() as u32;
             if let Some(asks) = self.scheduler.next_claim(now, rotation) {
@@ -428,23 +425,25 @@ impl Deliverer {
                 }
                 self.record_pass(pass);
             }
-            Ok((_, Completion::Local(Ok(pass)))) => {
+            Ok((_, Completion::Local(pass))) => {
                 DeliveryRunnerStats::count(&self.stats.lease_too_short, pass.lease_too_short);
-                if pass.lease_too_short > 0 {
+                if pass.lease_too_short + pass.unsettled > 0 {
                     completed.unsettled_until = Some(slots.lease_until);
                 }
+                if pass.unsettled > 0 {
+                    DeliveryRunnerStats::count(&self.stats.errors, pass.unsettled);
+                    tracing::warn!(
+                        records = pass.unsettled,
+                        "pubsub local batch failed; the leases return the records"
+                    );
+                }
+                completed.retry_due = pass.retry_due();
                 for report in pass.reports {
-                    completed.retry_due = completed.retry_due.or(report.retry_due);
                     self.record_pass(Ok(DeliveryPass::Settled {
                         class: BreakerSignal::NotAttempted,
                         report,
                     }));
                 }
-            }
-            Ok((_, Completion::Local(Err(_)))) => {
-                completed.unsettled_until = Some(slots.lease_until);
-                DeliveryRunnerStats::count(&self.stats.errors, slots.records);
-                tracing::warn!("pubsub local batch failed; the leases return the records");
             }
             Err(_) => {
                 completed.unsettled_until = Some(slots.lease_until);

@@ -1,8 +1,8 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use storage_common::{DatabaseJobIntervals, JobIntervalMillis};
 use storage_provider::{StorageBackend, StorageConnectionRegistry};
-use storage_types::{AttemptDeadlines, StorageError, StorageResult};
+use storage_types::{StorageError, StorageResult};
 
 use super::storage_config::storage_connection_registry_from_features;
 use crate::{DatabaseManager, DatabaseManagerRuntimeOptions, admission::AdmissionConfig};
@@ -23,9 +23,10 @@ impl RuntimeConfig {
         let regional_connections = regional_connections_from_file(&features.regional_connections)?;
         let admission_config = AdmissionConfig::from_config(&features.storage_admission)
             .map_err(|error| StorageError::validation(error.to_string()))?;
-        let attempt_deadlines = attempt_deadlines_from_file(&features.storage_deadlines)?;
+        let attempt_deadlines = features.storage_deadlines.attempt_deadlines()?;
         let options = DatabaseManagerRuntimeOptions {
             enable_database_jobs: features.runtime.enable_background_workers,
+            dynamodb_identity: root.dynamodb_identity.clone().map(Arc::new),
             database_job_intervals: DatabaseJobIntervals {
                 gsi_backfill_interval_ms: JobIntervalMillis(root.jobs.gsi_backfill_interval_ms),
                 ..DatabaseJobIntervals::default()
@@ -67,22 +68,4 @@ fn regional_connections_from_file(
         connections.insert(connection_id.clone(), Arc::new(config));
     }
     Ok(connections)
-}
-
-/// Convert the configured millisecond budgets, in `DeadlineClass::ALL` order.
-fn attempt_deadlines_from_file(
-    deadlines: &config::StorageDeadlinesConfig,
-) -> StorageResult<AttemptDeadlines> {
-    AttemptDeadlines::try_new(
-        [
-            Duration::from_millis(deadlines.point_read_ms),
-            Duration::from_millis(deadlines.range_read_ms),
-            Duration::from_millis(deadlines.write_ms),
-            Duration::from_millis(deadlines.transaction_ms),
-            Duration::from_millis(deadlines.schema_change_ms),
-            Duration::from_millis(deadlines.background_page_ms),
-            Duration::from_millis(deadlines.long_poll_probe_ms),
-        ],
-        Duration::from_millis(deadlines.commit_grace_ms),
-    )
 }

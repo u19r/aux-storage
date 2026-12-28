@@ -51,7 +51,11 @@ async fn read_page_in_attempt<A: StreamAttempt>(
     prepared: PreparedSystemStreamPage,
 ) -> StorageResult<SystemStreamPage> {
     let request = &prepared.request;
-    let history = attempt.read_system_page_start_snapshot().await?;
+    let (history, retired) = if request.checkpoint().is_none() {
+        attempt.read_retained_history().await?
+    } else {
+        (attempt.read_system_page_start_snapshot().await?, Vec::new())
+    };
     history
         .validate_scope(request.source_scope())
         .map_err(contract_error)?;
@@ -64,10 +68,8 @@ async fn read_page_in_attempt<A: StreamAttempt>(
             (checkpoint, cutoff)
         }
         None => {
-            let origins = history.retirement_origins().map_err(contract_error)?;
-            let retired = attempt.load_system_retired_frontiers(&origins).await?;
             let checkpoint = history
-                .retained_checkpoint(&retired.into_iter().flatten().collect::<Vec<_>>())
+                .retained_checkpoint(&retired)
                 .map_err(contract_error)?;
             (
                 checkpoint,

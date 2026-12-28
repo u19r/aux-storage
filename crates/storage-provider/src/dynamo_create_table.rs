@@ -14,7 +14,7 @@ use crate::{SemanticDecision, StreamTrimStateWrite, plan_table_stream_duration};
 /// One physical read result. `seed` carries any backend state read alongside
 /// the name binding, such as the KV table-ID allocator, into the insert step.
 pub struct CreateTableLayout<Seed> {
-    pub name_in_use: bool,
+    pub existing_status: Option<TableStatus>,
     pub seed: Seed,
 }
 
@@ -71,22 +71,30 @@ pub async fn create_table_in_attempt<A: CreateTableAttempt>(
     attempt: &mut A,
     table: StoredTableInfo,
 ) -> StorageResult<SemanticDecision<CreateTableResponse>> {
-    Ok(
+    let mut settlement =
+        infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(attempt);
+    let attempt = settlement.as_mut();
+    let result = async {
         match create_bound_table_in_attempt(attempt, table, None).await? {
-            SemanticDecision::Accepted(bound) => SemanticDecision::Accepted(CreateTableResponse {
-                table_description: TableDescription::from_bound_table_info(
-                    BoundTableInfo {
-                        binding: Default::default(),
-                        ..bound
-                    },
-                    // AWS answers CREATING; the stored table is ACTIVE because
-                    // the create is synchronous.
-                    TableStatus::Creating,
-                ),
-            }),
-            SemanticDecision::Rejected(error) => SemanticDecision::Rejected(error),
-        },
-    )
+            SemanticDecision::Accepted(bound) => {
+                if bound.table_status == TableStatus::Creating {
+                    crate::table_lifecycle::enqueue(attempt, &bound, bound.created_at).await?;
+                }
+                Ok(SemanticDecision::Accepted(CreateTableResponse {
+                    table_description: TableDescription::from_bound_table_info(
+                        BoundTableInfo {
+                            binding: Default::default(),
+                            ..bound
+                        },
+                        TableStatus::Creating,
+                    ),
+                }))
+            }
+            SemanticDecision::Rejected(error) => Ok(SemanticDecision::Rejected(error)),
+        }
+    }
+    .await;
+    settlement.complete(result)
 }
 
 /// The created incarnation (its binding carries `regional`); the caller stages
@@ -102,10 +110,13 @@ pub(crate) async fn create_bound_table_in_attempt<A: CreateTableAttempt>(
     let attempt = settlement.as_mut();
     let result = async {
         let layout = attempt.read_layout(&table).await?;
-        if layout.name_in_use {
-            return Ok(SemanticDecision::Rejected(
-                StorageError::table_already_exists(&table.table_name),
-            ));
+        if let Some(status) = layout.existing_status {
+            let error = match status {
+                TableStatus::Creating => StorageError::table_being_created(&table.table_name),
+                TableStatus::Deleting => StorageError::table_being_deleted(&table.table_name),
+                _ => StorageError::table_already_exists(&table.table_name),
+            };
+            return Ok(SemanticDecision::Rejected(error));
         }
         if table.has_public_stream_request() {
             table.stream_enabled_at =
@@ -132,7 +143,18 @@ pub(crate) async fn create_bound_table_in_attempt<A: CreateTableAttempt>(
         // These effects share a mutable native attempt. KV staging is local;
         // SQL uses one connection, so concurrent calls cannot reduce latency.
         attempt.write_retention(&identity, retention).await?;
+        let starts = source_high.frontier().to_vec();
         register_initial_gsis(attempt, &table, identity, source_high).await?;
+        crate::public_stream_history::enable(
+            attempt,
+            &BoundTableInfo {
+                history_id,
+                info: std::sync::Arc::new(table.clone()),
+                binding: Default::default(),
+            },
+            starts,
+        )
+        .await?;
         Ok(SemanticDecision::Accepted(BoundTableInfo {
             history_id,
             info: std::sync::Arc::new(table),

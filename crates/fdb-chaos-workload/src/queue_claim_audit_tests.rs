@@ -234,3 +234,123 @@ fn given_zero_receive_count_when_audited_then_c6() {
     let evidence = evidence(&["a"], vec![claim("a", 0, 0, 0, 10)], vec![], &["a"]);
     assert!(error_of(&evidence).starts_with("C6"));
 }
+
+#[test]
+fn given_aborted_release_when_reclaimed_inside_lease_then_c2() {
+    let evidence = evidence(
+        &["a"],
+        vec![claim("a", 1, 0, 0, 10), claim("a", 2, 1, 190, 200)],
+        vec![release(
+            "a",
+            1,
+            ReleaseKind::Visibility,
+            ReleaseOutcome::Unchanged,
+            100,
+            110,
+        )],
+        &["a"],
+    );
+    assert!(error_of(&evidence).starts_with("C2"));
+}
+
+#[test]
+fn given_aborted_delete_when_message_disappears_then_c4() {
+    let evidence = evidence(
+        &["a"],
+        vec![claim("a", 1, 0, 0, 10)],
+        vec![release(
+            "a",
+            1,
+            ReleaseKind::Delete,
+            ReleaseOutcome::Unchanged,
+            100,
+            110,
+        )],
+        &[],
+    );
+    assert!(error_of(&evidence).starts_with("C4"));
+}
+
+#[test]
+fn given_unknown_release_when_reclaimed_after_call_then_allowed() {
+    let evidence = evidence(
+        &["a"],
+        vec![claim("a", 1, 0, 0, 10), claim("a", 2, 1, 190, 200)],
+        vec![release(
+            "a",
+            1,
+            ReleaseKind::Visibility,
+            ReleaseOutcome::Undetermined,
+            100,
+            110,
+        )],
+        &["a"],
+    );
+    assert!(audit_claims(&evidence, V, SKEW).is_ok());
+}
+
+#[test]
+fn given_unknown_release_when_reclaimed_before_call_then_c2() {
+    let evidence = evidence(
+        &["a"],
+        vec![claim("a", 1, 0, 0, 10), claim("a", 2, 1, 190, 200)],
+        vec![release(
+            "a",
+            1,
+            ReleaseKind::Visibility,
+            ReleaseOutcome::Undetermined,
+            210,
+            220,
+        )],
+        &["a"],
+    );
+    assert!(error_of(&evidence).starts_with("C2"));
+}
+
+#[test]
+fn given_changed_message_id_when_audited_then_c7() {
+    let mut evidence = evidence(&["a"], vec![], vec![], &["a"]);
+    evidence.message_ids = vec![
+        ("a".to_owned(), "sent-id".to_owned()),
+        ("a".to_owned(), "redelivered-id".to_owned()),
+    ];
+    assert!(error_of(&evidence).starts_with("C7"));
+}
+
+#[test]
+fn given_same_message_id_across_transition_when_audited_then_allowed() {
+    let mut evidence = evidence(&["a"], vec![], vec![], &["a"]);
+    evidence.message_ids = vec![("a".to_owned(), "id".to_owned()); 3];
+    assert!(audit_claims(&evidence, V, SKEW).is_ok());
+}
+
+#[test]
+fn given_release_of_unobserved_receipt_when_audited_then_c8() {
+    let evidence = evidence(
+        &["a"],
+        vec![claim("a", 1, 0, 0, 10)],
+        vec![release(
+            "a",
+            2,
+            ReleaseKind::Visibility,
+            ReleaseOutcome::Acked,
+            100,
+            110,
+        )],
+        &["a"],
+    );
+    assert!(error_of(&evidence).starts_with("C8"));
+}
+
+#[test]
+fn given_chunked_body_when_truncated_on_receive_then_c5() {
+    let body = crate::queue_payload::message_body("chunked", 2);
+    let truncated = body.get(..body.len() - 1).expect("ASCII payload");
+    let evidence = evidence(
+        &[&body],
+        vec![claim(truncated, 1, 0, 0, 10)],
+        vec![],
+        &[&body],
+    );
+    assert!(error_of(&evidence).starts_with("C5"));
+}

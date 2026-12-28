@@ -101,7 +101,7 @@ async fn run_case(store: &TestStore, case: &Value) {
         let seeded_item = &precondition["request"]["Item"];
         let key = item_key(seeded_item);
         let mut expected_item: AttributeMap = serde_json::from_value(seeded_item.clone()).unwrap();
-        expected_item.normalize_numbers_for_write();
+        expected_item.normalize_for_write();
         let read = store
             .operations
             .get_item(GetItemRequest::new(
@@ -378,3 +378,15 @@ get_item_case!(given_check_get_item_unaliased_reserved_word_in_a_projection_path
 get_item_case!(given_check_get_nonexistent_item_returns_empty_when_get_item_runs_then_aws_behavioural_response_matches, "local/aws-behav/check_get_nonexistent_item_returns_empty.json");
 get_item_case!(given_check_legacy_attributes_to_get_empty_item_and_whole_nested_values_when_get_item_runs_then_aws_behavioural_response_matches, "local/aws-behav/check_legacy_attributes_to_get_empty_item_and_whole_nested_values.json");
 get_item_case!(given_check_cli_query_nested_extraction_when_get_item_runs_then_aws_behavioural_response_matches, "local/aws-behav/check_cli_query_nested_extraction.json");
+
+// check_projection_expression.py
+get_item_case!(
+    given_source_projection_expression_selected_when_get_item_runs_then_response_and_item_match,
+    "local/aws-expression-source/check_projection_expression/selected.json"
+);
+
+// check_expression_attribute_names.py
+get_item_case!(
+    given_source_expression_attribute_names_aliased_when_get_item_runs_then_response_and_item_match,
+    "local/aws-expression-source/check_expression_attribute_names/aliased.json"
+);

@@ -91,11 +91,11 @@ fn given_missing_or_invalid_fields_when_decoded_then_errors_keep_their_category_
         );
         let wrong_type = decode_wire_field_json::<bool>(&item, None, "name").unwrap_err();
         assert!(
-            matches!(wrong_type.to_enum(), StorageEnum::InternalServerError {message} if message.starts_with("decode wire attribute name failed: Data at "))
+            matches!(wrong_type.to_enum(), StorageEnum::InternalServerError {message} if message == "decode wire attribute name failed: invalid type")
         );
         let invalid = decode_wire_field_json::<i64>(&item, None, "invalid_number").unwrap_err();
         assert!(
-            matches!(invalid.to_enum(), StorageEnum::InternalServerError {message} if message.starts_with("decode wire attribute invalid_number failed: Data at ")),
+            matches!(invalid.to_enum(), StorageEnum::InternalServerError {message} if message == "decode wire attribute invalid_number failed: invalid type"),
             "{:?}",
             invalid.to_enum()
         );

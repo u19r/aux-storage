@@ -41,7 +41,7 @@ async fn given_lookup_row_when_read_sequence_gets_static_sort_child_then_only_me
             store.operations.put_item(put).await.unwrap();
         }
 
-        let request = ReadSequenceRequest::try_from(json!({
+        let request = serde_json::from_value::<ReadSequenceRequest>(json!({
             "Nodes": [
                 {"Name": "lookup", "Operation": {"Query": {
                     "TableName": table.as_ref(),
@@ -123,7 +123,7 @@ async fn given_parent_fields_when_read_sequence_builds_child_key_then_template_a
             store.operations.put_item(put).await.unwrap();
         }
 
-        let request = ReadSequenceRequest::try_from(json!({
+        let request = serde_json::from_value::<ReadSequenceRequest>(json!({
             "Nodes": [
                 {"Name": "child", "Operation": {"Get": {
                     "TableName": target.as_ref(),
@@ -188,13 +188,22 @@ async fn given_parent_fields_when_read_sequence_builds_child_key_then_template_a
 // indexers preserve parent values, missing values, and ordinal compatibility.
 #[tokio::test]
 async fn given_indexed_parents_when_read_sequence_maps_child_keys_then_each_child_result_matches() {
-    let store = TestStore::new().await;
+    let census = super::native_census_test_support::NativeCensus::new();
+    let store = TestStore::new_with_census(census.clone()).await;
     let outcome = AssertUnwindSafe(async {
         let parents = unique_table_name();
         let children = unique_table_name();
         let parent_table = CreateTableRequest::try_from(json!({
             "TableName": parents.as_ref(),
-            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "AttributeDefinitions": [
+                {"AttributeName": "pk", "AttributeType": "S"},
+                {"AttributeName": "group_id", "AttributeType": "S"}
+            ],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "by_group",
+                "KeySchema": [{"AttributeName": "group_id", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "INCLUDE", "NonKeyAttributes": ["related_id"]}
+            }],
             "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
             "BillingMode": "PAY_PER_REQUEST",
             "MaxIndexers": 2
@@ -209,9 +218,6 @@ async fn given_indexed_parents_when_read_sequence_maps_child_keys_then_each_chil
         }))
         .unwrap();
         store.operations.create_table(child_table).await.unwrap();
-        let mut table_names = [parents.as_ref(), children.as_ref()];
-        table_names.sort_unstable();
-        let _table_names = table_names.join(",");
 
         let child = json!({"id": {"S": "child#1"}, "value": {"S": "related"}});
         let put = PutItemRequest::try_from(json!({
@@ -251,69 +257,116 @@ async fn given_indexed_parents_when_read_sequence_maps_child_keys_then_each_chil
                 Some("child#1"),
             ),
         ] {
-            let mut item = json!({"pk": {"S": parent_key}});
+            let mut item = json!({"pk": {"S": parent_key}, "group_id": {"S": parent_key}});
             if let Some(related_id) = related_id {
                 item["related_id"] = json!({"S": related_id});
             }
+            let mut source = item.clone();
             if parent_key == "fallback" {
-                item["other"] = json!({"S": "unrelated"});
+                source["other"] = json!({"S": "unrelated"});
             }
+            source["private_field"] = json!({"S": "unprojected"});
             let put = PutItemRequest::try_from(json!({
-                "TableName": parents.as_ref(), "Item": item, "Indexers": indexers
+                "TableName": parents.as_ref(), "Item": source, "Indexers": indexers
             }))
             .unwrap();
             store.operations.put_item(put).await.unwrap();
 
-            let request = ReadSequenceRequest::try_from(json!({
-                "ReadConsistency": "EVENTUAL",
-                "Nodes": [
-                    {"Name": "parents", "Operation": {"Query": {
-                        "TableName": parents.as_ref(),
-                        "KeyConditionExpression": "pk = :pk",
-                        "ExpressionAttributeValues": {":pk": {"S": parent_key}}
-                    }}},
-                    {"Name": "children", "Operation": {"Get": {
-                        "TableName": children.as_ref(),
-                        "Key": {"id": {"FromInput": "related"}}
-                    }}, "Inputs": {"related": {
-                        "From": {"Node": "parents", "Select": "$.Query.Items[*].related_id"},
-                        "MappedKeySource": {"AttributeName": "related_id", "Indexer": ordinal},
-                        "Cardinality": "MANY",
-                        "OnMissing": "SKIP"
-                    }}, "Iterate": "related"}
-                ],
-                "Outputs": ["parents", "children"]
-            }))
-            .unwrap();
-            let observed = observe(store.operations.read_sequence(request)).await;
-            observed.assert_no_warning_or_error();
-            let span = observed.one_span_with("dynamo_operation", &[("operation", "ReadSequence")]);
-            assert_eq!(span.fields.len(), 1);
-            let response = serde_json::to_value(observed.result.unwrap()).unwrap();
-            assert_eq!(response["Partial"], false, "{parent_key}");
-            assert_eq!(response["Nodes"][0]["Name"], "parents", "{parent_key}");
-            assert_eq!(
-                response["Nodes"][0]["Invocations"][0]["Result"]["Query"]["Items"],
-                json!([item]),
-                "{parent_key}"
-            );
-            assert_eq!(response["Nodes"][1]["Name"], "children", "{parent_key}");
-            let invocations = response["Nodes"][1]["Invocations"].as_array().unwrap();
-            assert_eq!(
-                invocations.len(),
-                usize::from(related_id.is_some()),
-                "{parent_key}"
-            );
-            if related_id.is_some() {
-                let expected = expected_child.map_or_else(
-                    || json!({}),
-                    |id| {
-                        json!({
-                            "Item": {"id": {"S": id}, "value": {"S": "related"}}
-                        })
-                    },
+            for indexed in [false, true] {
+                let mut query = json!({
+                    "TableName": parents.as_ref(),
+                    "KeyConditionExpression": if indexed { "group_id = :pk" } else { "pk = :pk" },
+                    "ExpressionAttributeValues": {":pk": {"S": parent_key}}
+                });
+                if indexed {
+                    query["IndexName"] = json!("by_group");
+                }
+                let request = serde_json::from_value::<ReadSequenceRequest>(json!({
+                    "ReadConsistency": "EVENTUAL",
+                    "Nodes": [
+                        {"Name": "parents", "Operation": {"Query": query}},
+                        {"Name": "children", "Operation": {"Get": {
+                            "TableName": children.as_ref(),
+                            "Key": {"id": {"FromInput": "related"}}
+                        }}, "Inputs": {"related": {
+                            "From": {"Node": "parents", "Select": "$.Query.Items[*].related_id"},
+                            "MappedKeySource": {"AttributeName": "related_id", "Indexer": ordinal},
+                            "Cardinality": "MANY",
+                            "OnMissing": "SKIP"
+                        }}, "Iterate": "related"}
+                    ],
+                    "Outputs": ["parents", "children"]
+                }))
+                .unwrap();
+                let mut ordinary = request.clone();
+                ordinary.nodes[1]
+                    .inputs
+                    .as_mut()
+                    .unwrap()
+                    .get_mut("related")
+                    .unwrap()
+                    .mapped_key_source = None;
+                store
+                    .operations
+                    .read_sequence(ordinary.clone())
+                    .await
+                    .unwrap();
+                census.reset();
+                let baseline = store.operations.read_sequence(ordinary).await.unwrap();
+                let before = census.snapshot();
+                census.reset();
+                let observed = observe(store.operations.read_sequence(request)).await;
+                let after = census.snapshot();
+                println!(
+                    "native counts indexed={indexed} fixture={parent_key} before={} keys {} waves \
+                     after={} keys {} waves {} mapped {} children",
+                    before.keys,
+                    before.waves,
+                    after.keys,
+                    after.waves,
+                    after.mapped_ranges,
+                    after.mapped_children
                 );
-                assert_eq!(invocations[0]["Result"]["Get"], expected, "{parent_key}");
+
+                assert_eq!(json!(&baseline), json!(observed.result.as_ref().unwrap()));
+                if cfg!(feature = "foundationdb")
+                    && matches!(parent_key, "present" | "missing-child")
+                {
+                    assert_eq!(after.mapped_ranges, 1);
+                    assert_eq!(after.mapped_children, u64::from(expected_child.is_some()));
+                    assert_eq!(before.primary_point_reads, 1);
+                    assert_eq!(after.primary_point_reads, 0);
+                }
+                observed.assert_no_warning_or_error();
+                let span =
+                    observed.one_span_with("dynamo_operation", &[("operation", "ReadSequence")]);
+                assert_eq!(span.fields.len(), 1);
+                let response = serde_json::to_value(observed.result.unwrap()).unwrap();
+                assert_eq!(response["Partial"], false, "{parent_key}");
+                assert_eq!(response["Nodes"][0]["Name"], "parents", "{parent_key}");
+                assert_eq!(
+                    response["Nodes"][0]["Invocations"][0]["Result"]["Query"]["Items"],
+                    json!([if indexed { &item } else { &source }]),
+                    "{parent_key}"
+                );
+                assert_eq!(response["Nodes"][1]["Name"], "children", "{parent_key}");
+                let invocations = response["Nodes"][1]["Invocations"].as_array().unwrap();
+                assert_eq!(
+                    invocations.len(),
+                    usize::from(related_id.is_some()),
+                    "{parent_key}"
+                );
+                if related_id.is_some() {
+                    let expected = expected_child.map_or_else(
+                        || json!({}),
+                        |id| {
+                            json!({
+                                "Item": {"id": {"S": id}, "value": {"S": "related"}}
+                            })
+                        },
+                    );
+                    assert_eq!(invocations[0]["Result"]["Get"], expected, "{parent_key}");
+                }
             }
         }
     })
@@ -377,7 +430,7 @@ async fn given_duplicate_parent_keys_when_read_sequence_maps_child_then_one_chil
         .unwrap();
         store.operations.put_item(put).await.unwrap();
 
-        let request = ReadSequenceRequest::try_from(json!({
+        let request = serde_json::from_value::<ReadSequenceRequest>(json!({
             "ReadConsistency": "EVENTUAL",
             "Nodes": [
                 {"Name": "parents", "Operation": {"Query": {

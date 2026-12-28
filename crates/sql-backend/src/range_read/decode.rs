@@ -36,17 +36,14 @@ pub(super) fn decode_range_rows<P: RangeProjection>(
             return Ok(RangeDecode::BudgetStop);
         }
         let (item_key, keys) = decode_row_key(engine, input, &row)?;
-        if let Some(stored) = &stored
-            && !stored
-                .item
-                .has_verified_keys(&item_key.key_attributes(&table.info)?)?
-        {
-            return Err(StorageError::internal(
-                "SQL retained content differs from physical range evidence",
-            ));
-        }
         let (stored, size) = match input.gsi {
             Some(shape) => {
+                if let Some(stored) = &stored {
+                    stored.item.require_physical_keys(
+                        &item_key.key_attributes(&table.info)?,
+                        "SQL retained content differs from physical range evidence",
+                    )?;
+                }
                 let item = project_gsi_row(shape, stored, &keys)?;
                 let size = item.logical_size()?;
                 (
@@ -69,7 +66,11 @@ pub(super) fn decode_range_rows<P: RangeProjection>(
                         ));
                     }
                 };
-                if stored.item.logical_size()? != size {
+                if stored.item.verify_keys_and_size(
+                    &item_key.key_attributes(&table.info)?,
+                    "SQL retained content differs from physical range evidence",
+                )? != size
+                {
                     return Err(StorageError::internal(
                         "SQL retained content differs from physical range evidence",
                     ));
@@ -77,19 +78,20 @@ pub(super) fn decode_range_rows<P: RangeProjection>(
                 (stored, size)
             }
         };
-        if page.budget.admit(&mut result.progress, item_key, size)? == RangeAdmission::Stop {
+        let admission = result.admit(&page.budget, item_key, size, |key| {
+            P::decode(
+                table,
+                RangeContent {
+                    row,
+                    stored: Box::new(stored),
+                },
+                columns.len() + 1,
+                key,
+            )
+        })?;
+        if admission == RangeAdmission::Stop {
             return Ok(RangeDecode::BudgetStop);
         }
-        let item = P::decode(
-            table,
-            RangeContent {
-                row,
-                stored: Box::new(stored),
-            },
-            columns.len() + 1,
-            result.progress.last_evaluated_key.as_ref(),
-        )?;
-        result.items.push(item);
     }
     Ok(if has_more {
         RangeDecode::PhysicalMore
@@ -123,7 +125,7 @@ fn project_gsi_row(
     }
 }
 
-fn decode_row_key(
+pub(super) fn decode_row_key(
     engine: impl SqlLayout,
     input: &RangeStatementInput<'_, '_>,
     row: &crate::SqlRow,

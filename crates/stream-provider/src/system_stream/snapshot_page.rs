@@ -8,10 +8,7 @@ use super::{
     SystemStreamHistoryObservation, SystemStreamHistoryPage, SystemStreamHistoryRead,
     SystemStreamHistoryRecord, page_preparation::PreparedSystemStreamPage,
 };
-use crate::{
-    SystemStreamHistoryReadPage,
-    constants::{SYSTEM_HISTORY_WINDOW_MILLIS, SYSTEM_STREAM_PAGE_ENVELOPE_RESERVE_BYTES},
-};
+use crate::{SystemStreamHistoryReadPage, constants::SYSTEM_HISTORY_WINDOW_MILLIS};
 
 pub(super) struct SystemSnapshotPage<'a> {
     plan: &'a SystemStreamHistoryPage,
@@ -19,7 +16,7 @@ pub(super) struct SystemSnapshotPage<'a> {
     records: Vec<StreamRecord>,
     observations: Vec<SystemStreamHistoryObservation<'a>>,
     more: Vec<bool>,
-    encoded_bytes: usize,
+    encoded_bytes: u64,
     initial_visibility_cutoff: TimestampMillis,
 }
 
@@ -81,8 +78,12 @@ impl<'a> SystemSnapshotPage<'a> {
             if &record.source_scope != self.plan.expanded_checkpoint().scope() {
                 return Err(history_unavailable());
             }
-            if let Some(storage_types::TableHistoryState::Active(schema)) = state {
-                if schema.source_table_name.as_str() != record.source_table_name.as_ref() {
+            // Reclamation removes entries before their catalog state. Only a
+            // matching deletion marker can hide a retained table's records.
+            if let storage_types::TableHistoryState::Active(source_table_name) =
+                state.ok_or_else(history_unavailable)?
+            {
+                if source_table_name.as_str() != record.source_table_name.as_ref() {
                     return Err(history_unavailable());
                 }
                 if self.is_visible(record.entry.created_at())? && record.entry.is_public() {
@@ -132,12 +133,12 @@ impl<'a> SystemSnapshotPage<'a> {
         Ok(true)
     }
 
-    fn include_record(&mut self, record: StreamRecord) -> StorageResult<bool> {
-        let bytes = serde_json::to_vec(&record)?.len() + usize::from(!self.records.is_empty());
+    pub(super) fn include_record(&mut self, record: StreamRecord) -> StorageResult<bool> {
+        let bytes = storage_types::storage_serde::json_encoded_len(&record)?
+            + u64::from(!self.records.is_empty());
         let next = self.encoded_bytes.saturating_add(bytes);
         if self.records.len() == self.prepared.request.limit() as usize
-            || next + SYSTEM_STREAM_PAGE_ENVELOPE_RESERVE_BYTES
-                > storage_types::STREAM_RECORDS_MAX_ENCODED_BYTES as usize
+            || next > storage_types::GetStreamRecordsResponse::SYSTEM_RECORD_BYTES
         {
             if self.records.is_empty() {
                 return Err(StorageError::validation(

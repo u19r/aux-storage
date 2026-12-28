@@ -68,6 +68,22 @@ fn zero_budget_is_rejected() {
 }
 
 #[test]
+fn unrepresentable_budget_or_grace_is_rejected() {
+    let second = Duration::from_secs(1);
+    let mut budgets = [second; DeadlineClass::COUNT];
+    budgets[DeadlineClass::Write.index()] = Duration::MAX;
+    assert!(AttemptDeadlines::try_new(budgets, second).is_err());
+    assert!(AttemptDeadlines::try_new([second; DeadlineClass::COUNT], Duration::MAX).is_err());
+}
+
+#[test]
+fn a_deadline_with_an_unrepresentable_grace_settles_without_panicking() {
+    let mut deadline = deadlines().start(DeadlineClass::Write);
+    deadline.commit_grace = Duration::MAX;
+    assert_eq!(deadline.settle_by(), deadline.expires_at);
+}
+
+#[test]
 fn request_with_class_is_durable() {
     let read = AttemptPlan::new(AttemptMode::ReadOnly, DeadlineClass::PointRead);
     assert_eq!(read.class, DeadlineClass::PointRead);

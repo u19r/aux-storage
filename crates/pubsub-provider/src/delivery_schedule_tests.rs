@@ -118,6 +118,7 @@ fn given_failures_when_decided_on_state_then_retry_until_deadline_then_drop() {
         filter_policy_scope: crate::FilterPolicyScope::default(),
         redrive_policy: None,
         delivery_policy: None,
+        effective_http_policy: None,
         confirmation: crate::SubscriptionConfirmation::Confirmed,
         extra_json: serde_json::Value::Null,
         created_at: at(0),
@@ -178,4 +179,28 @@ fn given_asks_when_validated_then_total_take_and_distinct_destinations_are_requi
             .is_err()
     );
     assert!(request(Vec::new()).validate().is_err());
+}
+
+/// Specular CR-D-12: takes whose sum is over `u32::MAX` are refused, also in
+/// a build without overflow checks.
+#[test]
+fn given_takes_that_overflow_when_claim_is_validated_then_it_is_refused() {
+    let ask = |name: &str, take: u32| DestinationAsk {
+        destination: DestinationKey::of_endpoint(
+            SubscriptionProtocol::Https,
+            &format!("https://{name}/"),
+        ),
+        take: NonZeroU32::new(take).unwrap(),
+        mode: AskMode::Due,
+    };
+    let request = |asks| DeliveryClaimRequest {
+        terms: terms("a", 0),
+        asks,
+    };
+    assert!(
+        request(vec![ask("a.example", u32::MAX), ask("b.example", 2)])
+            .validate()
+            .is_err()
+    );
+    assert!(request(vec![ask("a.example", 1)]).validate().is_ok());
 }

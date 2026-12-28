@@ -7,11 +7,11 @@ use super::receive_wait::ReceiveWaiters;
 /// SNS delivery or a subscription dead-letter move, W3 design 5.2) wakes them
 /// through it. In-process only: a hint, never a claim.
 #[derive(Clone)]
-pub struct QueueWakeHandle {
+pub struct ReceiveWakeHandle {
     waiters: Arc<ReceiveWaiters>,
 }
 
-impl QueueWakeHandle {
+impl ReceiveWakeHandle {
     pub(super) fn new(waiters: Arc<ReceiveWaiters>) -> Self {
         Self { waiters }
     }

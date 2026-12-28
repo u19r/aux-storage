@@ -97,7 +97,7 @@ async fn run_request_failure(
 #[tokio::test]
 async fn given_batch_get_provider_failure_when_read_sequence_runs_then_trace_omits_identifiers_and_keys()
  {
-    let request = ReadSequenceRequest::try_from(json!({
+    let request = serde_json::from_value::<ReadSequenceRequest>(json!({
         "Nodes": [{"Name": "batch", "Operation": {"BatchGet": {
             "RequestItems": {
                 "items": {"Keys": [{"pk": {"S": "private-key-one"}}]},
@@ -126,7 +126,7 @@ async fn given_batch_get_provider_failure_when_read_sequence_runs_then_trace_omi
 #[tokio::test]
 async fn given_query_provider_failure_when_read_sequence_runs_then_trace_omits_identifiers_and_values()
  {
-    let request = ReadSequenceRequest::try_from(json!({
+    let request = serde_json::from_value::<ReadSequenceRequest>(json!({
         "Nodes": [{"Name": "query", "Operation": {"Query": {
             "TableName": "items",
             "KeyConditionExpression": "pk = :pk",

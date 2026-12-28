@@ -32,11 +32,9 @@ pub(crate) fn load_columns(
 
 pub(crate) fn load_incarnation(engine: impl SqlLayout, target: &GsiBuildTarget) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "SELECT incarnation FROM {} WHERE table_id = {} AND index_name = {}",
-            engine.relation_name("sys_gsi_builds"),
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2)
+        crate::sql_template::sql_template!(engine,
+            "SELECT incarnation FROM " ["sys_gsi_builds"], " WHERE table_id = " {1},
+            " AND index_name = " {2},
         ),
         vec![
             SqlValue::Blob(target.history_id.as_ref().to_vec()),

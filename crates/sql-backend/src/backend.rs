@@ -16,6 +16,18 @@ pub enum SqlEngine {
 }
 
 impl SqlEngine {
+    pub(crate) fn query_protection_suffix(self, protection: ReadProtection) -> &'static str {
+        if self != Self::Postgres {
+            return "";
+        }
+        match protection {
+            ReadProtection::Snapshot => "",
+            ReadProtection::Shared => " FOR SHARE",
+            ReadProtection::Conflict => " FOR UPDATE",
+            ReadProtection::Claim => " FOR UPDATE SKIP LOCKED",
+        }
+    }
+
     #[must_use]
     pub fn placeholder(self, index: usize) -> Cow<'static, str> {
         let cached = match self {
@@ -107,6 +119,7 @@ impl SqlEngine {
     #[must_use]
     pub fn key_column_type(self, key_type: KeyAttributeType) -> &'static str {
         match key_type {
+            KeyAttributeType::S if matches!(self, Self::Postgres) => "BYTEA",
             KeyAttributeType::S => self.text_type(),
             KeyAttributeType::N if matches!(self, Self::Postgres) => "NUMERIC",
             KeyAttributeType::N => self.text_type(),
@@ -156,6 +169,14 @@ pub enum SqlWriteBatchFailure {
         statement_index: usize,
         error: storage_types::StorageError,
     },
+}
+
+impl SqlWriteBatchFailure {
+    pub(crate) fn into_error(self) -> storage_types::StorageError {
+        match self {
+            Self::CountAssertion { error, .. } | Self::Other { error, .. } => error,
+        }
+    }
 }
 
 /// Statements issued on one native transaction or coherent read context.
@@ -228,6 +249,19 @@ pub trait SqlAttempt: Send {
                 storage_types::StorageError::internal("terminal counted writes require Postgres");
             self.reject_settlement_error(&error);
             Err(error)
+        }
+    }
+
+    /// Commit a server-asserted batch when only its final outcome is needed.
+    fn commit_counted_writes(
+        &mut self,
+        statements: Vec<crate::SqlCountedWrite>,
+    ) -> impl Future<Output = StorageResult<()>> + Send {
+        async move {
+            self.finish_write_batch(statements, NonZeroUsize::MIN.saturating_add(15))
+                .await?
+                .map(drop)
+                .map_err(SqlWriteBatchFailure::into_error)
         }
     }
 
@@ -372,7 +406,7 @@ pub trait SqlBackend: Send + Sync {
     fn engine(&self) -> SqlEngine;
 
     /// The process board of a store shared by processes (Postgres, N1c).
-    fn queue_wake_board(&self) -> Option<std::sync::Arc<queue_provider::QueueWakeBoard>> {
+    fn queue_wake_board(&self) -> Option<std::sync::Arc<queue_provider::WakeBoard>> {
         None
     }
 

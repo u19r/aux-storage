@@ -11,6 +11,7 @@ use serde_json::json;
 use storage_types::{
     CreateTableRequest, DeleteItemRequest, DescribeStreamRequest, GetRecordsRequest,
     GetShardIteratorRequest, GetStreamRecordsRequest, PutItemRequest, TableName,
+    context::WrappedError as _,
 };
 use stream_provider::{
     SystemStreamLineage, SystemStreamPageRequest, SystemStreamSplitChild,
@@ -38,15 +39,17 @@ pub(super) async fn create_stream_table(store: &TestStore, view: &str) -> (Table
     (table, created.table_description.latest_stream_arn.unwrap())
 }
 
+pub(super) fn put_value_request(table: &TableName, key: &str, value: &str) -> PutItemRequest {
+    PutItemRequest::try_from(json!({
+        "TableName": table.as_ref(), "Item": {"pk": {"S": key}, "value": {"S": value}}
+    }))
+    .unwrap()
+}
+
 pub(super) async fn put_value(store: &TestStore, table: &TableName, key: &str, value: &str) {
     store
         .operations
-        .put_item(
-            PutItemRequest::try_from(json!({
-                "TableName": table.as_ref(), "Item": {"pk": {"S": key}, "value": {"S": value}}
-            }))
-            .unwrap(),
-        )
+        .put_item(put_value_request(table, key, value))
         .await
         .unwrap_or_else(|error| panic!("put failed: {:?}; {error:#?}", error.as_ref()));
 }
@@ -202,6 +205,11 @@ async fn given_all_dynamodb_views_when_history_is_paged_then_exact_predecessors_
                 ("INSERT", None, Some("v3")),
             ]) {
                 assert_eq!(record.event_name, event);
+                assert_eq!(record.event_id, record.dynamodb.sequence_number);
+                assert_eq!(record.event_source, "aws:dynamodb");
+                assert_eq!(record.event_version, "1.1");
+                assert_eq!(record.event_source_arn, arn);
+                assert_eq!(record.aws_region, "us-east-1");
                 assert_eq!(record.dynamodb.sequence_number.len(), 40);
                 assert!(
                     record
@@ -225,6 +233,9 @@ async fn given_all_dynamodb_views_when_history_is_paged_then_exact_predecessors_
                     expected_new
                 );
             }
+            assert!(records.windows(2).all(|pair| {
+                pair[0].dynamodb.sequence_number < pair[1].dynamodb.sequence_number
+            }));
             let at = iterator(
                 &store,
                 &arn,
@@ -320,6 +331,98 @@ async fn given_all_dynamodb_views_when_history_is_paged_then_exact_predecessors_
     }
 }
 
+/// AWS behavioral/dynamodb/check_stream_records_iterator_and_images.py
+#[tokio::test]
+async fn given_latest_iterators_on_all_shards_when_two_keys_change_then_only_new_events_reach_their_shards()
+ {
+    let store = TestStore::new().await;
+    let outcome = AssertUnwindSafe(async {
+        let (table, arn) = create_stream_table(&store, "NEW_AND_OLD_IMAGES").await;
+        put_value(&store, &table, "s1", "1").await;
+        put_value(&store, &table, "s1", "2").await;
+        store
+            .operations
+            .delete_item(
+                DeleteItemRequest::try_from(json!({
+                    "TableName":table, "Key":{"pk":{"S":"s1"}}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        store.wait_until_changes_are_readable().await;
+
+        let history_shard = find_populated_shard(&store, &arn).await;
+        let start = iterator(&store, &arn, &history_shard, "TRIM_HORIZON", None).await;
+        let history = read_published_records(
+            &store,
+            GetRecordsRequest {
+                shard_iterator: start,
+                limit: None,
+            },
+            3,
+        )
+        .await;
+        assert_eq!(history.records.len(), 3);
+        assert_eq!(history.records[2].event_name, "REMOVE");
+        let last = &history.records[2].dynamodb.sequence_number;
+        let shards = describe_shards(&store, &arn).await;
+        let mut cursors = Vec::new();
+        for shard in &shards {
+            let latest = iterator(&store, &arn, &shard.shard_id, "LATEST", None).await;
+            let idle = store
+                .operations
+                .get_records(GetRecordsRequest {
+                    shard_iterator: latest,
+                    limit: None,
+                })
+                .await
+                .unwrap();
+            assert!(idle.records.is_empty());
+            cursors.push(idle.next_shard_iterator.expect("open shard"));
+        }
+
+        for (key, value) in [("s2", "9"), ("s1", "7")] {
+            put_value(&store, &table, key, value).await;
+            store.wait_until_changes_are_readable().await;
+            let mut events = Vec::new();
+            for (shard, cursor) in shards.iter().zip(&mut cursors) {
+                let page = store
+                    .operations
+                    .get_records(GetRecordsRequest {
+                        shard_iterator: cursor.clone(),
+                        limit: None,
+                    })
+                    .await
+                    .unwrap();
+                *cursor = page.next_shard_iterator.expect("open shard");
+                events.extend(page.records.into_iter().map(|record| (shard, record)));
+            }
+            assert_eq!(events.len(), 1, "{key}");
+            let (shard, event) = &events[0];
+            assert_eq!(event.event_name, "INSERT");
+            assert_eq!(
+                serde_json::to_value(&event.dynamodb.keys).unwrap(),
+                json!({"pk":{"S":key}})
+            );
+            assert!(
+                event.dynamodb.sequence_number
+                    > shard.sequence_number_range.starting_sequence_number
+            );
+            if key == "s1" {
+                assert_eq!(shard.shard_id, history_shard);
+                assert!(&event.dynamodb.sequence_number > last);
+            }
+        }
+    })
+    .catch_unwind()
+    .await;
+    store.finish().await;
+    if let Err(panic) = outcome {
+        resume_unwind(panic);
+    }
+}
+
 #[tokio::test]
 async fn given_source_split_when_table_pages_resume_then_each_lane_is_read_once_and_standard_shards_expose_parentage()
  {
@@ -381,12 +484,14 @@ async fn given_source_split_when_table_pages_resume_then_each_lane_is_read_once_
             )
             .await
             .unwrap();
-        for key in 0..32 {
+        // Enough random keys that both halves of the split lane receive some.
+        const CHILD_RECORDS: usize = 96;
+        for key in 0..CHILD_RECORDS {
             put_value(&store, &table, &format!("child-{key:02}"), "after").await;
         }
         store.wait_until_changes_are_readable().await;
         let mut seen = BTreeSet::new();
-        for page in 0..33 {
+        for page in 0..=CHILD_RECORDS {
             let next = store
                 .operations
                 .get_stream_records(GetStreamRecordsRequest::table(
@@ -400,7 +505,7 @@ async fn given_source_split_when_table_pages_resume_then_each_lane_is_read_once_
             if next.records().is_empty() {
                 break;
             }
-            assert!(page < 32, "table cursor made no progress");
+            assert!(page < CHILD_RECORDS, "table cursor made no progress");
             for record in next.records() {
                 let key = serde_json::to_value(&record.keys).unwrap()["pk"]["S"]
                     .as_str()
@@ -409,7 +514,7 @@ async fn given_source_split_when_table_pages_resume_then_each_lane_is_read_once_
                 assert!(seen.insert(key));
             }
         }
-        assert_eq!(seen.len(), 32);
+        assert_eq!(seen.len(), CHILD_RECORDS);
         let shards = describe_shards(&store, &arn).await;
         assert_eq!(shards.len(), initial_shards.len() + 2);
         let children = shards
@@ -441,7 +546,7 @@ async fn given_source_split_when_table_pages_resume_then_each_lane_is_read_once_
             }
             standard_count += page.records.len();
         }
-        assert_eq!(standard_count, 33);
+        assert_eq!(standard_count, CHILD_RECORDS + 1);
         store.advance_time(Duration::from_secs(24 * 3600 + 1));
         let system = store
             .stream_operations
@@ -451,10 +556,10 @@ async fn given_source_split_when_table_pages_resume_then_each_lane_is_read_once_
         assert!(system.records().is_empty());
         let table_page = store
             .operations
-            .get_stream_records(GetStreamRecordsRequest::table(table, None, Some(100)))
+            .get_stream_records(GetStreamRecordsRequest::table(table, None, Some(1000)))
             .await
             .unwrap();
-        assert_eq!(table_page.records().len(), 33);
+        assert_eq!(table_page.records().len(), CHILD_RECORDS + 1);
     })
     .catch_unwind()
     .await;
@@ -485,7 +590,8 @@ async fn given_untrimmed_expired_prefix_when_fresh_table_reader_pages_then_it_sk
         store.wait_until_changes_are_readable().await;
         let mut checkpoint = None;
         let mut seen = 0;
-        for _ in 0..5 {
+        // A page may read one entry per lane, and one lane may hold every key.
+        for _ in 0..8 {
             let page = store
                 .operations
                 .get_stream_records(GetStreamRecordsRequest::table(
@@ -581,12 +687,17 @@ async fn given_large_dynamodb_events_when_page_reaches_one_mib_then_omitted_even
             .iter()
             .chain(&second.records)
             .map(|record| {
-                serde_json::to_value(&record.dynamodb).unwrap()["NewImage"]["value"]["S"]
-                    .as_str()
+                record
+                    .dynamodb
+                    .new_image
+                    .as_ref()
+                    .unwrap()
+                    .get("value")
+                    .unwrap()
+                    .inner_str()
                     .unwrap()
                     .get(..1)
                     .unwrap()
-                    .to_string()
             })
             .collect::<Vec<_>>();
         assert_eq!(values, ["0", "1", "2", "3"]);
@@ -599,6 +710,7 @@ async fn given_large_dynamodb_events_when_page_reaches_one_mib_then_omitted_even
             .await
             .unwrap();
         assert!(idle.records.is_empty());
+        store.advance_time(Duration::from_secs(49 * 3600));
         let origin = iterator(
             &store,
             &arn,
@@ -607,7 +719,6 @@ async fn given_large_dynamodb_events_when_page_reaches_one_mib_then_omitted_even
             Some(first.records[0].dynamodb.sequence_number.clone()),
         )
         .await;
-        store.advance_time(Duration::from_secs(49 * 3600));
         let error = store
             .operations
             .get_records(GetRecordsRequest {
@@ -848,4 +959,472 @@ async fn given_legal_binary_image_pairs_when_get_records_is_paged_then_logical_s
     if let Err(payload) = outcome {
         resume_unwind(payload);
     }
+}
+
+#[tokio::test]
+async fn given_public_iterator_when_deadline_is_reached_then_expiry_precedes_history_access() {
+    let store = TestStore::new().await;
+    let (_table, arn) = create_stream_table(&store, "NEW_IMAGE").await;
+    let shard = describe_shards(&store, &arn).await.remove(0).shard_id;
+    let issued_at = store.now();
+    let start = iterator(&store, &arn, &shard, "TRIM_HORIZON", None).await;
+    store.set_time(issued_at + 899_999);
+    let before = store
+        .operations
+        .get_records(GetRecordsRequest {
+            shard_iterator: start.clone(),
+            limit: Some(1),
+        })
+        .await
+        .unwrap();
+    assert!(before.records.is_empty());
+    let renewed = before
+        .next_shard_iterator
+        .expect("open shard renews iterator");
+    assert_ne!(renewed, start);
+    store.set_time(issued_at + 900_000);
+    let observed = storage_observability_test_support::observation::observe(
+        store.operations.get_records(GetRecordsRequest {
+            shard_iterator: start.clone(),
+            limit: Some(1),
+        }),
+    )
+    .await;
+    observed.assert_no_warning_or_error();
+    observed.assert_database_calls_exact(&[]);
+    assert!(matches!(
+        observed.result.unwrap_err().as_ref(),
+        storage_types::StorageEnum::ExpiredIterator
+    ));
+    let invalid_limit = store
+        .operations
+        .get_records(GetRecordsRequest {
+            shard_iterator: start,
+            limit: Some(0),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        invalid_limit.as_ref(),
+        storage_types::StorageEnum::RawValidation { .. }
+    ));
+    store.set_time(issued_at + 1_799_998);
+    assert!(
+        store
+            .operations
+            .get_records(GetRecordsRequest {
+                shard_iterator: renewed.clone(),
+                limit: Some(1),
+            })
+            .await
+            .unwrap()
+            .records
+            .is_empty()
+    );
+    store.set_time(issued_at + 1_799_999);
+    assert!(matches!(
+        store
+            .operations
+            .get_records(GetRecordsRequest {
+                shard_iterator: renewed,
+                limit: Some(1),
+            })
+            .await
+            .unwrap_err()
+            .as_ref(),
+        storage_types::StorageEnum::ExpiredIterator
+    ));
+    let malformed = store
+        .operations
+        .get_records(GetRecordsRequest {
+            shard_iterator: "aux-stream-v1|bad|bad|deadline|".into(),
+            limit: Some(1),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        malformed.as_ref(),
+        storage_types::StorageEnum::RawValidation { .. }
+    ));
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_empty_latest_page_when_item_is_written_then_next_iterator_reads_the_write() {
+    let store = TestStore::new().await;
+    let (table, arn) = create_stream_table(&store, "NEW_IMAGE").await;
+    put_value(&store, &table, "item", "before").await;
+    store.wait_until_changes_are_readable().await;
+    let shard = find_populated_shard(&store, &arn).await;
+    let start = iterator(&store, &arn, &shard, "LATEST", None).await;
+    let empty = store
+        .operations
+        .get_records(GetRecordsRequest {
+            shard_iterator: start,
+            limit: Some(1),
+        })
+        .await
+        .unwrap();
+    assert!(empty.records.is_empty());
+    put_value(&store, &table, "item", "after").await;
+    store.wait_until_changes_are_readable().await;
+    let page = read_published_records(
+        &store,
+        GetRecordsRequest {
+            shard_iterator: empty.next_shard_iterator.expect("open shard continues"),
+            limit: Some(1),
+        },
+        1,
+    )
+    .await;
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].event_name, "MODIFY");
+    assert_eq!(
+        page.records[0]
+            .dynamodb
+            .new_image
+            .as_ref()
+            .unwrap()
+            .get("value")
+            .unwrap(),
+        &storage_types::AttributeValue::S("after".into())
+    );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_more_than_one_thousand_full_images_when_records_are_paged_then_record_ceiling_preserves_every_event()
+ {
+    let store = TestStore::new().await;
+    let (table, arn) = create_stream_table(&store, "NEW_AND_OLD_IMAGES").await;
+    for ordinal in 0..1_001 {
+        put_value(&store, &table, "item", &ordinal.to_string()).await;
+    }
+    store.wait_until_changes_are_readable().await;
+    let shard = find_populated_shard(&store, &arn).await;
+    let mut token = iterator(&store, &arn, &shard, "TRIM_HORIZON", None).await;
+    let mut expected = 0;
+    let mut previous_sequence = None;
+    while expected < 1_001 {
+        let page = read_published_records(
+            &store,
+            GetRecordsRequest {
+                shard_iterator: token,
+                limit: None,
+            },
+            1,
+        )
+        .await;
+        assert!(page.records.len() <= 1_000);
+        for record in page.records {
+            if let Some(previous) = previous_sequence {
+                assert!(previous < record.dynamodb.sequence_number);
+            }
+            previous_sequence = Some(record.dynamodb.sequence_number);
+            let new = record.dynamodb.new_image.as_ref().unwrap();
+            assert_eq!(
+                new.get("value").unwrap(),
+                &storage_types::AttributeValue::S(expected.to_string())
+            );
+            if expected > 0 {
+                let old = record.dynamodb.old_image.as_ref().unwrap();
+                assert_eq!(
+                    old.get("value").unwrap(),
+                    &storage_types::AttributeValue::S((expected - 1).to_string())
+                );
+            } else {
+                assert!(record.dynamodb.old_image.is_none());
+            }
+            expected += 1;
+        }
+        token = page.next_shard_iterator.expect("open shard continues");
+    }
+    assert_eq!(expected, 1_001);
+    assert!(
+        store
+            .operations
+            .get_records(GetRecordsRequest {
+                shard_iterator: token,
+                limit: None,
+            })
+            .await
+            .unwrap()
+            .records
+            .is_empty()
+    );
+    store.finish().await;
+}
+
+/// AWS behavioral/dynamodbstreams/
+/// check_sequence_number_below_shard_start_reads_from_first_record.py
+/// and check_live_shard_id_under_another_stream_rejected.py
+#[tokio::test]
+async fn given_a_new_shard_when_resuming_just_below_its_start_then_both_iterators_read_its_first_record()
+ {
+    let store = TestStore::new().await;
+    let (table, arn) = create_stream_table(&store, "NEW_IMAGE").await;
+    let (_, other) = create_stream_table(&store, "KEYS_ONLY").await;
+    put_value(&store, &table, "first", "one").await;
+    store.wait_until_changes_are_readable().await;
+    let shard = find_populated_shard(&store, &arn).await;
+    let shards = describe_shards(&store, &arn).await;
+    let start = &shards
+        .iter()
+        .find(|entry| entry.shard_id == shard)
+        .unwrap()
+        .sequence_number_range
+        .starting_sequence_number;
+    let below = format!(
+        "{:040}",
+        start.parse::<u128>().unwrap().checked_sub(1).unwrap()
+    );
+    let others = describe_shards(&store, &other).await;
+    assert!(others.iter().all(|entry| entry.shard_id != shard));
+    let foreign = store
+        .operations
+        .get_shard_iterator(GetShardIteratorRequest {
+            stream_arn: other.clone(),
+            shard_id: shard.clone(),
+            shard_iterator_type: "TRIM_HORIZON".into(),
+            sequence_number: None,
+        })
+        .await;
+    assert!(
+        matches!(foreign.unwrap_err().to_enum(), storage_types::StorageEnum::ResourceNotFound { resource_type, .. } if *resource_type == "shard")
+    );
+    assert_eq!(describe_shards(&store, &other).await.len(), others.len());
+    let mut own = None;
+    for mode in [
+        "TRIM_HORIZON",
+        "AT_SEQUENCE_NUMBER",
+        "AFTER_SEQUENCE_NUMBER",
+    ] {
+        let cursor = iterator(
+            &store,
+            &arn,
+            &shard,
+            mode,
+            (mode != "TRIM_HORIZON").then(|| below.clone()),
+        )
+        .await;
+        let page = store
+            .operations
+            .get_records(GetRecordsRequest {
+                shard_iterator: cursor,
+                limit: Some(1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.records.len(), 1);
+        let record = serde_json::to_value(&page.records[0]).unwrap();
+        assert_eq!(record["dynamodb"]["Keys"], json!({"pk":{"S":"first"}}));
+        assert_eq!(record["dynamodb"]["NewImage"]["value"], json!({"S":"one"}));
+        let sequence = &page.records[0].dynamodb.sequence_number;
+        assert!(sequence >= start);
+        if let Some(expected) = &own {
+            assert_eq!(sequence, expected);
+        }
+        own = Some(sequence.clone());
+    }
+    let cursor = iterator(&store, &arn, &shard, "AFTER_SEQUENCE_NUMBER", own).await;
+    assert!(
+        store
+            .operations
+            .get_records(GetRecordsRequest {
+                shard_iterator: cursor,
+                limit: None
+            })
+            .await
+            .unwrap()
+            .records
+            .is_empty()
+    );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_reordered_maps_and_sets_when_an_item_is_replaced_then_only_a_value_change_emits_a_stream_record()
+ {
+    let store = TestStore::new().await;
+    let (table, arn) = create_stream_table(&store, "KEYS_ONLY").await;
+    let before = json!({"pk":{"S":"k"},"bin":{"B":"YQ=="},"binset":{"BS":["YQ==","Yg=="]},"nested":{"M":{"names":{"SS":["a","b"]},"values":{"NS":["1","2"]}}},"ordered":{"L":[{"S":"a"},{"S":"b"}]}});
+    let same = json!({"ordered":{"L":[{"S":"a"},{"S":"b"}]},"bin":{"B":"YQ"},"binset":{"BS":["Yg","YQ"]},"nested":{"M":{"values":{"NS":["2.0","1.00"]},"names":{"SS":["b","a"]}}},"pk":{"S":"k"}});
+    let mut changed = same.clone();
+    changed["ordered"]["L"] = json!([{"S":"b"},{"S":"a"}]);
+    for item in [before, same, changed] {
+        store
+            .operations
+            .put_item(
+                PutItemRequest::try_from(json!({"TableName":table.as_ref(),"Item":item})).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    store.wait_until_changes_are_readable().await;
+    let events = super::table_history_retention_tests::read_standard(&store, &arn)
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|record| record.event_name.as_str())
+            .collect::<Vec<_>>(),
+        ["INSERT", "MODIFY"]
+    );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_a_bad_inner_page_token_when_records_are_read_then_malformed_and_foreign_tokens_differ()
+-> anyhow::Result<()> {
+    let store = TestStore::new().await;
+    let outcome = async {
+        let (table, arn) = create_stream_table(&store, "KEYS_ONLY").await;
+        let (_, other) = create_stream_table(&store, "KEYS_ONLY").await;
+        put_value(&store, &table, "item", "one").await;
+        store.wait_until_changes_are_readable().await;
+        let shard = find_populated_shard(&store, &arn).await;
+        let own = iterator(&store, &arn, &shard, "LATEST", None).await;
+        let (prefix, _) = own.rsplit_once('|').unwrap();
+        let other_shard = describe_shards(&store, &other).await[0].shard_id.clone();
+        let foreign = iterator(&store, &other, &other_shard, "LATEST", None).await;
+        let foreign_token = foreign.rsplit_once('|').unwrap().1;
+        let malformed = store
+            .operations
+            .get_records(GetRecordsRequest {
+                shard_iterator: format!("{prefix}|not-a-page-token"),
+                limit: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        anyhow::ensure!(malformed.to_string().contains("Invalid ShardIterator"));
+        let foreign = store
+            .operations
+            .get_records(GetRecordsRequest {
+                shard_iterator: format!("{prefix}|{foreign_token}"),
+                limit: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        anyhow::ensure!(matches!(
+            foreign.to_enum(),
+            storage_types::StorageEnum::TrimmedDataAccess
+        ));
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
+}
+
+/// A number inside the shard's range that names no record of it starts at the
+/// next record; only a number beyond the published bound is refused.
+#[tokio::test]
+async fn given_a_sequence_beyond_the_shard_when_an_iterator_is_requested_then_only_that_is_invalid()
+-> anyhow::Result<()> {
+    let store = TestStore::new().await;
+    let outcome = async {
+        let (table, arn) = create_stream_table(&store, "NEW_IMAGE").await;
+        put_value(&store, &table, "item", "one").await;
+        put_value(&store, &table, "item", "two").await;
+        store.wait_until_changes_are_readable().await;
+        let shard = find_populated_shard(&store, &arn).await;
+        let records = super::table_history_retention_tests::read_standard(&store, &arn).await?;
+        anyhow::ensure!(records.len() == 2);
+        let last = records[1].dynamodb.sequence_number.clone();
+        let request = |kind: &str, sequence: String| GetShardIteratorRequest {
+            stream_arn: arn.clone(),
+            shard_id: shard.clone(),
+            shard_iterator_type: kind.into(),
+            sequence_number: Some(sequence),
+        };
+        // The largest number of the public range is above every backend's
+        // bound.
+        let beyond = format!("{:040}", (1_u128 << 97) - 1);
+        for kind in ["AT_SEQUENCE_NUMBER", "AFTER_SEQUENCE_NUMBER"] {
+            let error = store
+                .operations
+                .get_shard_iterator(request(kind, beyond.clone()))
+                .await
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("{kind} accepted a future sequence"))?;
+            anyhow::ensure!(error.to_string().contains("Invalid SequenceNumber"));
+            store
+                .operations
+                .get_shard_iterator(request(kind, last.clone()))
+                .await?;
+        }
+        // One past the first record is a gap or the second record itself.
+        let first = records[0].dynamodb.sequence_number.parse::<u128>()?;
+        let gap = iterator(
+            &store,
+            &arn,
+            &shard,
+            "AT_SEQUENCE_NUMBER",
+            Some(format!("{:040}", first + 1)),
+        )
+        .await;
+        let page = store
+            .operations
+            .get_records(GetRecordsRequest {
+                shard_iterator: gap,
+                limit: None,
+            })
+            .await?;
+        anyhow::ensure!(page.records.len() == 1);
+        anyhow::ensure!(page.records[0].dynamodb.sequence_number == last);
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
+}
+
+/// The published bound never moves back between nodes, so the last record a
+/// client read is always a valid place to resume.
+#[tokio::test]
+async fn given_the_last_sequence_when_a_reopened_node_resumes_after_it_then_only_new_records_follow()
+-> anyhow::Result<()> {
+    let store = TestStore::new_durable().await;
+    let (table, arn) = create_stream_table(&store, "NEW_IMAGE").await;
+    put_value(&store, &table, "item", "one").await;
+    store.wait_until_changes_are_readable().await;
+    let shard = find_populated_shard(&store, &arn).await;
+    let last = super::table_history_retention_tests::read_standard(&store, &arn).await?[0]
+        .dynamodb
+        .sequence_number
+        .clone();
+    // The reopened store has no in-process state of the first one.
+    let store = store.reopen().await;
+    let outcome = async {
+        let after = iterator(&store, &arn, &shard, "AFTER_SEQUENCE_NUMBER", Some(last)).await;
+        let page = store
+            .operations
+            .get_records(GetRecordsRequest {
+                shard_iterator: after,
+                limit: None,
+            })
+            .await?;
+        anyhow::ensure!(page.records.is_empty());
+        put_value(&store, &table, "item", "two").await;
+        store.wait_until_changes_are_readable().await;
+        let page = read_published_records(
+            &store,
+            GetRecordsRequest {
+                shard_iterator: page.next_shard_iterator.unwrap(),
+                limit: None,
+            },
+            1,
+        )
+        .await;
+        anyhow::ensure!(page.records.len() == 1);
+        let record = serde_json::to_value(&page.records[0])?;
+        anyhow::ensure!(record["dynamodb"]["NewImage"]["value"]["S"] == "two");
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
 }

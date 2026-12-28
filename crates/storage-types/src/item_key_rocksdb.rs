@@ -67,18 +67,31 @@ impl<'a> OrderedKeyDecoder<'a> {
             .iter()
             .find(|index| &index.index_name == name)
             .ok_or_else(|| StorageError::internal("native index key lacks a schema"))?;
-        let mut schema = KeySchemaElement::ordered(&index.key_schema);
-        let hash = schema
-            .next()
-            .ok_or_else(|| StorageError::internal("native index key lacks a hash schema"))?;
-        let hash_bytes = self.length_prefixed()?;
-        let hash = self.attribute(hash, hash_bytes)?;
-        let range = if let Some(field) = schema.next() {
-            let bytes = self.index_range()?;
-            Some(self.attribute(field, &bytes)?)
-        } else {
-            None
-        };
+        let mut partition = Vec::new();
+        let mut sort = Vec::new();
+        let is_grouped_sort = index
+            .key_schema
+            .iter()
+            .filter(|field| field.key_type == crate::KeyType::Range)
+            .count()
+            > 1;
+        for field in KeySchemaElement::ordered(&index.key_schema) {
+            match field.key_type {
+                crate::KeyType::Hash => {
+                    let bytes = self.length_prefixed()?;
+                    partition.push(self.attribute(field, bytes)?);
+                }
+                crate::KeyType::Range => {
+                    let bytes = if is_grouped_sort {
+                        crate::item_key_ordered::decode_grouped_component(&mut self.bytes)?
+                    } else {
+                        self.index_range()?
+                    };
+                    sort.push(self.attribute(field, &bytes)?);
+                }
+            }
+        }
+        let values = crate::IndexKeyValues::try_new(partition, sort)?;
         let table_bytes = self.length_prefixed()?;
         if !self.bytes.is_empty() {
             return Err(StorageError::internal(
@@ -90,13 +103,13 @@ impl<'a> OrderedKeyDecoder<'a> {
             bytes: table_bytes,
         };
         let table_key = table_decoder.table_key()?;
-        Ok(ItemKey::index_key(
-            self.table.table_name.clone(),
-            name.clone(),
-            hash,
-            range,
+        Ok(crate::IndexKey {
+            table_name: self.table.table_name.clone(),
+            index_id: name.clone(),
+            values,
             table_key,
-        ))
+        }
+        .into())
     }
 
     fn length_prefixed(&mut self) -> StorageResult<&'a [u8]> {

@@ -12,23 +12,29 @@ pub(crate) async fn write_transaction<P: DynamoPort>(
     port: &P,
     request: TransactWriteItemsRequest,
     authority: Option<crate::job_write_authority::JobWriteAuthority>,
+    caller_identity: Option<crate::CallerRequestIdentity>,
 ) -> StorageResult<TransactWriteItemsResponse> {
-    let fresh_only = authority.is_some();
-    let shape = DynamoTransactWriteShape::try_from_request(request)?;
-    let shape = match authority {
-        Some(authority) => shape.authorize_effect(authority)?,
-        None => shape,
+    let shape = DynamoTransactWriteShape::try_from_request(
+        request,
+        port.dynamodb_identity()
+            .as_deref()
+            .unwrap_or_else(|| storage_types::MessagingIdentity::dynamodb_default()),
+        caller_identity,
+    )?;
+    let (shape, read_version) = match authority {
+        Some(authority) => (
+            shape.authorize_effect(authority)?,
+            storage_types::ReadVersionPolicy::Fresh,
+        ),
+        None => (shape, port.ordinary_write_read_version_policy()),
     };
-    let plan = std::sync::Arc::new(TransactWritePlan::new(
-        shape,
-        port.now(),
-        port.clock(),
-        fresh_only,
-    ));
+    let plan = std::sync::Arc::new(TransactWritePlan::new(shape, port.now(), port.clock()));
     let session = crate::dynamo_table_bindings::CatalogSession::new(port.metadata_cache());
     crate::dynamo_write_session::run_write(
         port,
-        crate::constants::TRANSACTION_WRITE.start(port.attempt_deadlines()),
+        crate::constants::TRANSACTION_WRITE
+            .with_first_read_version(read_version)
+            .start(port.attempt_deadlines()),
         &session,
         plan,
     )
@@ -67,8 +73,6 @@ struct TransactWritePlan {
     names: Vec<TableName>,
     captured_at: TimestampMillis,
     clock: std::sync::Arc<dyn storage_types::Clock>,
-    /// A job effect reads at a fresh version on every try.
-    fresh_only: bool,
 }
 
 impl TransactWritePlan {
@@ -76,7 +80,6 @@ impl TransactWritePlan {
         shape: DynamoTransactWriteShape,
         captured_at: TimestampMillis,
         clock: std::sync::Arc<dyn storage_types::Clock>,
-        fresh_only: bool,
     ) -> Self {
         let names = shape.table_names();
         Self {
@@ -84,7 +87,6 @@ impl TransactWritePlan {
             names,
             captured_at,
             clock,
-            fresh_only,
         }
     }
 }
@@ -95,14 +97,6 @@ impl crate::dynamo_write_session::WritePlan for TransactWritePlan {
 
     fn table_names(&self) -> impl Iterator<Item = &TableName> {
         self.names.iter()
-    }
-
-    fn first_read_version<P: DynamoPort>(&self, port: &P) -> storage_types::ReadVersionPolicy {
-        if self.fresh_only {
-            storage_types::ReadVersionPolicy::Fresh
-        } else {
-            port.ordinary_write_read_version_policy()
-        }
     }
 
     async fn prepare<P: DynamoPort>(
@@ -126,13 +120,13 @@ impl crate::dynamo_write_session::WritePlan for TransactWritePlan {
             tables
                 .ensure_present()
                 .map(|()| |name: &TableName| tables.table(name)),
-            self.captured_at,
+            deadline,
         );
         Ok((tables, bound))
     }
 
-    fn put_items(bound: &Self::Bound) -> Option<Vec<&crate::BoundPutItem>> {
-        Some(bound.put_items())
+    fn put_items(bound: &mut Self::Bound) -> Option<Vec<&crate::BoundPutItem>> {
+        Some(bound.indexed_put_items())
     }
 
     async fn accept_and_apply<

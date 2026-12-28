@@ -19,6 +19,7 @@ pub(crate) fn table() -> BoundTableInfo {
             table_size_bytes: 0,
             item_count: 0,
             stream_specification: None,
+            dynamodb_identity: None,
             stream_enabled_at: None,
             table_stream_duration: Default::default(),
             deletion_protection_enabled: false,
@@ -92,4 +93,25 @@ impl storage_types::Clock for ManualClock {
             }
         })
     }
+}
+
+#[cfg(any(
+    feature = "turso",
+    all(feature = "sqlite", feature = "fault-injection")
+))]
+pub(crate) async fn initialize_probe_table(backend: &impl crate::SqlBackend) {
+    use crate::{SqlAttempt as _, SqlStatement};
+    backend
+        .with_schema_attempt(|attempt| {
+            Box::pin(async move {
+                attempt
+                    .execute(SqlStatement::new(
+                        "CREATE TABLE native_commit_probe (value BIGINT NOT NULL)",
+                        vec![],
+                    ))
+                    .await
+            })
+        })
+        .await
+        .unwrap();
 }

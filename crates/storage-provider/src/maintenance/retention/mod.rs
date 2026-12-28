@@ -10,6 +10,8 @@ mod models;
 mod policy;
 mod stats;
 mod table_cleanup;
+#[cfg(test)]
+mod table_cleanup_tests;
 mod transaction;
 
 pub use execution::{StreamDurationTrimWorker, SystemStreamTrimExecutor};

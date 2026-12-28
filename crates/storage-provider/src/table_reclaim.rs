@@ -61,6 +61,7 @@ pub trait ReclaimAttempt:
 {
     fn load_reclaim_target(
         &mut self,
+        after: Option<TableHistoryId>,
     ) -> impl Future<Output = StorageResult<Option<TableReclaimTarget>>> + Send;
 
     /// Delete one bounded family page.
@@ -91,19 +92,34 @@ pub trait ReclaimAttempt:
 /// One shared phase transition inside the caller's protected native attempt.
 pub async fn reclaim_table_page(
     attempt: &mut impl ReclaimAttempt,
+    now: storage_types::TimestampMillis,
 ) -> StorageResult<TableReclaimStep> {
     let mut settlement =
         infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(attempt);
     let attempt = settlement.as_mut();
     let result =
         async {
+            crate::public_stream_history::expire(attempt, now).await?;
             let index_step = crate::gsi_reclaim::reclaim_index_page(attempt).await?;
-            let Some(target) = attempt.load_reclaim_target().await? else {
+            let cursor = crate::public_stream_history::reclaim_cursor(attempt).await?;
+            let target = match attempt.load_reclaim_target(cursor).await? {
+                Some(target) => Some(target),
+                None if cursor.is_some() => attempt.load_reclaim_target(None).await?,
+                None => None,
+            };
+            let Some(target) = target else {
                 return Ok(index_step);
             };
-            if target.phase == TableReclaimPhase::ExternalData {
-                return Err(StorageError::service_unavailable(1)
-                    .with_context("Table reclamation awaits its external data owner"));
+            crate::public_stream_history::save_reclaim_cursor(attempt, target.history_id).await?;
+            // A held target, or one whose external data owner has not
+            // finished, waits alone: the saved cursor and the other work of
+            // this page commit. The step reports only that other work, so a
+            // blocked target never asks for an immediate next turn.
+            let [held] = crate::public_stream_history::held(attempt, &[target.history_id], now)
+                .await?
+                .into_array::<1>()?;
+            if held || target.phase == TableReclaimPhase::ExternalData {
+                return Ok(index_step);
             }
             if let Some(gsi) = target.gsi_targets.iter().find(|gsi| {
                 gsi.table_name != target.table_name || gsi.history_id != target.history_id
@@ -155,13 +171,10 @@ impl JobHandler for TableReclaimHandler {
         context: ExecutionContext<'a>,
         _payload: &'a [u8],
     ) -> HandlerFuture<'a> {
-        let now = context.wall_now();
-        let checkpoint = context.checkpoint().unwrap_or_default().to_vec();
-        storage_common::maintenance_continuation::defer_unavailable_turn(
-            async move {
-                if context.is_cancelled() {
-                    return Ok(JobOutcome::Cancelled);
-                }
+        storage_common::maintenance_continuation::run_maintenance_turn(
+            context,
+            self.interval,
+            move |context| async move {
                 let step = self
                     .repository
                     .reclaim_table_page()
@@ -180,9 +193,6 @@ impl JobHandler for TableReclaimHandler {
                     checkpoint: Vec::<u8>::new().into(),
                 })
             },
-            now,
-            self.interval,
-            checkpoint,
         )
     }
 }

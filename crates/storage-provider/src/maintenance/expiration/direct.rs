@@ -10,6 +10,7 @@ use super::{
     ExpectedExpirationPolicy, ExpirationCandidateBatch, ExpirationCandidateCursor,
     ExpirationCandidateObservation, ExpirationIndexLocator, ExpirationPagePlan, ExpirationPolicy,
     ExpirationScanRead,
+    transaction::{ExpirationCheckpoint, ExpirationPageCommit, commit_expiration_page},
 };
 use crate::{CatalogAttempt, TtlPolicyAttempt};
 
@@ -122,6 +123,16 @@ where
     };
     bindings.observe(table_name, stamp.history_id)?;
     let table = attempt.read_table_at_stamp(table_name, stamp).await?;
+    // As the scheduled path: a paired table that admits no local writes
+    // (Joining, Leaving) has no TTL work here.
+    if table
+        .binding
+        .regional
+        .as_deref()
+        .is_some_and(|binding| !binding.admits_local_writes())
+    {
+        return Ok(None);
+    }
     let config = attempt.read_ttl_config(&table).await?;
     Ok(config.map(|config| (config, table)))
 }
@@ -236,7 +247,7 @@ impl DirectExpirationPageWrite {
             next_cursor,
             captured_at,
         } = read;
-        let deletions = batch.plan_deletions(observation)?;
+        let deletions = batch.plan_deletions(observation, &table_info.info)?;
         let deleted_items = u64::try_from(deletions.items.len())
             .map_err(|_| StorageError::internal("expiration deletion count exceeds u64"))?;
         let config = crate::TtlCheckpointChange::try_new(config, next_cursor.clone())?;
@@ -290,18 +301,16 @@ impl<P: super::ExpirationPort, S: super::ExpirationEffectPolicy<P>> DirectExpira
     }
 
     async fn write_direct_page(&mut self, write: DirectExpirationPageWrite) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self.port);
-        let port = settlement.as_mut();
-        let result = async {
+        commit_expiration_page(self.port, &self.admission, move || {
             let table = Arc::new(write.table_info);
-            write
-                .deletions
-                .prepare_deletions(port, &self.admission, Arc::clone(&table), write.captured_at)
-                .await?;
-            port.write_ttl_checkpoint(&table, write.config).await
-        }
-        .await;
-        settlement.complete(result)
+            Ok(ExpirationPageCommit {
+                table: Arc::clone(&table),
+                deletions: write.deletions,
+                captured_at: write.captured_at,
+                checkpoint: ExpirationCheckpoint::Direct(table, write.config),
+            })
+        })
+        .await
+        .map(|_| ())
     }
 }

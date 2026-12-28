@@ -849,3 +849,62 @@ async fn given_concurrent_puts_when_keys_overlap_or_differ_then_every_change_is_
         }
     }
 }
+
+/// The operand forms that request validation accepts also compile and write.
+#[tokio::test]
+async fn given_path_operands_when_put_is_conditional_then_the_stored_item_decides() {
+    let store = TestStore::new().await;
+    let table = unique_table_name();
+    store.create_hash_table(table.clone()).await;
+    let put = |condition: Option<&str>, values: Option<serde_json::Value>| {
+        let mut request = json!({
+            "TableName": table.to_string(),
+            "Item": {"pk": {"S": "one"}, "a": {"S": "alpha"}, "b": {"S": "al"}, "n": {"N": "5"}}
+        });
+        if let Some(condition) = condition {
+            request["ConditionExpression"] = json!(condition);
+        }
+        if let Some(values) = values {
+            request["ExpressionAttributeValues"] = values;
+        }
+        PutItemRequest::try_from(request)
+    };
+    store
+        .operations
+        .put_item(put(None, None).expect("seed request"))
+        .await
+        .expect("seed item");
+    for condition in [
+        "begins_with(a, b)",
+        "contains(a, b)",
+        "size(a) = n",
+        "n = size(a)",
+        "size(a) IN (n)",
+        "size(a) BETWEEN n AND n",
+    ] {
+        let request = put(Some(condition), None).expect(condition);
+        store
+            .operations
+            .put_item(request)
+            .await
+            .unwrap_or_else(|error| panic!("{condition}: {error}"));
+    }
+    let ordered = json!({":lo": {"N": "1"}, ":hi": {"N": "2"}});
+    store
+        .operations
+        .put_item(put(Some(":lo < :hi"), Some(ordered.clone())).expect("value ordering"))
+        .await
+        .expect("true value ordering");
+    let failed = store
+        .operations
+        .put_item(put(Some(":hi < :lo"), Some(ordered)).expect("value ordering"))
+        .await
+        .expect_err("false value ordering");
+    assert_eq!(
+        http_error::HttpApiError::from(failed).error_type,
+        "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException"
+    );
+    let rejected = put(Some("(a) = a"), None).expect_err("same path operands");
+    assert!(rejected.contains("first operand must be distinct") || rejected.contains("distinct"));
+    store.finish().await;
+}

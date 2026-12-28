@@ -14,6 +14,25 @@ use crate::{
     TableReclaimStep,
 };
 
+/// Exercise the complete native reclaim operation after public stream holds
+/// expire.
+pub async fn reclaim_after_public_retention<P: DynamoPort>(
+    store: &P,
+) -> storage_types::StorageResult<TableReclaimStep>
+where for<'a> P::Attempt<'a>: ReclaimAttempt {
+    let now = storage_types::TimestampMillis::now() + 25 * 60 * 60 * 1000;
+    DynamoPort::with_attempt(
+        store,
+        storage_types::AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::SchemaChange)
+            .start(storage_types::AttemptDeadlineSource::attempt_deadlines(
+                store,
+            ))
+            .scoped(storage_types::AttemptScope::Schema),
+        move |attempt| Box::pin(crate::reclaim_table_page(attempt, now)),
+    )
+    .await
+}
+
 pub async fn qualify_table_history_reclaim<
     P: DynamoPort + DynamoOperations + MaintenanceOperations,
 >(
@@ -54,7 +73,7 @@ where for<'a> P::Attempt<'a>: ReclaimAttempt + crate::maintenance::StreamRetenti
     // references.
     for _ in 0..2 {
         assert_eq!(
-            store.reclaim_table_page().await.unwrap(),
+            reclaim_after_public_retention(store).await.unwrap(),
             TableReclaimStep::Advanced
         );
     }
@@ -62,7 +81,7 @@ where for<'a> P::Attempt<'a>: ReclaimAttempt + crate::maintenance::StreamRetenti
     assert_source_count(store, deleted.history_id, 2).await;
     let mut pages = 2;
     for _ in 0..200 {
-        let step = store.reclaim_table_page().await.unwrap();
+        let step = reclaim_after_public_retention(store).await.unwrap();
         if step == TableReclaimStep::Complete {
             break;
         }
@@ -75,7 +94,7 @@ where for<'a> P::Attempt<'a>: ReclaimAttempt + crate::maintenance::StreamRetenti
         "fixture must require bounded entry and table family pages"
     );
     assert_eq!(
-        store.reclaim_table_page().await.unwrap(),
+        reclaim_after_public_retention(store).await.unwrap(),
         TableReclaimStep::Complete
     );
     assert_reclaimed(store, &deleted, &[peer, replacement.clone()], records).await;
@@ -151,13 +170,25 @@ pub async fn qualify_external_cleanup_fence<
     let replacement = create_table(store, deleted.table_name.as_ref()).await;
     assert_ne!(replacement.history_id, deleted.history_id);
     put_item(store, &replacement, "fresh").await;
-    for _ in 0..3 {
-        assert!(matches!(
-            store.reclaim_table_page().await.unwrap_err().as_ref(),
-            storage_types::StorageEnum::ServiceUnavailable { .. }
-        ));
-        assert_deleting(store, deleted.history_id).await;
+    // A blocked target waits alone: a later deleted table is reclaimed.
+    let later = create_table(store, "external-cleanup-later").await;
+    put_item(store, &later, "later").await;
+    store
+        .delete_table(DeleteTableRequest {
+            table_name: later.table_name.clone(),
+        })
+        .await
+        .unwrap();
+    for _ in 0..64 {
+        reclaim_after_public_retention(store).await.unwrap();
     }
+    assert_history_absent(store, later.history_id).await;
+    assert_deleting(store, deleted.history_id).await;
+    // With only the blocked target left, a page asks for no immediate retry.
+    assert_eq!(
+        reclaim_after_public_retention(store).await.unwrap(),
+        TableReclaimStep::Complete
+    );
     let current = store
         .get_item(
             serde_json::from_value(serde_json::json!({
@@ -335,6 +366,24 @@ async fn assert_deleting<P: DynamoPort>(store: &P, history: TableHistoryId) {
                     states.as_slice(),
                     [Some(TableHistoryState::Deleting)]
                 ));
+                Ok(())
+            })
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn assert_history_absent<P: DynamoPort>(store: &P, history: TableHistoryId) {
+    crate::DynamoPort::with_attempt(
+        store,
+        storage_types::AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write).start(
+            storage_types::AttemptDeadlineSource::attempt_deadlines(store),
+        ),
+        move |attempt| {
+            Box::pin(async move {
+                let states = attempt.load_table_history_states(&[history]).await?;
+                assert!(matches!(states.as_slice(), [None]));
                 Ok(())
             })
         },

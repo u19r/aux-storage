@@ -9,7 +9,7 @@ use storage_types::{
 
 pub(crate) const NAME_REUSE_DELAY_MILLIS: i64 = 30_000;
 pub(crate) const REGIONAL_HOLD_RECHECK_MILLIS: i64 = 60_000;
-pub(crate) const DYNAMODB_STREAM_ITERATOR_VERSION: &str = "aux-stream-v2";
+pub(crate) const DYNAMODB_STREAM_ITERATOR_VERSION: &str = "aux-stream-v1";
 
 /// One known-abort retry policy for local Dynamo operations.
 /// The initial jitter must span multiple timer ticks to disperse hot-key
@@ -22,12 +22,12 @@ pub const DYNAMO_WRITE_RETRY: WriteRetryPolicy =
 pub(crate) const SCHEMA_CHANGE: AttemptPlan =
     AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::SchemaChange)
         .retrying(DYNAMO_WRITE_RETRY);
-/// Pair end (finish, force unpair, abandon): a catalog change whose cleanup
-/// deletes every regional marker and progress row of the table. The attempt
+/// Catalog changes that must observe every preceding item write: stream
+/// closure, table deletion and regional pair cleanup. The attempt
 /// takes the exclusive catalog lock first; statement snapshots (Postgres READ
 /// COMMITTED) then see every row that a paired writer committed before the
 /// lock. A SERIALIZABLE snapshot is taken before the lock wait and misses them.
-pub(crate) const PAIR_END_CHANGE: AttemptPlan =
+pub(crate) const CATALOG_CHANGE_AFTER_WRITERS: AttemptPlan =
     AttemptPlan::new(AttemptMode::ReadWriteItems, DeadlineClass::SchemaChange)
         .retrying(DYNAMO_WRITE_RETRY);
 /// Catalog and item point reads of one retried read operation.
@@ -61,10 +61,6 @@ pub(crate) const BACKGROUND_SNAPSHOT_READ: AttemptPlan =
 /// A table history append (stream port).
 pub(crate) const TABLE_APPEND: AttemptPlan =
     AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write).retrying(DYNAMO_WRITE_RETRY);
-/// Reconciliation read of one table append. One try: `with_attempt`, never
-/// `run`.
-pub(crate) const TABLE_APPEND_RECONCILE: AttemptPlan =
-    AttemptPlan::new(AttemptMode::ReadOnly, DeadlineClass::PointRead);
 /// One item write (PutItem, UpdateItem, DeleteItem): its staged item writes
 /// are the attempt's last native calls.
 pub(crate) const ITEM_WRITE: AttemptPlan =

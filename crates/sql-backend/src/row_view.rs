@@ -3,6 +3,7 @@
 
 use crate::SqlValue;
 
+#[derive(Clone, Copy)]
 pub(crate) enum SqlValueRef<'native> {
     Null,
     Integer(i64),
@@ -56,10 +57,7 @@ impl TryFrom<SqlValueRef<'_>> for SqlValue {
                 Self::Text(owned)
             }
             SqlValueRef::Blob(value) => {
-                let mut owned = Vec::new();
-                owned
-                    .try_reserve_exact(value.len())
-                    .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+                let mut owned = storage_types::try_vec_with_capacity(value.len())?;
                 owned.extend_from_slice(value);
                 Self::Blob(owned)
             }
@@ -68,15 +66,12 @@ impl TryFrom<SqlValueRef<'_>> for SqlValue {
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-impl TryFrom<Vec<SqlValueRef<'_>>> for crate::SqlRow {
+impl TryFrom<&[SqlValueRef<'_>]> for crate::SqlRow {
     type Error = storage_types::StorageError;
 
-    fn try_from(row: Vec<SqlValueRef<'_>>) -> Result<Self, Self::Error> {
-        let mut cells = Vec::new();
-        cells
-            .try_reserve_exact(row.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        for value in row {
+    fn try_from(row: &[SqlValueRef<'_>]) -> Result<Self, Self::Error> {
+        let mut cells = storage_types::try_vec_with_capacity(row.len())?;
+        for &value in row {
             cells.push(SqlValue::try_from(value)?);
         }
         Ok(Self::new(cells))

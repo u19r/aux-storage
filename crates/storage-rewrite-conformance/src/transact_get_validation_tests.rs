@@ -85,7 +85,7 @@ async fn given_invalid_transact_get_requests_when_executed_then_error_precedence
             transact_items: vec![
                 transact_get("tg_priority", composite_key("p", "s"), None, None),
                 transact_get(
-                    "arn:aws:dynamodb:eu-central-1:123456789012:table/tg_priority",
+                    "arn:aws:dynamodb:us-east-1:123456789012:table/tg_priority",
                     composite_key("p", "s"),
                     None,
                     None,

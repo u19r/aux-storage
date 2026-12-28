@@ -146,6 +146,14 @@ impl<P: QueuePort> Clock for MbtNode<P> {
     }
 }
 
+struct NodeClock(Arc<AtomicI64>, i64);
+
+impl Clock for NodeClock {
+    fn now(&self) -> TimestampMillis {
+        TimestampMillis::from_timestamp(self.0.load(Ordering::SeqCst) + self.1)
+    }
+}
+
 impl<P: QueuePort> AttemptDeadlineSource for MbtNode<P> {
     fn attempt_deadlines(&self) -> storage_types::AttemptDeadlines {
         self.store.attempt_deadlines()
@@ -156,6 +164,10 @@ impl<P: QueuePort + 'static> QueuePort for MbtNode<P> {
     type Attempt<'native>
         = P::Attempt<'native>
     where Self: 'native;
+
+    fn shared_clock(&self) -> Arc<dyn Clock> {
+        Arc::new(NodeClock(Arc::clone(&self.now_ms), self.ahead_ms))
+    }
 
     /// Model DELTA: node 2 runs one unit ahead.
     fn max_clock_skew_millis(&self) -> i64 {
@@ -179,10 +191,9 @@ impl<P: QueuePort + 'static> QueuePort for MbtNode<P> {
 #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
 static DRAWS: AtomicU64 = AtomicU64::new(0);
 
-/// Real time; every random draw is `ROTATION + 6 * k` with a fresh 28-bit
-/// `k`, so `rotation % slots` equals the model pick for 1, 2 or 3 eligible
-/// rows, and `as u32` keeps the value (below 2^31). Ids stay unique: a v7
-/// UUID takes its millisecond and counter from here, a v4 UUID two draws.
+/// Keep the claim rotation in the low 32 bits. The bucket seek and timer
+/// sample therefore start at their heads; the final selection uses the model
+/// rotation. The high bits keep generated queue and lease UUIDs distinct.
 #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
 struct RotationSource;
 
@@ -201,7 +212,7 @@ impl storage_types::ambient::AmbientSource for RotationSource {
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(0x9e37_79b9_7f4a_7c15)
             .wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        ROTATION.load(Ordering::SeqCst) + 6 * (draw >> 36)
+        (draw << 32) | ROTATION.load(Ordering::SeqCst)
     }
 }
 
@@ -372,7 +383,7 @@ impl<P: QueuePort + 'static> ClaimDriver<P> {
 
     fn send(&mut self, node: i64, queue: i64, delay: i64) -> Result<Answer> {
         let node_ref = self.node(node)?;
-        let message = queue_message_for_send(
+        let mut message = queue_message_for_send(
             SendMessageRequest {
                 queue_url: self.url(queue),
                 message_body: format!("m{}", self.next_id),
@@ -381,6 +392,11 @@ impl<P: QueuePort + 'static> ClaimDriver<P> {
             },
             node_ref.now(),
         );
+        // The model orders tied rows by send number. Give the fixture that
+        // order explicitly rather than depending on production UUID versions.
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&self.next_id.to_be_bytes());
+        message.message_id = MessageId::from_bytes(id);
         match self.runtime.block_on(node_ref.send_message(message)) {
             Ok(id) => {
                 let model = self.next_id;
@@ -484,6 +500,13 @@ impl<P: QueuePort + 'static> ClaimDriver<P> {
                 Catalog::Create,
                 Err(QueueError::Validation { .. } | QueueError::ResourceNotFound { .. }),
             ) => Ok(Answer::of("invalid")),
+            (
+                Catalog::Purge,
+                Err(QueueError::Validation {
+                    kind: QueueValidationKind::PurgeQueueInProgress,
+                    ..
+                }),
+            ) => Ok(Answer::of("invalid")),
             (Catalog::Purge | Catalog::Delete, Err(QueueError::ResourceNotFound { .. })) => {
                 Ok(Answer::of("missing"))
             }
@@ -503,7 +526,7 @@ impl<P: QueuePort + 'static> ClaimDriver<P> {
         let mut cur = BTreeMap::new();
         let mut rows = BTreeSet::new();
         for (queue, found) in (SOURCE..=TARGET).zip(found) {
-            let Some((incarnation, records)) = found else {
+            let Some((queue_id, incarnation, records)) = found else {
                 cur.insert(queue, 0);
                 continue;
             };
@@ -515,17 +538,90 @@ impl<P: QueuePort + 'static> ClaimDriver<P> {
                     q: queue,
                     inc,
                     id: *id,
-                    due: units(record.visible_at())?,
-                    receipt: match &record.message.receipt_handle {
-                        Some(handle) => self.receipt_number(&handle.0)?,
+                    due: units(record.state.delivery.visible_at)?,
+                    receipt: match record.state.delivery.lease {
+                        Some(lease) => self.receipt_number(
+                            &lease
+                                .receipt(
+                                    record.state.message_id,
+                                    queue_id,
+                                    &record.state.delivery.queue_name,
+                                )
+                                .0,
+                        )?,
                         None => 0,
                     },
-                    count: i64::from(record.message.receive_count),
-                    created: units(record.message.created_at)?,
+                    count: i64::from(record.state.delivery.receive_count),
+                    created: units(record.state.delivery.created_at)?,
                 });
             }
         }
         Ok(ClaimView { cur, rows, answer })
+    }
+
+    /// Exercise redrive independently of the random trace's choice of rows.
+    /// Every intermediate catalog, row and response must match this scenario.
+    fn check_redrive(&mut self) -> Result<()> {
+        self.reset()?;
+        let mut row = RowView {
+            q: SOURCE,
+            inc: 1,
+            id: 1,
+            due: 0,
+            receipt: 0,
+            count: 0,
+            created: 0,
+        };
+        let answer = self.send(1, SOURCE, 0)?;
+        self.check_redrive_view(answer, row.clone(), "sent", BTreeSet::from([1]))?;
+
+        let answer = self.claim(1, SOURCE, 0)?;
+        row.due = 2;
+        row.receipt = 1;
+        row.count = 1;
+        self.check_redrive_view(answer, row.clone(), "received", BTreeSet::from([1]))?;
+
+        // The lease lasts two units and the skew guard adds one more.
+        self.now_ms.store(BASE_MS + 3 * UNIT_MS, Ordering::SeqCst);
+        let answer = self.claim(1, SOURCE, 0)?;
+        row.q = TARGET;
+        row.inc = 2;
+        row.due = 3;
+        row.receipt = 0;
+        self.check_redrive_view(answer, row.clone(), "received", BTreeSet::new())?;
+        ensure!(
+            self.coverage.borrow().contains("moved"),
+            "redrive must report its target"
+        );
+
+        let answer = self.claim(1, TARGET, 0)?;
+        row.due = 5;
+        row.receipt = 2;
+        row.count = 2;
+        self.check_redrive_view(answer, row, "received", BTreeSet::from([1]))
+    }
+
+    fn check_redrive_view(
+        &mut self,
+        answer: Answer,
+        row: RowView,
+        kind: &str,
+        ids: BTreeSet<i64>,
+    ) -> Result<()> {
+        let actual = self.observe(answer)?;
+        let expected = ClaimView {
+            cur: BTreeMap::from([(SOURCE, 1), (TARGET, 2)]),
+            rows: BTreeSet::from([row]),
+            answer: Answer {
+                kind: kind.to_owned(),
+                ids,
+            },
+        };
+        ensure!(
+            actual == expected,
+            "redrive state differs: expected {expected:?}, got {actual:?}"
+        );
+        Ok(())
     }
 
     fn record_coverage(&self, action: &str, step: &Step, before: &ClaimView) -> Result<()> {
@@ -651,7 +747,13 @@ fn units(at: TimestampMillis) -> Result<i64> {
     Ok(offset.div_euclid(UNIT_MS))
 }
 
-type Found = Vec<Option<(QueueIncarnation, Vec<Option<QueueMessageRecord>>)>>;
+type Found = Vec<
+    Option<(
+        queue_provider::QueueId,
+        QueueIncarnation,
+        Vec<Option<QueueMessageRecord>>,
+    )>,
+>;
 
 async fn read_rows<P: QueuePort + 'static>(
     store: Arc<P>,
@@ -683,7 +785,7 @@ async fn read_rows<P: QueuePort + 'static>(
                             .await?
                             .into_vec()
                     };
-                    found.push(Some((record.incarnation, rows)));
+                    found.push(Some((record.id, record.incarnation, rows)));
                 }
                 Ok(found)
             })
@@ -716,7 +818,10 @@ fn replay<P: QueuePort + 'static>(
     samples: usize,
     label: &str,
 ) -> BTreeSet<&'static str> {
-    let driver = ClaimDriver::new(runtime, store, init);
+    let mut driver = ClaimDriver::new(runtime, store, init);
+    driver
+        .check_redrive()
+        .expect("deterministic redrive matches every intermediate state");
     let coverage = Rc::clone(&driver.coverage);
     quint_connect::runner::run_test(
         driver,

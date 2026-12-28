@@ -9,10 +9,7 @@ use storage_types::{
     condition::{AttributePath, PathElement},
 };
 
-use crate::update_logic::{
-    logic::{BoundUpdateOperation, UpdateOperation},
-    path::get_attribute_value,
-};
+use crate::update_logic::logic::{BoundUpdateOperation, UpdateOperation};
 
 pub trait UpdateFieldName {
     fn field_path(&self) -> &AttributePath;
@@ -143,7 +140,7 @@ pub fn updated_attributes_for_response<T: UpdateFieldName>(
     let mut projection = UpdatedAttributeProjection::default();
     for op in operations {
         let path = op.field_path();
-        if let Some(field_value) = get_attribute_value(item, path) {
+        if let Some(field_value) = path.lookup(item) {
             projection.insert(path, field_value.clone());
         }
     }

@@ -11,7 +11,9 @@ use stream_provider::{
 
 use crate::{
     admission::AdmissionClass,
-    database_manager::{constants::ROUTED_DEFAULT_CONNECTION_ID, core::DatabaseManager},
+    database_manager::{
+        constants::ROUTED_DEFAULT_CONNECTION_ID, core::DatabaseManager, record_storage_operation,
+    },
 };
 
 impl DatabaseManager {
@@ -25,11 +27,13 @@ impl DatabaseManager {
         self.run_stream_admitted(
             ROUTED_DEFAULT_CONNECTION_ID,
             AdmissionClass::Write,
-            move |stream| async move {
-                stream
-                    .create_stream(name, ttl_seconds, partitioning_mode)
-                    .await
-                    .map_err(StreamError::into_storage_error)
+            move |stream| {
+                record_storage_operation("create_user_stream", async move {
+                    stream
+                        .create_stream(name, ttl_seconds, partitioning_mode)
+                        .await
+                        .map_err(StreamError::into_storage_error)
+                })
             },
         )
         .await
@@ -39,11 +43,13 @@ impl DatabaseManager {
         self.run_stream_admitted(
             ROUTED_DEFAULT_CONNECTION_ID,
             AdmissionClass::PointRead,
-            move |stream| async move {
-                stream
-                    .get_stream(name)
-                    .await
-                    .map_err(StreamError::into_storage_error)
+            move |stream| {
+                record_storage_operation("get_user_stream", async move {
+                    stream
+                        .get_stream(name)
+                        .await
+                        .map_err(StreamError::into_storage_error)
+                })
             },
         )
         .await
@@ -53,11 +59,13 @@ impl DatabaseManager {
         self.run_stream_admitted(
             ROUTED_DEFAULT_CONNECTION_ID,
             AdmissionClass::Write,
-            move |stream| async move {
-                stream
-                    .delete_stream(name)
-                    .await
-                    .map_err(StreamError::into_storage_error)
+            move |stream| {
+                record_storage_operation("delete_user_stream", async move {
+                    stream
+                        .delete_stream(name)
+                        .await
+                        .map_err(StreamError::into_storage_error)
+                })
             },
         )
         .await
@@ -72,11 +80,13 @@ impl DatabaseManager {
         self.run_stream_admitted(
             ROUTED_DEFAULT_CONNECTION_ID,
             AdmissionClass::Write,
-            move |stream| async move {
-                stream
-                    .append_item(name, &data, partition_key.as_deref())
-                    .await
-                    .map_err(StreamError::into_storage_error)
+            move |stream| {
+                record_storage_operation("append_user_stream_item", async move {
+                    stream
+                        .append_item(name, data, partition_key.as_deref())
+                        .await
+                        .map_err(StreamError::into_storage_error)
+                })
             },
         )
         .await
@@ -94,17 +104,19 @@ impl DatabaseManager {
         self.run_stream_admitted(
             ROUTED_DEFAULT_CONNECTION_ID,
             AdmissionClass::RangeRead,
-            move |stream| async move {
-                let address = StreamAddress::User(name);
-                match direction {
-                    ReadDirection::Forward => {
-                        stream.read_forward(address, exclusive_start, limit).await
+            move |stream| {
+                record_storage_operation("read_user_stream", async move {
+                    let address = StreamAddress::User(name);
+                    match direction {
+                        ReadDirection::Forward => {
+                            stream.read_forward(address, exclusive_start, limit).await
+                        }
+                        ReadDirection::Backward => {
+                            stream.read_backward(address, exclusive_start, limit).await
+                        }
                     }
-                    ReadDirection::Backward => {
-                        stream.read_backward(address, exclusive_start, limit).await
-                    }
-                }
-                .map_err(StreamError::into_storage_error)
+                    .map_err(StreamError::into_storage_error)
+                })
             },
         )
         .await
@@ -119,11 +131,13 @@ impl DatabaseManager {
         self.run_stream_admitted(
             ROUTED_DEFAULT_CONNECTION_ID,
             AdmissionClass::Write,
-            move |stream| async move {
-                stream
-                    .create_cursor(StreamAddress::User(name), cursor, position)
-                    .await
-                    .map_err(StreamError::into_storage_error)
+            move |stream| {
+                record_storage_operation("create_user_stream_cursor", async move {
+                    stream
+                        .create_cursor(StreamAddress::User(name), cursor, position)
+                        .await
+                        .map_err(StreamError::into_storage_error)
+                })
             },
         )
         .await
@@ -137,11 +151,13 @@ impl DatabaseManager {
         self.run_stream_admitted(
             ROUTED_DEFAULT_CONNECTION_ID,
             AdmissionClass::PointRead,
-            move |stream| async move {
-                stream
-                    .get_cursor(StreamAddress::User(name), cursor)
-                    .await
-                    .map_err(StreamError::into_storage_error)
+            move |stream| {
+                record_storage_operation("get_user_stream_cursor", async move {
+                    stream
+                        .get_cursor(StreamAddress::User(name), cursor)
+                        .await
+                        .map_err(StreamError::into_storage_error)
+                })
             },
         )
         .await
@@ -155,11 +171,13 @@ impl DatabaseManager {
         self.run_stream_admitted(
             ROUTED_DEFAULT_CONNECTION_ID,
             AdmissionClass::Write,
-            move |stream| async move {
-                stream
-                    .delete_cursor(StreamAddress::User(name), cursor)
-                    .await
-                    .map_err(StreamError::into_storage_error)
+            move |stream| {
+                record_storage_operation("delete_user_stream_cursor", async move {
+                    stream
+                        .delete_cursor(StreamAddress::User(name), cursor)
+                        .await
+                        .map_err(StreamError::into_storage_error)
+                })
             },
         )
         .await
@@ -174,11 +192,13 @@ impl DatabaseManager {
         self.run_stream_admitted(
             ROUTED_DEFAULT_CONNECTION_ID,
             AdmissionClass::Write,
-            move |stream| async move {
-                stream
-                    .advance_cursor(StreamAddress::User(name), cursor, to_item_id)
-                    .await
-                    .map_err(StreamError::into_storage_error)
+            move |stream| {
+                record_storage_operation("advance_user_stream_cursor", async move {
+                    stream
+                        .advance_cursor(StreamAddress::User(name), cursor, to_item_id)
+                        .await
+                        .map_err(StreamError::into_storage_error)
+                })
             },
         )
         .await
@@ -196,11 +216,13 @@ impl DatabaseManager {
         self.run_stream_admitted(
             ROUTED_DEFAULT_CONNECTION_ID,
             AdmissionClass::Write,
-            move |stream| async move {
-                stream
-                    .read_from_cursor(StreamAddress::User(name), cursor, limit)
-                    .await
-                    .map_err(StreamError::into_storage_error)
+            move |stream| {
+                record_storage_operation("read_user_stream_cursor", async move {
+                    stream
+                        .read_from_cursor(StreamAddress::User(name), cursor, limit)
+                        .await
+                        .map_err(StreamError::into_storage_error)
+                })
             },
         )
         .await

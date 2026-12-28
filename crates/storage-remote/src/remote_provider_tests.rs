@@ -347,6 +347,94 @@ async fn create_table_issues_remote_call() {
 }
 
 #[tokio::test]
+async fn given_creating_remote_table_when_created_through_library_then_readiness_is_checked_after_public_result()
+ {
+    let server = MockServer::start_async().await;
+    let provider = provider_for(&server).await;
+    let (table_name, attributes, key_schema) = table_def();
+    let description = describe_table_body(&table_name, &attributes, &key_schema)["Table"].clone();
+    let mut creating = description.clone();
+    creating["TableStatus"] = serde_json::json!("CREATING");
+    let create = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .header("x-amz-target", "DynamoDB_20120810.CreateTable");
+            then.status(200)
+                .json_body(serde_json::json!({"TableDescription":creating}));
+        })
+        .await;
+    let describe = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .header("x-amz-target", "DynamoDB_20120810.DescribeTable");
+            then.status(200)
+                .json_body(serde_json::json!({"Table":description}));
+        })
+        .await;
+    let request = CreateTableRequest::new(
+        table_name,
+        attributes,
+        key_schema,
+        storage_types::BillingMode::PayPerRequest,
+    );
+    let public = provider
+        .create_table_endpoint(request.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        public.table_description.table_status,
+        storage_types::TableStatus::Creating
+    );
+    describe.assert_calls_async(0).await;
+    let native = provider.create_table(request).await.unwrap();
+    assert_eq!(
+        native.table_description.table_status,
+        storage_types::TableStatus::Creating
+    );
+    create.assert_calls_async(2).await;
+    describe.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn given_deleting_remote_table_when_deleted_through_library_then_absence_is_checked_after_public_result()
+ {
+    let server = MockServer::start_async().await;
+    let provider = provider_for(&server).await;
+    let (table_name, attributes, key_schema) = table_def();
+    let mut deleting = describe_table_body(&table_name, &attributes, &key_schema)["Table"].clone();
+    deleting["TableStatus"] = serde_json::json!("DELETING");
+    let delete = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .header("x-amz-target", "DynamoDB_20120810.DeleteTable");
+            then.status(200)
+                .json_body(serde_json::json!({"TableDescription":deleting}));
+        })
+        .await;
+    let describe = server.mock_async(|when, then| {
+        when.method(POST).header("x-amz-target", "DynamoDB_20120810.DescribeTable");
+        then.status(400).json_body(serde_json::json!({"__type":"com.amazonaws.dynamodb.v20120810#ResourceNotFoundException","message":"not found"}));
+    }).await;
+    let request = storage_types::DeleteTableRequest { table_name };
+    let public = provider
+        .delete_table_endpoint(request.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        public.table_description.table_status,
+        storage_types::TableStatus::Deleting
+    );
+    describe.assert_calls_async(0).await;
+    let native = provider.delete_table(request).await.unwrap();
+    assert_eq!(
+        native.table_description.table_status,
+        storage_types::TableStatus::Deleting
+    );
+    delete.assert_calls_async(2).await;
+    describe.assert_calls_async(1).await;
+}
+
+#[tokio::test]
 async fn create_table_enables_controls_for_managed_tables() {
     let server = MockServer::start_async().await;
     let provider = provider_for(&server).await;
@@ -953,4 +1041,269 @@ async fn given_dynamodb_stream_requests_when_forwarded_then_standard_actions_pre
     for mock in [description, iterator, records] {
         mock.assert_calls_async(1).await;
     }
+}
+
+#[tokio::test]
+async fn given_tuple_source_page_when_remote_response_is_decoded_then_projected_item_keeps_complete_storage_key()
+ {
+    let server = MockServer::start_async().await;
+    let provider = provider_for(&server).await;
+    let key: storage_types::ItemKey = storage_types::IndexKey {
+        table_name: TableName::new("tuple_remote"),
+        index_id: storage_types::IndexName::new("by_tuple"),
+        values: storage_types::IndexKeyValues::try_new(
+            vec![
+                AttributeValue::S("tenant".into()),
+                AttributeValue::N("42".into()),
+            ],
+            vec![
+                AttributeValue::N("2".into()),
+                AttributeValue::B("AAA=".into()),
+            ],
+        )
+        .unwrap(),
+        table_key: storage_types::TableKey::new(
+            TableName::new("tuple_remote"),
+            AttributeValue::S("tenant".into()),
+            Some(AttributeValue::S("item".into())),
+        ),
+    }
+    .into();
+    let token = key.next_page_token().unwrap();
+    let expected_bytes = key.sorted_storage_suffix().unwrap();
+    let item = storage_types::WireItem::dynamo_json(br#"{"payload":{"S":"projected"}}"#.to_vec());
+    let page = storage_provider::RangeReadPage {
+        progress: storage_provider::RangeReadProgress {
+            evaluated_count: 1,
+            evaluated_bytes: u64::from(item.logical_size().unwrap()),
+            last_evaluated_key: Some(key.clone()),
+        },
+        items: vec![storage_provider::RangeReadItem { key, item }],
+        continuation: Some(token.clone()),
+    };
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .header("x-amz-target", "DynamoDB_20120810.QuerySourcePage")
+                .path("/");
+            then.status(200)
+                .json_body(serde_json::to_value(&page).unwrap());
+        })
+        .await;
+    let response = provider
+        .query_source_page(QueryTableRequest {
+            table_name: TableName::new("tuple_remote"),
+            index_name: Some(storage_types::IndexName::new("by_tuple")),
+            key_condition_expression: "tenant_key = :tenant AND account_key = :account".into(),
+            expression_attribute_names: None,
+            expression_attribute_values: Some(storage_types::AttributeMap::from_iter([
+                (":tenant".into(), AttributeValue::S("tenant".into())),
+                (":account".into(), AttributeValue::N("42".into())),
+            ])),
+            projection_expression: Some("payload".into()),
+            limit: Some(1),
+            exclusive_start_key: None,
+            scan_index_forward: Some(false),
+            consistent_read: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.items.len(), 1);
+    assert_eq!(
+        response.items[0].key.sorted_storage_suffix().unwrap(),
+        expected_bytes
+    );
+    assert_eq!(
+        response
+            .progress
+            .last_evaluated_key
+            .unwrap()
+            .sorted_storage_suffix()
+            .unwrap(),
+        expected_bytes
+    );
+    assert_eq!(response.continuation, Some(token));
+    let attributes = storage_types::AttributeMap::try_from(&response.items[0].item).unwrap();
+    assert_eq!(attributes.len(), 1);
+    assert_eq!(
+        attributes.get("payload"),
+        Some(&AttributeValue::S("projected".into()))
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn given_legacy_scalar_source_page_when_remote_response_is_decoded_then_the_same_wire_key_is_returned()
+ {
+    let server = MockServer::start_async().await;
+    let provider = provider_for(&server).await;
+    let legacy = serde_json::json!({"Index":{
+        "table_name":"scalar_remote","index_id":"by_scalar","hash_key":{"S":"tenant"},"range_key":{"N":"2"},
+        "table_key":{"table_name":"scalar_remote","hash_key":{"S":"tenant"},"range_key":{"S":"item"}}
+    }});
+    let item = storage_types::WireItem::dynamo_json(br#"{"payload":{"S":"projected"}}"#.to_vec());
+    let item_bytes = u64::from(item.logical_size().unwrap());
+    let body = serde_json::json!({"items":[{"key":legacy.clone(),"item":item}],
+        "progress":{"evaluated_count":1,"evaluated_bytes":item_bytes,"last_evaluated_key":legacy.clone()},"continuation":null});
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .header("x-amz-target", "DynamoDB_20120810.QuerySourcePage")
+                .path("/");
+            then.status(200).json_body(body);
+        })
+        .await;
+    let response = provider
+        .query_source_page(QueryTableRequest {
+            table_name: TableName::new("scalar_remote"),
+            index_name: Some(storage_types::IndexName::new("by_scalar")),
+            key_condition_expression: "tenant_key = :tenant".into(),
+            expression_attribute_names: None,
+            expression_attribute_values: Some(storage_types::AttributeMap::from_iter([(
+                ":tenant".into(),
+                AttributeValue::S("tenant".into()),
+            )])),
+            projection_expression: Some("payload".into()),
+            limit: Some(1),
+            exclusive_start_key: None,
+            scan_index_forward: None,
+            consistent_read: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&response.items[0].key).unwrap(),
+        legacy
+    );
+    assert_eq!(
+        serde_json::to_value(response.progress.last_evaluated_key.unwrap()).unwrap(),
+        legacy
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn given_recreated_remote_name_when_native_delete_waits_then_original_retirement_succeeds() {
+    for status in ["CREATING", "ACTIVE", "DELETING"] {
+        let server = MockServer::start_async().await;
+        let provider = provider_for(&server).await;
+        let (table_name, attributes, key_schema) = table_def();
+        let mut deleted =
+            describe_table_body(&table_name, &attributes, &key_schema)["Table"].clone();
+        deleted["TableStatus"] = serde_json::json!("DELETING");
+        let mut replacement = deleted.clone();
+        replacement["TableId"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        replacement["TableStatus"] = serde_json::json!(status);
+        server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .header("x-amz-target", "DynamoDB_20120810.DeleteTable");
+                then.status(200)
+                    .json_body(serde_json::json!({"TableDescription":deleted}));
+            })
+            .await;
+        let describe = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .header("x-amz-target", "DynamoDB_20120810.DescribeTable");
+                then.status(200)
+                    .json_body(serde_json::json!({"Table":replacement}));
+            })
+            .await;
+        provider
+            .delete_table(storage_types::DeleteTableRequest { table_name })
+            .await
+            .unwrap();
+        describe.assert_calls_async(1).await;
+    }
+}
+
+#[tokio::test]
+async fn given_recreated_remote_name_when_native_create_waits_then_replacement_is_rejected_before_controls()
+ {
+    for name in ["remote-test-table", "sys"] {
+        let server = MockServer::start_async().await;
+        let provider = provider_for(&server).await;
+        let (table_name, attributes, key_schema) = table_def_with_name(name);
+        let mut created =
+            describe_table_body(&table_name, &attributes, &key_schema)["Table"].clone();
+        created["TableStatus"] = serde_json::json!("CREATING");
+        let mut replacement = created.clone();
+        replacement["TableId"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        replacement["TableStatus"] = serde_json::json!("ACTIVE");
+        server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .header("x-amz-target", "DynamoDB_20120810.CreateTable");
+                then.status(200)
+                    .json_body(serde_json::json!({"TableDescription":created}));
+            })
+            .await;
+        let describe = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .header("x-amz-target", "DynamoDB_20120810.DescribeTable");
+                then.status(200)
+                    .json_body(serde_json::json!({"Table":replacement}));
+            })
+            .await;
+        let controls = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .header("x-amz-target", "DynamoDB_20120810.UpdateContinuousBackups");
+                then.status(200).json_body(serde_json::json!({}));
+            })
+            .await;
+        let error = provider
+            .create_table(CreateTableRequest::new(
+                table_name,
+                attributes,
+                key_schema,
+                storage_types::BillingMode::PayPerRequest,
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("created table was replaced"),
+            "{error}"
+        );
+        describe.assert_calls_async(1).await;
+        controls.assert_calls_async(0).await;
+    }
+}
+
+#[tokio::test]
+async fn given_stale_active_description_when_native_delete_waits_then_same_table_is_polled_until_absent()
+ {
+    let server = MockServer::start_async().await;
+    let provider = provider_for(&server).await;
+    let (table_name, attributes, key_schema) = table_def();
+    let active = describe_table_body(&table_name, &attributes, &key_schema);
+    let mut deleting = active["Table"].clone();
+    deleting["TableStatus"] = serde_json::json!("DELETING");
+    server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .header("x-amz-target", "DynamoDB_20120810.DeleteTable");
+            then.status(200)
+                .json_body(serde_json::json!({"TableDescription":deleting}));
+        })
+        .await;
+    let polls = std::sync::atomic::AtomicUsize::new(0);
+    let describe = server.mock_async(|when, then| {
+        when.method(POST).header("x-amz-target", "DynamoDB_20120810.DescribeTable");
+        then.respond_with(move |_request: &httpmock::HttpMockRequest| {
+            let (status, body) = if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                (200, active.clone())
+            } else {
+                (400, serde_json::json!({"__type":"com.amazonaws.dynamodb.v20120810#ResourceNotFoundException","message":"not found"}))
+            };
+            httpmock::HttpMockResponse::builder().status(status).body(body.to_string()).build()
+        });
+    }).await;
+    provider
+        .delete_table(storage_types::DeleteTableRequest { table_name })
+        .await
+        .unwrap();
+    describe.assert_calls_async(2).await;
 }

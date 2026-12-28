@@ -2,9 +2,7 @@
 //! attempt.
 
 use storage_common::TtlIndexWrite;
-use storage_provider::maintenance::{
-    ExpirationIndexLocator, ExpirationPort, ExpirationScanRead, TransactReceiptRow,
-};
+use storage_provider::maintenance::{ExpirationIndexLocator, ExpirationPort, ExpirationScanRead};
 use storage_types::{BoundTableInfo, StorageResult};
 
 use super::read::read_expiration_index;
@@ -16,10 +14,7 @@ impl<A: SqlAttempt, L: SqlLayout> ExpirationPort for SqlCatalogAttempt<'_, A, L>
         table: &BoundTableInfo,
         read: &ExpirationScanRead,
     ) -> StorageResult<(Vec<ExpirationIndexLocator>, bool)> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             read_expiration_index(
                 catalog.attempt,
                 catalog.engine,
@@ -27,9 +22,7 @@ impl<A: SqlAttempt, L: SqlLayout> ExpirationPort for SqlCatalogAttempt<'_, A, L>
                 table.history_id,
             )
             .await
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn delete_expiration_index(
@@ -43,31 +36,9 @@ impl<A: SqlAttempt, L: SqlLayout> ExpirationPort for SqlCatalogAttempt<'_, A, L>
         Ok(())
     }
 
-    async fn scan_transact_receipts(
-        &mut self,
-        after: Option<&str>,
-        limit: std::num::NonZeroU32,
-    ) -> StorageResult<Vec<TransactReceiptRow>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result =
-            crate::transact_write::scan_receipts(catalog.attempt, catalog.engine, after, limit)
-                .await;
-        settlement.complete(result)
-    }
-
-    async fn delete_transact_receipts(
-        &mut self,
-        receipts: &[TransactReceiptRow],
-    ) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result =
-            crate::transact_write::delete_receipts(catalog.attempt, catalog.engine, receipts).await;
-        settlement.complete(result)
-    }
+    storage_provider::receipt_cleanup_attempt_methods!(
+        [infrastructure_provider::impl_native_attempt_methods][crate, engine]
+    );
 }
 
 impl<A: SqlAttempt, L: SqlLayout> storage_provider::TtlProjectionScanAttempt
@@ -77,10 +48,7 @@ impl<A: SqlAttempt, L: SqlLayout> storage_provider::TtlProjectionScanAttempt
         &mut self,
         scan: &storage_provider::TtlProjectionScan,
     ) -> StorageResult<storage_provider::TtlProjectionPage> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let (rows, more) = read_expiration_index(
                 catalog.attempt,
                 catalog.engine,
@@ -89,8 +57,6 @@ impl<A: SqlAttempt, L: SqlLayout> storage_provider::TtlProjectionScanAttempt
             )
             .await?;
             scan.finish_native(rows, more)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }

@@ -10,10 +10,7 @@ use storage_types::{
     maintenance::{TargetIncarnation, TaskProgress},
 };
 
-use super::{
-    GsiBuildAdvance, GsiBuildRequest, GsiPort, GsiTransition, models::GsiBuildStart,
-    transaction::GsiAttempt,
-};
+use super::{GsiBuildAdvance, GsiBuildRequest, GsiPort, GsiTransition, transaction::GsiAttempt};
 
 /// The scheduler's wraparound decision is shared. Physical stores issue the
 /// two independent bounded range reads together when a cursor is present.
@@ -67,10 +64,10 @@ pub trait GsiCandidateRead<Cursor> {
 pub trait GsiBuildTransaction {
     type Cursor: PartialEq + Send + Sync;
 
-    fn advance_native_gsi(
+    fn start_gsi_build(
         &mut self,
         _build: &GsiBuild<Self::Cursor>,
-        _progress: super::NativeGsiProgress,
+        _progress: super::GsiBuildProgress,
     ) -> impl Future<Output = StorageResult<Option<GsiBuildAdvance>>> {
         async { Ok(None) }
     }
@@ -84,9 +81,7 @@ pub trait GsiBuildTransaction {
     {
         async move {
             let (current_target, durable) = self.read_gsi_admission().await?;
-            GsiBuildStart::new(current_target, durable, request)
-                .advance(self)
-                .await
+            super::admission::advance_gsi_build(self, current_target, durable, request).await
         }
     }
 

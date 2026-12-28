@@ -10,7 +10,7 @@ use storage_types::{
 ///
 /// The values are logical identifiers.  A provider must not populate them
 /// with physical table, partition, or pointer IDs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct SystemStreamLineage {
     shard_id: SystemStreamShardId,
     lineage_id: SystemStreamLineageId,
@@ -246,17 +246,6 @@ impl SystemStreamLineageCatalog {
             positions.insert(position.lineage_id().clone(), position);
         }
         Ok(positions.into_values().collect())
-    }
-
-    #[must_use]
-    pub fn has_unexpanded_sealed_frontier(&self, frontier: &[SystemStreamPosition]) -> bool {
-        frontier.iter().any(|position| {
-            self.entries.iter().any(|lineage| {
-                lineage.sealed()
-                    && lineage.shard_id() == position.shard_id()
-                    && lineage.lineage_id() == position.lineage_id()
-            })
-        })
     }
 }
 

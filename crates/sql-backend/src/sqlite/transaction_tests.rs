@@ -182,7 +182,7 @@ fn given_failed_native_commit_when_attempt_settles_then_unknown_classification_s
              child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
         )
         .unwrap();
-    let (session, commands) = super::transaction::Session::open();
+    let (mut session, commands) = super::transaction::Session::open(AttemptMode::ReadWrite, None);
     let (result, _): (storage_types::StorageResult<()>, _) = super::transaction::execute_attempt(
         &mut connection,
         (
@@ -190,18 +190,17 @@ fn given_failed_native_commit_when_attempt_settles_then_unknown_classification_s
             storage_types::AttemptDeadlines::default().start(storage_types::DeadlineClass::Write),
         ),
         &opened_lifecycle(),
-        Box::pin(async move {
-            session
-                .call(|native| {
-                    native
-                        .execute("INSERT INTO child VALUES (1)", [])
-                        .map_err(super::error::map_driver_error)?;
-                    Ok(())
-                })
-                .await?;
-            Ok(())
+        std::pin::pin!(async move {
+            let statement = SqlStatement::new("INSERT INTO child VALUES (1)", vec![]);
+            let super::transaction::Reply::Count(result) = session
+                .call(super::transaction::Statement::Execute(statement))
+                .await
+            else {
+                panic!("expected an execute reply")
+            };
+            result.map(drop)
         }),
-        commands,
+        &commands,
         &super::attempt::DurableWriteSlot::new(None),
         None,
     );
@@ -331,4 +330,145 @@ fn opened_lifecycle() -> storage_common::native_attempt_lifecycle::AttemptLifecy
     let lifecycle = storage_common::native_attempt_lifecycle::AttemptLifecycle::new();
     assert!(lifecycle.open());
     lifecycle
+}
+
+#[test]
+fn given_adjacent_repeated_queries_when_rebound_then_each_page_has_its_own_values() {
+    use std::num::NonZeroUsize;
+
+    use crate::{ReadProtection, SqlValue};
+
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let native = super::statements::NativeStatements::new(&connection, false, None);
+    let select = |id: i64| {
+        (
+            SqlStatement::new(
+                "SELECT ?1, ?2, ?3, ?4, ?5, ?6",
+                vec![
+                    SqlValue::Integer(id),
+                    SqlValue::Text(id.to_string()),
+                    SqlValue::Blob(id.to_be_bytes().to_vec()),
+                    SqlValue::Boolean(id > 0),
+                    SqlValue::Real(1.5),
+                    SqlValue::Null,
+                ],
+            ),
+            ReadProtection::Snapshot,
+        )
+    };
+    let other = (
+        SqlStatement::new("SELECT 10", vec![]),
+        ReadProtection::Snapshot,
+    );
+    let pages = native
+        .query_batch(
+            vec![select(1), select(-2), other, select(3)],
+            NonZeroUsize::new(1024).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(pages.len(), 4);
+    for (page, expected) in pages.into_iter().zip([1_i64, -2, 10, 3]) {
+        let cells = page
+            .optional_row("unexpected extra row")
+            .unwrap()
+            .unwrap()
+            .into_values();
+        if expected == 10 {
+            assert!(matches!(cells.as_slice(), [SqlValue::Integer(10)]));
+            continue;
+        }
+        let [
+            SqlValue::Integer(id),
+            SqlValue::Text(text),
+            SqlValue::Blob(blob),
+            SqlValue::Integer(flag),
+            SqlValue::Real(number),
+            SqlValue::Null,
+        ] = cells.as_slice()
+        else {
+            panic!("unexpected SQLite column types");
+        };
+        assert_eq!(*id, expected);
+        assert_eq!(text, &expected.to_string());
+        assert_eq!(blob.as_slice(), &expected.to_be_bytes());
+        assert_eq!(*flag, i64::from(expected > 0));
+        assert_eq!(number.to_bits(), 1.5_f64.to_bits());
+    }
+}
+
+#[test]
+fn given_reused_query_when_a_bind_is_missing_then_the_batch_fails() {
+    use std::num::NonZeroUsize;
+
+    use crate::{ReadProtection, SqlValue};
+
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let native = super::statements::NativeStatements::new(&connection, false, None);
+    let select = |binds| {
+        (
+            SqlStatement::new("SELECT ?1", binds),
+            ReadProtection::Snapshot,
+        )
+    };
+    let result = native.query_batch(
+        vec![select(vec![SqlValue::Integer(1)]), select(vec![])],
+        NonZeroUsize::new(1024).unwrap(),
+    );
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn given_a_cancelled_queued_statement_when_the_callback_returns_success_then_the_attempt_rolls_back()
+ {
+    let backend = open_backend().await;
+    let result = backend
+        .with_attempt(
+            AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write)
+                .start(backend.attempt_deadlines()),
+            |attempt| {
+                Box::pin(async move {
+                    attempt
+                        .execute(SqlStatement::new("INSERT INTO proof VALUES (1)", vec![]))
+                        .await?;
+                    {
+                        let mut pending =
+                            std::pin::pin!(attempt.execute(SqlStatement::new(
+                                "INSERT INTO proof VALUES (2)",
+                                vec![],
+                            )));
+                        assert!(futures::poll!(pending.as_mut()).is_pending());
+                    }
+                    assert!(attempt.require_settlement().is_err());
+                    Ok(())
+                })
+            },
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(count_rows(&backend).await, 0);
+}
+
+#[tokio::test]
+async fn given_a_nested_statement_future_when_the_worker_answers_then_the_inner_waiter_wakes() {
+    use futures::{StreamExt as _, stream::FuturesUnordered};
+
+    let backend = open_backend().await;
+    let affected = backend
+        .with_attempt(
+            AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write)
+                .start(backend.attempt_deadlines()),
+            |attempt| {
+                Box::pin(async move {
+                    let mut pending = FuturesUnordered::new();
+                    pending.push(
+                        attempt.execute(SqlStatement::new("INSERT INTO proof VALUES (1)", vec![])),
+                    );
+                    pending.next().await.unwrap()
+                })
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(affected, 1);
+    assert_eq!(count_rows(&backend).await, 1);
 }

@@ -3,11 +3,11 @@ use std::ops::{Add, Deref};
 use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use utoipa::ToSchema;
 
 use crate::{TimestampMillis, timestamp_millis::write_rfc3339_utc};
-#[derive(Debug, Clone, PartialEq, PartialOrd, Copy, Eq, Ord, Hash, ToSchema, JsonSchema)]
-#[schema(value_type = i64, example = 1_700_000_000)]
+#[derive(Debug, Clone, PartialEq, PartialOrd, Copy, Eq, Ord, Hash, JsonSchema)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(value_type = i64, example = 1_700_000_000))]
 pub struct TimestampSeconds(i64);
 
 impl TimestampSeconds {

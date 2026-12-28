@@ -107,3 +107,106 @@ impl<A: PhysicalRecordAttempt + ?Sized> Drop for PhysicalRecordOperation<'_, A> 
         }
     }
 }
+
+/// Reject the current attempt on cancellation or a returned error, including
+/// when the caller catches that error. Use the await form for a single native
+/// future, so the guard does not add a second future around it.
+#[macro_export]
+macro_rules! with_physical_record_attempt {
+    ($attempt:expr, $operation:ident, $body:block) => {
+        $crate::with_physical_record_attempt!(@complete $attempt, $operation, async $body.await)
+    };
+    ($attempt:expr, $operation:ident, await $future:expr) => {
+        $crate::with_physical_record_attempt!(@complete $attempt, $operation, $future.await)
+    };
+    ($attempt:expr, $operation:ident, sync $body:block) => {
+        $crate::with_physical_record_attempt!(@complete $attempt, $operation, (|| $body)())
+    };
+    (@complete $attempt:expr, $operation:ident, $work:expr) => {{
+        let mut guard = $crate::physical_attempt::PhysicalRecordOperation::new($attempt);
+        let $operation = guard.as_mut();
+        let result = $work;
+        guard.complete(result)
+    }};
+}
+
+/// Declare the domain port for native calls that share a signature.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! declare_native_attempt_methods {
+    (() $(
+        $(#[$doc:meta])* fn $name:ident($($args:tt)*) -> $output:ty
+            => $timing:ident $module:ident $(:: $native:ident)? ($($call:tt)*);
+    )*) => {$(
+        $(#[$doc])*
+        fn $name($($args)*) -> impl ::std::future::Future<
+            Output = ::storage_types::StorageResult<$output>,
+        > + Send;
+    )*};
+}
+
+/// Forward to the native functions without changing when the call takes place.
+/// SQL supplies its engine field after the native attempt. A protected call
+/// also supplies the attempt's read protection. A catalog call uses the whole
+/// catalog attempt instead of its fields.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_native_attempt_methods {
+    ($fields:tt $(
+        $(#[$doc:meta])* fn $name:ident(&mut $receiver:ident $(, $param:ident: $arg:ty)* $(,)?)
+            -> $output:ty => $timing:ident $module:ident $(:: $native:ident)? ($($call:tt)*);
+    )+) => {$(
+        $crate::impl_native_attempt_methods!(
+            @method $timing $name($receiver $(, $param: $arg)*) -> $output,
+            $fields $module [$name $($native)?] ($($call)*)
+        );
+    )+};
+    (@method direct $name:ident($receiver:ident $(, $param:ident: $arg:ty)*) -> $output:ty,
+        $fields:tt $module:ident $native:tt $call:tt
+    ) => {
+        fn $name(&mut $receiver $(, $param: $arg)*) -> impl ::std::future::Future<
+            Output = ::storage_types::StorageResult<$output>,
+        > + Send {
+            $crate::impl_native_attempt_methods!(@call $fields $receiver $module $native $call)
+        }
+    };
+    (@method $timing:ident $name:ident($receiver:ident $(, $param:ident: $arg:ty)*) -> $output:ty,
+        $fields:tt $module:ident $native:tt $call:tt
+    ) => {
+        async fn $name(&mut $receiver $(, $param: $arg)*) -> ::storage_types::StorageResult<$output> {
+            $crate::impl_native_attempt_methods!(@await $timing $fields $receiver $module $native $call)
+        }
+    };
+    (@await await $fields:tt $receiver:ident $module:ident $native:tt $call:tt) => {
+        $crate::impl_native_attempt_methods!(@call $fields $receiver $module $native $call).await
+    };
+    (@await guarded $fields:tt $receiver:ident $module:ident $native:tt $call:tt) => {
+        $crate::with_physical_record_attempt!($receiver, catalog, {
+            $crate::impl_native_attempt_methods!(@call $fields catalog $module $native $call).await
+        })
+    };
+    (@await guarded_await $fields:tt $receiver:ident $module:ident $native:tt $call:tt) => {
+        $crate::with_physical_record_attempt!(
+            $receiver, catalog,
+            await $crate::impl_native_attempt_methods!(@call $fields catalog $module $native $call)
+        )
+    };
+    (@call $fields:tt $receiver:ident $module:ident [$name:ident $native:ident] $call:tt) => {
+        $crate::impl_native_attempt_methods!(@call $fields $receiver $module [$native] $call)
+    };
+    (@call [$root:ident $(, $engine:ident)?] $receiver:ident $module:ident [$name:ident]
+        (native $(, $arg:expr)*)
+    ) => {
+        $root::$module::$name($receiver.attempt $(, $receiver.$engine)? $(, $arg)*)
+    };
+    (@call [$root:ident $(, $engine:ident)?] $receiver:ident $module:ident [$name:ident]
+        (protected $(, $arg:expr)*)
+    ) => {
+        $root::$module::$name($receiver.attempt $(, $receiver.$engine)?, $receiver.protection $(, $arg)*)
+    };
+    (@call [$root:ident $(, $engine:ident)?] $receiver:ident $module:ident [$name:ident]
+        (catalog $(, $arg:expr)*)
+    ) => {
+        $root::$module::$name($receiver $(, $arg)*)
+    };
+}

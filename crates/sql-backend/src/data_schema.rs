@@ -30,12 +30,16 @@ pub(crate) async fn schema_statements(
     regional: bool,
 ) -> StorageResult<Vec<String>> {
     let mut ddl = DdlCollector::default();
+    ddl.0.push(crate::execution::schema(engine));
+    ddl.0.push(crate::execution::sequence_schema(engine));
+    ddl.0.extend(crate::execution::stateless_schema(engine));
     #[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
     crate::job_store::initialize(&mut ddl, engine).await?;
     initialize_catalog(&mut ddl, engine).await?;
     initialize_table_reclaim(&mut ddl, engine).await?;
     initialize_queue_catalog(&mut ddl, engine).await?;
     initialize_queue_messages(&mut ddl, engine).await?;
+    crate::queue_message::initialize_message_indexes(&mut ddl, engine).await?;
     initialize_pubsub_topics(&mut ddl, engine).await?;
     initialize_pubsub_subscriptions(&mut ddl, engine).await?;
     initialize_pubsub_publications(&mut ddl, engine).await?;
@@ -48,6 +52,8 @@ pub(crate) async fn schema_statements(
     initialize_trim_receipts(&mut ddl, engine).await?;
     initialize_retention(&mut ddl, engine).await?;
     initialize_gsi(&mut ddl, engine).await?;
+    ddl.0
+        .extend(crate::ordered_index::initialize_statements(engine));
     if regional {
         crate::regional::initialize_regional_markers(&mut ddl, engine).await?;
         crate::regional::initialize_regional_progress(&mut ddl, engine).await?;

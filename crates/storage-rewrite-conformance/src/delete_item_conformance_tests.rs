@@ -126,7 +126,7 @@ async fn assert_delete_case(store: &TestStore, case: &Value) {
     if status == 400 {
         if let Some(item) = original_item {
             let mut expected_item: AttributeMap = serde_json::from_value(item.clone()).unwrap();
-            expected_item.normalize_numbers_for_write();
+            expected_item.normalize_for_write();
             assert_eq!(
                 read["Item"],
                 serde_json::to_value(expected_item).unwrap(),

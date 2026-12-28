@@ -1,17 +1,38 @@
 //! Public stream operations share catalog and page decisions across backends.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use storage_types::{DurationSeconds, StreamItemId, StreamName, SystemStreamScope, UserStreamName};
+use storage_types::{
+    DurationSeconds, StorageResult, StreamItemId, StreamName, SystemStreamScope, TimestampMillis,
+    UserStreamName,
+};
 
 use crate::{
     CursorName, CursorPage, CursorPosition, ReadDirection, Stream, StreamAddress, StreamAttempt,
-    StreamCursor, StreamError, StreamPage, StreamPartitioningMode, StreamPort, StreamResult,
-    SystemStreamHistory, SystemStreamLineage, SystemStreamPage, SystemStreamPageRequest,
-    SystemStreamSplitRequest, SystemStreamSplitResult,
+    StreamCursor, StreamCursorOperation, StreamError, StreamPage, StreamPartitioningMode,
+    StreamPort, StreamResult, SystemStreamHistory, SystemStreamLineage, SystemStreamPage,
+    SystemStreamPageRequest, SystemStreamSplitRequest, SystemStreamSplitResult,
+    constants::{CURSOR_PAGE_READ, STREAM_POINT_READ, STREAM_WRITE},
 };
+
+pub struct UserStreamCleanupRequest {
+    pub now: TimestampMillis,
+    pub after: Option<StreamName>,
+}
+
+pub enum UserStreamCleanupPage {
+    Complete,
+    Continue(Option<StreamName>),
+}
 
 #[async_trait]
 pub trait StreamOperations: Send + Sync {
+    async fn cleanup_user_streams(
+        &self,
+        request: UserStreamCleanupRequest,
+    ) -> StorageResult<UserStreamCleanupPage>;
+
     async fn create_stream(
         &self,
         name: UserStreamName,
@@ -26,7 +47,7 @@ pub trait StreamOperations: Send + Sync {
     async fn append_item(
         &self,
         name: UserStreamName,
-        item_data: &[u8],
+        item_data: Vec<u8>,
         partition_key: Option<&str>,
     ) -> StreamResult<StreamItemId>;
 
@@ -78,7 +99,7 @@ pub trait StreamOperations: Send + Sync {
     ) -> StreamResult<StreamPage>;
 
     /// Logical history has lineage and checkpoint state that ordinary stream
-    /// pages do not carry. Physical reads still use `StreamReadKind::System`.
+    /// pages do not carry.
     async fn system_stream_scope(&self) -> StreamResult<SystemStreamScope>;
 
     async fn system_stream_lineage_catalog(
@@ -109,6 +130,16 @@ async fn load_system_stream_history<P: StreamPort>(port: &P) -> StreamResult<Sys
 
 #[async_trait]
 impl<P: StreamPort> StreamOperations for P {
+    async fn cleanup_user_streams(
+        &self,
+        request: UserStreamCleanupRequest,
+    ) -> StorageResult<UserStreamCleanupPage> {
+        self.run(STREAM_WRITE, Arc::new(request), |attempt, request, _| {
+            Box::pin(async move { attempt.cleanup_user_streams(request).await })
+        })
+        .await
+    }
+
     async fn create_stream(
         &self,
         name: UserStreamName,
@@ -129,7 +160,7 @@ impl<P: StreamPort> StreamOperations for P {
     async fn append_item(
         &self,
         name: UserStreamName,
-        item_data: &[u8],
+        item_data: Vec<u8>,
         partition_key: Option<&str>,
     ) -> StreamResult<StreamItemId> {
         crate::stream_append::append_item(self, name, item_data, partition_key).await
@@ -141,7 +172,23 @@ impl<P: StreamPort> StreamOperations for P {
         cursor_name: CursorName,
         position: CursorPosition,
     ) -> StreamResult<()> {
-        crate::stream_cursor::create_cursor(self, stream, cursor_name, position).await
+        crate::validation::validate_cursor_name(&cursor_name)?;
+        let input = Arc::new((stream, cursor_name, position, self.now()));
+        self.run(
+            STREAM_WRITE,
+            input,
+            |attempt, (stream, name, position, now), _| {
+                Box::pin(async move {
+                    StreamCursorOperation::load(attempt, stream.clone())
+                        .await?
+                        .create(name.clone(), *position, *now)
+                        .await?
+                        .into_result()
+                })
+            },
+        )
+        .await
+        .map_err(StreamError::from_storage_error)
     }
 
     async fn get_cursor(
@@ -149,7 +196,17 @@ impl<P: StreamPort> StreamOperations for P {
         stream: StreamAddress,
         cursor_name: CursorName,
     ) -> StreamResult<Option<StreamCursor>> {
-        crate::stream_cursor::get_cursor(self, stream, cursor_name).await
+        self.with_attempt(
+            STREAM_POINT_READ.start(self.attempt_deadlines()),
+            move |attempt| {
+                Box::pin(async move {
+                    let (stream, _) = crate::stream_kind::resolve_stream(attempt, &stream).await?;
+                    attempt.read_cursor(&stream, &cursor_name).await
+                })
+            },
+        )
+        .await
+        .map_err(StreamError::from_storage_error)
     }
 
     async fn delete_cursor(
@@ -157,7 +214,18 @@ impl<P: StreamPort> StreamOperations for P {
         stream: StreamAddress,
         cursor_name: CursorName,
     ) -> StreamResult<()> {
-        crate::stream_cursor::delete_cursor(self, stream, cursor_name).await
+        let input = Arc::new((stream, cursor_name));
+        self.run(STREAM_WRITE, input, |attempt, (stream, name), _| {
+            Box::pin(async move {
+                StreamCursorOperation::load(attempt, stream.clone())
+                    .await?
+                    .delete(name)
+                    .await?
+                    .into_result()
+            })
+        })
+        .await
+        .map_err(StreamError::from_storage_error)
     }
 
     async fn advance_cursor(
@@ -166,7 +234,18 @@ impl<P: StreamPort> StreamOperations for P {
         cursor_name: CursorName,
         to_item_id: StreamItemId,
     ) -> StreamResult<()> {
-        crate::stream_cursor::advance_cursor(self, stream, cursor_name, to_item_id).await
+        let input = Arc::new((stream, cursor_name, to_item_id));
+        self.run(STREAM_WRITE, input, |attempt, (stream, name, target), _| {
+            Box::pin(async move {
+                StreamCursorOperation::load(attempt, stream.clone())
+                    .await?
+                    .advance(name, *target)
+                    .await?
+                    .into_result()
+            })
+        })
+        .await
+        .map_err(StreamError::from_storage_error)
     }
 
     async fn read_from_cursor(
@@ -175,7 +254,23 @@ impl<P: StreamPort> StreamOperations for P {
         cursor_name: CursorName,
         limit: u32,
     ) -> StreamResult<CursorPage> {
-        crate::stream_cursor::read_from_cursor(self, stream, cursor_name, limit).await
+        let limit = crate::validate_limit(limit)?;
+        let input = Arc::new((stream, cursor_name, limit));
+        self.run(
+            CURSOR_PAGE_READ,
+            input,
+            |attempt, (stream, name, limit), _| {
+                Box::pin(async move {
+                    StreamCursorOperation::load(attempt, stream.clone())
+                        .await?
+                        .read(name, *limit)
+                        .await?
+                        .into_result()
+                })
+            },
+        )
+        .await
+        .map_err(StreamError::from_storage_error)
     }
 
     async fn read_forward(

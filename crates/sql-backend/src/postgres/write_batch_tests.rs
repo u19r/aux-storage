@@ -5,6 +5,7 @@ use storage_types::{AttemptPlan, DeadlineClass, StorageError};
 use super::test_support::NativeFixture;
 use crate::{
     AttemptMode, SqlAttempt, SqlBackend, SqlEngine, SqlStatement, SqlValue, SqlWriteBatchFailure,
+    write_batch::WriteShape as _,
 };
 
 fn budget() -> NonZeroUsize {
@@ -109,6 +110,16 @@ async fn given_counted_writes_when_healthy_then_commit_and_finish_once() {
                         .await?;
                     let pages = result.ok().expect("healthy counts");
                     assert_eq!(pages.len(), 3);
+                    for page in pages {
+                        assert!(!page.more);
+                        let [row] = <[_; 1]>::try_from(page.rows)
+                            .ok()
+                            .expect("one count row per statement");
+                        assert!(matches!(
+                            row.into_values().as_slice(),
+                            [SqlValue::Integer(1), SqlValue::Integer(1)]
+                        ));
+                    }
                     Ok(())
                 })
             },
@@ -1271,11 +1282,7 @@ async fn given_final_counted_result_lost_locally_after_commit_when_settled_then_
             backend.with_attempt(request, move |attempt| {
                 Box::pin(async move {
                     calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    attempt
-                        .finish_write_batch(vec![upsert(1)], budget())
-                        .await?
-                        .map_err(|_| StorageError::internal("unexpected rejection"))?;
-                    Ok(())
+                    attempt.commit_counted_writes(vec![upsert(1)]).await
                 })
             })
         },

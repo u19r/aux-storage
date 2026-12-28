@@ -1,0 +1,18 @@
+{
+  "accepted": [
+    {"body": "accepted-0", "attributes": {"Corp.Trace-Id_v2": {"DataType": "String", "StringValue": "v"}}},
+    {"body": "accepted-1", "attributes": {"AWSRegionHint": {"DataType": "String", "StringValue": "v"}}},
+    {"body": "accepted-2", "attributes": {"amazonroute": {"DataType": "String", "StringValue": "v"}}},
+    {"body": "accepted-3", "attributes": {"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn": {"DataType": "String", "StringValue": "v"}}}
+  ],
+  "refused": [
+    {"attributes": {"AWS.Trace": {"DataType": "String", "StringValue": "v"}}, "message": "You can't use message attribute names beginning with 'AWS.' or 'Amazon'. These strings are reserved for internal use."},
+    {"attributes": {"aws.trace": {"DataType": "String", "StringValue": "v"}}, "message": "You can't use message attribute names beginning with 'AWS.' or 'Amazon'. These strings are reserved for internal use."},
+    {"attributes": {"Amazon.Route": {"DataType": "String", "StringValue": "v"}}, "message": "You can't use message attribute names beginning with 'AWS.' or 'Amazon'. These strings are reserved for internal use."},
+    {"attributes": {".leading": {"DataType": "String", "StringValue": "v"}}, "message": "Message (user) attribute name must not begin with character '.'."},
+    {"attributes": {"trailing.": {"DataType": "String", "StringValue": "v"}}, "message": "Message (user) attribute name must not end with character '.'."},
+    {"attributes": {"two..dots": {"DataType": "String", "StringValue": "v"}}, "message": "Message (user) attribute name must not have successive '.' characters."},
+    {"attributes": {"has space": {"DataType": "String", "StringValue": "v"}}, "message": "Message (user) attribute name contains invalid non-alphanumeric character '#x20'. You can use only alphanumeric characters, hyphens (-), underscores (_), or periods (.)."},
+    {"attributes": {"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn": {"DataType": "String", "StringValue": "v"}}, "message": "Message (user) attribute name must be shorter than 256 bytes."}
+  ]
+}

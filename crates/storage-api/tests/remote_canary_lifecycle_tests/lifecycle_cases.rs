@@ -21,6 +21,26 @@ async fn dynamo_request(client: &Client, endpoint: &str, action: &str, body: Val
     body
 }
 
+async fn wait_for_table_active(client: &Client, endpoint: &str, table_name: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let described = dynamo_request(
+                client,
+                endpoint,
+                "DescribeTable",
+                json!({"TableName":table_name}),
+            )
+            .await;
+            if described["Table"]["TableStatus"] == "ACTIVE" {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("table becomes ACTIVE");
+}
+
 async fn queue_request(client: &Client, endpoint: &str, action: &str, body: Value) -> Value {
     let response = client
         .post(endpoint)
@@ -159,6 +179,7 @@ async fn remote_scan_and_query_resume_with_exact_dynamodb_key_maps() {
         }),
     )
     .await;
+    wait_for_table_active(&client, &endpoint, table_name).await;
     for sort_key in ["001", "002", "003"] {
         dynamo_request(
             &client,
@@ -258,6 +279,7 @@ async fn exercise_delete_return_values(client: &Client, endpoint: &str, table_na
         }),
     )
     .await;
+    wait_for_table_active(client, endpoint, table_name).await;
     let item = json!({"id": {"S": "item#1"}, "status": {"S": "open"}});
     let key = json!({"id": {"S": "item#1"}});
     dynamo_request(

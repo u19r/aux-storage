@@ -27,6 +27,33 @@ pub struct UpsertResponseImages {
     pub old_item: Option<storage_types::WireItem>,
 }
 
+pub(crate) enum AcceptedWriteMember<C = std::convert::Infallible> {
+    Upsert(Box<AcceptedUpsert>),
+    Delete(Box<AcceptedDeleteItem>),
+    ConditionCheck(C),
+    NoChange,
+}
+
+impl<C: Send> AcceptedWriteMember<C> {
+    /// Stage one member; the caller flushes all members in the same attempt.
+    pub(crate) async fn prepare_effects<A: ItemWriteAttempt>(
+        self,
+        attempt: &mut A,
+        captured_at: TimestampMillis,
+    ) -> StorageResult<()> {
+        match self {
+            Self::Upsert(item) => {
+                prepare_accepted_upsert(attempt, *item, captured_at).await?;
+                Ok(())
+            }
+            Self::Delete(mut item) => {
+                prepare_accepted_delete(attempt, &mut item, captured_at).await
+            }
+            Self::ConditionCheck(_) | Self::NoChange => Ok(()),
+        }
+    }
+}
+
 fn missing_route() -> StorageError {
     StorageError::internal("a paired table write has no stream route")
 }
@@ -60,10 +87,7 @@ pub async fn prepare_accepted_upsert<A: ItemWriteAttempt>(
     if mark.is_some() && item.history_route.is_none() {
         return Err(missing_route());
     }
-    let mut settlement =
-        infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(attempt);
-    let attempt = settlement.as_mut();
-    let result = async {
+    infrastructure_provider::with_physical_record_attempt!(attempt, attempt, {
         attempt.prepare_item_write(&item.table).await?;
         let mut ttl = item.ttl_effects()?;
         let writes = ttl.take_writes();
@@ -78,19 +102,18 @@ pub async fn prepare_accepted_upsert<A: ItemWriteAttempt>(
             item.capture_history(attempt, route, created_at, mark)
                 .await?;
         }
-        let gsi = item.prepared_gsi.finish(
+        let gsi = item.prepared_gsi.finish_with_indexers(
             &item.gsi_lifecycle,
             &item.table.info,
             item.old_item.as_deref(),
+            Some(&item.old_indexers),
         )?;
         attempt.prepare_gsi_writes(&item.table, gsi).await?;
         Ok(UpsertResponseImages {
             new_item: item.new_item,
             old_item: item.old_item.map(storage_types::WireItem::from),
         })
-    }
-    .await;
-    settlement.complete(result)
+    })
 }
 
 pub async fn prepare_accepted_delete<A: ItemWriteAttempt>(
@@ -122,10 +145,7 @@ pub async fn prepare_accepted_delete<A: ItemWriteAttempt>(
     if mark.is_some() && item.history_route.is_none() {
         return Err(missing_route());
     }
-    let mut settlement =
-        infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(attempt);
-    let attempt = settlement.as_mut();
-    let result = async {
+    infrastructure_provider::with_physical_record_attempt!(attempt, attempt, {
         attempt.prepare_item_write(&item.table).await?;
         if item.old_item.is_none() {
             // P2: an absent-key delete of a paired table stores its marker and
@@ -154,9 +174,7 @@ pub async fn prepare_accepted_delete<A: ItemWriteAttempt>(
             attempt.stage_regional_marker(&item.table, &item.key, Some(effect.marker))?;
         }
         Ok(())
-    }
-    .await;
-    settlement.complete(result)
+    })
 }
 
 impl AcceptedUpsert {

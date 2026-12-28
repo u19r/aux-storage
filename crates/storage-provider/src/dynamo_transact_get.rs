@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use storage_types::{BoundTableInfo, StorageError, StorageResult, TransactGetItemsResponse};
+use storage_types::{BoundTableInfo, StorageResult, TransactGetItemsResponse};
 
 use crate::{
     CachePublication, ItemReadAttempt, TableMetadataCache, TransactGetPlan,
@@ -44,14 +44,13 @@ pub(crate) async fn finish_transact_get_items_in_attempt<A: ItemReadAttempt>(
             transact_get_items_in_attempt(attempt, cache, plan, bindings).await?;
         return Ok((response, publications));
     };
-    let bound = BoundTransactGet::try_new(
-        plan,
+    let bound = plan.bind(
         candidates
             .iter()
             .map(|(candidate, _)| Ok(Arc::clone(&candidate.table))),
     );
     let reads = match &bound {
-        Ok(bound) => bound.reads()?,
+        Ok(bound) => bound.reads(),
         Err(_) => Vec::new(),
     };
     let tables = candidates
@@ -71,7 +70,7 @@ pub(crate) async fn finish_transact_get_items_in_attempt<A: ItemReadAttempt>(
         confirm_read_observation(cache, bindings, candidates.as_slice(), result).map_err(
             crate::transact_get::plan::transact_get_table_not_found_as_resource_not_found,
         )?;
-    let response = bound?.prepared.finish(items)?;
+    let response = bound?.finish(items)?;
     Ok((response, publications))
 }
 
@@ -82,57 +81,11 @@ pub async fn transact_get_items_from_tables<A: ItemReadAttempt>(
     plan: &TransactGetPlan,
     tables: storage_types::Exact<StorageResult<Arc<BoundTableInfo>>>,
 ) -> StorageResult<TransactGetItemsResponse> {
-    let bound = BoundTransactGet::try_new(plan, tables)?;
-    let reads = bound.reads()?;
+    let bound = plan.bind(tables.into_iter())?;
+    let reads = bound.reads();
     let items = {
         let _read_call = metrics_facade::begin_database_call("dynamo.transact_get.primary_batch");
         attempt.read_primary_pairs(&reads).await?
     };
-    bound.prepared.finish(items)
-}
-
-/// Keep binding, pair association and finishing identical for ordinary and
-/// final reads.
-struct BoundTransactGet<'a> {
-    prepared: crate::PreparedTransactGet<'a>,
-    tables: Vec<Arc<BoundTableInfo>>,
-}
-
-impl<'a> BoundTransactGet<'a> {
-    /// `tables` holds one result per plan table name, in plan order: an
-    /// `Exact` from the catalog resolver, or candidates collected from the
-    /// plan's names.
-    fn try_new(
-        plan: &'a TransactGetPlan,
-        tables: impl IntoIterator<Item = StorageResult<Arc<BoundTableInfo>>>,
-    ) -> StorageResult<Self> {
-        let mut metadata = Vec::with_capacity(plan.table_names().len());
-        let mut bound = Vec::with_capacity(plan.table_names().len());
-        for result in tables {
-            match result {
-                Ok(table) => {
-                    metadata.push(Ok((*table.info).clone()));
-                    bound.push(table);
-                }
-                Err(error) => metadata.push(Err(error)),
-            }
-        }
-        Ok(Self {
-            prepared: plan.bind(metadata)?,
-            tables: bound,
-        })
-    }
-
-    fn reads(&self) -> StorageResult<Vec<(&BoundTableInfo, &storage_types::KeyAttributes)>> {
-        self.prepared
-            .reads()
-            .map(|(table, key)| {
-                self.tables
-                    .iter()
-                    .find(|bound| bound.info.table_name == table.table_name)
-                    .map(|bound| (bound.as_ref(), key))
-                    .ok_or_else(|| StorageError::internal("transact-get table binding is missing"))
-            })
-            .collect()
-    }
+    bound.finish(items)
 }

@@ -10,6 +10,15 @@ use crate::{
     UpdateTableRequest,
 };
 
+/// Decodes and validates a TransactWriteItems wire body, as the provider does.
+fn validated_transact_write(value: serde_json::Value) -> Result<TransactWriteItemsRequest, String> {
+    use crate::DynamoRequestValidate as _;
+    let request: TransactWriteItemsRequest = serde_json::from_value(value)
+        .map_err(|error| format!("Invalid request format: {error}"))?;
+    request.validate_for_dynamodb()?;
+    Ok(request)
+}
+
 fn valid_create_table_payload() -> serde_json::Value {
     json!({
         "TableName": "TestTable",
@@ -60,11 +69,11 @@ fn create_table_rejects_duplicate_gsi_names_before_backend_layout() {
             "Projection": { "ProjectionType": "ALL" }
         }
     ]);
-    let request = CreateTableRequest::try_from(payload).unwrap();
-    let error = request
-        .stored_table_info_at(crate::TimestampMillis::from_timestamp(0))
-        .unwrap_err();
-    assert!(error.to_string().contains("duplicate GSI name 'by_pk'"));
+    let error = CreateTableRequest::try_from(payload).unwrap_err();
+    assert_eq!(
+        error,
+        "One or more parameter values were invalid: Duplicate index name: by_pk"
+    );
 }
 
 #[test]
@@ -197,7 +206,7 @@ fn create_table_rejects_invalid_table_and_key_shapes() {
                 payload["AttributeDefinitions"] = json!([]);
                 payload
             },
-            "AttributeDefinitions cannot be empty",
+            "Invalid KeySchema: Some index key attribute have no definition",
         ),
         (
             "empty attribute name",
@@ -249,7 +258,7 @@ fn create_table_rejects_invalid_table_and_key_shapes() {
                 ]);
                 payload
             },
-            "KeySchema can only have one HASH key",
+            "Invalid KeySchema: The second KeySchemaElement is not a RANGE key type",
         ),
         (
             "missing hash key",
@@ -493,8 +502,7 @@ fn batch_and_transaction_requests_reject_structurally_invalid_operations() {
 
     let batch_write_err = BatchWriteItemRequest::try_from(batch_write_both_payload).unwrap_err();
     let batch_get_err = BatchGetItemRequest::try_from(batch_get_empty_key_payload).unwrap_err();
-    let transact_err =
-        TransactWriteItemsRequest::try_from(transact_write_multiple_ops_payload).unwrap_err();
+    let transact_err = validated_transact_write(transact_write_multiple_ops_payload).unwrap_err();
 
     assert!(batch_write_err.contains("exactly one of PutRequest or DeleteRequest"));
     assert_eq!(
@@ -529,7 +537,7 @@ fn update_table_rejects_invalid_gsi_update_shapes() {
     let update_err = UpdateTableRequest::try_from(empty_index_name_payload).unwrap_err();
     let create_err = UpdateTableRequest::try_from(missing_create_key_schema_payload).unwrap_err();
 
-    assert!(update_err.contains("Update.IndexName cannot be empty"));
+    assert!(update_err.contains("globalSecondaryIndexUpdates.1.member.update.indexName"));
     assert!(create_err.contains("Create.KeySchema cannot be empty"));
 }
 
@@ -743,7 +751,7 @@ fn write_condition_expressions_reject_attribute_errors_with_dynamodb_prefix() {
     let put_missing_value = json!({
         "TableName": "TestTable",
         "Item": { "pk": { "S": "1" } },
-        "ConditionExpression": "attribute_exists(:value)"
+        "ConditionExpression": "pk = :value"
     });
     let delete_invalid_name_key = json!({
         "TableName": "TestTable",
@@ -1075,7 +1083,7 @@ fn expression_attribute_names_reject_aggregate_size_above_dynamodb_limit() {
         "1 validation error detected: ExpressionAttributeNames exceeds max size"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_write).unwrap_err(),
+        validated_transact_write(transact_write).unwrap_err(),
         "ExpressionAttributeNames exceeds max size"
     );
 }
@@ -1138,7 +1146,7 @@ fn write_condition_expressions_reject_reversed_between_bounds_for_all_write_shap
         assert_eq!(DeleteItemRequest::try_from(delete).unwrap_err(), expected);
         assert_eq!(UpdateItemRequest::try_from(update).unwrap_err(), expected);
         assert_eq!(
-            TransactWriteItemsRequest::try_from(transact_write).unwrap_err(),
+            validated_transact_write(transact_write).unwrap_err(),
             detail
         );
     }
@@ -1288,18 +1296,17 @@ fn update_and_transaction_expressions_reject_functions_in_wrong_contexts() {
          a condition expression; function: if_not_exists"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_update_contains_value).unwrap_err(),
+        validated_transact_write(transact_update_contains_value).unwrap_err(),
         "Invalid UpdateExpression: The function is not allowed in an update expression; function: \
          contains"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_condition_if_not_exists).unwrap_err(),
+        validated_transact_write(transact_condition_if_not_exists).unwrap_err(),
         "Invalid ConditionExpression: The function is not allowed in a condition expression; \
          function: if_not_exists"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_mixed_update_and_condition_invalid)
-            .unwrap_err(),
+        validated_transact_write(transact_mixed_update_and_condition_invalid).unwrap_err(),
         "Invalid UpdateExpression: The function is not allowed in an update expression; function: \
          contains"
     );
@@ -1559,27 +1566,26 @@ fn update_and_transaction_expressions_reject_update_action_grammar_errors() {
     assert!(UpdateItemRequest::try_from(update_alias_reserved_nested_path).is_ok());
     assert!(UpdateItemRequest::try_from(update_list_alias_reserved_child).is_ok());
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_duplicate_set).unwrap_err(),
+        validated_transact_write(transact_duplicate_set).unwrap_err(),
         "Invalid UpdateExpression: The \"SET\" section can only be used once in an update \
          expression;"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_repeated_path).unwrap_err(),
+        validated_transact_write(transact_repeated_path).unwrap_err(),
         "Invalid UpdateExpression: Two document paths overlap with each other; must remove or \
          rewrite one of these paths; path one: [fieldx], path two: [fieldx]"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_overlapping_list_index_path).unwrap_err(),
+        validated_transact_write(transact_overlapping_list_index_path).unwrap_err(),
         "Invalid UpdateExpression: Two document paths overlap with each other; must remove or \
          rewrite one of these paths; path one: [lst, [0]], path two: [lst, [0], ok]"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_set_missing_arithmetic_operand).unwrap_err(),
+        validated_transact_write(transact_set_missing_arithmetic_operand).unwrap_err(),
         "Invalid UpdateExpression: Syntax error; token: \"<EOF>\", near: \"+\""
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_set_unsupported_arithmetic_operator)
-            .unwrap_err(),
+        validated_transact_write(transact_set_unsupported_arithmetic_operator).unwrap_err(),
         "Invalid UpdateExpression: Syntax error; token: \"/\", near: \"numx / :v\""
     );
 }
@@ -1867,28 +1873,25 @@ fn transaction_expressions_reject_attribute_errors_with_dynamodb_messages() {
     );
     assert!(TransactGetItemsRequest::try_from(transact_get_alias_reserved_projection).is_ok());
     assert_eq!(
-        TransactWriteItemsRequest::try_from(condition_check_missing_value).unwrap_err(),
+        validated_transact_write(condition_check_missing_value).unwrap_err(),
         "Invalid ConditionExpression: An expression attribute value used in expression is not \
          defined; attribute value: :value"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(condition_check_invalid_value_key).unwrap_err(),
+        validated_transact_write(condition_check_invalid_value_key).unwrap_err(),
         "ExpressionAttributeValues contains invalid key: Syntax error; key: \"value\""
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(update_reserved_word).unwrap_err(),
+        validated_transact_write(update_reserved_word).unwrap_err(),
         "Invalid UpdateExpression: Attribute name is a reserved keyword; reserved keyword: COMMENT"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(update_condition_syntax).unwrap_err(),
+        validated_transact_write(update_condition_syntax).unwrap_err(),
         "Invalid ConditionExpression: Syntax error; token: \"<EOF>\", near: \"=\""
     );
-    assert!(
-        TransactWriteItemsRequest::try_from(condition_check_single_parenthesized_condition).is_ok()
-    );
+    assert!(validated_transact_write(condition_check_single_parenthesized_condition).is_ok());
     assert_eq!(
-        TransactWriteItemsRequest::try_from(condition_check_double_parenthesized_condition)
-            .unwrap_err(),
+        validated_transact_write(condition_check_double_parenthesized_condition).unwrap_err(),
         "Invalid ConditionExpression: The expression has redundant parentheses;"
     );
 }
@@ -1933,12 +1936,22 @@ fn batch_write_and_batch_get_reject_limits_and_empty_tables() {
     let batch_get_too_many_err =
         BatchGetItemRequest::try_from(batch_get_too_many_payload).unwrap_err();
 
-    assert_eq!(batch_write_empty_err, "RequestItems cannot be empty");
     assert_eq!(
-        batch_write_too_many_err,
-        "Too many items requested. Maximum allowed: 25"
+        batch_write_empty_err,
+        "The requestItems parameter is required for BatchWriteItem"
     );
-    assert_eq!(batch_get_empty_table_err, "TableName cannot be empty");
+    assert!(
+        batch_write_too_many_err
+            .starts_with("1 validation error detected: Value '{TestTable=[WriteRequest(")
+    );
+    assert!(batch_write_too_many_err.contains("s=item#25, n=null"));
+    assert!(
+        batch_write_too_many_err.ends_with("Member must have length greater than or equal to 1]")
+    );
+    assert_eq!(
+        batch_get_empty_table_err,
+        r#"1 validation error detected: Value '{"":{"Keys":[{"pk":{"S":"1"}}]}}' at 'requestItems' failed to satisfy constraint: Map keys must satisfy constraint: [Member must have length less than or equal to 255, Member must have length greater than or equal to 3, Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]"#
+    );
     assert_eq!(
         batch_get_too_many_err,
         "1 validation error detected: Value at 'RequestItems.TestTable.member.Keys' failed to \
@@ -2182,10 +2195,9 @@ fn transact_write_and_update_table_reject_empty_operation_sets() {
         }]
     });
 
-    let empty_transact_err =
-        TransactWriteItemsRequest::try_from(empty_transact_items_payload).unwrap_err();
+    let empty_transact_err = validated_transact_write(empty_transact_items_payload).unwrap_err();
     let too_many_transact_err =
-        TransactWriteItemsRequest::try_from(too_many_transact_items_payload).unwrap_err();
+        validated_transact_write(too_many_transact_items_payload).unwrap_err();
     let empty_gsi_updates_err =
         UpdateTableRequest::try_from(empty_gsi_updates_payload).unwrap_err();
     let delete_blank_index_err =
@@ -2194,13 +2206,19 @@ fn transact_write_and_update_table_reject_empty_operation_sets() {
     assert_eq!(empty_transact_err, "TransactItems cannot be empty");
     assert_eq!(
         too_many_transact_err,
-        "TransactItems cannot contain more than 100 operations"
+        "1 validation error detected: Value at 'TransactItems' failed to satisfy constraint: \
+         Member must have length less than or equal to 100"
     );
     assert_eq!(
         empty_gsi_updates_err,
         "GlobalSecondaryIndexUpdates cannot be empty"
     );
-    assert!(delete_blank_index_err.contains("Delete.IndexName cannot be empty"));
+    assert_eq!(
+        delete_blank_index_err,
+        "1 validation error detected: Value '   ' at \
+         'globalSecondaryIndexUpdates.1.member.delete.indexName' failed to satisfy constraint: \
+         Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+    );
 }
 
 #[test]
@@ -2258,32 +2276,34 @@ fn transact_write_request_parameter_validation_matches_dynamodb() {
     });
 
     assert_eq!(
-        TransactWriteItemsRequest::try_from(invalid_return_consumed_capacity).unwrap_err(),
+        crate::transact_write_capacity_error(
+            &serde_json::to_vec(&invalid_return_consumed_capacity).unwrap()
+        )
+        .unwrap(),
         "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity' failed to satisfy \
          constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(invalid_return_item_collection_metrics).unwrap_err(),
+        validated_transact_write(invalid_return_item_collection_metrics).unwrap_err(),
         "1 validation error detected: Value 'BOGUS' at 'returnItemCollectionMetrics' failed to \
          satisfy constraint: Member must satisfy enum value set: [SIZE, NONE]"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(invalid_return_values_on_condition_failure)
-            .unwrap_err(),
+        validated_transact_write(invalid_return_values_on_condition_failure).unwrap_err(),
         "1 validation error detected: Value 'BOGUS' at \
          'transactItems.1.member.put.returnValuesOnConditionCheckFailure' failed to satisfy \
          constraint: Member must satisfy enum value set: [ALL_OLD, NONE]"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(empty_expression_names).unwrap_err(),
+        validated_transact_write(empty_expression_names).unwrap_err(),
         "ExpressionAttributeNames must not be empty"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(empty_expression_values).unwrap_err(),
+        validated_transact_write(empty_expression_values).unwrap_err(),
         "ExpressionAttributeValues must not be empty"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(empty_transact_item).unwrap_err(),
+        validated_transact_write(empty_transact_item).unwrap_err(),
         "Invalid Request: TransactWriteRequest should contain Delete or Put or Update request"
     );
 }
@@ -2660,7 +2680,8 @@ fn dynamodb_expression_and_api_limits_reject_invalid_requests() {
     );
     assert_eq!(
         ListTablesRequest::try_from(list_tables).unwrap_err(),
-        "Limit must be between 1 and 100"
+        "1 validation error detected: Value '101' at 'limit' failed to satisfy constraint: Member \
+         must have value less than or equal to 100"
     );
 }
 
@@ -2691,7 +2712,7 @@ fn dynamodb_transaction_limits_reject_invalid_requests() {
          Member must have length less than or equal to 100"
     );
     assert!(
-        TransactWriteItemsRequest::try_from(oversized_request)
+        validated_transact_write(oversized_request)
             .unwrap_err()
             .contains("Item size has exceeded the maximum allowed size")
     );
@@ -2814,7 +2835,7 @@ fn shared_item_validation_rejects_invalid_sets_in_batch_and_transaction_puts() {
         "One or more parameter values were invalid: Input collection contains duplicates."
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_write).unwrap_err(),
+        validated_transact_write(transact_write).unwrap_err(),
         "One or more parameter values were invalid: Input collection [\"QQ==\",\"QQ==\"]of type \
          BS contains duplicates."
     );
@@ -2905,12 +2926,12 @@ fn transaction_update_expression_values_reject_invalid_sets_before_execution() {
     });
 
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_set_duplicate).unwrap_err(),
+        validated_transact_write(transact_set_duplicate).unwrap_err(),
         "ExpressionAttributeValues contains invalid value: Input collection contains duplicates \
          for key :set"
     );
     assert_eq!(
-        TransactWriteItemsRequest::try_from(transact_add_empty).unwrap_err(),
+        validated_transact_write(transact_add_empty).unwrap_err(),
         "ExpressionAttributeValues contains invalid value: One or more parameter values were \
          invalid: Binary sets should not be empty for key :set"
     );
@@ -2954,22 +2975,49 @@ fn create_table_rejects_duplicate_attribute_definitions() {
 }
 
 #[test]
-fn create_table_rejects_invalid_gsi_key_schemas() {
-    for schema in [
-        json!([
-            {"AttributeName": "pk", "KeyType": "HASH"},
-            {"AttributeName": "sk", "KeyType": "HASH"}
-        ]),
-        json!([
-            {"AttributeName": "pk", "KeyType": "RANGE"},
-            {"AttributeName": "sk", "KeyType": "RANGE"}
-        ]),
-        json!([
-            {"AttributeName": "pk", "KeyType": "HASH"},
-            {"AttributeName": "pk", "KeyType": "RANGE"}
-        ]),
+fn create_table_checks_gsi_key_cardinality_and_duplicate_names() {
+    let mut valid = valid_create_table_payload();
+    valid["GlobalSecondaryIndexes"] = json!([{
+        "IndexName":"gsi1","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"HASH"}],
+        "Projection":{"ProjectionType":"ALL"}
+    }]);
+    CreateTableRequest::try_from(valid).expect("two partition components are valid");
+    for (schema, expected) in [
+        (
+            json!([
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "HASH"},
+                {"AttributeName": "k3", "KeyType": "HASH"},
+                {"AttributeName": "k4", "KeyType": "HASH"},
+                {"AttributeName": "k5", "KeyType": "HASH"}
+            ]),
+            "One or more parameter values were invalid: The KeySchema exceeds the maximum allowed \
+             number of HASH key attributes",
+        ),
+        (
+            json!([
+                {"AttributeName": "pk", "KeyType": "RANGE"},
+                {"AttributeName": "sk", "KeyType": "RANGE"}
+            ]),
+            "GSI KeySchema requires one to four HASH and zero to four RANGE attributes",
+        ),
+        (
+            json!([
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "pk", "KeyType": "RANGE"}
+            ]),
+            "GSI KeySchema has duplicate attributes",
+        ),
     ] {
         let mut payload = valid_create_table_payload();
+        if schema.as_array().unwrap().len() == 5 {
+            for name in ["k3", "k4", "k5"] {
+                payload["AttributeDefinitions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"AttributeName":name,"AttributeType":"S"}));
+            }
+        }
         payload["GlobalSecondaryIndexes"] = json!([{
             "IndexName": "gsi1",
             "KeySchema": schema,
@@ -2978,7 +3026,7 @@ fn create_table_rejects_invalid_gsi_key_schemas() {
 
         let error = CreateTableRequest::try_from(payload).unwrap_err();
 
-        assert!(error.contains("GSI KeySchema"), "unexpected error: {error}");
+        assert_eq!(error, expected);
     }
 }
 
@@ -3134,4 +3182,74 @@ fn given_query_without_key_condition_when_serialized_then_field_is_omitted() {
     let request: QueryRequest = serde_json::from_value(json!({"TableName": "TestTable"})).unwrap();
     let value = serde_json::to_value(&request).unwrap();
     assert!(value.get("KeyConditionExpression").is_none());
+}
+
+#[test]
+fn given_malformed_transaction_expression_and_value_when_validated_then_payload_error_wins() {
+    for member in ["Put", "Delete", "Update", "ConditionCheck"] {
+        let transact = |fields| json!({"TransactItems": [{(member): fields}]});
+        let mut fields = json!({
+            "TableName": "TestTable",
+            "ConditionExpression": "pk =",
+            "ExpressionAttributeValues": {":set": {"BS": []}},
+        });
+        let record = if member == "Put" { "Item" } else { "Key" };
+        fields[record] = json!({"pk": {"S": "p"}});
+        if member == "Update" {
+            fields["UpdateExpression"] = json!("SET v =");
+        }
+        assert_eq!(
+            validated_transact_write(transact(fields.clone())).unwrap_err(),
+            concat!(
+                "ExpressionAttributeValues contains invalid value: One or more parameter values ",
+                "were invalid: Binary sets should not be empty for key :set",
+            ),
+            "{member}",
+        );
+        if matches!(member, "Put" | "Delete") {
+            let mut without_condition = fields.clone();
+            without_condition
+                .as_object_mut()
+                .unwrap()
+                .remove("ConditionExpression");
+            assert!(validated_transact_write(transact(without_condition.clone())).is_err());
+            without_condition["ExpressionAttributeValues"] = json!({":set": {"S": "unused"}});
+            assert!(validated_transact_write(transact(without_condition)).is_ok());
+        }
+        fields["ExpressionAttributeValues"] = json!({"bad": {"BS": []}});
+        assert_eq!(
+            validated_transact_write(transact(fields)).unwrap_err(),
+            "ExpressionAttributeValues contains invalid key: Syntax error; key: \"bad\"",
+            "{member}",
+        );
+    }
+}
+
+#[test]
+fn given_captured_twenty_six_deletes_when_validated_then_exact_aws_diagnostic_is_returned() {
+    let cases =
+        include_str!("../../storage-rewrite-conformance/fixtures/batch_write_item_cases.jsonl");
+    let case: serde_json::Value = cases
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|case| {
+            case["source"] == "field-request_items/400/docs_limit_26_write_requests_rejected.json"
+        })
+        .unwrap();
+    let case: serde_json::Value =
+        serde_json::from_str(&case.to_string().replace("<<seed>>", "capture")).unwrap();
+    let expected = case["expected"]["body"]["message"]
+        .as_str()
+        .unwrap()
+        .replace("<<table:basic_pk_sk>>", "dynamo-conformance-basic-capture");
+    let actual = BatchWriteItemRequest::try_from(case["request"].clone()).unwrap_err();
+    assert_eq!(actual.as_bytes(), expected.as_bytes());
+    let changed = case["request"]
+        .to_string()
+        .replace("batch-25", "changed-key");
+    let changed = BatchWriteItemRequest::try_from(
+        serde_json::from_str::<serde_json::Value>(&changed).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(changed, expected.replace("batch-25", "changed-key"));
 }

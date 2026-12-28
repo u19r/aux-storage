@@ -49,7 +49,8 @@ async fn open_store() -> KvStore<FoundationDbBackend> {
 }
 
 fn advance_version(version: u64) {
-    let output = std::process::Command::new("/usr/local/bin/fdbcli")
+    let client = std::env::var_os("TEST_FDB_CLIENT").expect("run just test-fdb-restored-order");
+    let output = std::process::Command::new(client)
         .args([
             "-C",
             &cluster_file(),
@@ -165,7 +166,7 @@ async fn given_high_native_source_when_exported_then_real_history_and_covering_v
         .unwrap();
     for payload in [b"old-first", b"old-last!"] {
         store
-            .append_item(UserStreamName::new("restore_user"), payload, None)
+            .append_item(UserStreamName::new("restore_user"), payload.to_vec(), None)
             .await
             .unwrap();
     }
@@ -302,7 +303,7 @@ async fn given_lower_native_destination_when_imported_and_advanced_then_history_
         .await
         .unwrap();
     let later_user_id = store
-        .append_item(UserStreamName::new("restore_user"), b"later", None)
+        .append_item(UserStreamName::new("restore_user"), b"later".to_vec(), None)
         .await
         .unwrap();
     assert!(old_user.items.iter().all(|item| item.id < later_user_id));
@@ -353,7 +354,12 @@ async fn given_lower_native_destination_when_imported_and_advanced_then_history_
     let mut checked = 0;
     for row in &exported.rows {
         let stream_part_of_table = (0x80..=0x85u8).any(|tag| {
-            let root = [&b"T"[..], &table_id.to_be_bytes(), &[tag]].concat();
+            let root = [
+                &[crate::table_key_layout::TABLE_ROOT][..],
+                &table_id.to_be_bytes(),
+                &[tag],
+            ]
+            .concat();
             row.0
                 .windows(root.len())
                 .any(|bytes| bytes == root.as_slice())

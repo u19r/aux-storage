@@ -4,9 +4,8 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use pubsub_provider::{
-    ConfirmSubscriptionRequest, CreateTopicRequest, PubsubError, PubsubProvider,
-    PubsubValidationKind, SubscribeRequest, Subscription, SubscriptionArn, SubscriptionProtocol,
-    Topic, TopicName, after,
+    ConfirmSubscriptionRequest, CreateTopicRequest, PubsubProvider, SubscribeRequest, Subscription,
+    SubscriptionArn, SubscriptionProtocol, Topic, TopicName, after,
 };
 use sql_backend::{SqlStore, sqlite::SqliteBackend};
 use storage_types::{AttemptMode, AttemptPlan, DeadlineClass, MessagingIdentity, TimestampMillis};
@@ -44,15 +43,18 @@ async fn delete_at(store: &Store, arn: &SubscriptionArn, now: TimestampMillis) -
 async fn https_subscription(store: &Store, topic: &Topic, path: &str) -> Subscription {
     store
         .create_subscription(
-            Subscription::try_new(
-                SubscribeRequest {
-                    topic_arn: topic.topic_arn.clone(),
-                    protocol: SubscriptionProtocol::Https,
-                    endpoint: format!("https://example.test/{path}"),
-                    attributes: HashMap::new(),
-                    extra_json: serde_json::Value::Null,
-                },
-                &MessagingIdentity::default(),
+            pubsub_provider::SubscriptionAcceptanceInput::capture(
+                Subscription::try_new(
+                    SubscribeRequest {
+                        topic_arn: topic.topic_arn.clone(),
+                        protocol: SubscriptionProtocol::Https,
+                        endpoint: format!("https://example.test/{path}"),
+                        attributes: HashMap::new(),
+                        extra_json: serde_json::Value::Null,
+                    },
+                    &MessagingIdentity::default(),
+                )
+                .unwrap(),
             )
             .unwrap(),
         )
@@ -142,16 +144,9 @@ async fn given_each_row_state_when_stale_delete_runs_then_only_a_stale_pending_r
             token: pending_token,
         })
         .await;
-    assert!(
-        matches!(
-            confirm,
-            Err(PubsubError::Validation {
-                kind: PubsubValidationKind::InvalidToken,
-                ..
-            })
-        ),
-        "the deleted row's token no longer confirms"
-    );
+    let error = confirm.unwrap_err();
+    assert_eq!(error.aws_query_error_type(), "NotFound");
+    assert_eq!(error.aws_query_message(), "Subscription does not exist");
 
     // Idempotent.
     assert!(!delete_at(&store, &pending.subscription_arn, due).await);

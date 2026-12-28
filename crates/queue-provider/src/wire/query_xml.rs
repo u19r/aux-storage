@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use http_error::HttpApiError;
+use http_error::{HttpApiError, QueryXml};
 
 use super::{QueueResponse, WireResponse};
 use crate::{
@@ -24,62 +24,41 @@ const QUERY_NON_EXISTENT_QUEUE_MESSAGE: &str =
 /// SDK-verified.
 pub(super) fn encode_success(request_id: &str, response: &QueueResponse) -> WireResponse {
     let action = response.action().name();
-    let mut xml = XmlWriter::new();
-    xml.open_with_namespace(&format!("{action}Response"));
-    if let Some(result) = query_result(response) {
-        xml.open(&format!("{action}Result"));
+    let mut xml = QueryXml::<true>::new("<?xml version=\"1.0\"?>");
+    let response_tag = format!("{action}Response");
+    xml.open_with_namespace(&response_tag, QUEUE_NAMESPACE);
+    if let Some(result) = response.query_result() {
+        let result_tag = format!("{action}Result");
+        xml.open(&result_tag);
         result.write_result(&mut xml);
-        xml.close(&format!("{action}Result"));
+        xml.close(&result_tag);
     }
     xml.open("ResponseMetadata");
     xml.element("RequestId", request_id);
     xml.close("ResponseMetadata");
-    xml.close(&format!("{action}Response"));
-    xml.into_response(200)
+    xml.close(&response_tag);
+    into_response(xml, 200)
 }
 
 /// The Query result elements of one response type.
 pub(super) trait QueryResult {
-    fn write_result(&self, xml: &mut XmlWriter);
-}
-
-fn query_result(response: &QueueResponse) -> Option<&dyn QueryResult> {
-    match response {
-        QueueResponse::CreateQueue(result) => Some(result),
-        QueueResponse::ListQueues(result) => Some(result),
-        QueueResponse::GetQueueUrl(result) => Some(result),
-        QueueResponse::GetQueueAttributes(result) => Some(result),
-        QueueResponse::SendMessage(result) | QueueResponse::PublishMessage(result) => Some(result),
-        QueueResponse::SendMessageBatch(result) => Some(result),
-        QueueResponse::ReceiveMessage(result) => Some(result),
-        QueueResponse::DeleteMessageBatch(result) => Some(result),
-        QueueResponse::ChangeMessageVisibilityBatch(result) => Some(result),
-        QueueResponse::ListDeadLetterSourceQueues(result) => Some(result),
-        QueueResponse::ListQueueTags(result) => Some(result),
-        QueueResponse::DeleteQueue
-        | QueueResponse::SetQueueAttributes
-        | QueueResponse::PurgeQueue
-        | QueueResponse::DeleteMessage
-        | QueueResponse::ChangeMessageVisibility
-        | QueueResponse::TagQueue
-        | QueueResponse::UntagQueue => None,
-    }
+    fn write_result(&self, xml: &mut QueryXml<true>);
 }
 
 impl QueryResult for CreateQueueResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
+    fn write_result(&self, xml: &mut QueryXml<true>) {
         xml.element("QueueUrl", &self.queue_url);
     }
 }
 
 impl QueryResult for GetQueueUrlResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
+    fn write_result(&self, xml: &mut QueryXml<true>) {
         xml.element("QueueUrl", &self.queue_url);
     }
 }
 
 impl QueryResult for ListQueuesResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
+    fn write_result(&self, xml: &mut QueryXml<true>) {
         for queue_url in &self.queue_urls {
             xml.element("QueueUrl", queue_url);
         }
@@ -88,7 +67,7 @@ impl QueryResult for ListQueuesResponse {
 }
 
 impl QueryResult for ListDeadLetterSourceQueuesResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
+    fn write_result(&self, xml: &mut QueryXml<true>) {
         for queue_url in &self.queue_urls {
             xml.element("QueueUrl", queue_url);
         }
@@ -97,7 +76,7 @@ impl QueryResult for ListDeadLetterSourceQueuesResponse {
 }
 
 impl QueryResult for ListQueueTagsResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
+    fn write_result(&self, xml: &mut QueryXml<true>) {
         for (key, value) in &self.tags {
             xml.open("Tag");
             xml.element("Key", key);
@@ -108,13 +87,13 @@ impl QueryResult for ListQueueTagsResponse {
 }
 
 impl QueryResult for GetQueueAttributesResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
-        xml.name_value_pairs("Attribute", "Name", sorted(&self.attributes));
+    fn write_result(&self, xml: &mut QueryXml<true>) {
+        write_attributes(xml, &self.attributes);
     }
 }
 
 impl QueryResult for SendMessageResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
+    fn write_result(&self, xml: &mut QueryXml<true>) {
         xml.element("MD5OfMessageBody", &self.md5_of_body);
         xml.optional(
             "MD5OfMessageAttributes",
@@ -129,7 +108,7 @@ impl QueryResult for SendMessageResponse {
 }
 
 impl QueryResult for SendMessageBatchResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
+    fn write_result(&self, xml: &mut QueryXml<true>) {
         for entry in &self.successful {
             xml.open("SendMessageBatchResultEntry");
             xml.element("Id", &entry.id);
@@ -150,7 +129,7 @@ impl QueryResult for SendMessageBatchResponse {
 }
 
 impl QueryResult for DeleteMessageBatchResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
+    fn write_result(&self, xml: &mut QueryXml<true>) {
         for entry in &self.successful {
             xml.open("DeleteMessageBatchResultEntry");
             xml.element("Id", &entry.id);
@@ -161,7 +140,7 @@ impl QueryResult for DeleteMessageBatchResponse {
 }
 
 impl QueryResult for ChangeMessageVisibilityBatchResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
+    fn write_result(&self, xml: &mut QueryXml<true>) {
         for entry in &self.successful {
             xml.open("ChangeMessageVisibilityBatchResultEntry");
             xml.element("Id", &entry.id);
@@ -172,7 +151,7 @@ impl QueryResult for ChangeMessageVisibilityBatchResponse {
 }
 
 impl QueryResult for ReceiveMessageResponse {
-    fn write_result(&self, xml: &mut XmlWriter) {
+    fn write_result(&self, xml: &mut QueryXml<true>) {
         for message in &self.messages {
             xml.open("Message");
             xml.element("MessageId", &message.message_id);
@@ -180,7 +159,7 @@ impl QueryResult for ReceiveMessageResponse {
             xml.element("MD5OfBody", &message.md5_of_body);
             xml.element("Body", &message.body);
             if let Some(attributes) = &message.attributes {
-                xml.name_value_pairs("Attribute", "Name", sorted(attributes));
+                write_attributes(xml, attributes);
             }
             xml.optional(
                 "MD5OfMessageAttributes",
@@ -194,7 +173,7 @@ impl QueryResult for ReceiveMessageResponse {
     }
 }
 
-fn write_failed(xml: &mut XmlWriter, failed: &[BatchResultErrorEntry]) {
+fn write_failed(xml: &mut QueryXml<true>, failed: &[BatchResultErrorEntry]) {
     for entry in failed {
         xml.open("BatchResultErrorEntry");
         xml.element("Id", &entry.id);
@@ -209,7 +188,7 @@ fn write_failed(xml: &mut XmlWriter, failed: &[BatchResultErrorEntry]) {
 }
 
 fn write_message_attributes(
-    xml: &mut XmlWriter,
+    xml: &mut QueryXml<true>,
     attributes: &HashMap<String, MessageAttributeValue>,
 ) {
     for (name, value) in sorted(attributes) {
@@ -240,91 +219,33 @@ pub(super) fn encode_error(request_id: &str, error: &HttpApiError, fault: &str) 
     } else {
         error.message.as_str()
     };
-    let mut xml = XmlWriter::new();
-    xml.open_with_namespace("ErrorResponse");
+    let mut xml = QueryXml::<true>::new("<?xml version=\"1.0\"?>");
+    xml.open_with_namespace("ErrorResponse", QUEUE_NAMESPACE);
     xml.open("Error");
     xml.element("Type", fault);
     xml.element("Code", &error.error_type);
     xml.element("Message", message);
-    xml.raw("<Detail/>");
+    xml.empty("Detail");
     xml.close("Error");
     xml.element("RequestId", request_id);
     xml.close("ErrorResponse");
-    xml.into_response(error.status_code)
+    into_response(xml, error.status_code)
 }
 
-/// Appends escaped XML to one buffer.
-pub(super) struct XmlWriter {
-    buffer: String,
+fn write_attributes(xml: &mut QueryXml<true>, attributes: &HashMap<String, String>) {
+    for (name, value) in sorted(attributes) {
+        xml.open("Attribute");
+        xml.element("Name", name);
+        xml.element("Value", value);
+        xml.close("Attribute");
+    }
 }
 
-impl XmlWriter {
-    fn new() -> Self {
-        Self {
-            buffer: String::from("<?xml version=\"1.0\"?>"),
-        }
-    }
-
-    fn open_with_namespace(&mut self, name: &str) {
-        self.buffer
-            .push_str(&format!("<{name} xmlns=\"{QUEUE_NAMESPACE}\">"));
-    }
-
-    fn open(&mut self, name: &str) {
-        self.buffer.push_str(&format!("<{name}>"));
-    }
-
-    fn close(&mut self, name: &str) {
-        self.buffer.push_str(&format!("</{name}>"));
-    }
-
-    fn element(&mut self, name: &str, value: &str) {
-        self.open(name);
-        self.text(value);
-        self.close(name);
-    }
-
-    fn raw(&mut self, value: &str) {
-        self.buffer.push_str(value);
-    }
-
-    fn optional(&mut self, name: &str, value: Option<&str>) {
-        if let Some(value) = value {
-            self.element(name, value);
-        }
-    }
-
-    /// `<{element}><{key}>k</{key}><Value>v</Value></{element}>` per entry.
-    fn name_value_pairs(&mut self, element: &str, key: &str, entries: Vec<(&str, &String)>) {
-        for (name, value) in entries {
-            self.open(element);
-            self.element(key, name);
-            self.element("Value", value);
-            self.close(element);
-        }
-    }
-
-    fn text(&mut self, value: &str) {
-        for character in value.chars() {
-            match character {
-                '&' => self.buffer.push_str("&amp;"),
-                '<' => self.buffer.push_str("&lt;"),
-                '>' => self.buffer.push_str("&gt;"),
-                '"' => self.buffer.push_str("&quot;"),
-                '\'' => self.buffer.push_str("&apos;"),
-                // A raw CR becomes LF in an XML parser and breaks the MD5.
-                '\r' => self.buffer.push_str("&#xD;"),
-                other => self.buffer.push(other),
-            }
-        }
-    }
-
-    fn into_response(self, status: u16) -> WireResponse {
-        WireResponse {
-            status,
-            content_type: XML_CONTENT_TYPE,
-            headers: Vec::new(),
-            body: self.buffer.into_bytes(),
-        }
+fn into_response(xml: QueryXml<true>, status: u16) -> WireResponse {
+    WireResponse {
+        status,
+        content_type: XML_CONTENT_TYPE,
+        headers: Vec::new(),
+        body: xml.into_string().into_bytes(),
     }
 }

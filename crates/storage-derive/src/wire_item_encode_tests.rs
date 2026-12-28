@@ -23,10 +23,10 @@ fn given_scrambled_wire_fields_when_ordered_then_roles_and_wire_renames_determin
         struct Item {
             payload: String,
             #[single_table(indexer = 1)] second: String,
-            #[wire_item(rename = "gsi5sk")] last_index_key: String,
+            #[wire_item(rename = "g5s")] last_index_key: String,
             #[serde(rename = "pk")] partition: String,
             expires_at: i64,
-            #[serde(rename = "gsi2pk")] index_partition: String,
+            #[serde(rename = "g2p")] index_partition: String,
             #[single_table(indexer = 0)] first: String,
             sk: String,
             ttl: i64,
@@ -35,7 +35,7 @@ fn given_scrambled_wire_fields_when_ordered_then_roles_and_wire_renames_determin
     assert_eq!(
         wire_names(&input).unwrap(),
         [
-            "pk", "sk", "gsi2pk", "gsi5sk", "e_at", "ttl", "first", "second", "payload"
+            "pk", "sk", "g2p", "g5s", "e_at", "ttl", "first", "second", "payload"
         ]
     );
 }
@@ -51,6 +51,21 @@ fn given_duplicate_wire_names_when_ordered_then_encoding_is_rejected() {
             .to_string()
             .contains("duplicate wire attribute `pk`")
     );
+}
+
+#[test]
+fn given_storage_envelope_wire_names_when_ordered_then_encoding_is_rejected() {
+    for input in [
+        syn::parse_quote! { struct Item { pk: String, #[wire_item(rename = "_tn")] table: String } },
+        syn::parse_quote! { struct Item { pk: String, #[serde(rename = "_fv")] version: u32 } },
+    ] {
+        assert!(
+            wire_names(&input)
+                .unwrap_err()
+                .to_string()
+                .contains("reserved for the storage envelope")
+        );
+    }
 }
 
 #[test]

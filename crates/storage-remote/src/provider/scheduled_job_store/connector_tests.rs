@@ -343,6 +343,31 @@ fn create_table_unknown_mock(server: &MockServer) -> httpmock::Mock<'_> {
 }
 
 #[tokio::test]
+async fn given_concurrent_job_table_creation_when_peer_claims_name_then_one_create_is_sent() {
+    let server = MockServer::start_async().await;
+    let describe = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .header("x-amz-target", "DynamoDB_20120810.DescribeTable");
+            then.status(400).body(job_table_not_found_body());
+        })
+        .await;
+    let create = server.mock_async(|when, then| {
+        when.method(POST).header("x-amz-target", "DynamoDB_20120810.CreateTable");
+        then.status(400).json_body(serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#ResourceInUseException",
+            "message": format!("Attempt to change a resource which is still in use: Table is being created: {JOB_TABLE}")
+        }));
+    }).await;
+    let provider = provider_on(&server).await;
+    ensure_job_table(&provider, &TableName::new(JOB_TABLE))
+        .await
+        .unwrap();
+    describe.assert_calls_async(1).await;
+    create.assert_calls_async(1).await;
+}
+
+#[tokio::test]
 async fn given_job_table_create_with_unknown_outcome_when_table_then_exists_then_bootstrap_accepts_it()
  {
     let server = MockServer::start_async().await;

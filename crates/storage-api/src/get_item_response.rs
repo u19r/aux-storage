@@ -1,5 +1,5 @@
 use axum::response::Response as AxumResponse;
-use storage_types::GetItemResponse;
+use storage_types::{GetItemResponse, WireItem};
 
 use crate::raw_dynamodb_response::{
     json_response_bytes, serialization_error_response, write_field_name, write_wire_item,
@@ -13,7 +13,8 @@ pub fn into_http_response(response: GetItemResponse) -> AxumResponse {
 }
 
 pub(crate) fn into_json_bytes(response: GetItemResponse) -> serde_json::Result<Vec<u8>> {
-    let mut out = Vec::new();
+    // Room for the member name and braces around the item.
+    let mut out = Vec::with_capacity(response.item.as_ref().map_or(0, WireItem::payload_len) + 32);
     out.push(b'{');
     let mut first = true;
     if let Some(item) = response.item {

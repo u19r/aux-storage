@@ -1,8 +1,5 @@
 use std::time::Duration;
 
-/// SQS long-poll wait time is capped at 20 seconds.
-pub(crate) const MAX_RECEIVE_WAIT_TIME_SECS: u32 = 20;
-
 /// Age at which waiting receives refresh their shared read-only probe of one
 /// queue. It bounds the delay for messages committed by another process.
 pub(crate) const RECEIVE_PROBE_INTERVAL: Duration = Duration::from_millis(200);
@@ -15,6 +12,14 @@ pub(crate) const RECEIVE_WAKE_SPACING: Duration = Duration::from_millis(200);
 /// or skipped a locked row while due messages remain). Jitter adds up to the
 /// same amount.
 pub(crate) const EMPTY_CLAIM_BACKOFF: Duration = Duration::from_millis(10);
+
+/// Share active storage work across local queues. A batch amortizes the
+/// catalog and commit, but still processes each message individually.
+pub(crate) const MESSAGE_SLOTS: usize = 64;
+
+pub(crate) const fn message_slots(messages: usize) -> usize {
+    messages.div_ceil(2)
+}
 
 /// Default bound on receives that wait at the same time in one process. A
 /// receive over the bound returns its empty result at once.
@@ -35,6 +40,8 @@ pub(crate) const MAX_IMMEDIATE_JOB_RETRY_VISIBILITY_SECS: u32 = 43_200;
 
 pub(crate) const METRIC_QUEUE_EMPTY_RECEIVES_TOTAL: metrics_facade::CounterMetric =
     metrics_facade::CounterMetric::MetricQueueEmptyReceivesTotal;
+pub(crate) const METRIC_QUEUE_CALLS_CUT_TOTAL: metrics_facade::CounterMetric =
+    metrics_facade::CounterMetric::MetricQueueCallsCutTotal;
 pub(crate) const METRIC_QUEUE_MESSAGE_DELAY_MS: metrics_facade::HistogramMetric =
     metrics_facade::HistogramMetric::MetricQueueMessageDelayMs;
 

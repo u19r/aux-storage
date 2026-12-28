@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use storage_derive::{WireItemDecode, WireItemEncode, WireProjectionDecode};
 
@@ -64,6 +63,7 @@ fn sample_table_info() -> StoredTableInfo {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: crate::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,
@@ -149,33 +149,22 @@ fn wire_attribute_decode_rejects_boolean_values_outside_the_persisted_contract_t
 }
 
 #[test]
-fn wire_attribute_decode_accepts_rfc3339_seconds_and_milliseconds_for_datetime_fields_tests() {
+fn given_instant_field_when_wire_decoding_then_only_integer_milliseconds_are_accepted() {
     let wire_item = WireItem::dynamo_json(Vec::new());
 
-    let rfc3339 =
-        decode_wire_field::<Timestamp>(&wire_item, Some("2026-05-14T12:34:56Z"), "scheduled_at")
-            .unwrap();
-    let seconds =
-        decode_wire_field::<Timestamp>(&wire_item, Some("1700000000"), "scheduled_at").unwrap();
     let millis =
-        decode_wire_field::<Timestamp>(&wire_item, Some("1700000000000"), "scheduled_at").unwrap();
+        decode_wire_field::<TimestampMillis>(&wire_item, Some("1700000000000"), "scheduled_at")
+            .unwrap();
+    assert_eq!(millis.timestamp_millis(), 1_700_000_000_000);
 
-    assert_eq!(rfc3339.as_second(), 1_778_762_096);
-    assert_eq!(seconds.as_second(), 1_700_000_000);
-    assert_eq!(millis.as_millisecond(), 1_700_000_000_000);
-}
-
-#[test]
-fn wire_attribute_decode_rejects_datetime_values_that_are_not_timestamps_or_rfc3339_tests() {
-    let wire_item = WireItem::dynamo_json(Vec::new());
-
-    let error =
-        decode_wire_field::<Timestamp>(&wire_item, Some("tomorrow"), "scheduled_at").unwrap_err();
-
-    assert!(
-        matches!(error.base_error(), Some(StorageEnum::InternalServerError { message })
-            if message.contains("invalid scheduled_at field datetime format"))
-    );
+    for raw in ["2026-05-14T12:34:56Z", "1700000000.5", "tomorrow"] {
+        let error = decode_wire_field::<TimestampMillis>(&wire_item, Some(raw), "scheduled_at")
+            .unwrap_err();
+        assert!(
+            matches!(error.base_error(), Some(StorageEnum::InternalServerError { message })
+                if message.starts_with("invalid scheduled_at field milliseconds"))
+        );
+    }
 }
 
 #[test]
@@ -341,13 +330,12 @@ fn ttl_index_token_includes_hash_and_range_keys_when_the_table_has_a_range_key_t
 
     let (ttl, token) = wire_item
         .ttl_value_and_table_key_token(&table_info, "ttl")
-        .unwrap()
         .unwrap();
     let decoded_key =
         crate::ItemKey::item_key_from_next_page_token(&token, &table_info, &None).unwrap();
     let decoded_key = decoded_key.unwrap();
 
-    assert_eq!(ttl, 1_700_000_500);
+    assert_eq!(ttl, Some(1_700_000_500));
     assert_eq!(
         decoded_key.hash_key(),
         &AttributeValue::S("JOB#1".to_string())

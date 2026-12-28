@@ -96,6 +96,7 @@ async fn given_waiting_receives_when_dynamodb_writes_then_no_permit_or_ingress_s
         }),
     )
     .await;
+    crate::dynamodb_test_support::wait_for_table_active(&app, "writes").await;
     assert_eq!(status, StatusCode::OK, "{table}");
 
     let waiting = 16;
@@ -114,7 +115,7 @@ async fn given_waiting_receives_when_dynamodb_writes_then_no_permit_or_ingress_s
         })
         .collect::<Vec<_>>();
 
-    // Every receive has passed its probe and claim phase and now waits.
+    // Every receive has passed its initial probe and claim phase.
     tokio::time::timeout(Duration::from_secs(5), async {
         while manager.waiting_receives() < waiting {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -123,11 +124,30 @@ async fn given_waiting_receives_when_dynamodb_writes_then_no_permit_or_ingress_s
     .await
     .expect("receives never started to wait");
     for index in 0..10 {
-        assert_eq!(manager.waiting_receives(), waiting);
-        // A probe may hold one point-read permit for its own attempt.
-        let admission = controller.snapshot();
-        assert!(admission.in_flight <= 1, "{admission:?}");
-        assert_eq!(state.ingress_semaphore.available_permits(), ingress_limit);
+        // Waiting requests can run periodic storage probes, and the waiting
+        // count advances just before ingress release. Observe an idle point
+        // rather than assuming either transition finishes before this task
+        // runs.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert_eq!(manager.waiting_receives(), waiting);
+                if controller.snapshot().in_flight == 0
+                    && state.ingress_semaphore.available_permits() == ingress_limit
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "waiting receives did not release storage admission and ingress: {:?}, {} ingress \
+                 slots available",
+                controller.snapshot(),
+                state.ingress_semaphore.available_permits()
+            )
+        });
         let (status, put) = dynamodb(
             &app,
             "PutItem",
@@ -137,15 +157,31 @@ async fn given_waiting_receives_when_dynamodb_writes_then_no_permit_or_ingress_s
         assert_eq!(status, StatusCode::OK, "{put}");
     }
 
+    // Resolve the parked requests with real work. A separate manager
+    // test covers idle expiry without depending on table activation.
+    for start in [0, 8] {
+        let entries = (start..start + 8)
+            .map(|i| json!({"Id": i.to_string(), "MessageBody": i.to_string()}))
+            .collect::<Vec<_>>();
+        let (status, result) = sqs(
+            &app,
+            "SendMessageBatch",
+            json!({
+                "QueueUrl": queue_url, "Entries": entries
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["Successful"].as_array().unwrap().len(), 8);
+    }
+    let mut bodies = std::collections::HashSet::new();
     for receive in receives {
         let (status, response) = receive.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{response}");
-        assert!(
-            response["Messages"]
-                .as_array()
-                .is_none_or(|messages| messages.is_empty())
-        );
+        bodies.insert(response["Messages"][0]["Body"].as_str().unwrap().to_owned());
     }
+    assert_eq!(bodies, (0..waiting).map(|i| i.to_string()).collect());
+    assert_eq!(manager.waiting_receives(), 0);
     let admission = controller.snapshot();
     assert_eq!(admission.in_flight, 0);
     assert_eq!(admission.rejection_count, 0);

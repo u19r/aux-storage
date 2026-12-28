@@ -84,6 +84,9 @@ printf 'stderr evidence\n' >&2
     assert!(!fs::symlink_metadata(&pinned).unwrap().is_symlink());
     assert_eq!(fs::read_to_string(&pinned).unwrap(), "exact library");
     let rerun = fs::read_to_string(artifact_dir.join("rerun.sh")).unwrap();
+    assert!(rerun.starts_with("just fdb-chaos run "));
+    assert!(rerun.contains("simulation.toml"));
+    assert!(rerun.contains("workload-library"));
     let recorded = rerun
         .split_whitespace()
         .skip_while(|word| *word != "--expect-library-sha256")
@@ -299,5 +302,29 @@ fn given_raw_database_workload_when_materialized_then_native_tenants_are_disable
     .unwrap();
     let error = materialize_test_file(&args, &output).unwrap_err();
     assert!(error.contains("allowDefaultTenant must be false"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn given_existing_run_when_creating_another_artifact_then_preserves_both_directories() {
+    let root = std::env::temp_dir().join(format!(
+        "fdb-chaos-owned-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut args = CliArgs::parse(std::iter::empty()).unwrap();
+    args.artifact_root = root.clone();
+    let first = super::simulator::prepare_artifact_dir(&args).unwrap();
+    fs::write(first.join("evidence"), "original").unwrap();
+    let second = super::simulator::prepare_artifact_dir(&args).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        fs::read_to_string(first.join("evidence")).unwrap(),
+        "original"
+    );
+    assert!(second.read_dir().unwrap().next().is_none());
     fs::remove_dir_all(root).unwrap();
 }

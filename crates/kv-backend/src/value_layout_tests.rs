@@ -180,7 +180,7 @@ fn store_physical_mutations(
                 physical.remove(&key);
             }
             KvMutation::DeleteRange { begin, end }
-            | KvMutation::ClearUnchunkedRange { begin, end } => {
+            | KvMutation::ClearPhysicalRange { begin, end } => {
                 physical.retain(|key, _| key < &begin || key >= &end);
             }
             KvMutation::PutUnchunked { .. } | KvMutation::DeleteUnchunked { .. } => {

@@ -1,11 +1,13 @@
 use super::{
-    ExpressionKind, SmallVec, UpdateExpressionSection,
-    collect_expression_attribute_placeholder_refs, split_top_level_args,
-    update_expression_sections, validate_attribute_type_value_operands,
-    validate_begins_with_value_operands, validate_between_bounds, validate_expression_shape,
-    validate_expression_syntax, validate_ordering_value_operands,
-    validate_projection_expression_paths, validate_update_expression_paths,
+    ExpressionKind, SmallVec, split_top_level_args,
+    syntax::{SyntaxFacts, scan_expression_syntax},
+    validate_between_bounds, validate_bound_function_operands,
+    validate_expression_attribute_name_keys, validate_expression_shape,
+    validate_list_append_value_operands, validate_operator_value_operands,
+    validate_projection_expression_paths, validate_transact_expression_attribute_value_keys,
+    validate_update_expression_paths,
 };
+use crate::expression_usage::validate_unused_expression_attribute_keys;
 
 pub(crate) fn validate_expression_set<'a, I>(
     expressions: I,
@@ -16,7 +18,40 @@ pub(crate) fn validate_expression_set<'a, I>(
 where
     I: IntoIterator<Item = (Option<&'a str>, ExpressionKind)>,
 {
-    let expressions = expressions
+    validate_expression_set_inner::<true>(expressions, names, values, prefixed)
+}
+
+pub(crate) fn validate_transact_expression_set(
+    update: Option<&str>,
+    condition: Option<&str>,
+    names: Option<&crate::VecMap<String, String>>,
+    values: Option<&crate::AttributeMap>,
+) -> Result<(), String> {
+    validate_expression_attribute_name_keys(names, false)?;
+    validate_transact_expression_attribute_value_keys(values)?;
+    validate_transact_expression_attribute_value_payloads(values)?;
+    // Transaction members accept placeholders without an expression.
+    if update.is_none() && condition.is_none() {
+        return Ok(());
+    }
+    validate_expression_set_inner::<false>(
+        [
+            (update, ExpressionKind::Update),
+            (condition, ExpressionKind::Condition),
+        ],
+        names,
+        values,
+        false,
+    )
+}
+
+fn validate_expression_set_inner<'a, const CHECK_PAYLOADS: bool>(
+    expressions: impl IntoIterator<Item = (Option<&'a str>, ExpressionKind)>,
+    names: Option<&crate::VecMap<String, String>>,
+    values: Option<&crate::AttributeMap>,
+    prefixed: bool,
+) -> Result<(), String> {
+    let mut expressions = expressions
         .into_iter()
         .filter_map(|(expression, kind)| expression.map(|expression| (expression, kind)))
         .map(ExpressionValidationContext::new)
@@ -39,17 +74,24 @@ where
 
     // AWS checks the operand payloads before it parses any expression. Read
     // expressions report malformed operands through their own key rules.
-    if expressions.iter().any(|context| {
-        matches!(
-            context.kind,
-            ExpressionKind::Condition | ExpressionKind::Update
-        )
-    }) {
+    if CHECK_PAYLOADS
+        && expressions.iter().any(|context| {
+            matches!(
+                context.kind,
+                ExpressionKind::Condition | ExpressionKind::Update
+            )
+        })
+    {
         validate_expression_attribute_value_payloads(values, prefixed)?;
     }
 
-    for context in &expressions {
-        validate_expression_syntax(context.expression, context.kind, prefixed)?;
+    for context in &mut expressions {
+        scan_expression_syntax(
+            context.expression,
+            context.kind,
+            prefixed,
+            Some(&mut context.syntax),
+        )?;
         validate_expression_shape(context, names, prefixed)?;
         validate_expression_names(context, names, prefixed)?;
         validate_projection_expression_paths(context.expression, context.kind, names, prefixed)?;
@@ -58,35 +100,52 @@ where
         validate_update_add_delete_value_types(context, values, prefixed)?;
     }
 
-    validate_unused_expression_names(names, &expressions, prefixed)?;
-    validate_unused_expression_values(values, &expressions, prefixed)
+    validate_unused_expression_attribute_keys(
+        names
+            .into_iter()
+            .flat_map(|names| names.keys().map(String::as_str)),
+        |key| {
+            expressions
+                .iter()
+                .any(|context| context.syntax.names.contains(&key))
+        },
+        "Names",
+    )
+    .map_err(|message| validation_message(message, prefixed))?;
+    if values.is_some()
+        && expressions
+            .iter()
+            .all(|context| context.kind == ExpressionKind::Projection)
+    {
+        return Err(validation_message(
+            "ExpressionAttributeValues can only be specified when using expressions".to_owned(),
+            prefixed,
+        ));
+    }
+    validate_unused_expression_attribute_keys(
+        values.into_iter().flat_map(crate::AttributeMap::keys),
+        |key| {
+            expressions
+                .iter()
+                .any(|context| context.syntax.values.contains(&key))
+        },
+        "Values",
+    )
+    .map_err(|message| validation_message(message, prefixed))
 }
 
 pub(super) struct ExpressionValidationContext<'a> {
     pub(super) expression: &'a str,
     pub(super) kind: ExpressionKind,
-    used_names: SmallVec<[&'a str; 8]>,
-    used_values: SmallVec<[&'a str; 8]>,
-    pub(super) update_sections: Option<SmallVec<[UpdateExpressionSection<'a>; 4]>>,
+    pub(super) syntax: SyntaxFacts<'a>,
 }
 
 impl<'a> ExpressionValidationContext<'a> {
     fn new((expression, kind): (&'a str, ExpressionKind)) -> Self {
-        let mut used_names = SmallVec::new();
-        let mut used_values = SmallVec::new();
-        collect_expression_attribute_placeholder_refs(
-            expression,
-            &mut used_names,
-            &mut used_values,
-        );
-        let update_sections =
-            (kind == ExpressionKind::Update).then(|| update_expression_sections(expression));
         Self {
             expression,
             kind,
-            used_names,
-            used_values,
-            update_sections,
+            syntax: SyntaxFacts::default(),
         }
     }
 }
@@ -96,7 +155,7 @@ fn validate_expression_names(
     names: Option<&crate::VecMap<String, String>>,
     prefixed: bool,
 ) -> Result<(), String> {
-    for &name in &context.used_names {
+    for &name in &context.syntax.names {
         if names.is_none_or(|names| !names.contains_key(name)) {
             return Err(validation_message(
                 format!(
@@ -124,9 +183,8 @@ fn validate_update_add_delete_value_types(
     };
 
     for section in context
+        .syntax
         .update_sections
-        .as_deref()
-        .unwrap_or_default()
         .iter()
         .filter(|section| matches!(section.keyword, "ADD" | "DELETE"))
     {
@@ -140,13 +198,23 @@ fn validate_update_add_delete_value_types(
                 continue;
             };
             if !update_action_value_type_allowed(section.keyword, value) {
+                let (operand_type, type_set) = match (section.keyword, value) {
+                    ("DELETE", crate::AttributeValue::B(_)) => {
+                        ("Binary", "ALLOWED_FOR_DELETE_OPERAND")
+                    }
+                    ("DELETE", crate::AttributeValue::L(_)) => {
+                        ("LIST", "ALLOWED_FOR_DELETE_OPERAND")
+                    }
+                    _ => (
+                        update_action_operand_type_name(value),
+                        "ALLOWED_FOR_ADD_OPERAND",
+                    ),
+                };
                 return Err(validation_message(
                     format!(
                         "Invalid UpdateExpression: Incorrect operand type for operator or \
-                         function; operator: {}, operand type: {}, typeSet: \
-                         ALLOWED_FOR_ADD_OPERAND",
-                        section.keyword,
-                        update_action_operand_type_name(value)
+                         function; operator: {}, operand type: {}, typeSet: {}",
+                        section.keyword, operand_type, type_set
                     ),
                     prefixed,
                 ));
@@ -195,8 +263,8 @@ fn validate_expression_values(
     values: Option<&crate::AttributeMap>,
     prefixed: bool,
 ) -> Result<(), String> {
-    for &value in &context.used_values {
-        if values.is_none_or(|values| !values.contains_key(value)) {
+    for &value in &context.syntax.values {
+        let Some(operand) = values.and_then(|values| values.get(value)) else {
             // The first error in written order wins: an operand error before
             // the undefined placeholder is reported instead of it.
             if let Some(written_before) = placeholder_offset(context.expression, value)
@@ -212,6 +280,9 @@ fn validate_expression_values(
                 ),
                 prefixed,
             ));
+        };
+        if context.kind == ExpressionKind::Filter {
+            validate_expression_value_payload(operand, prefixed)?;
         }
     }
     validate_expression_value_operands(context.expression, context.kind, values, prefixed)
@@ -235,9 +306,13 @@ pub(crate) fn validate_expression_value_operands(
     values: Option<&crate::AttributeMap>,
     prefixed: bool,
 ) -> Result<(), String> {
-    validate_begins_with_value_operands(expression, kind, values, prefixed)?;
-    validate_ordering_value_operands(expression, kind, values, prefixed)?;
-    validate_attribute_type_value_operands(expression, kind, values, prefixed)?;
+    let attribute_type_error =
+        validate_bound_function_operands(expression, kind, values, prefixed)?;
+    validate_operator_value_operands(expression, kind, values, prefixed)?;
+    validate_list_append_value_operands(expression, kind, values, prefixed)?;
+    if let Some(error) = attribute_type_error {
+        return Err(error.message(kind, prefixed));
+    }
     validate_between_bounds(expression, kind, values, prefixed)?;
     Ok(())
 }
@@ -246,86 +321,81 @@ fn validate_expression_attribute_value_payloads(
     values: Option<&crate::AttributeMap>,
     prefixed: bool,
 ) -> Result<(), String> {
-    let Some(values) = values else {
-        return Ok(());
-    };
-    for value in values.values() {
-        // A malformed number operand is echoed back in the message.
-        if let crate::AttributeValue::N(number) = value
-            && let Err(error) = crate::dynamodb_number::validate_dynamodb_number(number)
-        {
+    if let Some(values) = values {
+        for value in values.values() {
+            validate_expression_value_payload(value, prefixed)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_expression_value_payload(
+    value: &crate::AttributeValue,
+    prefixed: bool,
+) -> Result<(), String> {
+    if let crate::AttributeValue::N(number) = value {
+        return crate::dynamodb_number::validate_dynamodb_number(number).map_err(|error| {
             let kind = error.validation_kind();
             let message = if matches!(kind, crate::StorageValidationKind::InvalidNumber) {
                 format!("{}: {number}", kind.message())
             } else {
                 kind.message().to_owned()
             };
-            return Err(validation_message(message, prefixed));
-        }
-        crate::validate_attribute_value_for_write(value, "ExpressionAttributeValues")
-            .map_err(|message| validation_message(message, prefixed))?;
+            validation_message(message, prefixed)
+        });
     }
-    Ok(())
+    crate::validate_attribute_value_for_write(value, "ExpressionAttributeValues")
+        .map_err(|message| validation_message(message, prefixed))
 }
 
-fn validate_unused_expression_names(
-    names: Option<&crate::VecMap<String, String>>,
-    expressions: &[ExpressionValidationContext<'_>],
-    prefixed: bool,
-) -> Result<(), String> {
-    let Some(names) = names else {
-        return Ok(());
-    };
-    let mut unused_names = names
-        .keys()
-        .filter(|key| {
-            !expressions
-                .iter()
-                .any(|context| context.used_names.contains(&key.as_str()))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    unused_names.sort();
-    if unused_names.is_empty() {
-        return Ok(());
-    }
-    Err(validation_message(
-        format!(
-            "Value provided in ExpressionAttributeNames unused in expressions: keys: {{{}}}",
-            unused_names.join(", ")
-        ),
-        prefixed,
-    ))
-}
-
-fn validate_unused_expression_values(
+fn validate_transact_expression_attribute_value_payloads(
     values: Option<&crate::AttributeMap>,
-    expressions: &[ExpressionValidationContext<'_>],
-    prefixed: bool,
 ) -> Result<(), String> {
     let Some(values) = values else {
         return Ok(());
     };
-    let mut unused_values = values
-        .keys()
-        .filter(|key| {
-            !expressions
-                .iter()
-                .any(|context| context.used_values.contains(key))
-        })
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    unused_values.sort();
-    if unused_values.is_empty() {
-        return Ok(());
+    for (key, value) in values.iter() {
+        if let Err(message) =
+            crate::validate_attribute_value_for_write(value, "ExpressionAttributeValues")
+        {
+            return Err(transact_expression_attribute_value_error(
+                key, value, &message,
+            ));
+        }
     }
-    Err(validation_message(
-        format!(
-            "Value provided in ExpressionAttributeValues unused in expressions: keys: {{{}}}",
-            unused_values.join(", ")
-        ),
-        prefixed,
-    ))
+    Ok(())
+}
+
+fn transact_expression_attribute_value_error(
+    key: &str,
+    value: &crate::AttributeValue,
+    message: &str,
+) -> String {
+    if message == crate::dynamodb_limits::NESTING_LEVELS_MESSAGE
+        || message == crate::dynamodb_limits::ATTRIBUTE_NAME_TOO_LARGE_MESSAGE
+    {
+        return message.to_owned();
+    }
+    // AWS reports a duplicate-bearing binary set unwrapped.
+    if matches!(value, crate::AttributeValue::BS(_)) && message.contains("contains duplicates") {
+        return message.to_owned();
+    }
+    let message = match value {
+        crate::AttributeValue::NS(_)
+            if message.ends_with("Input collection contains duplicates.") =>
+        {
+            "Input collection contains duplicates".to_string()
+        }
+        crate::AttributeValue::SS(values) if message.contains("contains duplicates") => {
+            format!(
+                "One or more parameter values were invalid: Input collection [{}] contains \
+                 duplicates.",
+                values.join(", ")
+            )
+        }
+        _ => message.to_string(),
+    };
+    format!("ExpressionAttributeValues contains invalid value: {message} for key {key}")
 }
 
 pub(crate) fn validation_message(message: String, prefixed: bool) -> String {

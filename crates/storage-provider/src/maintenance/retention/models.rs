@@ -78,6 +78,14 @@ pub struct StreamTrimDueMarker {
     pub policy_version: u64,
 }
 
+impl StreamTrimDueMarker {
+    pub fn stored_policy_version(&self) -> StorageResult<i64> {
+        i64::try_from(self.policy_version).map_err(|error| {
+            StorageError::validation(format!("stream trim policy version is too large: {error}"))
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct StreamDurationTrimConfig {
     pub marker_page_size: StreamTrimPageLimit,
@@ -156,9 +164,7 @@ impl TryFrom<StreamTrimDueMarker> for StreamTrimDueRecord {
     type Error = StorageError;
 
     fn try_from(marker: StreamTrimDueMarker) -> StorageResult<Self> {
-        let policy_version = i64::try_from(marker.policy_version).map_err(|error| {
-            StorageError::validation(format!("stream trim policy version is too large: {error}"))
-        })?;
+        let policy_version = marker.stored_policy_version()?;
         Ok(Self {
             due_at: *marker.due_at,
             scope_id: marker.scope.scope_id.clone(),
@@ -216,9 +222,7 @@ impl TryFrom<StreamRetentionFinish> for StreamRetentionFinishRecord {
 
     fn try_from(finish: StreamRetentionFinish) -> StorageResult<Self> {
         let marker = finish.marker;
-        let policy_version = i64::try_from(marker.policy_version).map_err(|error| {
-            StorageError::validation(format!("stream trim policy version is too large: {error}"))
-        })?;
+        let policy_version = marker.stored_policy_version()?;
         let (expected_state_blob, valid_update, state_write) = match finish.update {
             Some(update) => {
                 let valid = update.expected_state.scope == marker.scope

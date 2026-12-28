@@ -1,21 +1,16 @@
 //! Shared pubsub decisions over one SQL or KV native attempt.
 
-use std::{future::Future, num::NonZeroU32, sync::Arc};
+use std::{future::Future, num::NonZeroU32};
 
-use futures::future::BoxFuture;
 use queue_provider::{MessageId, QueueCatalogRecord};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use storage_types::{
-    AttemptPlan, AttemptRequest, AttemptTry, ReadProtection, StorageError, StorageResult,
-    TimestampMillis,
-};
+use storage_types::{ReadProtection, StorageError, StorageResult, TimestampMillis};
 use uuid::Uuid;
 
 use crate::{
-    AcceptedPublication, ClaimRows, ClaimScan, DeliveryFence, DeliveryLocator, DeliveryPayload,
-    DeliveryRecordId, DeliveryState, PayloadRow, PublishIntent, StateChange, StateRow,
-    Subscription, SubscriptionArn, SubscriptionProtocol, SweepCursor, SweepPage, Topic, TopicArn,
+    AcceptedPublication, DeliveryFence, DeliveryRecordId, PayloadRow, PublishIntent, StateRow,
+    Subscription, SubscriptionArn, SubscriptionProtocol, Topic, TopicArn,
 };
 
 /// Subscriptions bind this identity so deleting and recreating a topic cannot
@@ -24,18 +19,33 @@ use crate::{
 pub struct TopicRecord {
     pub topic: Topic,
     pub incarnation: TopicIncarnation,
+    pub filter_count: u32,
+    pub revision: u64,
+    pub confirmed: u32,
+    pub pending: u32,
+    #[serde(default)]
+    pub deleted_subscriptions: crate::DeletedSubscriptionCount,
 }
 
 impl TopicRecord {
+    pub fn identity(&self) -> (&TopicArn, TopicIncarnation) {
+        (&self.topic.topic_arn, self.incarnation)
+    }
+
     pub fn new(topic: Topic) -> Self {
         Self {
             topic,
             incarnation: TopicIncarnation::new(),
+            filter_count: 0,
+            revision: 0,
+            confirmed: 0,
+            pending: 0,
+            deleted_subscriptions: Default::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct TopicIncarnation(Uuid);
 
 impl TopicIncarnation {
@@ -58,37 +68,77 @@ impl TryFrom<&[u8]> for TopicIncarnation {
     }
 }
 
-pub struct TopicPage {
-    pub rows: Vec<TopicRecord>,
+/// A bounded read. The caller must continue when rows were left out.
+pub struct Page<T> {
+    pub rows: Vec<T>,
     pub more: bool,
 }
+
+pub type TopicPage = Page<TopicRecord>;
+pub type PublishPage = Page<DueRow<PublishCandidate>>;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SubscriptionRecord {
     pub subscription: Subscription,
     pub topic_incarnation: TopicIncarnation,
+    /// Revision which made these settings visible. Zero while pending.
+    pub active_from: u64,
 }
 
-pub struct SubscriptionPage {
-    pub rows: Vec<SubscriptionRecord>,
-    pub more: bool,
+pub type SubscriptionPage = Page<SubscriptionRecord>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Audience {
+    pub incarnation: TopicIncarnation,
+    pub revision: u64,
+}
+
+/// One confirmed subscription as it was from start up to, but excluding, until.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AudienceMember {
+    pub start: u64,
+    pub until: Option<u64>,
+    pub subscription: Subscription,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AudiencePageRequest {
+    pub audience: Audience,
+    pub after: u64,
+    pub limit: NonZeroU32,
+}
+
+pub type AudiencePage = Page<AudienceMember>;
+
+pub struct RetiredAudience {
+    /// A revision of zero denotes the entire deleted topic incarnation.
+    pub key: Audience,
+    pub referenced: bool,
+}
+
+pub type RetiredAudiencePage = Page<RetiredAudience>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishCursor {
+    pub after: u64,
+    /// Confirmed subscriptions left to check, including any that will filter
+    /// out.
+    pub remaining: u32,
 }
 
 pub struct PublishCandidate {
     pub intent: PublishIntent,
-    pub subscriptions: Vec<Subscription>,
-    /// The due time of the index row that the claim read (SQL `due_at`, KV
-    /// due key). It is the only due source: after a poison move it differs
-    /// from `intent.due_at()` (review W3S finding 1).
+    pub cursor: PublishCursor,
     pub due_at: TimestampMillis,
 }
 
-/// One claim of a due intent: the index row at `scanned_due` is replaced by
-/// the row of `claimed`.
-pub struct PublishIntentClaim {
-    pub scanned_due: TimestampMillis,
-    pub previous: PublishIntent,
-    pub claimed: PublishIntent,
+/// Only the current position may be consumed or advanced.
+pub struct PublishProgress {
+    pub message_id: crate::PubsubMessageId,
+    pub due_at: TimestampMillis,
+    pub audience: Audience,
+    pub cursor: PublishCursor,
+    pub next: Option<PublishCursor>,
 }
 
 /// A due row that the backend could not decode or whose stored columns
@@ -99,6 +149,8 @@ pub struct UndecodableRow {
     pub key: String,
     pub due_at: TimestampMillis,
     pub reason: &'static str,
+    /// The row itself decodes, and what it refers to does not.
+    pub is_decodable: bool,
 }
 
 /// One row of a due-index read: a decoded value, or a typed observation of
@@ -119,6 +171,7 @@ pub struct PublishDueRequest {
     pub slot: storage_types::ClaimSlot,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct SubscriptionIdentity<'a> {
     pub topic_incarnation: TopicIncarnation,
     pub protocol: SubscriptionProtocol,
@@ -131,19 +184,29 @@ impl SubscriptionIdentity<'_> {
     }
 }
 
+/// Indexed fields of the persisted subscription. SQL columns and KV secondary
+/// entries use this mapping; the serialized record remains the value payload.
+pub struct SubscriptionRecordFields<'a> {
+    pub arn: &'a SubscriptionArn,
+    pub topic: &'a TopicArn,
+    pub identity: SubscriptionIdentity<'a>,
+    pub token: Option<&'a str>,
+    pub created_at: TimestampMillis,
+}
+
 impl SubscriptionRecord {
-    pub fn validate_revision(&self, previous: &Self) -> StorageResult<()> {
-        if self.topic_incarnation != previous.topic_incarnation
-            || self.subscription.subscription_arn != previous.subscription.subscription_arn
-            || self.subscription.topic_arn != previous.subscription.topic_arn
-            || self.subscription.protocol != previous.subscription.protocol
-            || self.subscription.endpoint != previous.subscription.endpoint
-        {
-            return Err(StorageError::internal(
-                "subscription identity changed during update",
-            ));
+    pub fn persisted_fields(&self) -> SubscriptionRecordFields<'_> {
+        SubscriptionRecordFields {
+            arn: &self.subscription.subscription_arn,
+            topic: &self.subscription.topic_arn,
+            identity: SubscriptionIdentity {
+                topic_incarnation: self.topic_incarnation,
+                protocol: self.subscription.protocol,
+                endpoint: &self.subscription.endpoint,
+            },
+            token: self.subscription.confirmation.token(),
+            created_at: self.subscription.created_at,
         }
-        Ok(())
     }
 }
 
@@ -152,7 +215,7 @@ pub fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 pub struct SubscriptionPageRequest<'a> {
-    pub topic_incarnation: Option<TopicIncarnation>,
+    pub topic: Option<(&'a TopicArn, TopicIncarnation)>,
     pub after: Option<&'a SubscriptionArn>,
     pub limit: NonZeroU32,
 }
@@ -171,10 +234,7 @@ pub struct PendingSubscription {
 }
 
 /// At most `limit` entries; `more` when another entry may follow the last.
-pub struct PendingSubscriptionPage {
-    pub rows: Vec<PendingSubscription>,
-    pub more: bool,
-}
+pub type PendingSubscriptionPage = Page<PendingSubscription>;
 
 /// Independent typed records that one attempt reads in ONE native wave
 /// (W3 C8): the backend sends every entry in one round trip (one KV point
@@ -204,140 +264,203 @@ pub struct RecordObservations {
     pub queue: Option<QueueCatalogRecord>,
 }
 
+// Shared signatures for direct calls into the native record modules.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! pubsub_attempt_methods {
+    ([$($emit:tt)+] $fields:tt) => {
+        $($emit)+! {
+            $fields
+
+            fn read_topics(&mut self,
+                arns: Vec<$crate::TopicArn>,
+                protection: ::storage_types::ReadProtection,
+            ) -> ::storage_types::Exact<Option<$crate::TopicRecord>>
+                => direct pubsub_topic(native, protection, arns);
+
+            fn write_topic(&mut self,
+                record: $crate::TopicRecord,
+                expected: Option<$crate::TopicIncarnation>,
+            ) -> () => direct pubsub_topic(native, record, expected);
+
+            fn delete_topic(&mut self, record: $crate::TopicRecord) -> () => direct pubsub_topic(native, record);
+
+            fn read_topic_page(&mut self,
+                after: Option<&$crate::TopicArn>,
+                limit: ::std::num::NonZeroU32,
+            ) -> $crate::TopicPage => direct pubsub_topic(native, after, limit);
+
+            fn load_http_delivery_rows(&mut self, arns: &[$crate::SubscriptionArn])
+                -> ::storage_types::Exact<Option<$crate::HttpDeliveryWindow>>
+                => direct pubsub_schedule(native, arns);
+
+            /// A snapshot page of runtime windows in subscription ARN order.
+            fn read_http_delivery_window_page(&mut self,
+                after: Option<&$crate::SubscriptionArn>,
+                limit: ::std::num::NonZeroU32,
+            ) -> $crate::HttpDeliveryWindowPage => direct pubsub_schedule(native, after, limit);
+
+            /// Delete windows observed with conflict protection in this attempt.
+            fn delete_http_delivery_windows(&mut self,
+                rows: Vec<($crate::SubscriptionArn, $crate::HttpDeliveryWindow)>,
+            ) -> () => direct pubsub_schedule(native, rows);
+
+            fn read_subscriptions(&mut self, arns: &[$crate::SubscriptionArn], protection: ::storage_types::ReadProtection)
+                -> ::storage_types::Exact<Option<$crate::SubscriptionRecord>>
+                => direct pubsub_subscription(native, protection, arns);
+
+            fn read_subscription(&mut self,
+                arn: &$crate::SubscriptionArn,
+                protection: ::storage_types::ReadProtection,
+            ) -> Option<$crate::SubscriptionRecord> => direct pubsub_subscription(native, protection, arn);
+
+            fn find_subscription_by_identity(&mut self,
+                identity: $crate::SubscriptionIdentity<'_>,
+            ) -> Option<$crate::SubscriptionRecord>
+                => direct pubsub_subscription(protected, identity);
+
+            fn write_subscription(&mut self,
+                record: $crate::SubscriptionRecord,
+                expected: Option<$crate::SubscriptionRecord>,
+            ) -> () => direct pubsub_subscription(native, record, expected);
+
+            fn delete_subscription(&mut self, record: $crate::SubscriptionRecord) -> ()
+                => direct pubsub_subscription(native, record);
+
+            fn store_audience_members(&mut self,
+                incarnation: $crate::TopicIncarnation,
+                members: Vec<$crate::AudienceMember>,
+            ) -> () => direct pubsub_publication(native, incarnation, members);
+
+            fn read_publication_members(&mut self,
+                requests: &[$crate::AudiencePageRequest],
+            ) -> ::storage_types::Exact<Option<$crate::AudiencePage>>
+                => direct pubsub_publication(native, requests);
+
+            fn read_retired_audiences(&mut self,
+                after: Option<$crate::Audience>,
+                limit: ::std::num::NonZeroU32,
+            ) -> $crate::RetiredAudiencePage => direct pubsub_publication(native, after, limit);
+
+            fn delete_audience_members(&mut self, keys: Vec<$crate::Audience>) -> ()
+                => direct pubsub_publication(native, keys);
+
+            fn read_subscription_page(&mut self,
+                request: $crate::SubscriptionPageRequest<'_>,
+            ) -> $crate::SubscriptionPage
+                => direct pubsub_subscription(native, request);
+
+            /// Pending (unconfirmed) subscriptions after `after` in the backend's
+            /// pending-index order, read at `Snapshot`, at most `limit` of them.
+            fn read_pending_subscription_page(&mut self,
+                after: Option<&$crate::PendingSubscriptionCursor>,
+                limit: ::std::num::NonZeroU32,
+            ) -> $crate::PendingSubscriptionPage => direct pubsub_subscription(native, after, limit);
+
+            fn read_due_publish_chunks(&mut self,
+                request: &$crate::PublishDueRequest,
+            ) -> $crate::PublishPage
+                => direct pubsub_publication(native, request);
+
+            /// Move the due entry of an undecodable intent from `row.due_at` to
+            /// `until`, so later intents are claimed. The intent bytes stay. A
+            /// row that is gone, has moved, or was undecodable and now decodes
+            /// is left as it is.
+            fn move_publish_due(&mut self,
+                row: &$crate::UndecodableRow,
+                until: ::storage_types::TimestampMillis,
+            ) -> () => direct pubsub_publication(native, row, until);
+
+            /// Consume current chunks and advance or remove their due rows.
+            fn finish_publish_chunks(&mut self, progress: Vec<$crate::PublishProgress>) -> ()
+                => direct pubsub_publication(native, progress);
+
+            /// Insert payload and state rows; an existing id is a conflict (R1).
+            fn store_new_deliveries(&mut self,
+                rows: Vec<$crate::EncodedDelivery>,
+            ) -> () => direct pubsub_schedule(native, rows);
+
+            /// The due rows of each ask with their payloads, read with claim
+            /// protection, and a `next_due` hint per ask (one statement batch or
+            /// two read waves).
+            fn scan_claimable(&mut self, scan: &$crate::ClaimScan)
+                -> ::storage_types::Exact<$crate::ClaimRows>
+                => direct pubsub_schedule(native, scan);
+
+            /// Write the claimed state of rows that this attempt read with claim
+            /// protection: `(previous, next)` pairs.
+            fn store_claimed_states(&mut self,
+                claims: Vec<($crate::DeliveryState, $crate::DeliveryState)>,
+                http_windows: Vec<$crate::HttpDeliveryWindowChange>,
+            ) -> () => direct pubsub_schedule(native, claims, http_windows);
+
+            /// Fenced state writes; `false` where the fence does not hold (R4).
+            fn store_delivery_states(&mut self, changes: Vec<$crate::StateChange>) -> Vec<bool>
+                => direct pubsub_schedule(native, changes);
+
+            /// Fenced terminal deletes of state and payload, in the caller's order;
+            /// `false` where the fence does not hold.
+            fn delete_deliveries(&mut self, fences: Vec<$crate::DeliveryFence>) -> Vec<bool>
+                => direct pubsub_schedule(native, fences);
+
+            /// Move a state whose state or payload does not decode to `until`; the
+            /// stored bytes stay.
+            fn move_undecodable_state(&mut self,
+                locator: &$crate::DeliveryLocator,
+                until: ::storage_types::TimestampMillis,
+            ) -> () => direct pubsub_schedule(native, locator, until);
+
+            /// Delete the state row at `locator` (it must still be there, else a
+            /// conflict) and the record's payload when no state row is left.
+            fn delete_state_at(&mut self, locator: &$crate::DeliveryLocator) -> ()
+                => direct pubsub_schedule(native, locator);
+
+            /// The oldest record of each destination after the cursor, read-only.
+            fn scan_destination_heads(&mut self,
+                after: &$crate::SweepCursor,
+                limit: ::std::num::NonZeroU32,
+            ) -> $crate::SweepPage => direct pubsub_schedule(native, after, limit);
+
+            /// The least due time of the publish-intent due index, read at
+            /// `Snapshot`.
+            fn read_next_publish_due(&mut self) -> Option<::storage_types::TimestampMillis>
+                => direct pubsub_publication(native);
+        }
+    };
+}
+
+macro_rules! declare_pubsub_attempt_methods {
+    (() $(
+        $(#[$doc:meta])* fn $name:ident($($args:tt)*) -> $output:ty
+            => direct $module:ident($($native_arg:tt)*);
+    )*) => {$(
+        $(#[$doc])*
+        fn $name($($args)*) -> impl Future<Output = StorageResult<$output>> + Send;
+    )*};
+}
+
 pub trait PubsubAttempt: Send {
+    pubsub_attempt_methods!([declare_pubsub_attempt_methods]());
+
     /// The protection that the attempt mode selects: `Conflict` for a write
     /// attempt, `Snapshot` for a read-only one.
     fn default_protection(&self) -> ReadProtection;
 
-    fn read_topics(
+    /// Read membership under protection and require new publication IDs.
+    /// SQL enforces uniqueness on insert. KV reads the intent keys with the
+    /// topic.
+    fn read_publish_topic(
         &mut self,
-        arns: Vec<TopicArn>,
-        protection: ReadProtection,
-    ) -> impl Future<Output = StorageResult<storage_types::Exact<Option<TopicRecord>>>> + Send;
+        arn: &TopicArn,
+        _messages: &[crate::PublishAcceptanceInput],
+    ) -> impl Future<Output = StorageResult<Option<TopicRecord>>> + Send
+    where
+        Self: Sized,
+    {
+        read_topic_at(self, arn, ReadProtection::Shared)
+    }
 
-    fn write_topic(
-        &mut self,
-        record: TopicRecord,
-        expected: Option<TopicIncarnation>,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    fn delete_topic(
-        &mut self,
-        record: TopicRecord,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    fn read_topic_page(
-        &mut self,
-        after: Option<&TopicArn>,
-        limit: NonZeroU32,
-    ) -> impl Future<Output = StorageResult<TopicPage>> + Send;
-
-    fn read_subscription(
-        &mut self,
-        arn: &SubscriptionArn,
-        protection: ReadProtection,
-    ) -> impl Future<Output = StorageResult<Option<SubscriptionRecord>>> + Send;
-
-    fn find_subscription_by_identity(
-        &mut self,
-        identity: SubscriptionIdentity<'_>,
-    ) -> impl Future<Output = StorageResult<Option<SubscriptionRecord>>> + Send;
-
-    fn find_subscription_by_token(
-        &mut self,
-        topic_incarnation: TopicIncarnation,
-        token: &str,
-    ) -> impl Future<Output = StorageResult<Option<SubscriptionRecord>>> + Send;
-
-    fn write_subscription(
-        &mut self,
-        record: SubscriptionRecord,
-        expected: Option<SubscriptionRecord>,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    fn delete_subscription(
-        &mut self,
-        record: SubscriptionRecord,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    fn read_subscription_page(
-        &mut self,
-        request: SubscriptionPageRequest<'_>,
-    ) -> impl Future<Output = StorageResult<SubscriptionPage>> + Send;
-
-    /// Pending (unconfirmed) subscriptions after `after` in the backend's
-    /// pending-index order, read at `Snapshot`, at most `limit` of them.
-    fn read_pending_subscription_page(
-        &mut self,
-        after: Option<&PendingSubscriptionCursor>,
-        limit: NonZeroU32,
-    ) -> impl Future<Output = StorageResult<PendingSubscriptionPage>> + Send;
-
-    fn write_publication(
-        &mut self,
-        publication: AcceptedPublication,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    fn read_due_publish_chunks(
-        &mut self,
-        request: &PublishDueRequest,
-    ) -> impl Future<Output = StorageResult<Vec<DueRow<PublishCandidate>>>> + Send;
-
-    /// Move the due entry of an undecodable intent from `row.due_at` to
-    /// `until`, so later intents are claimed. The intent bytes stay.
-    fn move_publish_due(
-        &mut self,
-        row: &UndecodableRow,
-        until: TimestampMillis,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    /// A conditional write: the stored intent must equal `expected`, else
-    /// the attempt fails with a conflict.
-    fn replace_publish_intent(
-        &mut self,
-        expected: PublishIntent,
-        next: Option<PublishIntent>,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    /// Claims of intents read by `read_due_publish_chunks` in this attempt.
-    fn replace_publish_intents(
-        &mut self,
-        replacements: Vec<PublishIntentClaim>,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    /// Insert payload and state rows; an existing id is a conflict (R1).
-    fn store_new_deliveries(
-        &mut self,
-        rows: Vec<(DeliveryPayload, DeliveryState)>,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    /// The due rows of each ask with their payloads, read with claim
-    /// protection, and a `next_due` hint per ask (one statement batch or
-    /// two read waves).
-    fn scan_claimable(
-        &mut self,
-        scan: &ClaimScan,
-    ) -> impl Future<Output = StorageResult<storage_types::Exact<ClaimRows>>> + Send;
-
-    /// Write the claimed state of rows that this attempt read with claim
-    /// protection: `(previous, next)` pairs.
-    fn store_claimed_states(
-        &mut self,
-        claims: Vec<(DeliveryState, DeliveryState)>,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    /// Fenced state writes; `false` where the fence does not hold (R4).
-    fn store_delivery_states(
-        &mut self,
-        changes: Vec<StateChange>,
-    ) -> impl Future<Output = StorageResult<Vec<bool>>> + Send;
-
-    /// Fenced terminal deletes of state and payload, in the caller's order;
-    /// `false` where the fence does not hold.
-    fn delete_deliveries(
-        &mut self,
-        fences: Vec<DeliveryFence>,
-    ) -> impl Future<Output = StorageResult<Vec<bool>>> + Send;
+    fn stage_publication(&mut self, publication: AcceptedPublication<'_>) -> StorageResult<()>;
 
     /// Read every entry of `reads` in one native wave (W3 C8).
     fn load_records(
@@ -351,39 +474,14 @@ pub trait PubsubAttempt: Send {
     /// conflict (the state row was read with `Conflict`).
     fn stage_delivery_deletes(&mut self, fences: Vec<DeliveryFence>) -> StorageResult<()>;
 
-    /// Move a state whose state or payload does not decode to `until`; the
-    /// stored bytes stay.
-    fn move_undecodable_state(
-        &mut self,
-        locator: &DeliveryLocator,
-        until: TimestampMillis,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    /// Delete the state row at `locator` (it must still be there, else a
-    /// conflict) and the record's payload when no state row is left.
-    fn delete_state_at(
-        &mut self,
-        locator: &DeliveryLocator,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    /// The oldest record of each destination after the cursor, read-only.
-    fn scan_destination_heads(
-        &mut self,
-        after: &SweepCursor,
-        limit: NonZeroU32,
-    ) -> impl Future<Output = StorageResult<SweepPage>> + Send;
-
-    /// The state and payload of one delivery (audit reads only).
+    /// The state and payload of one delivery. `destination` is its partition
+    /// when the caller knows it; without it a backend may search every
+    /// partition for a delivery whose payload does not name one (audits).
     fn load_delivery(
         &mut self,
         id: &DeliveryRecordId,
+        destination: Option<crate::DestinationId>,
     ) -> impl Future<Output = StorageResult<Option<(StateRow, PayloadRow)>>> + Send;
-
-    /// The least due time of the publish-intent due index, read at
-    /// `Snapshot`.
-    fn read_next_publish_due(
-        &mut self,
-    ) -> impl Future<Output = StorageResult<Option<TimestampMillis>>> + Send;
 }
 
 /// One topic with the attempt's own protection.
@@ -417,51 +515,5 @@ pub trait PubsubPort:
     type Attempt<'native>: PubsubAttempt + queue_provider::QueueAttempt
     where Self: 'native;
 
-    /// One native attempt under this store value's admission lane.
-    fn with_attempt<R, F>(
-        &self,
-        request: AttemptRequest,
-        step: F,
-    ) -> impl Future<Output = StorageResult<R>> + Send
-    where
-        R: Send + 'static,
-        F: for<'native, 'borrow> FnOnce(
-                &'borrow mut Self::Attempt<'native>,
-            ) -> BoxFuture<'borrow, StorageResult<R>>
-            + Send
-            + 'static;
-
-    /// Retry known aborts with a fresh try; return an unknown outcome
-    /// unchanged. Never overridden.
-    fn run<I, R, S>(
-        &self,
-        plan: AttemptPlan,
-        input: Arc<I>,
-        step: S,
-    ) -> impl Future<Output = StorageResult<R>> + Send
-    where
-        I: Send + Sync + 'static,
-        R: Send + 'static,
-        S: for<'native, 'borrow> Fn(
-                &'borrow mut Self::Attempt<'native>,
-                &'borrow I,
-                AttemptTry,
-            ) -> BoxFuture<'borrow, StorageResult<R>>
-            + Copy
-            + Send
-            + Sync
-            + 'static,
-    {
-        storage_common::retry::retry_tries(
-            self,
-            self.attempt_deadlines(),
-            plan,
-            move |attempt_request, attempt_try| {
-                let input = Arc::clone(&input);
-                self.with_attempt(attempt_request, move |attempt| {
-                    Box::pin(async move { step(attempt, &input, attempt_try).await })
-                })
-            },
-        )
-    }
+    storage_common::domain_attempt_methods!();
 }

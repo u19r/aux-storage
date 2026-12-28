@@ -86,15 +86,6 @@ fn given_dynamo_request_constants_when_read_then_each_has_its_mode_class_durabil
             12,
             NativeWork::Write,
         ),
-        (
-            "TABLE_APPEND_RECONCILE",
-            TABLE_APPEND_RECONCILE,
-            ReadOnly,
-            DeadlineClass::PointRead,
-            Durable,
-            1,
-            NativeWork::PointRead,
-        ),
     ];
     for (name, request, mode, class, durability, max_attempts, work) in table {
         let request: AttemptPlan = request;

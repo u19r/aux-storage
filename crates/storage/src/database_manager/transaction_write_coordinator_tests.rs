@@ -798,7 +798,7 @@ async fn given_job_effect_receipt_when_ordinary_token_is_reused_then_request_rec
     };
     let db = DatabaseManager::from_initialized_store(
         config,
-        crate::InitializedStore::native(store.clone()),
+        crate::InitializedStore::initialize_native(store.clone()),
         super::DatabaseManagerRuntimeOptions::builder()
             .enable_database_jobs(false)
             .build(),
@@ -973,7 +973,7 @@ async fn given_native_postgres_cancellation_when_effect_waits_on_job_row_then_no
     });
     client
         .execute(
-            "DELETE FROM sys_scheduled_jobs_v2 WHERE key = $1",
+            "DELETE FROM sys_scheduled_jobs_v1 WHERE key = $1",
             &[&cancellation_key],
         )
         .await
@@ -981,7 +981,7 @@ async fn given_native_postgres_cancellation_when_effect_waits_on_job_row_then_no
     client.batch_execute("BEGIN").await.unwrap();
     client
         .query_one(
-            "SELECT value FROM sys_scheduled_jobs_v2 WHERE key = $1 FOR UPDATE",
+            "SELECT value FROM sys_scheduled_jobs_v1 WHERE key = $1 FOR UPDATE",
             &[&job_key],
         )
         .await
@@ -1001,7 +1001,7 @@ async fn given_native_postgres_cancellation_when_effect_waits_on_job_row_then_no
                 .query_one(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = \
                      current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' \
-                     AND query LIKE '%UPDATE sys_scheduled_jobs_v2 SET value = value%')",
+                     AND query LIKE '%UPDATE sys_scheduled_jobs_v1 SET value = value%')",
                     &[],
                 )
                 .await
@@ -1022,7 +1022,7 @@ async fn given_native_postgres_cancellation_when_effect_waits_on_job_row_then_no
     });
     client
         .execute(
-            "INSERT INTO sys_scheduled_jobs_v2 (key, value) VALUES ($1, $2)",
+            "INSERT INTO sys_scheduled_jobs_v1 (key, value) VALUES ($1, $2)",
             &[&cancellation_key, &marker.as_ref()],
         )
         .await
@@ -1072,7 +1072,7 @@ async fn given_native_postgres_effect_racing_completion_when_both_commit_then_no
     client.batch_execute("BEGIN").await.unwrap();
     client
         .execute(
-            "INSERT INTO sys_scheduled_jobs_v2 (key, value) VALUES ($1, $2)",
+            "INSERT INTO sys_scheduled_jobs_v1 (key, value) VALUES ($1, $2)",
             &[&receipt_key, &b"x".as_slice()],
         )
         .await
@@ -1107,7 +1107,7 @@ async fn given_native_postgres_effect_racing_completion_when_both_commit_then_no
                 .query_one(
                     "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = \
                      current_database() AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' \
-                     AND query LIKE '%FROM sys_scheduled_jobs_v2 WHERE key IN%FOR UPDATE%')",
+                     AND query LIKE '%FROM sys_scheduled_jobs_v1 WHERE key IN%FOR UPDATE%')",
                     &[],
                 )
                 .await
@@ -1135,7 +1135,7 @@ async fn given_native_postgres_effect_racing_completion_when_both_commit_then_no
     let end = group.end().as_bytes().to_vec();
     let remaining: i64 = client
         .query_one(
-            "SELECT count(*) FROM sys_scheduled_jobs_v2 WHERE key >= $1 AND key < $2",
+            "SELECT count(*) FROM sys_scheduled_jobs_v1 WHERE key >= $1 AND key < $2",
             &[&prefix, &end],
         )
         .await
@@ -1747,4 +1747,76 @@ async fn verify_terminal_related_writes(
             .get("result_count"),
         Some(&AttributeValue::N("1".to_string())),
     );
+}
+
+#[tokio::test]
+async fn given_a_single_table_tokenized_transaction_when_retried_later_then_the_receipt_replays() {
+    let db = DatabaseManager::new_for_test_with_runtime_options(
+        super::DatabaseManagerRuntimeOptions::builder()
+            .enable_single_table_mode(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+    let table = TableName::new("token_identity");
+    db.create_table(&table_request(&table)).await.unwrap();
+    // No write time, so the manager adds one that differs on each attempt.
+    let unstamped = |token: &str, value: &str| {
+        let mut input = request(&table, token, value);
+        for item in &mut input.transact_items {
+            let put = item.put.as_mut().unwrap();
+            put.item = put
+                .item
+                .with_attribute_updates(
+                    &[storage_types::single_table_entity::UPDATED_AT_ATTR],
+                    &AttributeMap::new(),
+                )
+                .unwrap();
+        }
+        input.transact_items.push(TransactWriteItem {
+            put: None,
+            update: Some(storage_types::TransactUpdateRequest {
+                table_name: table.clone(),
+                key: KeyAttributes::from_iter([(
+                    "pk".to_string(),
+                    AttributeValue::S("updated".to_string()),
+                )]),
+                update_expression: "SET payload = :value".to_string(),
+                indexers: None,
+                condition_expression: None,
+                expression_attribute_names: None,
+                expression_attribute_values: Some(AttributeMap::from_iter([(
+                    ":value".to_string(),
+                    AttributeValue::S(value.to_string()),
+                )])),
+                return_values_on_condition_check_failure: None,
+            }),
+            delete: None,
+            condition_check: None,
+        });
+        input
+    };
+
+    db.transact_write_items_request(unstamped("wire", "accepted"))
+        .await
+        .unwrap();
+    db.transact_write_items(unstamped("library", "accepted"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    db.transact_write_items_request(unstamped("wire", "accepted"))
+        .await
+        .unwrap();
+    db.transact_write_items(unstamped("library", "accepted"))
+        .await
+        .unwrap();
+
+    let error = db
+        .transact_write_items_request(unstamped("wire", "changed"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.to_enum(),
+        StorageEnum::IdempotentParameterMismatch
+    ));
 }

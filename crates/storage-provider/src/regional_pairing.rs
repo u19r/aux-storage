@@ -92,13 +92,26 @@ pub(crate) async fn begin_pairing_in_attempt<A: RegionalPairingAttempt>(
 ) -> StorageResult<crate::SemanticDecision<PairId>> {
     use crate::SemanticDecision::{Accepted, Rejected};
     let table = attempt
-        .observe_table_update(name)
+        .observe_table_update(&name.catalog_name())
         .await?
+        .filter(|table| table.info.matches_table_name(name))
         .ok_or_else(|| StorageError::table_not_found(name))?;
+    if table.info.table_status != TableStatus::Active {
+        return Ok(Rejected(StorageError::validation(format!(
+            "table '{}' is not ACTIVE",
+            name.dynamodb_resource_name()
+        ))));
+    }
     if let Some(binding) = table.binding.regional.as_deref() {
         return Ok(
             if binding.peer == peer && binding.state == PairState::Seeding {
                 Accepted(binding.pair)
+            } else if binding.peer == peer && binding.state == PairState::Active {
+                Rejected(StorageError::validation(format!(
+                    "Failed to create a the new replica of table with name: ‘{}’ because one or \
+                     more replicas already existed as tables.",
+                    name.dynamodb_resource_name()
+                )))
             } else {
                 Rejected(StorageError::validation("the table already has a replica"))
             },
@@ -185,7 +198,7 @@ pub(crate) async fn abandon_pairing_in_attempt<A: RegionalPairingAttempt>(
     pair: PairId,
 ) -> StorageResult<bool> {
     // Before the first read: the cleanup must see every marker and progress
-    // row committed before the lock (`PAIR_END_CHANGE`).
+    // row committed before the lock (`CATALOG_CHANGE_AFTER_WRITERS`).
     attempt.lock_catalog_for_change(name).await?;
     let Some(table) = attempt.observe_table_update(name).await? else {
         return Ok(false);
@@ -198,7 +211,7 @@ pub(crate) async fn abandon_pairing_in_attempt<A: RegionalPairingAttempt>(
     {
         return Ok(false);
     }
-    attempt.clear_regional_progress(&table, pair)?;
+    attempt.clear_table_regional_progress(&table)?;
     attempt.clear_regional_markers(&table)?;
     attempt.store_regional_binding(&table, None).await?;
     attempt.finish_dynamo_write().await?;
@@ -607,7 +620,7 @@ where for<'native> P::Attempt<'native>: RegionalPairingAttempt
         let changed = storage_common::retry::retry_tries(
             self,
             self.attempt_deadlines(),
-            crate::constants::PAIR_END_CHANGE,
+            crate::constants::CATALOG_CHANGE_AFTER_WRITERS,
             |attempt_request, _| {
                 let name = name.clone();
                 async move {
@@ -630,13 +643,14 @@ where for<'native> P::Attempt<'native>: RegionalPairingAttempt
 
     async fn prepare_target(
         &self,
-        request: PrepareTarget,
+        mut request: PrepareTarget,
         local: RegionId,
         peer: RegionId,
         peer_name: &str,
     ) -> StorageResult<RegionalResponse> {
         let peer_name = peer_name.to_owned();
         let name = request.table.table_name.clone();
+        request.table.dynamodb_identity = self.dynamodb_identity();
         let request = Arc::new(request);
         let now = self.now();
         let response = storage_common::retry::retry_tries(

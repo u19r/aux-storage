@@ -1,4 +1,5 @@
-//! Refuse the superseded unsigned TTL layout before publishing a KV store.
+//! Record the TTL index format, and refuse any other format, before publishing
+//! a KV store.
 
 use storage_types::{InfrastructureContext, InfrastructureResultKind, StorageResult};
 
@@ -18,8 +19,7 @@ pub(crate) async fn initialize_index_format<A: KvAttempt>(attempt: &mut A) -> St
             Err(unsupported_format())
         };
     }
-    // An absent format key is a new store: the table-first layout has no
-    // reader of an earlier TTL index format.
+    // An absent format key is a new store.
     attempt.stage(vec![KvMutation::PutUnchunked {
         key: TTL_INDEX_FORMAT_KEY.to_vec(),
         value: vec![TTL_INDEX_FORMAT_VERSION],

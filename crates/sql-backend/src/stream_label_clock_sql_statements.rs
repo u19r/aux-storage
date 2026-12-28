@@ -32,11 +32,10 @@ pub(super) fn load_clock(engine: impl SqlLayout) -> SqlStatement {
 
 pub(super) fn store_clock(engine: impl SqlLayout, stamp: TimestampMillis) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "INSERT INTO {relation_sys_stream_label_clock} (singleton, enabled_at) VALUES (1, {}) \
-             ON CONFLICT (singleton) DO UPDATE SET enabled_at = excluded.enabled_at",
-            engine.engine().placeholder(1),
-            relation_sys_stream_label_clock = engine.relation_name("sys_stream_label_clock"),
+        crate::sql_template::sql_template!(engine,
+            "INSERT INTO " ["sys_stream_label_clock"],
+            " (singleton, enabled_at) VALUES (1, " {1},
+            ") ON CONFLICT (singleton) DO UPDATE SET enabled_at = excluded.enabled_at",
         ),
         vec![SqlValue::Integer(stamp.timestamp_millis())],
     )

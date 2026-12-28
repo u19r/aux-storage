@@ -1,16 +1,14 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::TimestampMillis;
 
 /// Unix timestamp in seconds with optional fractional precision (DynamoDB API
 /// shape).
-#[derive(
-    Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize, ToSchema, JsonSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(transparent)]
-#[schema(value_type = f64, example = 1_700_000_000.123)]
+#[cfg_attr(feature = "openapi", schema(value_type = f64, example = 1_700_000_000.123))]
 pub struct TimestampSecondsFractional(f64);
 
 impl TimestampSecondsFractional {

@@ -47,13 +47,36 @@ async fn assert_scan_case(store: &TestStore, case: &Value) {
     }
 
     let preconditions = case["preconditions"].as_array().unwrap();
+    let mut seeded = Vec::new();
     for precondition in preconditions {
-        assert_eq!(
-            precondition["operation"], "PutItem",
-            "precondition operation"
-        );
-        let request = PutItemRequest::try_from(precondition["request"].clone()).unwrap();
-        store.operations.put_item(request).await.unwrap();
+        let request = &precondition["request"];
+        match precondition["operation"].as_str().unwrap() {
+            "PutItem" => {
+                store
+                    .operations
+                    .put_item(PutItemRequest::try_from(request.clone()).unwrap())
+                    .await
+                    .unwrap();
+                seeded.push(&request["Item"]);
+            }
+            "BatchWriteItem" => {
+                let response = store
+                    .operations
+                    .batch_write_item(
+                        storage_types::BatchWriteItemRequest::try_from(request.clone()).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(response).unwrap()["UnprocessedItems"],
+                    json!({})
+                );
+                for entry in request["RequestItems"][table.as_ref()].as_array().unwrap() {
+                    seeded.push(&entry["PutRequest"]["Item"]);
+                }
+            }
+            other => panic!("unsupported Scan precondition {other}"),
+        }
     }
 
     let parsed = observe(async { ScanRequest::try_from(case["request"].clone()) }).await;
@@ -106,8 +129,7 @@ async fn assert_scan_case(store: &TestStore, case: &Value) {
     );
 
     // Scan is read-only, including validation failures and filtered pages.
-    for precondition in preconditions {
-        let item = &precondition["request"]["Item"];
+    for item in seeded {
         let mut key = serde_json::Map::new();
         key.insert("pk".to_owned(), item["pk"].clone());
         // Hash-only AWS behavioural tables carry no sort key.
@@ -124,7 +146,7 @@ async fn assert_scan_case(store: &TestStore, case: &Value) {
             .unwrap();
         let read = serde_json::to_value(read).unwrap();
         let mut expected_item: AttributeMap = serde_json::from_value(item.clone()).unwrap();
-        expected_item.normalize_numbers_for_write();
+        expected_item.normalize_for_write();
         assert_eq!(
             read["Item"],
             serde_json::to_value(expected_item).unwrap(),
@@ -1076,4 +1098,451 @@ scan_case!(
 scan_case!(
     given_select_non_specific_values_reject_projection_expression_scan_specific_control_when_scan_runs_then_aws_response_is_exact,
     "local/aws-behav/check_select_non_specific_values_reject_projection_expression.scan_specific_control.json"
+);
+
+#[tokio::test]
+async fn given_empty_tags_and_typed_resolution_times_when_scanned_then_filters_return_exact_items_and_counts()
+ {
+    let store = TestStore::new().await;
+    let outcome = AssertUnwindSafe(async {
+        let mut total = 0;
+        for line in include_str!("../fixtures/scan_cases.jsonl").lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            let source = row["source"].as_str().unwrap();
+            if source.starts_with("aws-filter-records/") {
+                total += 1;
+                assert_scan_case(&store, &load_fixture(source)).await;
+            }
+        }
+        assert!(total > 0);
+    })
+    .catch_unwind()
+    .await;
+    store.finish().await;
+    if let Err(panic) = outcome {
+        resume_unwind(panic);
+    }
+}
+
+fn resolution_records() -> [Value; 3] {
+    [
+        json!({"id":{"S":"item1"},"tag":{"S":""},"ResolvedAt":{"N":"1640995200"}}),
+        json!({"id":{"S":"item2"},"tag":{"S":""},"ResolvedAt":{"N":"1672531200"}}),
+        json!({"id":{"S":"item3"},"tag":{"S":"active"},"ResolvedAt":{"N":"0"}}),
+    ]
+}
+
+async fn resolution_table(store: &TestStore, indexed: bool) -> String {
+    use super::aws_behavioral_item_a_tests::{assert_ok, call};
+    let name = unique_table_name().as_ref().to_owned();
+    let mut create = json!({"TableName":name,"BillingMode":"PAY_PER_REQUEST","AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"}],"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}]});
+    if indexed {
+        create["AttributeDefinitions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"AttributeName":"tag","AttributeType":"S"}));
+        create["GlobalSecondaryIndexes"] = json!([{"IndexName":"by-tag","KeySchema":[{"AttributeName":"tag","KeyType":"HASH"}],"Projection":{"ProjectionType":"ALL"}}]);
+    }
+    assert_ok(call(store, "CreateTable", create).await);
+    name
+}
+
+async fn write_records(store: &TestStore, table: &str, items: &[Value]) -> (u16, Value) {
+    let puts: Vec<_> = items
+        .iter()
+        .map(|item| json!({"PutRequest":{"Item":item}}))
+        .collect();
+    super::aws_behavioral_item_a_tests::call(
+        store,
+        "BatchWriteItem",
+        json!({"RequestItems":{(table):puts}}),
+    )
+    .await
+}
+
+async fn filtered_page(store: &TestStore, table: &str, options: Value) -> Value {
+    use super::aws_behavioral_item_a_tests::{assert_ok, call};
+    let mut request = json!({"TableName":table,"ConsistentRead":true,"FilterExpression":"tag = :empty AND ResolvedAt > :zero","ExpressionAttributeValues":{":empty":{"S":""},":zero":{"N":"0"}}});
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(options.as_object().unwrap().clone());
+    assert_ok(call(store, "Scan", request).await)
+}
+
+fn sorted_records(body: &Value) -> Vec<Value> {
+    let mut rows = body.as_array().unwrap().clone();
+    rows.sort_by(|a, b| {
+        a["id"]["S"]
+            .as_str()
+            .unwrap()
+            .cmp(b["id"]["S"].as_str().unwrap())
+    });
+    rows
+}
+
+#[tokio::test]
+async fn given_seeded_resolution_records_when_overwritten_or_filtered_then_pages_and_reads_track_the_current_documents()
+ {
+    use super::aws_behavioral_item_a_tests::{assert_condition_failed, assert_ok, call, get};
+    let store = TestStore::new().await;
+    let table = resolution_table(&store, false).await;
+    let rows = resolution_records();
+    assert_eq!(
+        assert_ok(write_records(&store, &table, &rows).await)["UnprocessedItems"],
+        json!({})
+    );
+    let description = assert_ok(call(&store, "DescribeTable", json!({"TableName":table})).await);
+    let metadata = &description["Table"];
+    assert_eq!(
+        metadata["KeySchema"],
+        json!([{"AttributeName":"id","KeyType":"HASH"}])
+    );
+    assert_eq!(
+        metadata["AttributeDefinitions"],
+        json!([{"AttributeName":"id","AttributeType":"S"}])
+    );
+    assert_eq!(metadata["TableStatus"], "ACTIVE");
+    assert_eq!(metadata["DeletionProtectionEnabled"], false);
+    assert_eq!(
+        metadata["BillingModeSummary"]["BillingMode"],
+        "PAY_PER_REQUEST"
+    );
+    for field in [
+        "GlobalSecondaryIndexes",
+        "LocalSecondaryIndexes",
+        "StreamSpecification",
+        "LatestStreamArn",
+        "SSEDescription",
+        "RestoreSummary",
+    ] {
+        assert!(metadata.get(field).is_none(), "{field}");
+    }
+    let mut keys = Vec::new();
+    for row in &rows {
+        let key = json!({"id":row["id"]});
+        keys.push(key.clone());
+        assert_eq!(get(&store, &table, key).await.as_ref(), Some(row));
+    }
+    let batch = assert_ok(
+        call(
+            &store,
+            "BatchGetItem",
+            json!({"RequestItems":{(&table):{"Keys":keys,"ConsistentRead":true}}}),
+        )
+        .await,
+    );
+    assert_eq!(sorted_records(&batch["Responses"][&table]), rows);
+    let before = assert_ok(
+        call(
+            &store,
+            "Scan",
+            json!({"TableName":table,"ConsistentRead":true}),
+        )
+        .await,
+    );
+    assert_eq!(sorted_records(&before["Items"]), rows);
+    let mut options = json!({"Limit":1,"Select":"COUNT"});
+    let (mut pages, mut count, mut scanned) = (0, 0_u64, 0_u64);
+    loop {
+        let page = filtered_page(&store, &table, options.clone()).await;
+        pages += 1;
+        assert!(pages <= 4);
+        assert!(page.get("Items").is_none());
+        assert!(page["ScannedCount"].as_u64().unwrap() <= 1);
+        count += page["Count"].as_u64().unwrap();
+        scanned += page["ScannedCount"].as_u64().unwrap();
+        let Some(key) = page.get("LastEvaluatedKey") else {
+            break;
+        };
+        options["ExclusiveStartKey"] = key.clone();
+    }
+    assert!(pages >= 3);
+    assert_eq!((count, scanned), (2, 3));
+    let control = json!({"id":rows[2]["id"],"tag":{"S":"done"},"ResolvedAt":{"N":"1"}});
+    let denied = json!({"id":rows[0]["id"],"tag":{"S":"overwritten"}});
+    for (row, expected, succeeds) in [(&control, &control, true), (&denied, &rows[0], false)] {
+        let reply=call(&store,"PutItem",json!({"TableName":table,"Item":row,"ConditionExpression":"tag <> :e","ExpressionAttributeValues":{":e":{"S":""}}})).await;
+        if succeeds {
+            assert_ok(reply);
+        } else {
+            assert_condition_failed(&reply);
+        }
+        assert_eq!(
+            get(&store, &table, json!({"id":row["id"]})).await.as_ref(),
+            Some(expected)
+        );
+    }
+    let key = json!({"id":rows[2]["id"]});
+    for (value, with_note) in [("7", true), ("1700000000", false)] {
+        assert_ok(write_records(&store, &table, &rows).await);
+        assert_eq!(
+            filtered_page(&store, &table, json!({"Select":"COUNT"})).await["Count"],
+            2
+        );
+        let mut request = json!({"TableName":table,"Key":key,"UpdateExpression":"SET tag = :e, ResolvedAt = :t","ExpressionAttributeValues":{":e":{"S":""},":t":{"N":value}},"ReturnValues":"ALL_NEW"});
+        let mut modified = json!({"id":key["id"],"tag":{"S":""},"ResolvedAt":{"N":value}});
+        if with_note {
+            request["UpdateExpression"] = json!("SET tag = :e, ResolvedAt = :t, #n = :n");
+            request["ExpressionAttributeNames"] = json!({"#n":"note"});
+            request["ExpressionAttributeValues"][":n"] = json!({"S":"reopened"});
+            modified["note"] = json!({"S":"reopened"});
+        }
+        assert_eq!(
+            assert_ok(call(&store, "UpdateItem", request).await)["Attributes"],
+            modified
+        );
+        assert_eq!(
+            get(&store, &table, key.clone()).await,
+            Some(modified.clone())
+        );
+        assert_eq!(
+            filtered_page(&store, &table, json!({"Select":"COUNT"})).await["Count"],
+            3
+        );
+        if with_note {
+            assert_ok(write_records(&store, &table, &rows).await);
+            assert_eq!(
+                get(&store, &table, key.clone()).await.as_ref(),
+                Some(&rows[2])
+            );
+            let page = filtered_page(&store, &table, json!({})).await;
+            assert_eq!(page["ScannedCount"], 3);
+            assert_eq!(sorted_records(&page["Items"]), rows[..2]);
+            assert_eq!(
+                sorted_records(
+                    &assert_ok(call(&store, "Scan", json!({"TableName":table})).await)["Items"]
+                ),
+                rows
+            );
+        } else {
+            assert_ok(call(&store,"UpdateItem",json!({"TableName":table,"Key":{"id":rows[0]["id"]},"UpdateExpression":"REMOVE tag"})).await);
+            let page = filtered_page(&store, &table, json!({})).await;
+            assert_eq!(page["Count"], 2);
+            assert_eq!(sorted_records(&page["Items"]), [rows[1].clone(), modified]);
+        }
+    }
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_an_indexed_tag_when_a_write_sets_it_to_empty_then_valid_items_and_index_membership_survive()
+ {
+    use super::aws_behavioral_item_a_tests::{assert_ok, assert_validation, call, get, put};
+    let store = TestStore::new().await;
+    let indexed = resolution_table(&store, true).await;
+    let plain = resolution_table(&store, false).await;
+    let rows = resolution_records();
+    let error = "One or more parameter values are not valid. A value specified for a secondary \
+                 index key is not supported. The AttributeValue for a key attribute cannot \
+                 contain an empty string value. IndexName: by-tag, IndexKey: tag";
+    assert_validation(&write_records(&store, &indexed, &rows).await, error);
+    assert_eq!(
+        assert_ok(call(&store, "Scan", json!({"TableName":indexed})).await)["Count"],
+        0
+    );
+    assert_eq!(
+        assert_ok(write_records(&store, &indexed, &rows[2..]).await)["UnprocessedItems"],
+        json!({})
+    );
+    assert_validation(&put(&store, &indexed, rows[0].clone()).await, error);
+    let scan = assert_ok(call(&store, "Scan", json!({"TableName":indexed})).await);
+    assert_eq!(sorted_records(&scan["Items"]), rows[2..]);
+    let mut repaired = rows[0].clone();
+    repaired["tag"] = json!({"S":"resolved"});
+    assert_ok(put(&store, &indexed, repaired.clone()).await);
+    assert_eq!(
+        sorted_records(
+            &assert_ok(call(&store, "Scan", json!({"TableName":indexed})).await)["Items"]
+        ),
+        [repaired.clone(), rows[2].clone()]
+    );
+    for (tag, expected) in [("resolved", &repaired), ("active", &rows[2])] {
+        let query=assert_ok(call(&store,"Query",json!({"TableName":indexed,"IndexName":"by-tag","KeyConditionExpression":"tag = :p","ExpressionAttributeValues":{":p":{"S":tag}}})).await);
+        assert_eq!(query["Items"], json!([expected]));
+    }
+    let key = json!({"id":rows[2]["id"]});
+    assert_ok(put(&store, &plain, rows[2].clone()).await);
+    for (table, tag, valid) in [
+        (&indexed, "resolved", true),
+        (&indexed, "", false),
+        (&plain, "", true),
+    ] {
+        let update=call(&store,"UpdateItem",json!({"TableName":table,"Key":key,"UpdateExpression":"SET tag = :v","ExpressionAttributeValues":{":v":{"S":tag}}})).await;
+        if valid {
+            assert_ok(update);
+        } else {
+            assert_validation(
+                &update,
+                "One or more parameter values are not valid. The update expression attempted to \
+                 update a secondary index key to a value that is not supported. The \
+                 AttributeValue for a key attribute cannot contain an empty string value.",
+            );
+        }
+        let mut expected = rows[2].clone();
+        expected["tag"] = json!({"S":if valid {tag} else {"resolved"}});
+        assert_eq!(
+            get(&store, table, key.clone()).await,
+            Some(expected.clone())
+        );
+        if table == &indexed {
+            let matches=assert_ok(call(&store,"Query",json!({"TableName":indexed,"IndexName":"by-tag","KeyConditionExpression":"tag = :p","ExpressionAttributeValues":{":p":{"S":"resolved"}}})).await);
+            assert_eq!(
+                sorted_records(&matches["Items"]),
+                [repaired.clone(), expected]
+            );
+        }
+    }
+    assert_ok(
+        call(
+            &store,
+            "UpdateItem",
+            json!({"TableName":indexed,"Key":key,"UpdateExpression":"REMOVE tag"}),
+        )
+        .await,
+    );
+    let mut expected = rows[2].clone();
+    expected.as_object_mut().unwrap().remove("tag");
+    assert_eq!(get(&store, &indexed, key).await, Some(expected));
+    let members = assert_ok(
+        call(
+            &store,
+            "Scan",
+            json!({"TableName":indexed,"IndexName":"by-tag"}),
+        )
+        .await,
+    );
+    assert_eq!(members["Items"], json!([repaired]));
+    store.finish().await;
+}
+
+macro_rules! scan_filter_family {
+    ($name:ident, $source:literal, $count:literal) => {
+        #[tokio::test]
+        async fn $name() {
+            let store = TestStore::new().await;
+            let result = AssertUnwindSafe(async {
+                for n in 1..=$count {
+                    let source = format!("aws-scan-filters/{}.{n}.json", $source);
+                    assert_scan_case(&store, &load_fixture(&source)).await;
+                }
+            })
+            .catch_unwind()
+            .await;
+            store.finish().await;
+            if let Err(panic) = result {
+                resume_unwind(panic);
+            }
+        }
+    };
+}
+scan_filter_family!(
+    scan_filter_source_scan_filter_between_operator_rejected_for_bs_and_ns_operands,
+    "check_scan_filter_between_operator_rejected_for_bs_and_ns_operands",
+    3
+);
+scan_filter_family!(
+    scan_filter_source_scan_filter_contains_exact_member_and_size_of_bs_and_ns,
+    "check_scan_filter_contains_exact_member_and_size_of_bs_and_ns",
+    7
+);
+scan_filter_family!(
+    scan_filter_source_scan_filter_contains_operand_type_matrix_legacy_and_expression,
+    "check_scan_filter_contains_operand_type_matrix_legacy_and_expression",
+    3
+);
+scan_filter_family!(
+    scan_filter_source_scan_filter_not_contains_operand_type_matrix_legacy_and_expression,
+    "check_scan_filter_not_contains_operand_type_matrix_legacy_and_expression",
+    3
+);
+scan_filter_family!(
+    scan_filter_source_scan_filter_expression_lt_gt_non_orderable_operand_rejected,
+    "check_scan_filter_expression_lt_gt_non_orderable_operand_rejected",
+    6
+);
+scan_filter_family!(
+    scan_filter_source_scan_filter_size_counts_utf16_code_units_not_bytes,
+    "check_scan_filter_size_counts_utf16_code_units_not_bytes",
+    5
+);
+scan_filter_family!(
+    scan_filter_source_scan_filter_size_function_name_is_case_sensitive,
+    "check_scan_filter_size_function_name_is_case_sensitive",
+    3
+);
+scan_filter_family!(
+    scan_filter_source_scan_filterexpression_key_path_through_function_or_alias_rejected,
+    "check_scan_filterexpression_key_path_through_function_or_alias_rejected",
+    10
+);
+scan_filter_family!(
+    scan_filter_source_scan_filter_expression_le_and_lt_on_numeric_decimals_and_negatives,
+    "check_scan_filter_expression_le_and_lt_on_numeric_decimals_and_negatives",
+    2
+);
+scan_filter_family!(
+    scan_filter_source_scan_filter_expression_le_ge_and_binary_begins_with,
+    "check_scan_filter_expression_le_ge_and_binary_begins_with",
+    4
+);
+scan_filter_family!(
+    scan_filter_source_scan_filter_le_lt_ge_binary_attribute_and_legacy_between_unsigned_byte_order,
+    "check_scan_filter_le_lt_ge_binary_attribute_and_legacy_between_unsigned_byte_order",
+    4
+);
+
+// Additional AWS range request cases.
+scan_case!(
+    source_scan_returns_all_items,
+    "aws-range/check_scan_returns_all_items.json"
+);
+scan_case!(
+    source_scan_with_filter,
+    "aws-range/check_scan_with_filter.json"
+);
+scan_case!(
+    source_scan_totalsegments_above_the_model_maximum_rejected_ordinary_scan,
+    "aws-range/check_scan_totalsegments_above_the_model_maximum_rejected.ordinary_scan.json"
+);
+scan_case!(
+    source_scan_filter_ne_and_not_contains_on_missing_attribute_ne,
+    "aws-range/check_scan_filter_ne_and_not_contains_on_missing_attribute.ne.json"
+);
+scan_case!(
+    source_scan_filter_ne_and_not_contains_on_missing_attribute_absent_contains,
+    "aws-range/check_scan_filter_ne_and_not_contains_on_missing_attribute.absent_contains.json"
+);
+scan_case!(
+    source_scan_filter_ne_and_not_contains_on_missing_attribute_exists,
+    "aws-range/check_scan_filter_ne_and_not_contains_on_missing_attribute.exists.json"
+);
+scan_case!(
+    source_scan_filter_ne_and_not_contains_on_missing_attribute_absent,
+    "aws-range/check_scan_filter_ne_and_not_contains_on_missing_attribute.absent.json"
+);
+scan_case!(
+    source_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected_mix_0,
+    "aws-range/check_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected.mix_0.\
+     json"
+);
+scan_case!(
+    source_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected_mix_2,
+    "aws-range/check_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected.mix_2.\
+     json"
+);
+scan_case!(
+    source_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected_mix_4,
+    "aws-range/check_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected.mix_4.\
+     json"
+);
+scan_case!(
+    source_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected_mix_5,
+    "aws-range/check_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected.mix_5.\
+     json"
+);
+scan_case!(
+    source_query_key_condition_duplicate_sort_key_clause_and_nested_path_rejected_final_control,
+    "aws-range/check_query_key_condition_duplicate_sort_key_clause_and_nested_path_rejected.\
+     final_control.json"
 );

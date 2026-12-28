@@ -1,4 +1,7 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    borrow::Cow,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -10,31 +13,55 @@ use crate::{
     constants::{READ_SEQUENCE_TOKEN_MAX_BYTES, READ_SEQUENCE_TOKEN_VERSION},
 };
 
-#[derive(Clone, Serialize, Deserialize)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-#[serde(rename_all = "camelCase")]
-pub struct ReadSequenceToken {
-    pub version: u8,
-    pub request_digest: String,
-    pub metadata_digest: String,
-    pub consistency: ReadSequenceConsistency,
-    pub next_node_ordinal: usize,
+macro_rules! define_token {
+    ($($(#[$field_attr:meta])* $field:ident: $field_type:ty,)+) => {
+        #[derive(Clone, Serialize, Deserialize)]
+        #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+        #[serde(rename_all = "camelCase")]
+        pub struct ReadSequenceToken {
+            $($(#[$field_attr])* pub $field: $field_type,)+
+            pub integrity: String,
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ReadSequenceTokenWithoutIntegrity<'token> {
+            $($(#[$field_attr])* $field: &'token $field_type,)+
+            integrity: &'static str,
+        }
+
+        fn token_without_integrity(
+            token: &ReadSequenceToken,
+        ) -> ReadSequenceTokenWithoutIntegrity<'_> {
+            ReadSequenceTokenWithoutIntegrity {
+                $($field: &token.$field,)+
+                integrity: "",
+            }
+        }
+    };
+}
+
+define_token! {
+    version: u8,
+    request_digest: String,
+    metadata_digest: String,
+    consistency: ReadSequenceConsistency,
+    next_node_ordinal: usize,
     /// A Query may resume at a later invocation without a key cursor when
     /// the prior invocation finished exactly at the page budget.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub invocation_ordinal: Option<u32>,
+    invocation_ordinal: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub query_cursor: Option<ExclusiveStartKey>,
+    query_cursor: Option<ExclusiveStartKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub query_continuations: Option<Vec<ReadSequenceQueryContinuation>>,
+    query_continuations: Option<Vec<ReadSequenceQueryContinuation>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub replay_pages: Option<Vec<ReadSequenceReplayPage>>,
+    replay_pages: Option<Vec<ReadSequenceReplayPage>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider_continuation: Option<String>,
-    pub completed_nodes: Vec<usize>,
-    pub issued_at_epoch_seconds: i64,
-    pub expires_at_epoch_seconds: i64,
-    pub integrity: String,
+    provider_continuation: Option<String>,
+    completed_nodes: Vec<usize>,
+    issued_at_epoch_seconds: i64,
+    expires_at_epoch_seconds: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -56,34 +83,13 @@ pub struct ReadSequenceReplayPage {
     pub start_invocation_ordinal: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_cursor: Option<ExclusiveStartKey>,
+    /// The page's item limit after earlier nodes used the request budget. A
+    /// replay reads with exactly this limit so it sees the same page.
+    pub item_limit: u32,
     /// None means this was the ancestor's final page.
     pub next_invocation_ordinal: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<ExclusiveStartKey>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ReadSequenceTokenWithoutIntegrity<'token> {
-    version: u8,
-    request_digest: &'token str,
-    metadata_digest: &'token str,
-    consistency: &'token ReadSequenceConsistency,
-    next_node_ordinal: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    invocation_ordinal: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    query_cursor: Option<&'token ExclusiveStartKey>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    query_continuations: Option<&'token [ReadSequenceQueryContinuation]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    replay_pages: Option<&'token [ReadSequenceReplayPage]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider_continuation: Option<&'token str>,
-    completed_nodes: &'token [usize],
-    issued_at_epoch_seconds: i64,
-    expires_at_epoch_seconds: i64,
-    integrity: &'static str,
 }
 
 impl ReadSequenceToken {
@@ -111,12 +117,25 @@ impl ReadSequenceToken {
     }
 }
 
+impl ReadSequenceRequest {
+    /// A continuation binds both the request limits and the original graph,
+    /// including the difference between implicit and explicit outputs.
+    pub fn continuation_digests(&self) -> Result<(String, String), StorageError> {
+        let request_digest = read_sequence_request_digest(self)?;
+        let graph =
+            serde_json::to_vec(&(&self.nodes, self.outputs.as_deref())).map_err(|error| {
+                StorageError::internal(&format!("serialize ReadSequence graph digest: {error}"))
+            })?;
+        let metadata_digest = Uuid::new_v5(&Uuid::NAMESPACE_OID, &graph).to_string();
+        Ok((request_digest, metadata_digest))
+    }
+}
+
 pub fn prepare_resume_token(
     request: &mut ReadSequenceRequest,
-    metadata_digest: &str,
-) -> Result<(Option<ReadSequenceToken>, Option<String>), StorageError> {
+) -> Result<Option<ReadSequenceToken>, StorageError> {
     let Some(raw_token) = request.next_sequence_token.take() else {
-        return Ok((None, None));
+        return Ok(None);
     };
     let token = decode_read_sequence_token(&raw_token)?;
     if token.version != READ_SEQUENCE_TOKEN_VERSION
@@ -125,11 +144,11 @@ pub fn prepare_resume_token(
     {
         return Err(read_sequence_error(ReadSequenceValidationError::StaleToken));
     }
-    let request_digest = read_sequence_request_digest(request)?;
+    let (request_digest, metadata_digest) = request.continuation_digests()?;
     if token.request_digest != request_digest || token.metadata_digest != metadata_digest {
         return Err(read_sequence_error(ReadSequenceValidationError::StaleToken));
     }
-    Ok((Some(token), Some(request_digest)))
+    Ok(Some(token))
 }
 
 pub fn validate_resume_token_shape(
@@ -171,9 +190,14 @@ pub fn encode_read_sequence_token(token: &ReadSequenceToken) -> Result<String, S
 }
 
 pub fn read_sequence_request_digest(request: &ReadSequenceRequest) -> Result<String, StorageError> {
-    let mut digest_request = request.clone();
-    digest_request.next_sequence_token = None;
-    let payload = serde_json::to_vec(&digest_request).map_err(|error| {
+    let digest_request = if request.next_sequence_token.is_some() {
+        let mut without_token = request.clone();
+        without_token.next_sequence_token = None;
+        Cow::Owned(without_token)
+    } else {
+        Cow::Borrowed(request)
+    };
+    let payload = serde_json::to_vec(digest_request.as_ref()).map_err(|error| {
         StorageError::internal(&format!("serialize ReadSequence request digest: {error}"))
     })?;
     Ok(Uuid::new_v5(&Uuid::NAMESPACE_OID, &payload).to_string())
@@ -212,30 +236,11 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     encoded
 }
 
-fn token_without_integrity(token: &ReadSequenceToken) -> ReadSequenceTokenWithoutIntegrity<'_> {
-    ReadSequenceTokenWithoutIntegrity {
-        version: token.version,
-        request_digest: &token.request_digest,
-        metadata_digest: &token.metadata_digest,
-        consistency: &token.consistency,
-        next_node_ordinal: token.next_node_ordinal,
-        invocation_ordinal: token.invocation_ordinal,
-        query_cursor: token.query_cursor.as_ref(),
-        query_continuations: token.query_continuations.as_deref(),
-        replay_pages: token.replay_pages.as_deref(),
-        provider_continuation: token.provider_continuation.as_deref(),
-        completed_nodes: &token.completed_nodes,
-        issued_at_epoch_seconds: token.issued_at_epoch_seconds,
-        expires_at_epoch_seconds: token.expires_at_epoch_seconds,
-        integrity: "",
-    }
-}
-
 fn has_valid_resume_frontier(token: &ReadSequenceToken, plan: &ReadSequencePlan) -> bool {
     let Some(dependencies) = plan.graph.dependencies.get(token.next_node_ordinal) else {
         return false;
     };
-    token.next_node_ordinal < plan.nodes.len()
+    token.next_node_ordinal < plan.request.nodes.len()
         && has_valid_completed_nodes(token, plan)
         && dependencies.iter().all(|dependency| {
             token
@@ -251,7 +256,7 @@ fn has_valid_completed_nodes(token: &ReadSequenceToken, plan: &ReadSequencePlan)
     token
         .completed_nodes
         .iter()
-        .all(|node| *node < plan.nodes.len())
+        .all(|node| *node < plan.request.nodes.len())
         && token
             .completed_nodes
             .windows(2)
@@ -277,10 +282,11 @@ fn has_valid_query_continuations(token: &ReadSequenceToken, plan: &ReadSequenceP
                     .all(|pair| pair[0].node_ordinal < pair[1].node_ordinal)
                 && continuations[0].node_ordinal == token.next_node_ordinal
                 && continuations.iter().all(|continuation| {
-                    continuation.node_ordinal < plan.nodes.len()
+                    continuation.node_ordinal < plan.request.nodes.len()
                         && !token.completed_nodes.contains(&continuation.node_ordinal)
                         && matches!(
-                            plan.nodes
+                            plan.request
+                                .nodes
                                 .get(continuation.node_ordinal)
                                 .map(|node| &node.operation),
                             Some(ReadSequenceNodeOperation::Query(_))
@@ -308,7 +314,8 @@ fn has_valid_replay_pages(token: &ReadSequenceToken, plan: &ReadSequencePlan) ->
                     .binary_search(&page.node_ordinal)
                     .is_ok()
                     && matches!(
-                        plan.nodes
+                        plan.request
+                            .nodes
                             .get(page.node_ordinal)
                             .map(|node| &node.operation),
                         Some(ReadSequenceNodeOperation::Query(_))
@@ -318,18 +325,14 @@ fn has_valid_replay_pages(token: &ReadSequenceToken, plan: &ReadSequencePlan) ->
                         .next_invocation_ordinal
                         .is_none_or(|next| next >= page.start_invocation_ordinal)
             })
-            && pages
-                .windows(2)
-                .all(|pair| depends_on_node(plan, pair[1].node_ordinal, pair[0].node_ordinal))
-            && pages.last().is_some_and(|page| {
-                depends_on_node(plan, token.next_node_ordinal, page.node_ordinal)
+            && pages.windows(2).all(|pair| {
+                plan.graph
+                    .depends_on(pair[1].node_ordinal, pair[0].node_ordinal)
             })
-    })
-}
-
-fn depends_on_node(plan: &ReadSequencePlan, node: usize, ancestor: usize) -> bool {
-    plan.graph.dependencies[node].iter().any(|dependency| {
-        dependency.index() == ancestor || depends_on_node(plan, dependency.index(), ancestor)
+            && pages.last().is_some_and(|page| {
+                plan.graph
+                    .depends_on(token.next_node_ordinal, page.node_ordinal)
+            })
     })
 }
 
@@ -349,7 +352,8 @@ fn has_valid_resume_continuation_state(token: &ReadSequenceToken, plan: &ReadSeq
             || has_query_continuations
             || has_provider_continuation
             || matches!(
-                plan.nodes
+                plan.request
+                    .nodes
                     .get(token.next_node_ordinal)
                     .map(|node| &node.operation),
                 Some(ReadSequenceNodeOperation::Query(_))

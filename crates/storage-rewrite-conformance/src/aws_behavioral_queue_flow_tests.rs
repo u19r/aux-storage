@@ -103,12 +103,16 @@ fn bodies(messages: &[MessageResponse]) -> Vec<&str> {
 
 /// `(visible, not visible, delayed)`, the three approximate counters.
 async fn counters(store: &TestStore, url: &str) -> (u64, u64, u64) {
-    let (_, counts) = store
+    let (queue, counts) = store
         .queue_operations
         .get_queue_with_message_counts(url)
         .await
         .expect("counts")
         .expect("queue exists");
+    assert_eq!(
+        queue.queue_url, url,
+        "counts and metadata identify the same queue"
+    );
     (counts.visible, counts.not_visible, counts.delayed)
 }
 
@@ -188,47 +192,52 @@ async fn given_five_messages_when_received_released_and_deleted_then_counters_fo
 }
 
 /// AWS behavioural: check_approximate_receive_count_increments.py,
-/// check_receive_count_and_first_receive_timestamp_invariants_across_redeliveries.py
-///
-/// `ApproximateFirstReceiveTimestamp` is never produced (writing/sqs_parity.md,
-/// behavioural difference 13), so its assertions are left out.
+/// check_receive_count_and_first_receive_timestamp_invariants_across_redeliveries.py,
+/// check_receive_count_increments.py
 #[tokio::test]
-async fn given_message_when_redelivered_after_expiry_then_receive_count_rises_and_sent_timestamp_holds()
+async fn given_message_when_lease_expires_or_is_released_then_receive_count_rises_and_identity_holds()
  {
     let store = TestStore::new().await;
-    let url = create(&store, "count_expiry", &[]).await;
-    send(&store, &url, "counted").await;
-    let mut sent_timestamps = Vec::new();
-    for count in ["1", "2", "3"] {
-        let received = receive(&store, &url, 1, 2).await;
-        assert_eq!(received.len(), 1, "delivery {count}");
-        assert_eq!(
-            attribute(&received[0], "ApproximateReceiveCount"),
-            Some(count)
-        );
-        let sent_at = attribute(&received[0], "SentTimestamp").map(str::to_owned);
-        assert_eq!(sent_at.as_deref().map(str::len), Some(13), "13 digits");
-        sent_timestamps.push(sent_at);
-        assert!(receive(&store, &url, 1, 2).await.is_empty(), "hidden");
-        store.advance_time(Duration::from_secs(3));
+    for (visibility, elapsed, counts) in [(2, 3, 3), (30, 0, 2)] {
+        let url = create(&store, "redelivery", &[]).await;
+        let sent_id = send(&store, &url, "counted").await;
+        let mut timestamps = None;
+        let mut previous_receipt = None;
+        for count in 1..=counts {
+            let received = receive(&store, &url, 1, visibility).await;
+            assert_eq!(received.len(), 1, "delivery {count}");
+            let message = &received[0];
+            assert_eq!(message.message_id, sent_id);
+            let expected_count = count.to_string();
+            assert_eq!(
+                attribute(message, "ApproximateReceiveCount"),
+                Some(expected_count.as_str())
+            );
+            let current = ["SentTimestamp", "ApproximateFirstReceiveTimestamp"].map(|name| {
+                let value = attribute(message, name).unwrap();
+                assert_eq!(value.len(), 13, "{name}");
+                value.to_owned()
+            });
+            assert!(current[1] >= current[0], "first receive precedes send");
+            if let Some(previous) = &timestamps {
+                assert_eq!(&current, previous);
+            }
+            timestamps = Some(current);
+            if let Some(previous) = &previous_receipt {
+                assert_ne!(&message.receipt_handle, previous);
+            }
+            previous_receipt = Some(message.receipt_handle.clone());
+            assert!(
+                receive(&store, &url, 1, visibility).await.is_empty(),
+                "hidden"
+            );
+            if elapsed == 0 {
+                set_visibility(&store, &url, message, 0).await;
+            } else {
+                store.advance_time(Duration::from_secs(elapsed));
+            }
+        }
     }
-    assert!(sent_timestamps.windows(2).all(|pair| pair[0] == pair[1]));
-    store.finish().await;
-}
-
-/// AWS behavioural: check_receive_count_increments.py
-#[tokio::test]
-async fn given_message_when_released_with_visibility_zero_then_receive_count_goes_one_then_two() {
-    let store = TestStore::new().await;
-    let url = create(&store, "count_release", &[]).await;
-    send(&store, &url, "released").await;
-    let first = receive(&store, &url, 1, 30).await;
-    assert_eq!(attribute(&first[0], "ApproximateReceiveCount"), Some("1"));
-    set_visibility(&store, &url, &first[0], 0).await;
-    let second = receive(&store, &url, 1, 30).await;
-    assert_eq!(second.len(), 1);
-    assert_eq!(attribute(&second[0], "ApproximateReceiveCount"), Some("2"));
-    assert_ne!(second[0].receipt_handle, first[0].receipt_handle);
     store.finish().await;
 }
 
@@ -650,6 +659,7 @@ async fn given_handle_of_deleted_queue_when_same_name_recreated_then_handle_is_r
         .await
         .expect("delete queue");
 
+    store.advance_time(Duration::from_secs(60));
     let new_url = create_named(&store, &name, &[]).await;
     send(&store, &new_url, "new-generation").await;
     let delete = store
@@ -817,5 +827,126 @@ async fn given_heartbeat_every_two_seconds_when_pollers_receive_then_held_messag
     store.advance_time(Duration::from_secs(12));
     let late = receive(&store, &url, 10, 30).await;
     assert!(late.iter().all(|m| m.body != "heartbeated"));
+    store.finish().await;
+}
+
+/// AWS behavioural:
+/// check_per_message_delay_seconds_overrides_queue_delay_both_directions.py,
+/// check_queue_delay_change_is_retroactive_for_fifo_but_not_standard.py
+/// (standard arm).
+#[tokio::test]
+async fn given_queue_and_message_delays_when_defaults_change_then_explicit_delays_win_and_accepted_messages_keep_their_due_time()
+ {
+    let store = TestStore::new().await;
+    let slow = create(&store, "delay_slow", &[("DelaySeconds", "15".to_owned())]).await;
+    let fast = create(&store, "delay_fast", &[]).await;
+    send_with(&store, &slow, "slow-default", None, None).await;
+    send_with(&store, &slow, "slow-zero", Some(0), None).await;
+    send_with(&store, &fast, "fast-default", None, None).await;
+    send_with(&store, &fast, "fast-delayed", Some(15), None).await;
+    assert_eq!(
+        bodies(&receive(&store, &slow, 10, 300).await),
+        ["slow-zero"]
+    );
+    assert_eq!(
+        bodies(&receive(&store, &fast, 10, 300).await),
+        ["fast-default"]
+    );
+    store
+        .queue_operations
+        .set_queue_attributes(
+            &slow,
+            HashMap::from([("DelaySeconds".to_owned(), "0".to_owned())]),
+        )
+        .await
+        .unwrap();
+    store
+        .queue_operations
+        .set_queue_attributes(
+            &fast,
+            HashMap::from([("DelaySeconds".to_owned(), "15".to_owned())]),
+        )
+        .await
+        .unwrap();
+    send(&store, &slow, "slow-new-default").await;
+    send(&store, &fast, "fast-new-default").await;
+    assert_eq!(
+        bodies(&receive(&store, &slow, 10, 300).await),
+        ["slow-new-default"]
+    );
+    assert!(receive(&store, &fast, 10, 300).await.is_empty());
+    store.advance_time(Duration::from_secs(16));
+    assert_eq!(
+        bodies(&receive(&store, &slow, 10, 300).await),
+        ["slow-default"]
+    );
+    let received = receive(&store, &fast, 10, 300).await;
+    let mut received = bodies(&received);
+    received.sort();
+    assert_eq!(received, ["fast-delayed", "fast-new-default"]);
+    store.finish().await;
+}
+
+/// AWS behavioural:
+/// check_conc_limits_and_fanout_in_flight_disjoint_and_cmv_zero_redelivers_exact_subset.
+/// py
+#[tokio::test]
+async fn given_concurrent_claims_when_one_subset_is_released_then_only_that_subset_redelivers_once_with_incremented_counts()
+ {
+    let store = TestStore::new().await;
+    let url = create(&store, "released_subset", &[]).await;
+    for index in 0..30 {
+        send(&store, &url, &format!("parcel-{index}")).await;
+    }
+    let (a, b, c) = tokio::join!(
+        receive(&store, &url, 10, 300),
+        receive(&store, &url, 10, 300),
+        receive(&store, &url, 10, 300)
+    );
+    let claimed = [a, b, c].into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(claimed.len(), 30);
+    let ids = claimed
+        .iter()
+        .map(|message| message.message_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids.len(), 30);
+    for message in &claimed {
+        assert_eq!(attribute(message, "ApproximateReceiveCount"), Some("1"));
+    }
+    let selected = &claimed[..10];
+    let results = store
+        .queue_operations
+        .change_message_visibilities(
+            &url,
+            selected
+                .iter()
+                .map(|message| (handle(message), DurationSeconds::from(0)))
+                .collect(),
+        )
+        .await
+        .unwrap();
+    assert!(results.iter().all(Result::is_ok));
+    let (a, b, c) = tokio::join!(
+        receive(&store, &url, 10, 300),
+        receive(&store, &url, 10, 300),
+        receive(&store, &url, 10, 300)
+    );
+    let redelivered = [a, b, c].into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(redelivered.len(), selected.len());
+    let ids = redelivered
+        .iter()
+        .map(|message| message.message_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        ids,
+        selected
+            .iter()
+            .map(|message| message.message_id.clone())
+            .collect()
+    );
+    for message in &redelivered {
+        assert_eq!(attribute(message, "ApproximateReceiveCount"), Some("2"));
+    }
+    assert!(receive(&store, &url, 10, 300).await.is_empty());
     store.finish().await;
 }

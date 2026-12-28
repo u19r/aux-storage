@@ -1,35 +1,14 @@
 //! Ordered stream reads on the caller's SQL attempt.
 use storage_types::{StorageError, StorageResult, StreamItemId, StreamName};
 use stream_provider::{
-    StreamItem, StreamReadKind, StreamReadRequest, StreamReadResult, StreamRowPage,
-    StreamRowReadKind, SystemStreamHistoryRead, SystemStreamHistoryReadPage,
+    StreamItem, StreamPartitioningMode, StreamReadRequest, StreamRowPage, SystemStreamHistoryRead,
+    SystemStreamHistoryReadPage,
 };
 
 use super::{row, sql_statements};
 use crate::{
     ReadProtection, SqlAttempt, SqlLayout, catalog::SqlCatalogAttempt, constants::STREAM_READ_BYTES,
 };
-
-pub(crate) async fn read_stream<A: SqlAttempt>(
-    attempt: &mut A,
-    engine: impl SqlLayout,
-    protection: ReadProtection,
-    request: StreamReadKind<'_>,
-) -> StorageResult<StreamReadResult> {
-    match request.read {
-        StreamRowReadKind::Page(read) => {
-            read_stream_rows(attempt, engine, protection, request.stream, read)
-                .await
-                .map(StreamReadResult::Items)
-        }
-        StreamRowReadKind::Point {
-            partitioning_mode: _,
-            item_id,
-        } => read_stream_item(attempt, engine, protection, request.stream, item_id)
-            .await
-            .map(StreamReadResult::Item),
-    }
-}
 
 pub(crate) async fn read_system_history_pages<A: SqlAttempt>(
     attempt: &mut A,
@@ -40,10 +19,7 @@ pub(crate) async fn read_system_history_pages<A: SqlAttempt>(
     let retired = crate::stream_allocation::load_retired_offsets(
         attempt,
         engine,
-        &reads
-            .iter()
-            .map(|read| read.after.clone())
-            .collect::<Vec<_>>(),
+        reads.iter().map(|read| &read.after),
     )
     .await?;
     let statements = reads
@@ -65,10 +41,14 @@ pub(crate) async fn read_system_history_pages<A: SqlAttempt>(
         let records = page
             .rows
             .into_iter()
-            .map(row::decode_entry_row)
+            .map(|row| row::decode_entry_row(row).map(|record| (record, None)))
             .collect::<StorageResult<Vec<_>>>()?;
-        histories.extend(records.iter().map(|record| record.history_id));
-        result.push((records, more, retired_through));
+        histories.extend(records.iter().map(|(record, _)| record.history_id));
+        result.push(SystemStreamHistoryReadPage {
+            records,
+            more,
+            retired_through,
+        });
     }
     let mut histories = histories.into_iter().collect::<Vec<_>>();
     histories.sort_by(|left, right| left.as_ref().cmp(right.as_ref()));
@@ -79,95 +59,62 @@ pub(crate) async fn read_system_history_pages<A: SqlAttempt>(
         .into_iter()
         .zip(states)
         .collect::<std::collections::HashMap<_, _>>();
-    let result = result
-        .into_iter()
-        .map(|(records, more, retired_through)| {
-            let records = records
-                .into_iter()
-                .map(|record| {
-                    let state = states
-                        .get(&record.history_id)
-                        .ok_or_else(|| {
-                            StorageError::internal("SQL incarnation observation missing")
-                        })?
-                        .clone();
-                    Ok((record, state))
-                })
-                .collect::<StorageResult<Vec<_>>>()?;
-            Ok(SystemStreamHistoryReadPage {
-                records,
-                more,
-                retired_through,
-            })
-        })
-        .collect::<StorageResult<Vec<_>>>()?;
+    for (record, state) in result.iter_mut().flat_map(|page| &mut page.records) {
+        *state = states
+            .get(&record.history_id)
+            .ok_or_else(|| StorageError::internal("SQL incarnation observation missing"))?
+            .clone();
+    }
     Ok(result)
 }
 
-async fn read_stream_rows<A: SqlAttempt>(
-    attempt: &mut A,
-    engine: impl SqlLayout,
-    protection: ReadProtection,
-    stream: &storage_types::StreamName,
-    request: &StreamReadRequest,
-) -> StorageResult<StreamRowPage> {
-    let page = attempt
-        .query(
-            sql_statements::read_rows(engine, stream, request),
-            protection,
-            STREAM_READ_BYTES,
-        )
-        .await?;
-    decode_row_page(page)
-}
-
-pub(crate) async fn read_stream_item<A: SqlAttempt>(
-    attempt: &mut A,
-    engine: impl SqlLayout,
-    protection: ReadProtection,
-    stream: &storage_types::StreamName,
-    item_id: StreamItemId,
-) -> StorageResult<Option<StreamItem>> {
-    let page = attempt
-        .query(
-            sql_statements::read_item(engine, stream, item_id),
-            protection,
-            STREAM_READ_BYTES,
-        )
-        .await?;
-    decode_row_item(page, (stream, item_id))
-}
-
-fn decode_row_item(
-    page: crate::SqlQueryPage,
-    address: (&StreamName, StreamItemId),
-) -> StorageResult<Option<StreamItem>> {
-    if page.more || page.rows.len() > 1 {
-        return Err(StorageError::internal("SQL stream item read is not unique"));
-    }
-    let Some(row) = page.rows.into_iter().next() else {
-        return Ok(None);
-    };
-    let row = row::decode_stream_row(row)?;
-    row.require_address(address.0, address.1)?;
-    Ok(Some(row))
-}
-
-pub(crate) async fn read_user_page_through<A: SqlAttempt>(
+pub(crate) async fn read_stream_position<A: SqlAttempt>(
     catalog: &mut SqlCatalogAttempt<'_, A, impl SqlLayout>,
     stream: &StreamName,
-    request: &StreamReadRequest,
-    through: StreamItemId,
-) -> StorageResult<StreamRowPage> {
+    _mode: StreamPartitioningMode,
+    target: Option<StreamItemId>,
+    through: Option<StreamItemId>,
+) -> StorageResult<Option<StreamItemId>> {
     let page = catalog
         .attempt
         .query(
-            sql_statements::read_rows_through(catalog.engine, stream, request, through),
+            sql_statements::read_position(catalog.engine, stream, target, through),
             catalog.protection,
             STREAM_READ_BYTES,
         )
         .await?;
-    decode_row_page(page)
+    page.optional_row("SQL stream position is not unique")?
+        .map(|row| {
+            let [crate::SqlValue::Blob(id)] = row
+                .into_columns(|| StorageError::internal("SQL stream position has invalid width"))?
+            else {
+                return Err(StorageError::internal(
+                    "SQL stream position has invalid type",
+                ));
+            };
+            StreamItemId::try_from(id.as_slice())
+                .map_err(|_| StorageError::internal("SQL stream position has invalid ID"))
+        })
+        .transpose()
+}
+
+pub(crate) async fn read_stream_page<A: SqlAttempt>(
+    catalog: &mut SqlCatalogAttempt<'_, A, impl SqlLayout>,
+    stream: &StreamName,
+    request: &StreamReadRequest,
+    through: Option<StreamItemId>,
+) -> StorageResult<StreamRowPage> {
+    let page = catalog
+        .attempt
+        .query(
+            sql_statements::read_rows(catalog.engine, stream, request, through),
+            catalog.protection,
+            STREAM_READ_BYTES,
+        )
+        .await?;
+    StreamRowPage::decode(page.rows, page.more, |row| {
+        row::decode_stream_row(stream, row)
+    })
 }
 
 pub(crate) async fn read_user_item_through<A: SqlAttempt>(
@@ -184,17 +131,10 @@ pub(crate) async fn read_user_item_through<A: SqlAttempt>(
             STREAM_READ_BYTES,
         )
         .await?;
-    decode_row_item(page, (stream, id))
-}
-
-fn decode_row_page(page: crate::SqlQueryPage) -> StorageResult<StreamRowPage> {
-    let rows = page
-        .rows
-        .into_iter()
-        .map(row::decode_stream_row)
-        .collect::<StorageResult<Vec<_>>>()?;
-    Ok(StreamRowPage {
-        rows,
-        more: page.more,
-    })
+    let Some(row) = page.optional_row("SQL stream item read is not unique")? else {
+        return Ok(None);
+    };
+    let row = row::decode_stream_row(stream, row)?;
+    row.require_address(stream, id)?;
+    Ok(Some(row))
 }

@@ -1,6 +1,14 @@
 use super::exact_batch::{Aligned, Exact};
 
 #[test]
+fn given_overflowing_reservation_when_allocating_then_returns_native_capacity_failure() {
+    assert_eq!(
+        crate::try_vec_with_capacity::<u8>(usize::MAX).unwrap_err(),
+        crate::AttemptFailure::CAPACITY,
+    );
+}
+
+#[test]
 fn given_matching_count_when_try_new_then_zip_pairs_in_order() {
     let exact = Exact::try_new(2, vec!['a', 'b']).expect("count matches");
     let pairs: Vec<_> = exact.zip([1, 2]).collect();

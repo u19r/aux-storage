@@ -103,6 +103,49 @@ fn decode_query_confirm_subscription() {
 }
 
 #[test]
+fn given_omitted_attribute_value_when_decoded_then_attribute_owner_receives_empty_value() {
+    let action = decode_query_request(
+        b"Action=SetTopicAttributes&TopicArn=arn:aws:sns:us-east-1:000000000000:orders&AttributeName=DisplayName",
+    )
+    .unwrap();
+    let PubsubAction::SetTopicAttributes(request) = action else {
+        panic!("expected topic attribute update");
+    };
+    assert_eq!(request.attributes["DisplayName"], "");
+
+    let action = decode_query_request(
+        b"Action=SetSubscriptionAttributes&SubscriptionArn=arn:aws:sns:us-east-1:000000000000:orders:sub&AttributeName=FilterPolicy",
+    )
+    .unwrap();
+    let PubsubAction::SetSubscriptionAttributes(request) = action else {
+        panic!("expected subscription attribute update");
+    };
+    assert_eq!(request.attributes["FilterPolicy"], "");
+}
+
+#[test]
+fn given_operations_without_results_when_rendered_then_metadata_is_the_only_response_child() {
+    for (operation, success) in [
+        ("DeleteTopic", PubsubSuccess::DeleteTopic),
+        ("SetTopicAttributes", PubsubSuccess::SetTopicAttributes),
+        (
+            "SetSubscriptionAttributes",
+            PubsubSuccess::SetSubscriptionAttributes,
+        ),
+        ("Unsubscribe", PubsubSuccess::Unsubscribe),
+        ("TagResource", PubsubSuccess::TagResource),
+        ("UntagResource", PubsubSuccess::UntagResource),
+    ] {
+        assert_eq!(
+            render_query_success(&success, "request-id"),
+            format!(
+                "<{operation}Response xmlns=\"https://sns.amazonaws.com/doc/2010-03-31/\"><ResponseMetadata><RequestId>request-id</RequestId></ResponseMetadata></{operation}Response>"
+            )
+        );
+    }
+}
+
+#[test]
 fn decode_query_errors_use_aws_query_error_kinds() {
     assert_decode_error(
         b"Version=2010-03-31",
@@ -277,6 +320,21 @@ fn render_query_error_includes_complete_aws_error_response_shape() {
     assert!(xml.contains("</Error><RequestId>request-id</RequestId></ErrorResponse>"));
 }
 
+#[test]
+fn query_error_escapes_text_and_preserves_literal_carriage_returns() {
+    let error = HttpApiError::aws_query_error("InvalidParameter", "<&>\"'\r", 400);
+
+    assert_eq!(
+        render_query_api_error(&error, "request&"),
+        concat!(
+            "<ErrorResponse xmlns=\"https://sns.amazonaws.com/doc/2010-03-31/\">",
+            "<Error><Type>Sender</Type><Code>InvalidParameter</Code>",
+            "<Message>&lt;&amp;&gt;&quot;&apos;\r</Message></Error>",
+            "<RequestId>request&amp;</RequestId></ErrorResponse>",
+        ),
+    );
+}
+
 fn assert_decode_error(body: &[u8], expected_code: &str, expected_message: &str) {
     let error = decode_query_request(body).expect_err("request should fail validation");
 
@@ -333,7 +391,10 @@ fn decode_query_publish_preserves_number_and_binary_attribute_types() {
         PubsubAction::Publish(request) => {
             assert_eq!(
                 request.message_attributes.get("count"),
-                Some(&pubsub_provider::MessageAttribute::Number("42".to_string()))
+                Some(
+                    &pubsub_provider::MessageAttribute::try_from_wire("Number", "42".to_string())
+                        .unwrap()
+                )
             );
             assert_eq!(
                 request.message_attributes.get("blob"),
@@ -359,8 +420,8 @@ fn decode_query_publish_rejects_invalid_number_and_binary_attributes() {
 }
 
 #[test]
-fn given_json_message_structure_when_decoded_then_unsupported_routing_is_rejected() {
-    assert!(decode_query_request(b"Action=Publish&TopicArn=arn:aws:sns:us-east-1:000000000000:orders&Message=%7B%22default%22%3A%22hello%22%7D&MessageStructure=json").is_err());
+fn given_json_message_structure_when_decoded_then_publication_is_protocol_specific() {
+    assert!(matches!(decode_query_request(b"Action=Publish&TopicArn=arn:aws:sns:us-east-1:000000000000:orders&Message=%7B%22default%22%3A%22hello%22%7D&MessageStructure=json").unwrap(), PubsubAction::PublishJson(_)));
 }
 
 fn batch_body(entries: &[(&str, &str)], extra: &str) -> Vec<u8> {
@@ -441,9 +502,9 @@ fn given_invalid_publish_batch_requests_when_decoded_then_aws_request_errors_ret
             .starts_with("The message attribute 'k' has an invalid")
     );
 
-    let half = "a".repeat(131_072);
+    let half = "a".repeat(524_288);
     assert!(decode_query_request(&batch_body(&[("a", &half), ("b", &half)], "")).is_ok());
-    let over = "a".repeat(131_073);
+    let over = "a".repeat(524_289);
     let error = batch_error(&batch_body(&[("a", &half), ("b", &over)], ""));
     assert_eq!(error.error_type, "BatchRequestTooLong");
     assert_eq!(
@@ -514,10 +575,11 @@ fn given_binary_attribute_when_batch_is_counted_then_decoded_bytes_count() {
          PublishBatchRequestEntries.member.1.MessageAttributes.entry.1.Value.DataType=Binary&\
          PublishBatchRequestEntries.member.1.MessageAttributes.entry.1.Value.BinaryValue={encoded}"
     );
-    // Body 259,137 + name 1 + type 6 + value 3,000 = 262,144: at the limit.
-    let body = "a".repeat(262_144 - 3_000 - 7);
+    // The transport ceiling is 1 MiB; protected topic acceptance applies its
+    // configured limit.
+    let body = "a".repeat(1_048_576 - 3_000 - 7);
     assert!(decode_query_request(&batch_body(&[("a", &body)], &attribute)).is_ok());
-    let over = "a".repeat(262_144 - 3_000 - 6);
+    let over = "a".repeat(1_048_576 - 3_000 - 6);
     let error = batch_error(&batch_body(&[("a", &over)], &attribute));
     assert_eq!(error.error_type, "BatchRequestTooLong");
 
@@ -526,4 +588,46 @@ fn given_binary_attribute_when_batch_is_counted_then_decoded_bytes_count() {
         "&PublishBatchRequestEntries.member.x=1",
     ));
     assert_eq!(error.error_type, "ValidationError");
+}
+
+#[test]
+fn given_custom_attribute_types_when_decoded_then_declared_names_and_number_text_survive() {
+    let action = decode_query_request(b"Action=Publish&TopicArn=arn%3Aaws%3Asns%3Aus-east-1%3A000000000000%3Aorders&Message=hello&MessageAttributes.entry.1.Name=price&MessageAttributes.entry.1.Value.DataType=Number.price&MessageAttributes.entry.1.Value.StringValue=5.00&MessageAttributes.entry.2.Name=code&MessageAttributes.entry.2.Value.DataType=String.myLabel&MessageAttributes.entry.2.Value.StringValue=x").unwrap();
+    let PubsubAction::Publish(request) = action else {
+        panic!("expected publication")
+    };
+    assert_eq!(
+        request.message_attributes["price"].data_type(),
+        "Number.price"
+    );
+    assert_eq!(request.message_attributes["price"].wire_value(), "5.00");
+    assert_eq!(
+        request.message_attributes["price"].canonical_number(),
+        Some("5")
+    );
+    assert_eq!(
+        request.message_attributes["code"].data_type(),
+        "String.myLabel"
+    );
+}
+
+#[test]
+fn given_custom_attribute_types_when_batch_is_decoded_then_full_types_and_number_text_survive() {
+    let action = decode_query_request(&batch_body(
+        &[("a", "body")],
+        "&PublishBatchRequestEntries.member.1.MessageAttributes.entry.1.Name=price&\
+         PublishBatchRequestEntries.member.1.MessageAttributes.entry.1.Value.DataType=Number.\
+         price&PublishBatchRequestEntries.member.1.MessageAttributes.entry.1.Value.StringValue=5.\
+         00&PublishBatchRequestEntries.member.1.MessageAttributes.entry.2.Name=code&\
+         PublishBatchRequestEntries.member.1.MessageAttributes.entry.2.Value.DataType=String.\
+         myLabel&PublishBatchRequestEntries.member.1.MessageAttributes.entry.2.Value.StringValue=x",
+    ))
+    .unwrap();
+    let PubsubAction::PublishBatch { entries, .. } = action else {
+        panic!("expected publication batch")
+    };
+    let attributes = &entries[0].request.message_attributes;
+    assert_eq!(attributes["price"].data_type(), "Number.price");
+    assert_eq!(attributes["price"].wire_value(), "5.00");
+    assert_eq!(attributes["code"].data_type(), "String.myLabel");
 }

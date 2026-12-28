@@ -48,7 +48,7 @@ impl DeleteItemShape {
             request.expression_attribute_names,
             request.expression_attribute_values,
         )?;
-        request.key.normalize_numbers_for_write();
+        request.key.normalize_for_write();
         Ok(Self {
             table_name: request.table_name,
             key: request.key,
@@ -64,6 +64,7 @@ impl DeleteItemShape {
         self: Arc<Self>,
         table: Arc<BoundTableInfo>,
     ) -> StorageResult<BoundDeleteItem> {
+        table.require_table_created()?;
         if self.key.len() != table.info.key_schema.len()
             || table
                 .info
@@ -75,7 +76,22 @@ impl DeleteItemShape {
                 "One or more parameter values were invalid",
             ));
         }
-        validate_transact_key(&table.info, &self.key)?;
+        validate_transact_key(&table.info, &self.key).map_err(|error| match error.as_ref() {
+            storage_types::StorageEnum::Validation {
+                kind: storage_types::StorageValidationKind::NumberOverflow,
+                message,
+            } => StorageError::raw_validation(format!("1 validation error detected: {message}")),
+            _ => error,
+        })?;
+        self.bind_validated_key(table)
+    }
+
+    /// Transaction members already checked this key against this table
+    /// with the transaction's key error mapping.
+    pub(crate) fn bind_validated_key(
+        self: Arc<Self>,
+        table: Arc<BoundTableInfo>,
+    ) -> StorageResult<BoundDeleteItem> {
         let history_route =
             crate::dynamo_write_execution::prepare_history_route(&table, &self.key)?;
         Ok(BoundDeleteItem {

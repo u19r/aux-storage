@@ -17,32 +17,28 @@ use crate::{
     },
 };
 
+pub(crate) fn index_put_items<'item>(
+    items: impl Iterator<Item = &'item mut BoundPutItem>,
+) -> Vec<&'item BoundPutItem> {
+    items
+        .enumerate()
+        .map(|(slot, item)| {
+            item.preparation_slot = Some(slot);
+            &*item
+        })
+        .collect()
+}
+
 pub trait DynamoItemWriteShape: Send + Sync + 'static {
     type Bound: BoundItemWrite;
     fn table_name(&self) -> &TableName;
     fn bind(self: Arc<Self>, table: Arc<BoundTableInfo>) -> StorageResult<Self::Bound>;
 }
 
-/// Decide against protected old state before staging accepted effects.
-pub enum AcceptedMutationRef<'accepted> {
-    Upsert(&'accepted crate::AcceptedUpsert),
-    Delete(&'accepted AcceptedDeleteItem),
-}
-
-impl AcceptedMutationRef<'_> {
-    pub fn table(&self) -> &BoundTableInfo {
-        match self {
-            Self::Upsert(item) => &item.table,
-            Self::Delete(item) => &item.table,
-        }
-    }
-}
-
 pub trait BoundItemWrite: Sized + Send + 'static {
     type Accepted: Send + 'static;
     type Response: Send + 'static;
     type Outcome: Send + 'static;
-    fn accepted_mutation(accepted: &Self::Accepted) -> AcceptedMutationRef<'_>;
     fn put_items(&self) -> Vec<&BoundPutItem> {
         Vec::new()
     }
@@ -67,6 +63,7 @@ impl DynamoItemWriteShape for PutItemShape {
         &self.table_name
     }
     fn bind(self: Arc<Self>, table: Arc<BoundTableInfo>) -> StorageResult<Self::Bound> {
+        table.require_local_writes()?;
         self.bind_table(table)
     }
 }
@@ -77,6 +74,7 @@ impl DynamoItemWriteShape for UpdateItemShape {
         &self.table_name
     }
     fn bind(self: Arc<Self>, table: Arc<BoundTableInfo>) -> StorageResult<Self::Bound> {
+        table.require_local_writes()?;
         self.bind_table(table)
     }
 }
@@ -87,6 +85,7 @@ impl DynamoItemWriteShape for DeleteItemShape {
         &self.table_name
     }
     fn bind(self: Arc<Self>, table: Arc<BoundTableInfo>) -> StorageResult<Self::Bound> {
+        table.require_local_writes()?;
         self.bind_table(table)
     }
 }
@@ -95,9 +94,6 @@ impl BoundItemWrite for BoundPutItem {
     type Accepted = (crate::AcceptedUpsert, bool);
     type Response = PutItemResponse;
     type Outcome = (UpsertResponseImages, bool);
-    fn accepted_mutation(accepted: &Self::Accepted) -> AcceptedMutationRef<'_> {
-        AcceptedMutationRef::Upsert(&accepted.0)
-    }
     fn put_items(&self) -> Vec<&BoundPutItem> {
         vec![self]
     }
@@ -132,12 +128,9 @@ impl BoundItemWrite for BoundPutItem {
 }
 
 impl BoundItemWrite for BoundUpdateItem {
-    type Accepted = (crate::AcceptedUpsert, UpdateReturnShape);
+    type Accepted = (Option<crate::AcceptedUpsert>, UpdateReturnShape);
     type Response = UpdateItemResponse;
-    type Outcome = (UpsertResponseImages, UpdateReturnShape);
-    fn accepted_mutation(accepted: &Self::Accepted) -> AcceptedMutationRef<'_> {
-        AcceptedMutationRef::Upsert(&accepted.0)
-    }
+    type Outcome = UpdateReturnShape;
 
     fn observation_read(&self) -> crate::ItemWriteObservationRead<'_> {
         crate::ItemWriteObservationRead::Write(&self.table, &self.key)
@@ -156,11 +149,13 @@ impl BoundItemWrite for BoundUpdateItem {
         (item, response): Self::Accepted,
         created_at: TimestampMillis,
     ) -> StorageResult<Self::Outcome> {
-        let item = prepare_accepted_upsert(attempt, item, created_at).await?;
-        Ok((item, response))
+        if let Some(item) = item {
+            prepare_accepted_upsert(attempt, item, created_at).await?;
+        }
+        Ok(response)
     }
 
-    fn finish((_, response): Self::Outcome) -> StorageResult<Self::Response> {
+    fn finish(response: Self::Outcome) -> StorageResult<Self::Response> {
         Ok(response.into_response())
     }
 }
@@ -169,9 +164,6 @@ impl BoundItemWrite for BoundDeleteItem {
     type Accepted = AcceptedDeleteItem;
     type Response = DeleteItemResponse;
     type Outcome = AcceptedDeleteItem;
-    fn accepted_mutation(accepted: &Self::Accepted) -> AcceptedMutationRef<'_> {
-        AcceptedMutationRef::Delete(accepted)
-    }
 
     fn observation_read(&self) -> crate::ItemWriteObservationRead<'_> {
         crate::ItemWriteObservationRead::Write(&self.table, &self.key)
@@ -257,7 +249,7 @@ impl<S: DynamoItemWriteShape> crate::dynamo_write_session::WritePlan for ItemWri
         ))
     }
 
-    fn put_items(bound: &Self::Bound) -> Option<Vec<&BoundPutItem>> {
+    fn put_items(bound: &mut Self::Bound) -> Option<Vec<&BoundPutItem>> {
         match &bound.decision {
             SemanticDecision::Accepted(bound) => Some(bound.put_items()),
             SemanticDecision::Rejected(_) => None,

@@ -93,6 +93,7 @@ fn projection_table(projection_type: ProjectionType) -> StoredTableInfo {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: StreamRetentionDuration::default(),
         deletion_protection_enabled: false,
@@ -279,12 +280,16 @@ fn given_prepared_put_when_old_image_and_lifecycle_change_then_projection_effect
             let expected = lifecycle
                 .plan_write_actions(&table, Some(&old), Some(&new))
                 .unwrap();
-            let writes = crate::PreparedGsiPut::try_new(&table, &new, &declaration)
-                .unwrap()
-                .finish(&lifecycle, &table, Some(&old))
-                .unwrap()
-                .into_iter()
-                .collect::<Vec<_>>();
+            let writes = crate::PreparedGsiPut::try_new(
+                &table,
+                &std::sync::Arc::new(new.clone()),
+                &declaration,
+            )
+            .unwrap()
+            .finish_with_indexers(&lifecycle, &table, Some(&old), Some(&[]))
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
             assert_eq!(
                 writes.len(),
                 expected.len(),
@@ -337,10 +342,14 @@ fn given_prepared_put_when_old_image_and_lifecycle_change_then_projection_effect
                     }
                 }
             }
-            let writes = crate::PreparedGsiPut::try_new(&table, &new, &declaration)
-                .unwrap()
-                .finish(&GsiProjectionLifecycle::default(), &table, Some(&old))
-                .unwrap();
+            let writes = crate::PreparedGsiPut::try_new(
+                &table,
+                &std::sync::Arc::new(new.clone()),
+                &declaration,
+            )
+            .unwrap()
+            .finish(&GsiProjectionLifecycle::default(), &table, Some(&old))
+            .unwrap();
             assert_eq!(writes.into_iter().count(), 0);
         }
     }
@@ -353,7 +362,11 @@ fn given_wrong_typed_gsi_key_when_preparing_put_then_it_is_rejected_before_any_r
         storage_types::IndexerDeclaration::try_new(Vec::new(), MaxIndexers::ZERO).unwrap();
     let wrong_type =
         WireItem::dynamo_json(br#"{"order_id":{"S":"1"},"status":{"N":"1"}}"#.to_vec());
-    let Err(error) = crate::PreparedGsiPut::try_new(&table, &wrong_type, &declaration) else {
+    let Err(error) = crate::PreparedGsiPut::try_new(
+        &table,
+        &std::sync::Arc::new(wrong_type.clone()),
+        &declaration,
+    ) else {
         panic!("wrong-typed GSI key must fail closed");
     };
     assert!(
@@ -364,8 +377,189 @@ fn given_wrong_typed_gsi_key_when_preparing_put_then_it_is_rejected_before_any_r
     );
 
     let empty = WireItem::dynamo_json(br#"{"order_id":{"S":"1"},"status":{"S":""}}"#.to_vec());
-    let Err(error) = crate::PreparedGsiPut::try_new(&table, &empty, &declaration) else {
+    let Err(error) =
+        crate::PreparedGsiPut::try_new(&table, &std::sync::Arc::new(empty.clone()), &declaration)
+    else {
         panic!("empty GSI key must fail closed");
     };
     assert!(error.to_string().contains("empty string value"), "{error}");
+}
+
+#[test]
+fn given_tuple_index_when_backfill_and_foreground_writes_run_then_all_components_control_membership()
+ {
+    let mut table = projection_table(ProjectionType::KeysOnly);
+    for (name, key_type, attribute_type) in [
+        ("account", KeyType::Hash, KeyAttributeType::N),
+        ("position", KeyType::Range, KeyAttributeType::N),
+        ("binary", KeyType::Range, KeyAttributeType::B),
+    ] {
+        table.attribute_definitions.push(AttributeDefinition {
+            attribute_name: name.into(),
+            attribute_type,
+        });
+        table.global_secondary_indexes.as_mut().unwrap()[0]
+            .key_schema
+            .push(KeySchemaElement {
+                attribute_name: name.into(),
+                key_type,
+            });
+    }
+    let make_item = |account: serde_json::Value, position: &str, include_binary: bool| {
+        let mut item = serde_json::json!({"order_id":{"S":"1"},"status":{"S":"open"},"account":account,"position":{"N":position}});
+        if include_binary {
+            item["binary"] = serde_json::json!({"B":"AAA="});
+        }
+        WireItem::dynamo_json(serde_json::to_vec(&item).unwrap())
+    };
+    let original = make_item(serde_json::json!({"N":"42"}), "2", true);
+    let changed = make_item(serde_json::json!({"N":"42"}), "10", true);
+    let row = crate::GsiProjectedRow::from_item(
+        &table,
+        &IndexName::new("by-status"),
+        original.clone(),
+        vec![],
+    )
+    .unwrap()
+    .unwrap();
+    let key = row.key.item_key(&table).unwrap();
+    let attributes = key.key_attributes(&table).unwrap();
+    assert_eq!(attributes.len(), 5);
+    for name in ["order_id", "status", "account", "position", "binary"] {
+        assert!(attributes.get(name).is_some());
+    }
+    let actions = projection_lifecycle()
+        .plan_immediate_writes(&table, Some(&original), Some(&changed), &[])
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actions.len(),
+        2,
+        "changing any component deletes the old tuple and inserts the new tuple"
+    );
+    assert!(actions[0].row.is_none());
+    assert!(actions[1].row.is_some());
+    let sparse = make_item(serde_json::json!({"N":"42"}), "2", false);
+    assert!(
+        crate::GsiProjectedRow::from_item(
+            &table,
+            &IndexName::new("by-status"),
+            sparse.clone(),
+            vec![]
+        )
+        .unwrap()
+        .is_none()
+    );
+    let actions = projection_lifecycle()
+        .plan_immediate_writes(&table, Some(&original), Some(&sparse), &[])
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>();
+    assert_eq!(actions.len(), 1);
+    assert!(actions[0].row.is_none());
+    let invalid = make_item(serde_json::json!({"S":"wrong"}), "2", true);
+    assert!(
+        crate::GsiProjectedRow::from_item(
+            &table,
+            &IndexName::new("by-status"),
+            invalid.clone(),
+            vec![]
+        )
+        .unwrap()
+        .is_none(),
+        "backfill omits an existing type violation"
+    );
+    assert!(
+        projection_lifecycle()
+            .plan_immediate_writes(&table, None, Some(&invalid), &[])
+            .is_err(),
+        "new writes reject a type violation"
+    );
+    for status in [String::new(), "x".repeat(2049)] {
+        let mut value = serde_json::json!({"order_id":{"S":"1"},"status":{"S":"open"},"account":{"N":"42"},"position":{"N":"2"},"binary":{"B":"AAA="}});
+        value["status"] = serde_json::json!({"S":status});
+        let invalid = WireItem::dynamo_json(serde_json::to_vec(&value).unwrap());
+        assert!(
+            crate::GsiProjectedRow::from_item(
+                &table,
+                &IndexName::new("by-status"),
+                invalid.clone(),
+                vec![]
+            )
+            .unwrap()
+            .is_none(),
+            "backfill omits an existing empty or oversized key"
+        );
+        assert!(
+            projection_lifecycle()
+                .plan_immediate_writes(&table, None, Some(&invalid), &[])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn given_unchanged_gsi_image_when_declaration_changes_then_projection_is_rewritten() {
+    let mut table = projection_table(ProjectionType::KeysOnly);
+    table.max_indexers = MaxIndexers::try_from(2_u8).unwrap();
+    let item = WireItem::dynamo_json(
+        br#"{"order_id":{"S":"1"},"status":{"S":"open"},"note":{"S":"same"}}"#.to_vec(),
+    );
+    let lifecycle = projection_lifecycle();
+    for (previous, current, expected) in [
+        (
+            Some(vec!["status", "order_id"]),
+            vec!["status", "order_id"],
+            0,
+        ),
+        (
+            Some(vec!["status", "order_id"]),
+            vec!["order_id", "status"],
+            1,
+        ),
+        (Some(vec!["status"]), vec![], 1),
+        (Some(vec![]), vec!["status"], 1),
+        (None, vec!["status"], 1),
+    ] {
+        let old_indexers =
+            previous.map(|names| names.into_iter().map(String::from).collect::<Vec<_>>());
+        let declaration = storage_types::IndexerDeclaration::try_new(
+            current.into_iter().map(String::from).collect(),
+            table.max_indexers,
+        )
+        .unwrap();
+        let writes = crate::PreparedGsiPut::try_new(
+            &table,
+            &std::sync::Arc::new(item.clone()),
+            &declaration,
+        )
+        .unwrap()
+        .finish_with_indexers(&lifecycle, &table, Some(&item), old_indexers.as_deref())
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>();
+        assert_eq!(writes.len(), expected);
+        for write in writes {
+            assert_eq!(write.row.unwrap().indexers.names(), declaration.names());
+        }
+    }
+}
+
+#[test]
+fn given_a_prepared_put_when_rows_are_planned_then_they_share_the_item() {
+    let table = projection_table(ProjectionType::All);
+    let item = std::sync::Arc::new(WireItem::dynamo_json(
+        br#"{"order_id":{"S":"1"},"status":{"S":"open"}}"#.to_vec(),
+    ));
+    let declaration =
+        storage_types::IndexerDeclaration::try_new(Vec::new(), storage_types::MaxIndexers::ZERO)
+            .unwrap();
+    let prepared = crate::PreparedGsiPut::try_new(&table, &item, &declaration).unwrap();
+    assert!(prepared.rows().count() > 0);
+    assert!(
+        prepared
+            .rows()
+            .all(|row| std::sync::Arc::ptr_eq(&row.source_item, &item))
+    );
 }

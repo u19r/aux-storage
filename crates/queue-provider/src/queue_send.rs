@@ -6,16 +6,24 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use storage_types::{DurationSeconds, StorageError, StorageResult};
 
 use crate::{
-    MessageAttributeValue, QueueAttempt, QueueMessage, QueueMessageRecord, QueueOperation,
+    MessageAttributeValue, QueueAttempt, QueueMessage, QueueMessageBody, QueueMessageRecord,
+    QueueMessageState, QueueOperation, QueueSlot as _,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueSendOrigin {
+    DirectSingle,
+    DirectBatch,
+    Subscription { accepted_payload_bytes: usize },
+}
 
 impl<A: QueueAttempt> QueueOperation<'_, A> {
     /// The caller captures IDs and validates that messages address this queue
     /// before loading the operation. No IDs or time are generated here.
     pub async fn send_messages(
-        self,
+        mut self,
         messages: Vec<QueueMessage>,
-        batch: bool,
+        origin: QueueSendOrigin,
     ) -> StorageResult<Vec<crate::QueueResult<crate::MessageId>>> {
         let policy = QueueSendPolicy::try_from(&self.record)?;
         let mut records = Vec::with_capacity(messages.len());
@@ -24,31 +32,53 @@ impl<A: QueueAttempt> QueueOperation<'_, A> {
             .map(|message| {
                 // Suite script: in a batch the oversize entry fails alone, with
                 // its own text; a single send keeps the request text.
-                policy.validate_message(&message).map_err(|_| {
-                    if batch {
-                        crate::QueueError::batch_entry(
-                            true,
-                            crate::constants::SQS_INVALID_PARAMETER_VALUE_ERROR_TYPE.to_owned(),
-                            message_too_long_in_batch(policy.maximum_message_size),
-                        )
-                    } else {
-                        crate::QueueError::validation_with_detail(
-                            crate::QueueValidationKind::InvalidParameterValue,
-                            message_too_long(policy.maximum_message_size),
-                        )
+                let maximum = match origin {
+                    QueueSendOrigin::Subscription {
+                        accepted_payload_bytes,
+                    } => {
+                        if accepted_payload_bytes
+                            > crate::constants::MAX_MAXIMUM_MESSAGE_SIZE_BYTES as usize
+                        {
+                            return Err(crate::QueueError::validation_with_detail(
+                                crate::QueueValidationKind::InvalidParameterValue,
+                                "Accepted publication exceeds the service message limit",
+                            ));
+                        }
+                        crate::constants::MAX_MAXIMUM_MESSAGE_SIZE_BYTES as usize
                     }
-                })?;
+                    _ => policy.maximum_message_size,
+                };
+                policy
+                    .validate_message_limit(&message, maximum)
+                    .map_err(|_| {
+                        if origin != QueueSendOrigin::DirectSingle {
+                            crate::QueueError::batch_entry(
+                                true,
+                                crate::constants::SQS_INVALID_PARAMETER_VALUE_ERROR_TYPE.to_owned(),
+                                message_too_long_in_batch(maximum),
+                            )
+                        } else {
+                            crate::QueueError::validation_with_detail(
+                                crate::QueueValidationKind::InvalidParameterValue,
+                                message_too_long(maximum),
+                            )
+                        }
+                    })?;
                 let id = message.message_id;
                 records.push(policy.prepare_message(message));
                 Ok(id)
             })
             .collect();
         if !records.is_empty() {
+            if records
+                .iter()
+                .any(|record| record.state.delivery.message_group_id.is_some())
+            {
+                crate::queue_group::activate_groups(self.attempt, &mut self.record).await?;
+            }
             self.attempt.insert_messages(records).await?;
             self.attempt
-                .stage_queue_wake(crate::QueueWakeSlot::of_queue(
-                    &self.record.queue.queue_name,
-                ))?;
+                .stage_queue_wake(crate::WakeSlot::of_queue(&self.record.queue.queue_name))?;
         }
         Ok(results)
     }
@@ -57,6 +87,7 @@ impl<A: QueueAttempt> QueueOperation<'_, A> {
 pub(super) struct QueueSendPolicy {
     incarnation: crate::QueueIncarnation,
     retention: DurationSeconds,
+    retention_version: u64,
     default_delay: DurationSeconds,
     maximum_message_size: usize,
 }
@@ -66,6 +97,7 @@ impl TryFrom<&crate::QueueCatalogRecord> for QueueSendPolicy {
         Ok(Self {
             incarnation: record.incarnation,
             retention: retention_seconds(&record.queue)?,
+            retention_version: record.retention_version,
             default_delay: default_delay_seconds(&record.queue)?,
             maximum_message_size: maximum_message_size(&record.queue)?,
         })
@@ -74,7 +106,7 @@ impl TryFrom<&crate::QueueCatalogRecord> for QueueSendPolicy {
 /// SQS message size: body bytes plus, for each attribute, its name, data
 /// type, and value (decoded bytes for a binary value). One owner for the
 /// queue `MaximumMessageSize` and the batch total (decision D8).
-pub(crate) fn message_payload_bytes(
+pub fn message_payload_bytes(
     body: &str,
     attributes: Option<&HashMap<String, MessageAttributeValue>>,
 ) -> usize {
@@ -111,53 +143,72 @@ fn message_too_long_in_batch(maximum: usize) -> String {
 
 impl QueueSendPolicy {
     pub(super) fn validate_message(&self, message: &QueueMessage) -> StorageResult<()> {
+        self.validate_message_limit(message, self.maximum_message_size)
+    }
+
+    fn validate_message_limit(&self, message: &QueueMessage, maximum: usize) -> StorageResult<()> {
         let size = message_payload_bytes(&message.body, message.message_attributes.as_ref());
-        if size > self.maximum_message_size {
-            return Err(StorageError::validation(message_too_long(
-                self.maximum_message_size,
-            )));
+        if size > maximum {
+            return Err(StorageError::validation(message_too_long(maximum)));
         }
         Ok(())
     }
 
-    pub(super) fn prepare_message(&self, mut message: QueueMessage) -> QueueMessageRecord {
-        if message.visibility_timestamp.is_none() {
-            message.visibility_timestamp = Some(message.created_at + self.default_delay);
-        }
+    pub(super) fn prepare_message(&self, message: QueueMessage) -> QueueMessageRecord {
+        let visible_at = message
+            .visibility_timestamp
+            .unwrap_or(message.created_at + self.default_delay);
         QueueMessageRecord {
-            incarnation: self.incarnation,
-            expires_at: message.created_at + self.retention,
-            message,
-            checkpoint_data: None,
-            dead_letter_source_arn: None,
+            state: QueueMessageState {
+                inline_body: None,
+                incarnation: self.incarnation,
+                message_id: message.message_id,
+                delivery: crate::QueueDelivery::new(
+                    crate::queue_name_of(&message.queue_url),
+                    message.message_group_id,
+                    message.created_at,
+                    visible_at,
+                    self.retention_version,
+                ),
+            },
+            body: QueueMessageBody {
+                body: message.body,
+                message_attributes: message.message_attributes,
+                trace_header: message.trace_header,
+            },
         }
     }
 
-    /// A dead-letter copy of `source` in this queue (design D10 with the AWS
-    /// results): the same ID, body, attributes, send time, and receive count;
-    /// no receipt; visible at `captured_at`; retention from the first send.
+    /// Redrive retains the original send time and delivery count. The target
+    /// uses its own retention, and only a live message needs new state.
     pub(super) fn prepare_moved(
         &self,
-        source: &QueueMessageRecord,
+        source: &QueueMessageState,
         queue_name: &str,
-        source_arn: String,
+        source_arn: &str,
         captured_at: storage_types::TimestampMillis,
-    ) -> QueueMessageRecord {
-        let mut message = source.message.clone();
-        message.queue_url = queue_name.to_owned();
-        message.receipt_handle = None;
-        message.visibility_timestamp = Some(captured_at);
-        QueueMessageRecord {
+    ) -> Option<QueueMessageState> {
+        (source.delivery.created_at + self.retention > captured_at).then(|| QueueMessageState {
+            inline_body: None,
             incarnation: self.incarnation,
-            expires_at: message.created_at + self.retention,
-            message,
-            checkpoint_data: None,
-            dead_letter_source_arn: Some(source_arn),
-        }
+            message_id: source.message_id,
+            delivery: crate::QueueDelivery {
+                retention_version: self.retention_version,
+                queue_name: queue_name.to_owned(),
+                lease: None,
+                visible_at: captured_at,
+                checkpoint_data: None,
+                dead_letter_source_arn: Some(source_arn.to_owned()),
+                message_group_id: source.delivery.message_group_id.clone(),
+                created_at: source.delivery.created_at,
+                first_received_at: source.delivery.first_received_at,
+                receive_count: source.delivery.receive_count,
+            },
+        })
     }
 }
 
-fn retention_seconds(queue: &crate::Queue) -> StorageResult<DurationSeconds> {
+pub(crate) fn retention_seconds(queue: &crate::Queue) -> StorageResult<DurationSeconds> {
     let value = queue
         .attributes
         .get("MessageRetentionPeriod")

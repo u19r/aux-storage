@@ -93,6 +93,7 @@ fn enabled_table_stream_metadata_uses_the_enable_time_as_the_iso_label() {
     let (arn, label) = latest_stream_metadata(
         &TableName::new("orders"),
         Some(crate::TableStreamIdentity {
+            dynamodb_identity: None,
             history_id: 1_u32.into(),
             enabled_at: TimestampMillis::from_timestamp(1_700_000_000_123),
         }),
@@ -112,11 +113,12 @@ fn enabled_table_stream_metadata_uses_the_enable_time_as_the_iso_label() {
 #[test]
 fn disabled_or_missing_table_stream_metadata_is_absent() {
     let identity = Some(crate::TableStreamIdentity {
+        dynamodb_identity: None,
         history_id: 1_u32.into(),
         enabled_at: TimestampMillis::from_timestamp(1),
     });
     assert_eq!(
-        latest_stream_metadata(&TableName::new("orders"), identity, None),
+        latest_stream_metadata(&TableName::new("orders"), identity.clone(), None),
         (None, None)
     );
     assert_eq!(
@@ -881,6 +883,7 @@ fn given_same_name_when_enable_stamp_changes_then_stream_label_and_arn_change() 
     let before = crate::stream_identity(
         &name,
         crate::TableStreamIdentity {
+            dynamodb_identity: None,
             history_id: 1_u32.into(),
             enabled_at,
         },
@@ -888,6 +891,7 @@ fn given_same_name_when_enable_stamp_changes_then_stream_label_and_arn_change() 
     let after = crate::stream_identity(
         &name,
         crate::TableStreamIdentity {
+            dynamodb_identity: None,
             history_id: 1_u32.into(),
             enabled_at: enabled_at + 1,
         },
@@ -905,6 +909,7 @@ fn given_stream_label_when_parsed_then_enable_stamp_round_trips() {
     let (_, label) = crate::stream_identity(
         &TableName::new("orders"),
         crate::TableStreamIdentity {
+            dynamodb_identity: None,
             history_id: 1_u32.into(),
             enabled_at,
         },
@@ -995,4 +1000,93 @@ fn given_ttl_stream_record_when_serialized_then_identity_uses_aws_top_level_shap
         "dynamodb.amazonaws.com"
     );
     assert!(wire["dynamodb"].get("UserIdentity").is_none());
+}
+
+#[test]
+fn malformed_stream_input_keeps_the_expected_wire_struct_name() {
+    let response_error = serde_json::from_value::<GetStreamRecordsResponse>(json!(7))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        response_error,
+        "invalid type: integer `7`, expected struct GetStreamRecordsResponseWire"
+    );
+    let request_error = GetStreamRecordsRequest::try_from(json!(7)).unwrap_err();
+    assert_eq!(
+        request_error,
+        "Invalid request format: invalid type: integer `7`, expected struct \
+         GetStreamRecordsRequestWire"
+    );
+}
+
+#[cfg(feature = "openapi")]
+#[test]
+fn item_write_builders_keep_wire_fields_and_schema_names() {
+    use utoipa::{PartialSchema, ToSchema};
+
+    let table = TableName::new("items");
+    let key = crate::KeyAttributes::from([(String::from("pk"), AttributeValue::S("a".into()))]);
+    let put = crate::PutItemRequest::builder()
+        .table_name(table.clone())
+        .item(WireItem::dynamo_json(br#"{"pk":{"S":"a"}}"#.to_vec()))
+        .condition_expression(Some("attribute_exists(pk)".into()))
+        .return_values(Some(AllOld::AllOld))
+        .build();
+    let delete = crate::DeleteItemRequest::builder()
+        .table_name(table.clone())
+        .key(key.clone())
+        .condition_expression(Some("attribute_exists(pk)".into()))
+        .return_values(Some(AllOld::AllOld))
+        .build();
+    let update = crate::UpdateItemRequest::builder()
+        .table_name(table)
+        .key(key)
+        .update_expression("REMOVE flag")
+        .condition_expression(Some("attribute_exists(pk)".into()))
+        .return_values(Some(crate::ReturnValuesOldNewUpdated::UpdatedOld))
+        .build();
+    assert_eq!(
+        serde_json::to_string(&put).unwrap(),
+        concat!(
+            r#"{"TableName":"items","Item":{"pk":{"S":"a"}},"#,
+            r#""ConditionExpression":"attribute_exists(pk)","ReturnValues":"ALL_OLD"}"#
+        ),
+    );
+    assert_eq!(
+        serde_json::to_string(&delete).unwrap(),
+        concat!(
+            r#"{"TableName":"items","Key":{"pk":{"S":"a"}},"#,
+            r#""ConditionExpression":"attribute_exists(pk)","ReturnValues":"ALL_OLD"}"#
+        ),
+    );
+    assert_eq!(
+        serde_json::to_string(&update).unwrap(),
+        concat!(
+            r#"{"TableName":"items","Key":{"pk":{"S":"a"}},"UpdateExpression":"REMOVE flag","#,
+            r#""ConditionExpression":"attribute_exists(pk)","ReturnValues":"UPDATED_OLD"}"#
+        ),
+    );
+    assert_eq!(crate::PutItemRequest::name(), "PutItemRequest");
+    assert_eq!(crate::DeleteItemRequest::name(), "DeleteItemRequest");
+    assert_eq!(crate::UpdateItemRequest::name(), "UpdateItemRequest");
+    assert_eq!(crate::PutItemResponse::name(), "PutItemResponse");
+    assert_eq!(crate::DeleteItemResponse::name(), "DeleteItemResponse");
+    assert_eq!(crate::UpdateItemResponse::name(), "UpdateItemResponse");
+
+    let put_schema = serde_json::to_value(crate::PutItemRequest::schema()).unwrap();
+    let delete_schema = serde_json::to_value(crate::DeleteItemRequest::schema()).unwrap();
+    let update_schema = serde_json::to_value(crate::UpdateItemRequest::schema()).unwrap();
+    for field in [
+        "ConditionExpression",
+        "ExpressionAttributeNames",
+        "Expected",
+    ] {
+        let property = &put_schema["properties"][field];
+        assert!(!property.is_null(), "{field} must be present");
+        assert_eq!(property, &delete_schema["properties"][field]);
+        assert_eq!(property, &update_schema["properties"][field]);
+    }
+    assert!(put_schema["properties"]["Key"].is_null());
+    assert!(delete_schema["properties"]["Item"].is_null());
+    assert!(!update_schema["properties"]["UpdateExpression"].is_null());
 }

@@ -26,7 +26,10 @@ async fn call_ops(
 ) -> Reply {
     macro_rules! run {
         ($request:ty, $method:ident) => {
-            match <$request>::try_from(request) {
+            run!(@decoded <$request>::try_from(request), $method)
+        };
+        (@decoded $decoded:expr, $method:ident) => {
+            match $decoded {
                 Ok(request) => match operations.$method(request).await {
                     Ok(response) => (200, serde_json::to_value(response).unwrap()),
                     Err(error) => {
@@ -49,6 +52,7 @@ async fn call_ops(
     }
     match operation {
         "CreateTable" => run!(storage_types::CreateTableRequest, create_table),
+        "ListTables" => run!(storage_types::ListTablesRequest, list_tables),
         "UpdateTable" => run!(storage_types::UpdateTableRequest, update_table),
         "DescribeTable" => run!(storage_types::DescribeTableRequest, describe_table),
         "DeleteTable" => run!(storage_types::DeleteTableRequest, delete_table),
@@ -61,7 +65,9 @@ async fn call_ops(
         "BatchGetItem" => run!(storage_types::BatchGetItemRequest, batch_get_item),
         "BatchWriteItem" => run!(storage_types::BatchWriteItemRequest, batch_write_item),
         "TransactWriteItems" => run!(
-            storage_types::TransactWriteItemsRequest,
+            @decoded storage_types::decode_transact_write_items(
+                &serde_json::to_vec(&request).unwrap()
+            ),
             transact_write_items
         ),
         "TransactGetItems" => run!(storage_types::TransactGetItemsRequest, transact_get_items),
@@ -69,11 +75,11 @@ async fn call_ops(
     }
 }
 
-async fn call(store: &TestStore, operation: &str, request: Value) -> Reply {
+pub(super) async fn call(store: &TestStore, operation: &str, request: Value) -> Reply {
     call_ops(&store.operations, operation, request).await
 }
 
-fn assert_ok(reply: Reply) -> Value {
+pub(super) fn assert_ok(reply: Reply) -> Value {
     assert_eq!(reply.0, 200, "unexpected failure: {}", reply.1);
     reply.1
 }
@@ -81,7 +87,7 @@ fn assert_ok(reply: Reply) -> Value {
 /// Asserts a DynamoDB JSON error: HTTP 400, `__type` ending in `#code`, and the
 /// exact message.
 #[track_caller]
-fn assert_error(reply: &Reply, code: &str, message: &str) {
+pub(super) fn assert_error(reply: &Reply, code: &str, message: &str) {
     assert_eq!(reply.0, 400, "{}", reply.1);
     let error_type = reply.1["__type"].as_str().unwrap();
     assert!(
@@ -93,12 +99,12 @@ fn assert_error(reply: &Reply, code: &str, message: &str) {
 }
 
 #[track_caller]
-fn assert_validation(reply: &Reply, message: &str) {
+pub(super) fn assert_validation(reply: &Reply, message: &str) {
     assert_error(reply, "ValidationException", message);
 }
 
 #[track_caller]
-fn assert_condition_failed(reply: &Reply) {
+pub(super) fn assert_condition_failed(reply: &Reply) {
     assert_error(
         reply,
         "ConditionalCheckFailedException",
@@ -107,12 +113,12 @@ fn assert_condition_failed(reply: &Reply) {
 }
 
 /// A new on-demand table with a string hash key `pk`; returns its name.
-async fn pk_table(store: &TestStore) -> String {
+pub(super) async fn pk_table(store: &TestStore) -> String {
     store.create_standard_table().await.as_ref().to_owned()
 }
 
 /// A new on-demand table with string hash key `pk` and string range key `sk`.
-async fn pk_sk_table(store: &TestStore) -> String {
+pub(super) async fn pk_sk_table(store: &TestStore) -> String {
     let table = unique_table_name().as_ref().to_owned();
     assert_ok(
         call(
@@ -136,12 +142,12 @@ async fn pk_sk_table(store: &TestStore) -> String {
     table
 }
 
-async fn put(store: &TestStore, table: &str, item: Value) -> Reply {
+pub(super) async fn put(store: &TestStore, table: &str, item: Value) -> Reply {
     call(store, "PutItem", json!({"TableName": table, "Item": item})).await
 }
 
 /// The stored item at `key`, or `None`.
-async fn get(store: &TestStore, table: &str, key: Value) -> Option<Value> {
+pub(super) async fn get(store: &TestStore, table: &str, key: Value) -> Option<Value> {
     let body = assert_ok(
         call(
             store,
@@ -153,7 +159,7 @@ async fn get(store: &TestStore, table: &str, key: Value) -> Option<Value> {
     body.get("Item").cloned()
 }
 
-async fn scan_count(store: &TestStore, table: &str) -> u64 {
+pub(super) async fn scan_count(store: &TestStore, table: &str) -> u64 {
     let body = assert_ok(
         call(
             store,
@@ -231,6 +237,10 @@ async fn given_absent_or_deleted_key_when_presence_condition_runs_then_delete_an
         )
         .await,
     );
+    assert_eq!(
+        get(&store, &table, key.clone()).await,
+        Some(json!({"pk": {"S": "most-recently-deleted"}, "marker": {"S": "seed"}}))
+    );
     assert_ok(
         call(
             &store,
@@ -288,6 +298,9 @@ async fn given_32_racing_conditional_increments_when_failed_checks_retry_then_no
         .await,
     );
 
+    let seeded = get(&store, &table, key.clone()).await.unwrap();
+    assert_eq!(seeded["n"], json!({"N":"0"}));
+    assert!(seeded.get("audit").is_none());
     let mut racers = Vec::new();
     for worker in 0..RACERS {
         let operations = Arc::clone(&store.operations);
@@ -336,7 +349,7 @@ async fn given_32_racing_conditional_increments_when_failed_checks_retry_then_no
         racer.await.unwrap();
     }
 
-    let item = get(&store, &table, key).await.unwrap();
+    let item = get(&store, &table, key.clone()).await.unwrap();
     assert_eq!(item["n"], json!({"N": "32"}));
     let mut entries: Vec<(u64, u64, u64)> = item["audit"]["L"]
         .as_array()
@@ -355,6 +368,29 @@ async fn given_32_racing_conditional_increments_when_failed_checks_retry_then_no
     for (step, (_, before, after)) in entries.iter().enumerate() {
         assert_eq!((*before, *after), (step as u64, step as u64 + 1));
     }
+    // check_stale_condition_update_rejected_leaves_counter_and_audit_trail_intact.py
+    let guarded = |expected: u64, worker: u64| {
+        json!({
+            "TableName":table,"Key":key,"ConditionExpression":"#n = :expected",
+            "UpdateExpression":"SET #n = :next, audit = list_append(audit, :entry)",
+            "ExpressionAttributeNames":{"#n":"n"},
+            "ExpressionAttributeValues":{":expected":{"N":expected.to_string()},":next":{"N":(expected+1).to_string()},
+                ":entry":{"L":[{"M":{"worker":{"N":worker.to_string()}}}]}}
+        })
+    };
+    let stale =
+        futures::future::join_all((0..12).map(|i| call(&store, "UpdateItem", guarded(0, 100 + i))))
+            .await;
+    for reply in stale {
+        assert_condition_failed(&reply);
+    }
+    assert_eq!(get(&store, &table, key.clone()).await, Some(item));
+    assert_ok(call(&store, "UpdateItem", guarded(RACERS, 999)).await);
+    let advanced = get(&store, &table, key).await.unwrap();
+    assert_eq!(advanced["n"], json!({"N":(RACERS+1).to_string()}));
+    let trail = advanced["audit"]["L"].as_array().unwrap();
+    assert_eq!(trail.len(), RACERS as usize + 1);
+    assert_eq!(trail.last().unwrap()["M"]["worker"]["N"], "999");
     store.finish().await;
 }
 
@@ -744,6 +780,7 @@ async fn given_partial_batch_get_when_unprocessed_keys_are_followed_then_exact_k
                 .await
                 .unwrap();
             assert_eq!(probe["pk"]["S"], json!(unprocessed[0]));
+            assert_eq!(probe["pad"]["S"].as_str().unwrap().len(), PAYLOAD_BYTES);
             first = false;
         }
         seen.extend(returned);
@@ -765,10 +802,10 @@ async fn given_partial_batch_get_when_unprocessed_keys_are_followed_then_exact_k
     store.finish().await;
 }
 
-/// AWS behavioural: check_batch_write_item_gsi_key_type_mismatch_rejected.py
+/// check_batch_write_item_gsi_key_type_mismatch_rejected.py
+/// check_put_item_gsi_key_type_mismatch_rejected.py
 ///
-/// The script's LSI leg is dropped: LSIs are validated, not created
-/// (dynamodb_parity.md, CreateTable row).
+/// A secondary error on an ignored LSI key does not hide the invalid GSI key.
 #[tokio::test]
 async fn given_gsi_key_of_wrong_type_when_batch_write_puts_then_validation_names_the_index() {
     let store = TestStore::new().await;
@@ -786,8 +823,14 @@ async fn given_gsi_key_of_wrong_type_when_batch_write_puts_then_validation_names
                 "AttributeDefinitions": [
                     {"AttributeName": "pk", "AttributeType": "S"},
                     {"AttributeName": "sk", "AttributeType": "S"},
-                    {"AttributeName": "gpk", "AttributeType": "S"}
+                    {"AttributeName": "gpk", "AttributeType": "S"},
+                    {"AttributeName": "lsk", "AttributeType": "N"}
                 ],
+                "LocalSecondaryIndexes": [{
+                    "IndexName":"lsi1",
+                    "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"lsk","KeyType":"RANGE"}],
+                    "Projection":{"ProjectionType":"KEYS_ONLY"}
+                }],
                 "GlobalSecondaryIndexes": [{
                     "IndexName": "gsi1",
                     "KeySchema": [{"AttributeName": "gpk", "KeyType": "HASH"}],
@@ -799,20 +842,27 @@ async fn given_gsi_key_of_wrong_type_when_batch_write_puts_then_validation_names
         .await,
     );
 
-    let reply = call(
-        &store,
-        "BatchWriteItem",
-        json!({"RequestItems": {&table: [{"PutRequest": {"Item": {
-            "pk": {"S": "b"}, "sk": {"S": "1"}, "gpk": {"N": "9"}
-        }}}]}}),
-    )
-    .await;
+    let invalid = json!({"pk":{"S":"b"},"sk":{"S":"1"},"gpk":{"N":"9"}});
+    let message = "One or more parameter values were invalid: Type mismatch for Index Key gpk \
+                   Expected: S Actual: N IndexName: gsi1";
     assert_validation(
-        &reply,
-        "One or more parameter values were invalid: Type mismatch for Index Key gpk Expected: S \
-         Actual: N IndexName: gsi1",
+        &call(&store, "PutItem", json!({"TableName":table,"Item":invalid})).await,
+        message,
     );
     assert_eq!(scan_count(&store, &table).await, 0);
+    let mut both = invalid.clone();
+    both["sk"] = json!({"S":"2"});
+    both["lsk"] = json!({"S":"x"});
+    for item in [invalid, both] {
+        let reply = call(
+            &store,
+            "BatchWriteItem",
+            json!({"RequestItems":{&table:[{"PutRequest":{"Item":item}}]}}),
+        )
+        .await;
+        assert_validation(&reply, message);
+        assert_eq!(scan_count(&store, &table).await, 0);
+    }
     store.finish().await;
 }
 
@@ -1047,49 +1097,47 @@ async fn given_sequential_writes_when_read_strong_and_eventual_then_strong_is_ne
         )
         .await,
     );
-    let key = json!({"pk": {"S": "small"}});
-    assert_ok(
-        put(
-            &store,
-            &table,
-            json!({"pk": {"S": "small"}, "v": {"N": "0"}}),
-        )
-        .await,
-    );
-
-    for written in 1..=50_u64 {
-        assert_ok(
-            put(
-                &store,
-                &table,
-                json!({"pk": {"S": "small"}, "v": {"N": written.to_string()}}),
-            )
-            .await,
-        );
-        let read = |consistent: bool| {
+    let sized_item = |pk: &str, band: usize, version: u64| json!({"pk":{"S":pk},"pad":{"S":"x".repeat(band - pk.len() - 14)},"v":{"N":version.to_string()}});
+    for (pk, band) in [("small", 3072), ("large", 5120)] {
+        assert_ok(put(&store, &table, sized_item(pk, band, 0)).await);
+    }
+    let mut agreements = 0;
+    for index in 0..200_u64 {
+        let (pk, band) = if index % 2 == 0 {
+            ("small", 3072)
+        } else {
+            ("large", 5120)
+        };
+        let written = 1 + index / 2;
+        assert_ok(put(&store, &table, sized_item(pk, band, written)).await);
+        let read = |consistent| {
             call(
                 &store,
                 "GetItem",
-                json!({"TableName": table, "Key": key, "ConsistentRead": consistent}),
+                json!({
+                    "TableName":table,"Key":{"pk":{"S":pk}},"ConsistentRead":consistent,
+                    "ReturnConsumedCapacity":"TOTAL"
+                }),
             )
         };
-        let strong = assert_ok(read(true).await);
-        assert_eq!(
-            strong["Item"]["v"],
-            json!({"N": written.to_string()}),
-            "stale strong read"
-        );
-        let eventual = assert_ok(read(false).await);
+        let strong_first = index % 4 < 2;
+        let first = assert_ok(read(strong_first).await);
+        let second = assert_ok(read(!strong_first).await);
+        let (strong, eventual) = if strong_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(strong["Item"], sized_item(pk, band, written));
         let seen: u64 = eventual["Item"]["v"]["N"]
             .as_str()
             .unwrap()
             .parse()
             .unwrap();
-        assert!(
-            seen <= written,
-            "eventual read returned {seen} after write {written}"
-        );
+        assert!(seen <= written);
+        agreements += usize::from(seen == written);
     }
+    assert!(agreements > 0);
     for consistent in [true, false] {
         let miss = assert_ok(
             call(
@@ -1146,6 +1194,8 @@ async fn given_sequential_writes_when_read_strong_and_eventual_then_strong_is_ne
         &gsi_query(json!({"ConsistentRead": true})).await,
         "Consistent reads are not supported on global secondary indexes",
     );
+    assert!(before["ScannedCount"].as_u64().unwrap() >= 1);
+    assert_eq!(assert_ok(base_query(true).await)["Count"], json!(1));
     let after = assert_ok(gsi_query(json!({})).await);
     assert_eq!(after["Items"], before["Items"]);
     assert_eq!(
@@ -2119,6 +2169,11 @@ async fn given_include_gsi_when_query_attributes_to_get_is_invalid_then_each_for
         )
         .await,
     );
+    assert_eq!(
+        assert_ok(call(&store, "DescribeTable", json!({"TableName":table})).await)["Table"]
+            ["GlobalSecondaryIndexes"][0]["IndexStatus"],
+        "ACTIVE"
+    );
     assert_ok(
         put(
             &store,
@@ -2306,6 +2361,8 @@ async fn given_long_lists_of_short_strings_when_put_then_element_overhead_counts
 /// AWS behavioural: check_item_size_limit_enforced_at_400kb.py and
 /// check_item_size_limit_is_aggregate_not_per_attribute_rejected.py (one copy
 /// of the shared aggregate case).
+/// Supported UpdateItem control:
+/// check_partiql_update_growth_past_400kb_matches_update_item.py
 #[tokio::test]
 async fn given_items_around_400kb_when_put_or_grown_by_update_then_aggregate_size_is_enforced() {
     const KB: usize = 1024;
@@ -2392,6 +2449,25 @@ async fn given_items_around_400kb_when_put_or_grown_by_update_then_aggregate_siz
         .unwrap();
     assert!(untouched.get("extra").is_none());
     assert_eq!(untouched["blob"]["S"].as_str().unwrap(), grown);
+    let seed = json!({"pk": {"S": "via-update-item"}});
+    assert_ok(put(&store, &table, seed.clone()).await);
+    assert_validation(
+        &call(
+            &store,
+            "UpdateItem",
+            json!({
+                "TableName": table, "Key": {"pk": {"S": "via-update-item"}},
+                "UpdateExpression": "SET bigattr = :v",
+                "ExpressionAttributeValues": {":v": {"S": "x".repeat(401 * KB)}}
+            }),
+        )
+        .await,
+        "Item size to update has exceeded the maximum allowed size",
+    );
+    assert_eq!(
+        get(&store, &table, json!({"pk": {"S": "via-update-item"}})).await,
+        Some(seed)
+    );
     store.finish().await;
 }
 
@@ -2481,6 +2557,25 @@ async fn given_malformed_number_in_expression_value_when_condition_would_fail_th
 async fn given_several_constraint_violations_when_requested_then_one_validation_names_each_in_fixed_order()
  {
     let store = TestStore::new().await;
+    let control = pk_sk_table(&store).await;
+    let control_key = json!({"pk": {"S": "p"}, "sk": {"S": "s"}});
+    assert_ok(put(&store, &control, control_key.clone()).await);
+    assert_ok(
+        call(
+            &store,
+            "UpdateItem",
+            json!({
+                "TableName": control, "Key": control_key, "UpdateExpression": "SET val = :v",
+                "ExpressionAttributeValues": {":v": {"S": "updated"}}
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        get(&store, &control, control_key).await.unwrap()["val"],
+        json!({"S": "updated"})
+    );
+
     assert_validation(
         &call(
             &store,
@@ -3211,6 +3306,8 @@ async fn given_numbers_at_magnitude_floor_and_ceiling_when_written_then_accepted
     );
     assert_eq!(stored("batch-good").await, None);
     assert_eq!(stored("batch-under").await, None);
+    assert_ok(put_number(&store, &table, "ctrl", "42").await);
+    assert_eq!(stored("ctrl").await.unwrap()["v"], json!({"N":"42"}));
     store.finish().await;
 }
 
@@ -3613,7 +3710,7 @@ async fn given_nested_list_and_map_when_projection_shares_an_index_then_query_sc
         "pk": {"S": "row"}, "sk": {"S": "only"}, "l": list,
         "m": {"M": {"n": {"S": "n0"}, "z": {"S": "z0"}}}
     });
-    assert_ok(put(&store, &table, item).await);
+    assert_ok(put(&store, &table, item.clone()).await);
 
     let items_of = |operation: &'static str, projection: &str, names: Value| {
         let (store, table, key) = (&store, &table, &key);
@@ -3697,13 +3794,7 @@ async fn given_nested_list_and_map_when_projection_shares_an_index_then_query_sc
             "l": {"L": [{"M": {"a": {"S": "a1"}, "b": {"S": "b1"}}}]}
         })
     );
-    assert_eq!(
-        get(&store, &table, key).await.unwrap()["l"]["L"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(get(&store, &table, key).await, Some(item));
     store.finish().await;
 }
 
@@ -3823,5 +3914,1004 @@ async fn given_multibyte_string_item_when_put_or_batch_written_at_and_over_40960
         ],
     )
     .await;
+    store.finish().await;
+}
+
+/// check_batch_get_item_empty_attributes_to_get_rejected.py
+#[tokio::test]
+async fn given_batch_projection_when_empty_then_error_names_table_member_and_item_is_unchanged() {
+    let store = TestStore::new().await;
+    let table = pk_table(&store).await;
+    let stored = json!({"pk": {"S": "row-1"}, "colour": {"S": "teal"}, "size": {"N": "7"}});
+    assert_ok(put(&store, &table, stored.clone()).await);
+    let request = |attributes: Value| {
+        json!({"RequestItems": {&table: {
+            "Keys": [{"pk": {"S": "row-1"}}], "AttributesToGet": attributes,
+            "ConsistentRead": true
+        }}})
+    };
+    let projected = assert_ok(call(&store, "BatchGetItem", request(json!(["colour"]))).await);
+    assert_eq!(
+        projected["Responses"][&table],
+        json!([{"colour": {"S": "teal"}}])
+    );
+    assert_validation(
+        &call(&store, "BatchGetItem", request(json!([]))).await,
+        &format!(
+            "1 validation error detected: Value at 'RequestItems.{table}.member.AttributesToGet' \
+             failed to satisfy constraint: Member must have length greater than or equal to 1"
+        ),
+    );
+    assert_eq!(
+        get(&store, &table, json!({"pk": {"S": "row-1"}})).await,
+        Some(stored)
+    );
+    store.finish().await;
+}
+
+/// check_condition_size_of_multibyte_string_counts_utf16_units.py
+#[tokio::test]
+async fn given_multibyte_string_when_size_guards_updates_then_only_utf16_length_applies() {
+    let store = TestStore::new().await;
+    let table = pk_table(&store).await;
+    let word = "héllo€𝄞";
+    assert_ok(
+        put(
+            &store,
+            &table,
+            json!({"pk": {"S": "label-1"}, "word": {"S": word}, "hits": {"N": "0"}}),
+        )
+        .await,
+    );
+    for size in [8, 7, 13] {
+        let reply = call(&store, "UpdateItem", json!({
+            "TableName": table, "Key": {"pk": {"S": "label-1"}},
+            "UpdateExpression": "SET hits = hits + :one", "ConditionExpression": "size(word) = :n",
+            "ExpressionAttributeValues": {":one": {"N": "1"}, ":n": {"N": size.to_string()}},
+            "ReturnValues": "UPDATED_NEW"
+        })).await;
+        if size == 8 {
+            assert_eq!(assert_ok(reply)["Attributes"], json!({"hits": {"N": "1"}}));
+        } else {
+            assert_error(
+                &reply,
+                "ConditionalCheckFailedException",
+                "The conditional request failed",
+            );
+        }
+    }
+    assert_eq!(
+        get(&store, &table, json!({"pk": {"S": "label-1"}})).await,
+        Some(json!({"pk": {"S": "label-1"}, "word": {"S": word}, "hits": {"N": "1"}}))
+    );
+    store.finish().await;
+}
+
+/// check_batch_get_item_attributes_to_get_name_over_65535_rejected.py
+/// check_batch_get_item_expression_attribute_name_over_65535_characters_rejected.py
+#[tokio::test]
+async fn given_batch_projection_when_attribute_name_exceeds_byte_limit_then_read_is_rejected() {
+    let store = TestStore::new().await;
+    let table = pk_table(&store).await;
+    let widest = "w".repeat(65_535);
+    let stored = json!({"pk": {"S": "row-1"}, &widest: {"S": "kept"}});
+    assert_ok(put(&store, &table, stored.clone()).await);
+    for (name, accepted) in [(widest.clone(), true), (format!("{widest}w"), false)] {
+        for projection in [
+            json!({"AttributesToGet": [name]}),
+            json!({"ProjectionExpression": "#wide", "ExpressionAttributeNames": {"#wide": name}}),
+        ] {
+            let uses_expression = projection.get("ProjectionExpression").is_some();
+            let mut keys = projection;
+            keys["Keys"] = json!([{"pk": {"S": "row-1"}}]);
+            keys["ConsistentRead"] = json!(true);
+            let reply = call(
+                &store,
+                "BatchGetItem",
+                json!({"RequestItems": {&table: keys}}),
+            )
+            .await;
+            if accepted {
+                let body = assert_ok(reply);
+                assert_eq!(body["Responses"][&table], json!([{&widest: {"S": "kept"}}]));
+                assert_eq!(body["UnprocessedKeys"], json!({}));
+            } else {
+                let message = if uses_expression {
+                    "Attribute name is too large, must be less than 65536 bytes for key #wide"
+                } else {
+                    "Attribute name is too large, must be less than 65536 bytes"
+                };
+                assert_validation(&reply, message);
+            }
+        }
+    }
+    assert_eq!(
+        get(&store, &table, json!({"pk": {"S": "row-1"}})).await,
+        Some(stored)
+    );
+    store.finish().await;
+}
+
+/// check_transact_delete_expression_attribute_name_over_65535_chars_rejected.py
+#[tokio::test]
+async fn given_transactional_delete_when_condition_name_exceeds_byte_limit_then_item_survives() {
+    let store = TestStore::new().await;
+    let table = pk_table(&store).await;
+    let delete = |key: &str, name: String| {
+        json!({"TransactItems": [{"Delete": {
+            "TableName": table, "Key": {"pk": {"S": key}},
+            "ConditionExpression": "attribute_not_exists(#gate)",
+            "ExpressionAttributeNames": {"#gate": name}
+        }}]})
+    };
+    for key in ["draft-a", "draft-b"] {
+        assert_ok(
+            put(
+                &store,
+                &table,
+                json!({"pk": {"S": key}, "pages": {"N": "2"}}),
+            )
+            .await,
+        );
+    }
+    assert_ok(
+        call(
+            &store,
+            "TransactWriteItems",
+            delete("draft-a", "q".repeat(65_535)),
+        )
+        .await,
+    );
+    assert_eq!(
+        get(&store, &table, json!({"pk": {"S": "draft-a"}})).await,
+        None
+    );
+    assert_validation(
+        &call(
+            &store,
+            "TransactWriteItems",
+            delete("draft-b", "q".repeat(65_536)),
+        )
+        .await,
+        "Attribute name is too large, must be less than 65536 bytes for key #gate",
+    );
+    assert_eq!(
+        get(&store, &table, json!({"pk": {"S": "draft-b"}})).await,
+        Some(json!({"pk": {"S": "draft-b"}, "pages": {"N": "2"}}))
+    );
+    assert_ok(
+        call(
+            &store,
+            "TransactWriteItems",
+            delete("draft-b", "q".to_owned()),
+        )
+        .await,
+    );
+    assert_eq!(
+        get(&store, &table, json!({"pk": {"S": "draft-b"}})).await,
+        None
+    );
+    store.finish().await;
+}
+
+/// Supported UpdateItem controls from:
+/// check_partiql_equal_matches_binary_set_and_map_operands_by_value.py
+/// check_partiql_update_where_and_updateitem_condition_expression_agree_on_equal_and_not_equal_for_list_and_map.py
+/// check_partiql_update_where_and_updateitem_condition_expression_agree_on_equal_and_not_equal_for_sets_and_null.py
+/// check_partiql_update_where_and_updateitem_condition_expression_agree_on_set_and_map_equality.py
+/// PartiQL calls remain excluded; these are the scripts' independent classic
+/// API assertions.
+#[tokio::test]
+async fn given_typed_values_when_equality_guards_updates_then_order_and_type_rules_preserve_refused_items()
+ {
+    let store = TestStore::new().await;
+    let table = pk_table(&store).await;
+    let cases = [
+        (
+            "bs",
+            json!({"BS": ["YWE=", "YmI="]}),
+            json!({"BS": ["YmI=", "YWE="]}),
+            json!({"BS": ["YWE=", "Y2M="]}),
+        ),
+        (
+            "ns",
+            json!({"NS": ["1", "2"]}),
+            json!({"NS": ["2", "1"]}),
+            json!({"NS": ["1", "3"]}),
+        ),
+        (
+            "ss",
+            json!({"SS": ["a", "b"]}),
+            json!({"SS": ["b", "a"]}),
+            json!({"SS": ["a", "c"]}),
+        ),
+        (
+            "null",
+            json!({"NULL": true}),
+            json!({"NULL": true}),
+            json!({"S": "not-null"}),
+        ),
+        (
+            "list",
+            json!({"L": [{"N": "1"}, {"N": "2"}]}),
+            json!({"L": [{"N": "1"}, {"N": "2"}]}),
+            json!({"L": [{"N": "2"}, {"N": "1"}]}),
+        ),
+        (
+            "map",
+            json!({"M": {"x": {"N": "1"}, "y": {"S": "m"}}}),
+            json!({"M": {"y": {"S": "m"}, "x": {"N": "1"}}}),
+            json!({"M": {"x": {"N": "1"}, "y": {"S": "z"}}}),
+        ),
+    ];
+    for (key, stored, matching, different) in cases {
+        let mut expected = json!({"pk": {"S": key}, "val": stored});
+        assert_ok(put(&store, &table, expected.clone()).await);
+        for (operator, operand, applies, marker) in [
+            ("=", &matching, true, "equal"),
+            ("=", &different, false, "refused-equal"),
+            ("<>", &different, true, "different"),
+            ("<>", &matching, false, "refused-different"),
+        ] {
+            let reply = call(&store, "UpdateItem", json!({
+                "TableName": table, "Key": {"pk": {"S": key}},
+                "UpdateExpression": "SET marker = :m", "ConditionExpression": format!("val {operator} :v"),
+                "ExpressionAttributeValues": {":m": {"S": marker}, ":v": operand}
+            })).await;
+            if applies {
+                assert_ok(reply);
+                expected["marker"] = json!({"S": marker});
+            } else {
+                assert_error(
+                    &reply,
+                    "ConditionalCheckFailedException",
+                    "The conditional request failed",
+                );
+            }
+            assert_eq!(
+                get(&store, &table, json!({"pk": {"S": key}})).await,
+                Some(expected.clone()),
+                "{key} {operator}"
+            );
+        }
+    }
+    store.finish().await;
+}
+
+/// Supported no-LSI control from:
+/// check_item_collection_metrics_scoped_to_lsi_tables_and_requests.py
+#[tokio::test]
+async fn given_table_without_local_index_when_writes_request_collection_metrics_then_metrics_are_omitted()
+ {
+    let store = TestStore::new().await;
+    let table = pk_sk_table(&store).await;
+    let key = json!({"pk": {"S": "plain"}, "sk": {"S": "s1"}});
+    let requests = [
+        (
+            "PutItem",
+            json!({"TableName": table, "Item": {"pk": {"S": "plain"}, "sk": {"S": "s1"}} , "ReturnItemCollectionMetrics": "SIZE"}),
+        ),
+        (
+            "UpdateItem",
+            json!({"TableName": table, "Key": key, "UpdateExpression": "SET extra = :e", "ExpressionAttributeValues": {":e": {"S": "1"}}, "ReturnItemCollectionMetrics": "SIZE"}),
+        ),
+        (
+            "DeleteItem",
+            json!({"TableName": table, "Key": key, "ReturnItemCollectionMetrics": "SIZE"}),
+        ),
+    ];
+    for (operation, request) in requests {
+        let body = assert_ok(call(&store, operation, request).await);
+        assert!(
+            body.get("ItemCollectionMetrics").is_none(),
+            "{operation}: {body}"
+        );
+    }
+    assert_eq!(get(&store, &table, key).await, None);
+    for (id, mode) in [("coll-c", Some("NONE")), ("coll-d", None)] {
+        let mut request = json!({"TableName":table,"Item":{"pk":{"S":id},"sk":{"S":"s1"}}});
+        if let Some(mode) = mode {
+            request["ReturnItemCollectionMetrics"] = json!(mode);
+        }
+        assert!(
+            assert_ok(call(&store, "PutItem", request).await)
+                .get("ItemCollectionMetrics")
+                .is_none()
+        );
+    }
+    let coll_a = json!({"pk":{"S":"coll-a"},"sk":{"S":"s1"}});
+    for id in ["coll-a", "coll-b"] {
+        assert_ok(
+            call(
+                &store,
+                "PutItem",
+                json!({"TableName":table,
+            "Item":{"pk":{"S":id},"sk":{"S":"s1"}},"ReturnItemCollectionMetrics":"SIZE"}),
+            )
+            .await,
+        );
+    }
+    assert_ok(call(&store,"UpdateItem",json!({"TableName":table,"Key":coll_a,
+        "UpdateExpression":"SET extra = :e","ExpressionAttributeValues":{":e":{"S":"1"}},"ReturnItemCollectionMetrics":"SIZE"})).await);
+    let coll_b = json!({"pk":{"S":"coll-b"},"sk":{"S":"s1"}});
+    assert_ok(
+        call(
+            &store,
+            "DeleteItem",
+            json!({"TableName":table,"Key":coll_b,"ReturnItemCollectionMetrics":"SIZE"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        get(&store, &table, coll_a).await.unwrap()["extra"],
+        json!({"S":"1"})
+    );
+    assert_eq!(get(&store, &table, coll_b).await, None);
+    store.finish().await;
+}
+
+/// Supported base-table controls from:
+/// check_lsi_sparse_item_omitted_from_index_query_and_scan.py
+#[tokio::test]
+async fn given_item_without_optional_index_attribute_when_base_table_is_read_then_both_items_remain_visible()
+ {
+    let store = TestStore::new().await;
+    let table = pk_sk_table(&store).await;
+    for item in [
+        json!({"pk": {"S": "p"}, "sk": {"S": "1"}, "lsisk": {"S": "A"}}),
+        json!({"pk": {"S": "p"}, "sk": {"S": "2"}}),
+    ] {
+        assert_ok(put(&store, &table, item).await);
+    }
+    for (operation, request) in [
+        (
+            "Query",
+            json!({"TableName": table, "KeyConditionExpression": "pk = :p", "ExpressionAttributeValues": {":p": {"S": "p"}}, "ConsistentRead": true}),
+        ),
+        ("Scan", json!({"TableName": table, "ConsistentRead": true})),
+    ] {
+        let body = assert_ok(call(&store, operation, request).await);
+        let mut keys: Vec<_> = body["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["sk"]["S"].as_str().unwrap())
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["1", "2"], "{operation}");
+    }
+    store.finish().await;
+}
+
+/// Supported classic API assertions from:
+/// check_put_item_and_search_vectors_return_consumed_capacity_invalid_enum_rejected.py
+/// check_deep_dynamodb_1_ddbvec_index_tracks_update_and_delete_item.py
+/// check_deep_dynamodb_1_ddbvec_consumed_capacity_reports_vector_bytes.py
+/// Vector definitions/search and nonzero capacity accounting are excluded.
+#[tokio::test]
+async fn given_numeric_list_item_when_capacity_option_is_invalid_then_control_write_and_removal_preserve_other_values()
+ {
+    let store = TestStore::new().await;
+    let table = pk_table(&store).await;
+    let stored =
+        json!({"pk": {"S": "v1"}, "emb": {"L": [{"N": "1"}, {"N": "0"}, {"N": "0"}, {"N": "0"}]}});
+    assert_validation(
+        &call(
+            &store,
+            "PutItem",
+            json!({"TableName": table, "Item": stored, "ReturnConsumedCapacity": "BOGUS"}),
+        )
+        .await,
+        "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity' failed to satisfy \
+         constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]",
+    );
+    let control = assert_ok(
+        call(
+            &store,
+            "PutItem",
+            json!({"TableName": table, "Item": stored, "ReturnConsumedCapacity": "TOTAL"}),
+        )
+        .await,
+    );
+    assert_eq!(control["ConsumedCapacity"]["TableName"], table);
+    assert_eq!(
+        get(&store, &table, json!({"pk": {"S": "v1"}})).await,
+        Some(stored)
+    );
+    let body = assert_ok(call(&store, "PutItem", json!({"TableName": table, "ReturnConsumedCapacity": "INDEXES",
+        "Item": {"pk": {"S": "x2"}, "tag": {"S": "keep"}, "emb": {"L": [{"N": "2"}, {"N": "0"}, {"N": "0"}, {"N": "0"}]}}
+    })).await);
+    assert_eq!(body["ConsumedCapacity"]["TableName"], table);
+    assert!(body["ConsumedCapacity"].get("VectorIndexes").is_none());
+    assert_ok(call(&store, "UpdateItem", json!({"TableName": table, "Key": {"pk": {"S": "x2"}}, "UpdateExpression": "REMOVE emb"})).await);
+    assert_eq!(
+        get(&store, &table, json!({"pk": {"S": "x2"}})).await,
+        Some(json!({"pk": {"S": "x2"}, "tag": {"S": "keep"}}))
+    );
+    store.finish().await;
+}
+
+/// check_batch_get_item_multi_table_absent_keys_return_empty_list.py
+/// check_error_validation_empty_key.py
+#[tokio::test]
+async fn given_populated_tables_when_read_keys_are_absent_or_invalid_then_valid_controls_still_succeed()
+ {
+    let store = TestStore::new().await;
+    let first = pk_table(&store).await;
+    let second = pk_table(&store).await;
+    let item = json!({"pk": {"S": "present"}});
+    for table in [&first, &second] {
+        assert_ok(put(&store, table, item.clone()).await);
+    }
+    assert_eq!(
+        get(&store, &first, json!({"pk": {"S": "present"}})).await,
+        Some(item.clone())
+    );
+    assert_validation(
+        &call(
+            &store,
+            "GetItem",
+            json!({"TableName": first, "Key": {"pk": {"S": ""}}}),
+        )
+        .await,
+        "One or more parameter values are not valid. The AttributeValue for a key attribute \
+         cannot contain an empty string value. Key: pk",
+    );
+    let control = assert_ok(
+        call(
+            &store,
+            "BatchGetItem",
+            json!({"RequestItems": {
+                &first: {"Keys": [{"pk": {"S": "present"}}], "ConsistentRead": true},
+                &second: {"Keys": [{"pk": {"S": "present"}}], "ConsistentRead": true}
+            }}),
+        )
+        .await,
+    );
+    assert_eq!(control["Responses"][&first], json!([item]));
+    assert_eq!(control["Responses"][&second], json!([item]));
+    let absent = assert_ok(call(&store, "BatchGetItem", json!({"RequestItems": {
+        &first: {"Keys": [{"pk": {"S": "missing-a1"}}, {"pk": {"S": "missing-a2"}}], "ConsistentRead": true},
+        &second: {"Keys": [{"pk": {"S": "missing-b"}}], "ConsistentRead": true}
+    }})).await);
+    assert_eq!(absent["Responses"][&first], json!([]));
+    assert_eq!(absent["Responses"][&second], json!([]));
+    assert_eq!(absent["UnprocessedKeys"], json!({}));
+    store.finish().await;
+}
+
+/// check_legacy_attributes_to_get_empty_item_and_whole_nested_values.py
+#[tokio::test]
+async fn given_nested_item_when_attributes_to_get_projects_it_then_empty_matches_and_whole_values_are_preserved()
+ {
+    let store = TestStore::new().await;
+    let table = pk_sk_table(&store).await;
+    let key = json!({"pk": {"S": "p1"}, "sk": {"S": "s1"}});
+    let tags = json!({"L": [{"S": "red"}, {"S": "blue"}]});
+    let meta = json!({"M": {"x": {"S": "1"}, "y": {"S": "2"}}});
+    assert_ok(put(&store, &table, json!({"pk": {"S": "p1"}, "sk": {"S": "s1"}, "name": {"S": "alpha"}, "status": {"S": "active"}, "tags": tags, "meta": meta})).await);
+    for (attributes, expected) in [
+        (json!(["phone", "address"]), json!({})),
+        (json!(["name"]), json!({"name": {"S": "alpha"}})),
+    ] {
+        let item = assert_ok(call(&store, "GetItem", json!({"TableName": table, "Key": key, "AttributesToGet": attributes, "ConsistentRead": true})).await);
+        assert_eq!(item.get("Item"), Some(&expected));
+        let batch = assert_ok(call(&store, "BatchGetItem", json!({"RequestItems": {&table: {"Keys": [key], "AttributesToGet": attributes, "ConsistentRead": true}}})).await);
+        assert_eq!(batch["Responses"][&table], json!([expected]));
+    }
+    let expected = json!([{"name": {"S": "alpha"}, "tags": tags, "meta": meta}]);
+    let body = assert_ok(call(&store, "Scan", json!({
+        "TableName": table, "AttributesToGet": ["name", "tags", "meta"], "ConsistentRead": true
+    })).await);
+    assert_eq!(body["Items"], expected);
+    assert_eq!(body["Count"], 1);
+    // The source Query uses excluded KeyConditions; modern key expressions
+    // cannot be combined with AttributesToGet and are not a substitute for that
+    // request.
+
+    store.finish().await;
+}
+
+/// check_query_key_condition_document_path_forms_and_reserved_head_rejected.py
+/// The captured AWS probe at lines 2615-2617 returns the bare nested-path
+/// message. The source script adds a prefix, so only matching captured shapes
+/// pin exact text here.
+#[tokio::test]
+async fn given_nested_key_conditions_when_queries_are_refused_then_valid_reads_remain_unchanged() {
+    let store = TestStore::new().await;
+    let table = pk_sk_table(&store).await;
+    let item = json!({"pk": {"S": "u"}, "sk": {"S": "m"}});
+    assert_ok(put(&store, &table, item.clone()).await);
+    let valid = assert_ok(call(&store, "Query", json!({"TableName": table,
+        "KeyConditionExpression": "pk = :p AND sk = :v",
+        "ExpressionAttributeValues": {":p": {"S": "u"}, ":v": {"S": "m"}}, "ConsistentRead": true
+    })).await);
+    assert_eq!(valid["Items"], json!([item]));
+    let ordinary = json!({":p": {"S": "u"}, ":v": {"S": "m"}});
+    for (expression, values, names, captured_shape) in [
+        ("pk.foo = :v", json!({":v": {"S": "u"}}), json!(null), true),
+        ("pk[0] = :v", json!({":v": {"S": "u"}}), json!(null), false),
+        (
+            "pk = :p AND sk.foo = :v",
+            ordinary.clone(),
+            json!(null),
+            false,
+        ),
+        (
+            "pk = :p AND sk[0] = :v",
+            ordinary.clone(),
+            json!(null),
+            false,
+        ),
+        (
+            "pk = :p AND begins_with(sk.foo, :v)",
+            ordinary.clone(),
+            json!(null),
+            false,
+        ),
+        (
+            "pk = :p AND sk.foo BETWEEN :v AND :w",
+            json!({":p": {"S": "u"}, ":v": {"S": "a"}, ":w": {"S": "z"}}),
+            json!(null),
+            false,
+        ),
+        ("pk = :p AND :v < sk.foo", ordinary, json!(null), false),
+        ("pk.foo > :v", json!({":v": {"S": "u"}}), json!(null), false),
+        (
+            "foo.bar = :v",
+            json!({":v": {"S": "u"}}),
+            json!(null),
+            false,
+        ),
+        (
+            "#d.foo = :v",
+            json!({":v": {"S": "u"}}),
+            json!({"#d": "pk"}),
+            false,
+        ),
+    ] {
+        let mut request = json!({"TableName": table, "KeyConditionExpression": expression, "ExpressionAttributeValues": values});
+        if !names.is_null() {
+            request["ExpressionAttributeNames"] = names;
+        }
+        let reply = call(&store, "Query", request).await;
+        assert_eq!(reply.0, 400, "{expression}: {}", reply.1);
+        assert!(
+            reply.1["__type"]
+                .as_str()
+                .unwrap()
+                .ends_with("#ValidationException"),
+            "{expression}: {}",
+            reply.1
+        );
+        if captured_shape {
+            assert_validation(
+                &reply,
+                "KeyConditionExpressions cannot have conditions on nested attributes",
+            );
+        }
+    }
+    let unchanged = assert_ok(
+        call(
+            &store,
+            "Scan",
+            json!({"TableName": table, "ConsistentRead": true}),
+        )
+        .await,
+    );
+    assert_eq!(unchanged["Items"], json!([item]));
+    store.finish().await;
+}
+
+/// check_batch_write_item_oversized_gsi_partition_key_value_rejected_whole.py
+/// check_update_item_gsi_partition_key_value_over_2048_bytes_rejected.py
+#[tokio::test]
+async fn given_oversized_index_key_when_batch_or_update_runs_then_errors_identify_index_and_items_are_unchanged()
+ {
+    let store = TestStore::new().await;
+    let table = unique_table_name().as_ref().to_owned();
+    assert_ok(call(&store, "CreateTable", json!({"TableName": table,
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}, {"AttributeName": "gpk", "AttributeType": "S"}],
+        "GlobalSecondaryIndexes": [{"IndexName": "gsi1", "KeySchema": [{"AttributeName": "gpk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}}],
+        "BillingMode": "PAY_PER_REQUEST"
+    })).await);
+    let control = json!({"pk": {"S": "control"}, "sk": {"S": "1"}, "gpk": {"S": "g-control"}});
+    assert_ok(
+        call(
+            &store,
+            "BatchWriteItem",
+            json!({"RequestItems": {&table: [{"PutRequest": {"Item": control}}]}}),
+        )
+        .await,
+    );
+    assert_eq!(
+        get(
+            &store,
+            &table,
+            json!({"pk": {"S": "control"}, "sk": {"S": "1"}})
+        )
+        .await,
+        Some(control)
+    );
+    assert_validation(
+        &call(&store, "BatchWriteItem", json!({"RequestItems": {&table: [
+            {"PutRequest": {"Item": {"pk": {"S": "valid"}, "sk": {"S": "1"}, "gpk": {"S": "g-valid"}}}},
+            {"PutRequest": {"Item": {"pk": {"S": "bad"}, "sk": {"S": "1"}, "gpk": {"S": "x".repeat(2049)}}}}
+        ]}})).await,
+        "One or more parameter values were invalid: Size limit exceeded for Index Key gpk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi1",
+    );
+    for key in ["valid", "bad"] {
+        assert_eq!(
+            get(&store, &table, json!({"pk": {"S": key}, "sk": {"S": "1"}})).await,
+            None
+        );
+    }
+    assert_validation(
+        &call(&store, "UpdateItem", json!({"TableName": table,
+            "Key": {"pk": {"S": "over"}, "sk": {"S": "1"}},
+            "UpdateExpression": "SET gpk = :g", "ExpressionAttributeValues": {":g": {"S": "g".repeat(2049)}}
+        })).await,
+        "One or more parameter values were invalid: Size limit exceeded for Index Key gpk Actual Size: 2049 bytes Max Size: 2048 bytes IndexName: gsi1",
+    );
+    assert_eq!(
+        get(
+            &store,
+            &table,
+            json!({"pk": {"S": "over"}, "sk": {"S": "1"}})
+        )
+        .await,
+        None
+    );
+    let accepted = "g".repeat(2048);
+    assert_ok(call(&store, "UpdateItem", json!({"TableName": table,
+        "Key": {"pk": {"S": "ok"}, "sk": {"S": "1"}},
+        "UpdateExpression": "SET gpk = :g", "ExpressionAttributeValues": {":g": {"S": accepted}}
+    })).await);
+    let found = assert_ok(call(&store, "Query", json!({"TableName": table,
+        "IndexName": "gsi1", "KeyConditionExpression": "gpk = :g", "ExpressionAttributeValues": {":g": {"S": accepted}}
+    })).await);
+    assert_eq!(found["Count"], 1);
+    assert_eq!(found["Items"][0]["pk"], json!({"S": "ok"}));
+    store.finish().await;
+}
+
+/// Supported validation/data/shape assertions from:
+/// check_get_item_and_query_return_consumed_capacity_invalid_enum_rejected.py
+/// check_scan_return_consumed_capacity_invalid_enum_rejected.py
+/// check_transact_get_items_reports_capacity_per_table_as_a_list.py
+/// AWS's nonzero consumed units are replaced by the declared Aux zero-capacity
+/// contract.
+#[tokio::test]
+async fn given_capacity_options_when_reads_run_then_invalid_values_fail_and_valid_shapes_preserve_items()
+ {
+    let store = TestStore::new().await;
+    let table = pk_table(&store).await;
+    let stored = json!({"pk": {"S": "control"}, "data": {"S": "v"}});
+    assert_ok(put(&store, &table, stored.clone()).await);
+    for (operation, mut request) in [
+        (
+            "GetItem",
+            json!({"TableName": table, "Key": {"pk": {"S": "control"}}}),
+        ),
+        (
+            "Query",
+            json!({"TableName": table, "KeyConditionExpression": "pk = :p", "ExpressionAttributeValues": {":p": {"S": "control"}}}),
+        ),
+        ("Scan", json!({"TableName": table})),
+    ] {
+        request["ReturnConsumedCapacity"] = json!("BOGUS");
+        assert_validation(
+            &call(&store, operation, request.clone()).await,
+            "1 validation error detected: Value 'BOGUS' at 'returnConsumedCapacity' failed to \
+             satisfy constraint: Member must satisfy enum value set: [INDEXES, TOTAL, NONE]",
+        );
+        request["ReturnConsumedCapacity"] = json!("TOTAL");
+        request["ConsistentRead"] = json!(true);
+        let body = assert_ok(call(&store, operation, request).await);
+        assert!(body["ConsumedCapacity"].is_object());
+        assert_eq!(body["ConsumedCapacity"]["TableName"], table);
+        assert_eq!(body["ConsumedCapacity"]["CapacityUnits"], 0.0);
+        if operation == "GetItem" {
+            assert_eq!(body["Item"], stored);
+        } else {
+            assert_eq!(body["Count"], 1);
+            assert_eq!(body["Items"], json!([stored]));
+        }
+        if operation == "Scan" {
+            assert_eq!(
+                body["ConsumedCapacity"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["CapacityUnits", "TableName"]
+            );
+        }
+    }
+    let transactional = assert_ok(
+        call(
+            &store,
+            "TransactGetItems",
+            json!({
+                "TransactItems": [{"Get": {"TableName": table, "Key": {"pk": {"S": "control"}}}}],
+                "ReturnConsumedCapacity": "TOTAL"
+            }),
+        )
+        .await,
+    );
+    let capacity = transactional["ConsumedCapacity"].as_array().unwrap();
+    assert_eq!(capacity.len(), 1);
+    assert_eq!(capacity[0]["TableName"], table);
+    assert_eq!(capacity[0]["CapacityUnits"], 0.0);
+    store.finish().await;
+}
+
+/// check_delete_table_with_active_gsi_reports_deleting.py
+#[tokio::test]
+async fn given_active_index_when_table_is_deleted_then_response_omits_indexes_and_name_is_unavailable()
+ {
+    let store = TestStore::new().await;
+    let table = unique_table_name().as_ref().to_owned();
+    assert_ok(call(&store, "CreateTable", json!({"TableName": table, "BillingMode": "PAY_PER_REQUEST",
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "gsi_pk", "AttributeType": "S"}],
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "GlobalSecondaryIndexes": [{"IndexName": "gsi1", "KeySchema": [{"AttributeName": "gsi_pk", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}}]
+    })).await);
+    let before = assert_ok(call(&store, "DescribeTable", json!({"TableName": table})).await);
+    assert_eq!(before["Table"]["TableStatus"], "ACTIVE");
+    assert_eq!(
+        before["Table"]["GlobalSecondaryIndexes"][0]["IndexStatus"],
+        "ACTIVE"
+    );
+    let deleted = assert_ok(call(&store, "DeleteTable", json!({"TableName": table})).await);
+    assert_eq!(deleted["TableDescription"]["TableStatus"], "DELETING");
+    assert!(
+        deleted["TableDescription"]
+            .get("GlobalSecondaryIndexes")
+            .is_none(),
+        "{deleted}"
+    );
+    assert_error(
+        &call(&store, "DescribeTable", json!({"TableName": table})).await,
+        "ResourceNotFoundException",
+        &format!("Requested resource not found: Table: {table} not found"),
+    );
+    store.finish().await;
+}
+
+/// check_create_table_duplicate_by_arn_rejected.py
+#[tokio::test]
+async fn given_table_arn_when_create_is_repeated_then_new_names_work_and_existing_identity_schema_and_items_survive()
+ {
+    let store = TestStore::new().await;
+    let first = unique_table_name().as_ref().to_owned();
+    let request = |name: &str| {
+        json!({"TableName": name, "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [{"AttributeName": "acct", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "acct", "KeyType": "HASH"}]
+        })
+    };
+    assert_ok(call(&store, "CreateTable", request(&first)).await);
+    let before = assert_ok(call(&store, "DescribeTable", json!({"TableName": first})).await);
+    assert!(before["Table"]["TableId"].is_string());
+    let arn = before["Table"]["TableArn"].as_str().unwrap().to_owned();
+    let item = json!({"acct": {"S": "AnyCompany"}, "tier": {"S": "gold"}});
+    assert_ok(put(&store, &first, item.clone()).await);
+    let second = unique_table_name().as_ref().to_owned();
+    let second_arn = format!("{}/{second}", arn.rsplit_once('/').unwrap().0);
+    let made = assert_ok(call(&store, "CreateTable", request(&second_arn)).await);
+    assert_eq!(made["TableDescription"]["TableName"], second);
+    let described = assert_ok(call(&store, "DescribeTable", json!({"TableName": second})).await);
+    assert_eq!(described["Table"]["TableArn"], second_arn);
+    let mut other_schema = request(&arn);
+    other_schema["AttributeDefinitions"] = json!([
+        {"AttributeName": "acct", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}
+    ]);
+    other_schema["KeySchema"] = json!([
+        {"AttributeName": "acct", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}
+    ]);
+    for duplicate in [request(&arn), other_schema] {
+        assert_error(
+            &call(&store, "CreateTable", duplicate).await,
+            "ResourceInUseException",
+            &format!("Table already exists: {first}"),
+        );
+    }
+    let after = assert_ok(call(&store, "DescribeTable", json!({"TableName": first})).await);
+    assert_eq!(after["Table"]["TableId"], before["Table"]["TableId"]);
+    assert_eq!(after["Table"]["KeySchema"], request(&first)["KeySchema"]);
+    assert_eq!(
+        get(&store, &first, json!({"acct": {"S": "AnyCompany"}})).await,
+        Some(item)
+    );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_existing_items_when_adding_to_missing_positive_or_negative_counters_then_the_totals_persist()
+ {
+    let store = TestStore::new().await;
+    let table = pk_table(&store).await;
+    for (key, name, start, delta, rounds, total) in [
+        ("new-counter", "visits", None, "1", 1, "1"),
+        ("dec", "balance", Some("100"), "-30", 1, "70"),
+        ("counter", "hits", Some("0"), "1", 5, "5"),
+    ] {
+        let mut item = json!({"pk":{"S":key}});
+        if let Some(value) = start {
+            item[name] = json!({"N":value});
+        }
+        assert_ok(put(&store, &table, item.clone()).await);
+        for _ in 0..rounds {
+            assert_ok(call(&store,"UpdateItem",json!({"TableName":table,"Key":{"pk":{"S":key}},
+                "UpdateExpression":format!("ADD {name} :delta"),"ExpressionAttributeValues":{":delta":{"N":delta}}})).await);
+        }
+        item[name] = json!({"N":total});
+        assert_eq!(
+            get(&store, &table, json!({"pk":{"S":key}})).await,
+            Some(item)
+        );
+    }
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_revision_token_and_status_guards_when_rotating_twice_then_stale_and_unissued_tokens_leave_the_document_unchanged()
+ {
+    let store = TestStore::new().await;
+    let table = keyed_table(&store, ("tenant", "S"), Some(("doc", "N"))).await;
+    let key = json!({"tenant":{"S":"acme"},"doc":{"N":"907"}});
+    let item = |rev: &str, body: &str| json!({"tenant":{"S":"acme"},"doc":{"N":"907"},"rev":{"S":rev},"status":{"S":"open"},"body":{"S":body}});
+    let create = |row| {
+        call(
+            &store,
+            "PutItem",
+            json!({"TableName":table,"Item":row,"ConditionExpression":"attribute_not_exists(tenant)"}),
+        )
+    };
+    let rotate = |expected: &str, new: &str, body: &str, status: &str| {
+        call(
+            &store,
+            "UpdateItem",
+            json!({
+        "TableName":table,"Key":key,"UpdateExpression":"SET rev = :new, body = :body",
+        "ConditionExpression":"rev = :expected AND #st = :status","ExpressionAttributeNames":{"#st":"status"},
+        "ExpressionAttributeValues":{":new":{"S":new},":body":{"S":body},":expected":{"S":expected},":status":{"S":status}},"ReturnValues":"ALL_NEW"}),
+        )
+    };
+    let first = item("rev1", "draft");
+    let second = item("rev2", "reviewed");
+    let third = item("rev3", "final");
+    assert_ok(create(first.clone()).await);
+    assert_condition_failed(&create(item("other", "clobber")).await);
+    assert_eq!(get(&store, &table, key.clone()).await, Some(first));
+    assert_eq!(
+        assert_ok(rotate("rev1", "rev2", "reviewed", "open").await)["Attributes"],
+        second
+    );
+    for (token, status) in [("rev1", "open"), ("rev3", "open"), ("rev2", "closed")] {
+        assert_condition_failed(&rotate(token, "rev3", "lost", status).await);
+        assert_eq!(
+            get(&store, &table, key.clone()).await.as_ref(),
+            Some(&second)
+        );
+    }
+    assert_eq!(
+        assert_ok(rotate("rev2", "rev3", "final", "open").await)["Attributes"],
+        third
+    );
+    assert_eq!(get(&store, &table, key).await, Some(third));
+    assert_eq!(
+        get(
+            &store,
+            &table,
+            json!({"tenant":{"S":"acme"},"doc":{"N":"908"}})
+        )
+        .await,
+        None
+    );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_missing_and_present_keys_when_transactional_gets_are_reversed_then_each_response_follows_its_request()
+ {
+    let store = TestStore::new().await;
+    let table = pk_table(&store).await;
+    let order = ["item-3", "item-missing", "item-1", "item-2"];
+    for (key, value) in [
+        ("item-1", "value-1"),
+        ("item-2", "value-2"),
+        ("item-3", "value-3"),
+    ] {
+        assert_ok(put(&store, &table, json!({"pk":{"S":key},"val":{"S":value}})).await);
+    }
+    for order in [order, [order[3], order[2], order[1], order[0]]] {
+        let gets: Vec<_> = order
+            .iter()
+            .map(|key| json!({"Get":{"TableName":table,"Key":{"pk":{"S":key}}}}))
+            .collect();
+        let response =
+            assert_ok(call(&store, "TransactGetItems", json!({"TransactItems":gets})).await);
+        let results = response["Responses"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        for (key, item) in order.iter().zip(results) {
+            let value = match *key {
+                "item-1" => "value-1",
+                "item-2" => "value-2",
+                "item-3" => "value-3",
+                _ => {
+                    assert!(item.get("Item").is_none());
+                    continue;
+                }
+            };
+            assert_eq!(item["Item"], json!({"pk":{"S":key},"val":{"S":value}}));
+        }
+    }
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_individual_and_mixed_expression_parameters_when_reading_or_updating_then_projection_filter_and_rejection_are_exact()
+ {
+    let store = TestStore::new().await;
+    let table = pk_sk_table(&store).await;
+    let key = json!({"pk":{"S":"p1"},"sk":{"S":"s1"}});
+    let first = json!({"pk":{"S":"p1"},"sk":{"S":"s1"},"a":{"S":"1"},"flag":{"S":"keep"}});
+    let second = json!({"pk":{"S":"p1"},"sk":{"S":"s2"},"a":{"S":"2"},"flag":{"S":"drop"}});
+    for row in [&first, &second] {
+        assert_ok(put(&store, &table, row.clone()).await);
+    }
+    let one = |extra: Value| {
+        let mut req = json!({"TableName":table,"Key":key,"ConsistentRead":true});
+        req.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        call(&store, "GetItem", req)
+    };
+    let mixed = |legacy, expressions| {
+        format!(
+            "Can not use both expression and non-expression parameters in the same request: \
+             Non-expression parameters: {{{legacy}}} Expression parameters: {{{expressions}}}"
+        )
+    };
+    assert_validation(
+        &one(json!({"AttributesToGet":["a"],"ProjectionExpression":"a"})).await,
+        &mixed("AttributesToGet", "ProjectionExpression"),
+    );
+    for extra in [
+        json!({"AttributesToGet":["a"]}),
+        json!({"ProjectionExpression":"a"}),
+    ] {
+        assert_eq!(assert_ok(one(extra).await)["Item"], json!({"a":{"S":"1"}}));
+    }
+    let mut query = json!({"TableName":table,"KeyConditionExpression":"pk = :pk","ExpressionAttributeValues":{":pk":{"S":"p1"}},"ConsistentRead":true});
+    for (legacy, field) in [("QueryFilter", "flag"), ("KeyConditions", "pk")] {
+        let mut req = query.clone();
+        req[legacy] = json!({field:{"ComparisonOperator":"EQ","AttributeValueList":[{"S":"p1"}]}});
+        assert_validation(
+            &call(&store, "Query", req).await,
+            &mixed(legacy, "KeyConditionExpression"),
+        );
+    }
+    query["FilterExpression"] = json!("flag = :f");
+    query["ExpressionAttributeValues"][":f"] = json!({"S":"keep"});
+    let filtered = assert_ok(call(&store, "Query", query).await);
+    assert_eq!(filtered["Count"], 1);
+    assert_eq!(filtered["Items"], json!([first]));
+    assert_eq!(get(&store, &table, key).await, Some(first));
+    let absent = json!({"pk":{"S":"absent"},"sk":{"S":"row"}});
+    let update = json!({"TableName":table,"Key":absent,"AttributeUpdates":{"a":{"Action":"PUT","Value":{"S":"one"}}},
+        "UpdateExpression":"SET a = :v","ExpressionAttributeValues":{":v":{"S":"two"}}});
+    assert_validation(
+        &call(&store, "UpdateItem", update).await,
+        &format!(
+            "1 validation error detected: {}",
+            mixed("AttributeUpdates", "UpdateExpression")
+        ),
+    );
+    assert_eq!(get(&store, &table, absent).await, None);
     store.finish().await;
 }

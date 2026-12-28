@@ -32,7 +32,7 @@ struct OrderedEntity {
     #[serde(rename = "second", skip_serializing_if = "Option::is_none")]
     later: Option<String>,
     id: String,
-    expires_at: crate::TimestampSeconds,
+    ttl: crate::TimestampSeconds,
     #[single_table(indexer = 0)]
     #[serde(rename = "first")]
     earlier: String,
@@ -45,7 +45,7 @@ fn ordered_entity() -> OrderedEntity {
         updated_at: TimestampMillis::from_timestamp(1),
         later: Some("second value".to_string()),
         id: "item".to_string(),
-        expires_at: crate::TimestampSeconds::from_timestamp(4_102_444_800),
+        ttl: crate::TimestampSeconds::from_timestamp(4_102_444_800),
         earlier: "first value".to_string(),
     }
 }
@@ -61,20 +61,21 @@ fn given_scrambled_entity_when_encoded_then_lookup_attributes_precede_payload() 
         [
             "pk",
             "sk",
-            "gsi1pk",
-            "gsi1sk",
-            "gsi3pk",
-            "gsi3sk",
-            "gsi5pk",
-            "gsi5sk",
-            "e_at",
+            "g1p",
+            "g1s",
+            "g3p",
+            "g3s",
+            "g5p",
+            "g5s",
+            "ttl",
             "first",
             "second",
             "id",
             "middle_gsis",
             "payload",
             "u_at",
-            "et"
+            "et",
+            "_fv"
         ]
     );
 }
@@ -86,8 +87,7 @@ fn given_scrambled_entity_when_manually_serialized_then_lookup_attributes_preced
     assert_eq!(
         attributes.keys().take(11).collect::<Vec<_>>(),
         [
-            "pk", "sk", "gsi1pk", "gsi1sk", "gsi3pk", "gsi3sk", "gsi5pk", "gsi5sk", "e_at",
-            "first", "second"
+            "pk", "sk", "g1p", "g1s", "g3p", "g3s", "g5p", "g5s", "ttl", "first", "second"
         ]
     );
 }
@@ -105,11 +105,30 @@ fn given_all_gsis_and_absent_indexer_when_encoded_then_pairs_precede_ttl_and_rem
         assert_eq!(
             attributes.keys().take(14).collect::<Vec<_>>(),
             [
-                "pk", "sk", "gsi1pk", "gsi1sk", "gsi2pk", "gsi2sk", "gsi3pk", "gsi3sk", "gsi4pk",
-                "gsi4sk", "gsi5pk", "gsi5sk", "e_at", "first"
+                "pk", "sk", "g1p", "g1s", "g2p", "g2s", "g3p", "g3s", "g4p", "g4s", "g5p", "g5s",
+                "ttl", "first"
             ]
         );
         assert!(!attributes.contains_key("second"));
+    }
+}
+
+#[test]
+fn given_entity_when_encoded_then_current_format_version_is_stored_as_number() {
+    use crate::single_table_entity::{ENTITY_FORMAT_VERSION, ENTITY_FORMAT_VERSION_NUMBER};
+    assert_eq!(
+        ENTITY_FORMAT_VERSION.to_string(),
+        ENTITY_FORMAT_VERSION_NUMBER
+    );
+    let entity = ordered_entity();
+    for item in [
+        to_wire_item_fast(&entity).unwrap(),
+        super::single_table_entity::to_wire_item(&entity).unwrap(),
+    ] {
+        assert_eq!(
+            item.attribute_value("_fv").unwrap(),
+            Some(AttributeValue::N("1".into()))
+        );
     }
 }
 
@@ -393,4 +412,31 @@ fn given_a_valid_entity_when_an_independent_address_disagrees_then_destination_i
                 .is_err()
         );
     }
+}
+
+#[derive(Serialize)]
+struct EnvelopeNamedField {
+    #[serde(rename = "_tn")]
+    table: String,
+}
+
+impl SingleTableEntity for EnvelopeNamedField {
+    const STORAGE_ENTITY_TYPE: &'static str = "ENVELOPE_NAMED";
+
+    fn pk(&self) -> String {
+        "ENVELOPE_NAMED".to_string()
+    }
+
+    fn sk(&self) -> String {
+        self.table.clone()
+    }
+}
+
+#[test]
+fn given_a_field_named_like_the_table_stamp_when_manually_serialized_then_it_is_rejected() {
+    let entity = EnvelopeNamedField {
+        table: "nt_other".to_string(),
+    };
+    let error = crate::single_table_entity::to_attribute_map(&entity).unwrap_err();
+    assert!(error.to_string().contains("storage-owned attribute name"));
 }

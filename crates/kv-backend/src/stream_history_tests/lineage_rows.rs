@@ -1,6 +1,9 @@
 use std::num::NonZeroU64;
 
 use storage_types::SystemStreamScope;
+use stream_provider::{
+    SystemStreamHistoryOrdering, SystemStreamLineage, SystemStreamLineageCatalog,
+};
 
 use crate::{constants::SYSTEM_STREAM_LINEAGE_PREFIX as LINEAGE_PREFIX, stream_history::*};
 
@@ -76,13 +79,14 @@ fn given_active_lineage_when_snapshots_advance_then_old_high_stays_closed() {
     let make_history = |version| {
         let mut row = sealed_row();
         row.sealed = false;
-        decode_native_history(
+        decode_history(
             scope.clone(),
             vec![(
                 segmented_key(LINEAGE_PREFIX, &row.lineage_id).expect("key"),
                 row,
             )],
             version,
+            SystemStreamHistoryOrdering::Versionstamped,
         )
         .expect("native history")
     };
@@ -110,11 +114,12 @@ fn given_native_lineage_start_above_snapshot_when_decoded_then_history_is_unavai
         };
         let key = segmented_key(LINEAGE_PREFIX, &row.lineage_id).unwrap();
         let rows = vec![(key, row)];
-        let history = if uses_versionstamps {
-            decode_native_history(scope, rows, 42)
+        let ordering = if uses_versionstamps {
+            SystemStreamHistoryOrdering::Versionstamped
         } else {
-            decode_sparse_history(scope, rows, 42)
+            SystemStreamHistoryOrdering::SparseNumeric
         };
+        let history = decode_history(scope, rows, 42, ordering);
         assert!(history.is_err());
     }
 }
@@ -133,11 +138,12 @@ fn given_sealed_end_below_initial_when_decoding_then_history_is_unavailable() {
         vec![(key, row)]
     };
     for uses_versionstamps in [true, false] {
-        let history = if uses_versionstamps {
-            decode_native_history(scope.clone(), rows(), 9)
+        let ordering = if uses_versionstamps {
+            SystemStreamHistoryOrdering::Versionstamped
         } else {
-            decode_sparse_history(scope.clone(), rows(), 9)
+            SystemStreamHistoryOrdering::SparseNumeric
         };
+        let history = decode_history(scope.clone(), rows(), 9, ordering);
         let Err(error) = history else {
             panic!("a sealed end below the lineage start must be unavailable");
         };
@@ -146,4 +152,45 @@ fn given_sealed_end_below_initial_when_decoding_then_history_is_unavailable() {
             storage_types::StorageEnum::HistoryUnavailable
         ));
     }
+}
+
+#[test]
+fn given_sealed_and_live_lineages_share_shard_when_decoded_then_history_is_unavailable() {
+    let scope = SystemStreamScope::try_new("scope", 1).unwrap();
+    let mut parent = sealed_row();
+    parent.sealed_after_offset = Some(2);
+    let mut other_root = sealed_row();
+    other_root.sealed = false;
+    other_root.lineage_id = "other-root".to_owned();
+    let child = |name: &str| LineageRow {
+        shard_id: name.to_owned(),
+        lineage_id: name.to_owned(),
+        parent_lineage_id: Some("parent-lineage".to_owned()),
+        sealed: false,
+        initial_sequence: NonZeroU64::new(2).unwrap(),
+        ..sealed_row()
+    };
+    let rows: Vec<_> = [parent, other_root, child("left"), child("right")]
+        .into_iter()
+        .map(|row| (segmented_key(LINEAGE_PREFIX, &row.lineage_id).unwrap(), row))
+        .collect();
+    let catalog = rows
+        .iter()
+        .map(|(_, row)| {
+            SystemStreamLineage::try_new(
+                row.shard_id.as_str(),
+                row.lineage_id.as_str(),
+                row.parent_lineage_id.clone(),
+                row.sealed,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(SystemStreamLineageCatalog::try_new(scope.clone(), catalog).is_ok());
+    assert!(matches!(
+        decode_history(scope, rows, 42, SystemStreamHistoryOrdering::SparseNumeric)
+            .unwrap_err()
+            .as_ref(),
+        storage_types::StorageEnum::HistoryUnavailable
+    ));
 }

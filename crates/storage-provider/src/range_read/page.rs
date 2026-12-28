@@ -1,6 +1,6 @@
-use storage_types::{ItemKey, StorageError, StorageResult, WireItem};
+use storage_types::{ItemKey, LogicalItemSize, StorageError, StorageResult, WireItem};
 
-use super::RangeReadProgress;
+use super::{RangeAdmission, RangeReadBudget, RangeReadProgress};
 
 /// An item paired with its decoded table/index storage key, not raw backend
 /// bytes. Query response projection can remove item attributes without changing
@@ -33,6 +33,22 @@ impl<T> Default for RangeReadPage<T> {
 }
 
 impl<T> RangeReadPage<T> {
+    /// Apply the shared page limit before materializing an admitted row.
+    pub fn admit(
+        &mut self,
+        budget: &RangeReadBudget,
+        key: ItemKey,
+        size: LogicalItemSize,
+        materialize: impl FnOnce(Option<&ItemKey>) -> StorageResult<T>,
+    ) -> StorageResult<RangeAdmission> {
+        let admission = budget.admit(&mut self.progress, key, size)?;
+        if admission == RangeAdmission::Admit {
+            self.items
+                .push(materialize(self.progress.last_evaluated_key.as_ref())?);
+        }
+        Ok(admission)
+    }
+
     pub fn finish_with_more(mut self) -> StorageResult<Self> {
         let key =
             self.progress.last_evaluated_key.as_ref().ok_or_else(|| {

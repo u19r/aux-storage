@@ -1,15 +1,10 @@
-use std::{
-    future::{Future, IntoFuture, poll_fn},
-    num::NonZeroUsize,
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, num::NonZeroUsize, sync::Arc, time::Duration};
 
-use axum::{Router, http::HeaderValue};
+use axum::http::HeaderValue;
 use config::{self, StorageApiLaunchConfig};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use storage_types::{StorageEnum, StorageError, StorageResult, context::WrappedError as _};
-use tokio::{net::TcpListener, runtime::Builder, signal, sync::oneshot, task::JoinHandle};
+use tokio::{runtime::Builder, signal, task::JoinHandle};
 use tower_http::cors::CorsLayer;
 #[cfg(feature = "tokio-console")]
 use tracing_subscriber::layer::Layer as _;
@@ -26,7 +21,7 @@ use crate::{
     runtime_config::{require_local_connections, resolve_filter},
 };
 
-async fn await_shutdown_signal(grace: Duration) {
+pub(super) async fn await_shutdown_signal(grace: Duration) {
     #[cfg(unix)]
     {
         let mut terminate = match signal::unix::signal(signal::unix::SignalKind::terminate()) {
@@ -173,7 +168,7 @@ async fn run_service(launch: StorageApiLaunchConfig) -> StorageResult<()> {
 
     let db_manager = Arc::new(storage_runtime.open().await?);
     println!("Storage backend initialized.");
-    let result = super::service_host::serve(
+    let result = super::service_setup::serve(
         Arc::clone(&db_manager),
         effective,
         metrics_config,
@@ -183,75 +178,6 @@ async fn run_service(launch: StorageApiLaunchConfig) -> StorageResult<()> {
     let background_result = db_manager.shutdown_background_services().await;
     result?;
     background_result
-}
-
-pub(crate) async fn stop_http_server(
-    server_task: JoinHandle<Result<(), std::io::Error>>,
-    server_shutdown: oneshot::Sender<()>,
-) {
-    let _ = server_shutdown.send(());
-    let _ = server_task.await;
-}
-
-pub(crate) async fn run_after_listener_ready<F>(
-    ready: oneshot::Receiver<()>,
-    action: F,
-) -> StorageResult<()>
-where
-    F: Future<Output = StorageResult<()>>,
-{
-    ready.await.map_err(|_| {
-        StorageError::internal("storage-api server stopped before listener readiness")
-    })?;
-    action.await
-}
-
-pub(crate) fn spawn_http_server(
-    listener: TcpListener,
-    router: Router,
-    shutdown_grace: Duration,
-) -> (
-    JoinHandle<Result<(), std::io::Error>>,
-    oneshot::Receiver<()>,
-    oneshot::Sender<()>,
-) {
-    let (ready_tx, ready_rx) = oneshot::channel();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let server_task = tokio::spawn(async move {
-        let shutdown_signal = async move {
-            tokio::select! {
-                _ = await_shutdown_signal(shutdown_grace) => {}
-                _ = shutdown_rx => {}
-            }
-        };
-        let mut server = Box::pin(
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown_signal)
-                .into_future(),
-        );
-        let mut ready_tx = Some(ready_tx);
-        poll_fn(move |cx| poll_server_with_readiness(server.as_mut(), &mut ready_tx, cx)).await
-    });
-    (server_task, ready_rx, shutdown_tx)
-}
-
-pub(crate) fn poll_server_with_readiness<F>(
-    mut server: std::pin::Pin<&mut F>,
-    ready_tx: &mut Option<oneshot::Sender<()>>,
-    cx: &mut std::task::Context<'_>,
-) -> std::task::Poll<F::Output>
-where
-    F: Future,
-{
-    let result = server.as_mut().poll(cx);
-    if result.is_pending() {
-        if let Some(ready_tx) = ready_tx.take() {
-            let _ = ready_tx.send(());
-        }
-    } else {
-        let _ = ready_tx.take();
-    }
-    result
 }
 
 fn init_tracing(filter: EnvFilter, tokio_console: bool) -> Result<(), TryInitError> {

@@ -43,6 +43,20 @@ impl<K: PartialEq, V> VecMap<K, V> {
         Self(Vec::with_capacity(capacity))
     }
 
+    /// Move each value to its destination without rebuilding the ordered key
+    /// set.
+    pub(crate) fn map_values<U>(self, mut convert: impl FnMut(V) -> U) -> VecMap<K, U> {
+        VecMap(
+            self.0
+                .into_iter()
+                .map(|entry| VecMapEntry {
+                    key: entry.key,
+                    value: convert(entry.value),
+                })
+                .collect(),
+        )
+    }
+
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         if let Some(entry) = self.0.iter_mut().find(|entry| entry.key == key) {
             return Some(std::mem::replace(&mut entry.value, value));

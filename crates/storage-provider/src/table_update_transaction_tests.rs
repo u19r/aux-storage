@@ -18,6 +18,7 @@ struct ObservedUpdate {
     rejected: bool,
     readiness: Vec<super::GsiReadinessRecord>,
     label_clock: Option<TimestampMillis>,
+    source_failure: bool,
 }
 
 impl ObservedUpdate {
@@ -37,6 +38,7 @@ impl ObservedUpdate {
                     table_size_bytes: 0,
                     item_count: 0,
                     stream_specification: None,
+                    dynamodb_identity: None,
                     stream_enabled_at: None,
                     table_stream_duration: StreamRetentionDuration::from_hours(24).unwrap(),
                     deletion_protection_enabled: false,
@@ -57,6 +59,7 @@ impl ObservedUpdate {
             rejected: false,
             readiness: Vec::new(),
             label_clock: None,
+            source_failure: false,
         }
     }
 
@@ -93,7 +96,26 @@ impl crate::StreamLabelClockAttempt for ObservedUpdate {
 impl TableUpdateTransaction for ObservedUpdate {
     async fn load_stream_source(&mut self) -> StorageResult<stream_provider::SystemStreamHistory> {
         self.calls.push("source");
-        Err(StorageError::internal("policy model has no stream source"))
+        if self.source_failure {
+            return Err(StorageError::internal("stream source unavailable"));
+        }
+        let lineage =
+            stream_provider::SystemStreamLineage::try_new("root", "root", None, false).unwrap();
+        let catalog = stream_provider::SystemStreamLineageCatalog::try_new(
+            storage_types::SystemStreamScope::try_new("retention", 1).unwrap(),
+            vec![lineage.clone()],
+        )
+        .unwrap();
+        stream_provider::SystemStreamHistory::try_new(
+            catalog,
+            vec![stream_provider::SystemStreamHistoryBounds {
+                lineage_id: lineage.lineage_id().clone(),
+                initial_sequence: std::num::NonZeroU64::MIN,
+                next_sequence: std::num::NonZeroU64::MIN,
+                sealed_after: None,
+            }],
+        )
+        .map_err(|_| StorageError::internal("invalid policy test source"))
     }
 
     async fn observe_table_update(
@@ -398,8 +420,8 @@ async fn given_never_enabled_stream_when_enabled_then_stamp_is_captured_time_and
         .unwrap();
     assert_eq!(operation.table.stream_enabled_at, Some(captured));
     assert_eq!(operation.label_clock, Some(captured));
-    // A first enable has no earlier stream to retire.
-    assert!(!operation.calls.contains(&"source"));
+    // The new descriptor captures the boundary even on the first enable.
+    assert!(operation.calls.contains(&"source"));
     assert!(operation.calls.contains(&"clock-store"));
 }
 
@@ -425,6 +447,7 @@ async fn given_store_clock_not_before_now_when_enabled_then_stamp_follows_clock(
 #[tokio::test]
 async fn given_earlier_enable_when_reenabled_then_stream_source_is_read_before_effects() {
     let mut operation = ObservedUpdate::new();
+    operation.source_failure = true;
     operation.table.stream_specification = Some(storage_types::StreamSpecification {
         stream_enabled: false,
         stream_view_type: Some(storage_types::StreamViewType::NewImage),
@@ -653,9 +676,16 @@ impl infrastructure_provider::physical_attempt::PhysicalRecordAttempt for Observ
     }
     async fn store_records(
         &mut self,
-        _: &infrastructure_provider::batch::RecordBatch<'_>,
+        batch: &infrastructure_provider::batch::RecordBatch<'_>,
     ) -> StorageResult<infrastructure_provider::record::ConditionalWriteResult> {
-        panic!("policy model must not access protected physical records")
+        assert!(batch.as_ref().iter().all(|change| {
+            change
+                .key()
+                .as_ref()
+                .namespace
+                .starts_with("dynamo-public-stream")
+        }));
+        Ok(infrastructure_provider::record::ConditionalWriteResult::Applied)
     }
 }
 

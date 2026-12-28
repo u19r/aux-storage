@@ -31,6 +31,13 @@ fn given_two_runs_that_differ_only_in_real_values_when_digesting_then_digests_ar
         simulated_event_key("<Event Severity=\"20\" Time=\"2.0\" Type=\"Commit\" Machine=\"m\" />"),
         simulated_event_key("<Event Severity=\"20\" Time=\"2.1\" Type=\"Commit\" Machine=\"m\" />")
     );
+    // One run can need more lines than another for its allocator counters.
+    assert_eq!(
+        simulated_event_key(
+            "<Event Severity=\"10\" Time=\"10.0\" Type=\"SimpleCounters\" Machine=\"m\" />"
+        ),
+        None
+    );
     fs::remove_dir_all(root).unwrap();
 }
 

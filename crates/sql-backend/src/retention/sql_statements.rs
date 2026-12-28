@@ -1,8 +1,11 @@
 //! Physical retention schema and statements for all SQL drivers.
 
-use storage_provider::{StreamRetentionFinishRecord, StreamTrimDueRecord, StreamTrimStateRecord};
+use storage_provider::{
+    StreamRetentionFinishRecord, StreamTrimDueMarker, StreamTrimDueRecord, StreamTrimStateRecord,
+};
+use storage_types::StorageResult;
 
-use crate::{SqlLayout, SqlStatement, SqlValue};
+use crate::{SqlLayout, SqlStatement, SqlValue, sql_template::sql_template};
 
 pub(super) fn schema(engine: impl SqlLayout) -> [SqlStatement; 3] {
     let int = engine.engine().integer_type();
@@ -20,7 +23,7 @@ pub(super) fn schema(engine: impl SqlLayout) -> [SqlStatement; 3] {
             relation_sys_stream_trim_due_markers =
                 engine.relation_name("sys_stream_trim_due_markers"),
         ),
-        crate::sql_template::sql_template!(
+        sql_template!(
             engine,
             "CREATE INDEX IF NOT EXISTS "["idx_stream_trim_due_markers_scope"],
             " ON "["sys_stream_trim_due_markers"],
@@ -32,12 +35,10 @@ pub(super) fn schema(engine: impl SqlLayout) -> [SqlStatement; 3] {
 }
 
 pub(super) fn save_state(engine: impl SqlLayout, record: StreamTrimStateRecord) -> SqlStatement {
-    let sql = format!(
-        "INSERT INTO {relation_sys_stream_trim_state} (scope_id, state_blob, updated_at) VALUES \
-         ({}) ON CONFLICT(scope_id) DO UPDATE SET state_blob = excluded.state_blob, updated_at = \
-         excluded.updated_at",
-        engine.engine().placeholders(3),
-        relation_sys_stream_trim_state = engine.relation_name("sys_stream_trim_state"),
+    let sql = sql_template!(engine,
+        "INSERT INTO " ["sys_stream_trim_state"],
+        " (scope_id, state_blob, updated_at) VALUES (" {1}, ", " {2}, ", " {3},
+        ") ON CONFLICT(scope_id) DO UPDATE SET state_blob = excluded.state_blob, updated_at = excluded.updated_at",
     );
     SqlStatement::new(
         sql,
@@ -50,12 +51,10 @@ pub(super) fn save_state(engine: impl SqlLayout, record: StreamTrimStateRecord) 
 }
 
 pub(super) fn save_marker(engine: impl SqlLayout, record: StreamTrimDueRecord) -> SqlStatement {
-    let sql = format!(
-        "INSERT INTO {relation_sys_stream_trim_due_markers} (due_at, scope_id, policy_version, \
-         marker_blob) VALUES ({}) ON CONFLICT(due_at, scope_id, policy_version) DO UPDATE SET \
-         marker_blob = excluded.marker_blob",
-        engine.engine().placeholders(4),
-        relation_sys_stream_trim_due_markers = engine.relation_name("sys_stream_trim_due_markers"),
+    let sql = sql_template!(engine,
+        "INSERT INTO " ["sys_stream_trim_due_markers"],
+        " (due_at, scope_id, policy_version, marker_blob) VALUES (" {1}, ", " {2}, ", " {3}, ", " {4},
+        ") ON CONFLICT(due_at, scope_id, policy_version) DO UPDATE SET marker_blob = excluded.marker_blob",
     );
     SqlStatement::new(
         sql,
@@ -70,12 +69,9 @@ pub(super) fn save_marker(engine: impl SqlLayout, record: StreamTrimDueRecord) -
 
 pub(super) fn remove_marker(engine: impl SqlLayout, record: StreamTrimDueRecord) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "DELETE FROM {} WHERE due_at = {} AND scope_id = {} AND policy_version = {}",
-            engine.relation_name("sys_stream_trim_due_markers"),
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            engine.engine().placeholder(3),
+        sql_template!(engine,
+            "DELETE FROM " ["sys_stream_trim_due_markers"],
+            " WHERE due_at = " {1}, " AND scope_id = " {2}, " AND policy_version = " {3},
         ),
         vec![
             SqlValue::Integer(record.due_at),
@@ -86,13 +82,9 @@ pub(super) fn remove_marker(engine: impl SqlLayout, record: StreamTrimDueRecord)
 }
 
 pub(super) fn due_markers(engine: impl SqlLayout, due_before: i64, limit: i64) -> SqlStatement {
-    let sql = format!(
-        "SELECT due_at, scope_id, policy_version, marker_blob FROM \
-         {relation_sys_stream_trim_due_markers} WHERE due_at <= {} ORDER BY due_at, scope_id, \
-         policy_version LIMIT {}",
-        engine.engine().placeholder(1),
-        engine.engine().placeholder(2),
-        relation_sys_stream_trim_due_markers = engine.relation_name("sys_stream_trim_due_markers"),
+    let sql = sql_template!(engine,
+        "SELECT due_at, scope_id, policy_version, marker_blob FROM " ["sys_stream_trim_due_markers"],
+        " WHERE due_at <= " {1}, " ORDER BY due_at, scope_id, policy_version LIMIT " {2},
     );
     SqlStatement::new(
         sql,
@@ -102,32 +94,29 @@ pub(super) fn due_markers(engine: impl SqlLayout, due_before: i64, limit: i64) -
 
 pub(crate) fn state(engine: impl SqlLayout, scope_id: &str) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "SELECT scope_id, state_blob FROM {relation_sys_stream_trim_state} WHERE scope_id = {}",
-            engine.engine().placeholder(1),
-            relation_sys_stream_trim_state = engine.relation_name("sys_stream_trim_state"),
+        sql_template!(engine,
+            "SELECT scope_id, state_blob FROM " ["sys_stream_trim_state"], " WHERE scope_id = " {1},
         ),
         vec![SqlValue::Text(scope_id.to_owned())],
     )
 }
 
-pub(super) fn marker(engine: impl SqlLayout, record: StreamTrimDueRecord) -> SqlStatement {
-    SqlStatement::new(
-        format!(
-            "SELECT marker_blob FROM {relation_sys_stream_trim_due_markers} WHERE due_at = {} AND \
-             scope_id = {} AND policy_version = {}",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            engine.engine().placeholder(3),
-            relation_sys_stream_trim_due_markers =
-                engine.relation_name("sys_stream_trim_due_markers"),
+pub(super) fn marker(
+    engine: impl SqlLayout,
+    marker: &StreamTrimDueMarker,
+) -> StorageResult<SqlStatement> {
+    let version = marker.stored_policy_version()?;
+    Ok(SqlStatement::new(
+        sql_template!(engine,
+            "SELECT marker_blob FROM " ["sys_stream_trim_due_markers"],
+            " WHERE due_at = " {1}, " AND scope_id = " {2}, " AND policy_version = " {3},
         ),
         vec![
-            SqlValue::Integer(record.due_at),
-            SqlValue::Text(record.scope_id),
-            SqlValue::Integer(record.policy_version),
+            SqlValue::Integer(*marker.due_at),
+            SqlValue::Text(marker.scope.scope_id.clone()),
+            SqlValue::Integer(version),
         ],
-    )
+    ))
 }
 
 pub(super) fn delete_marker(

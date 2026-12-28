@@ -9,7 +9,6 @@ use storage_types::{
 
 use crate::{AdmissionConfig, DatabaseManager, DatabaseManagerRuntimeOptions, PutItemInput};
 
-#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn transact_get_same_name_replacement_uses_cold_native_metadata() {
     let database_path = crate::storage_test_support_tests::unique_path("transact-get-replacement");
@@ -115,7 +114,6 @@ async fn transact_get_same_name_replacement_uses_cold_native_metadata() {
     );
 }
 
-#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn transact_get_projection_selecting_nothing_leaves_slot_empty() {
     let database_path =
@@ -203,7 +201,6 @@ async fn transact_get_projection_selecting_nothing_leaves_slot_empty() {
     );
 }
 
-#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn transact_get_uses_one_admitted_snapshot_for_its_read_wave() {
     let database_path =

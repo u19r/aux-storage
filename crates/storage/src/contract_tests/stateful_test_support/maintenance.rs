@@ -92,7 +92,7 @@ impl MaintenanceHarness {
         let faults = Arc::new(ExpirationFaults::default());
         let MaintenanceRepositories {
             operations,
-            partition_reconciliation_repository: _,
+            user_streams: _,
             queue_message_cleanup_repository,
             pubsub_stale_subscriptions: _,
             job_catalog: _,

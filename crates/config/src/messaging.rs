@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::ConfigError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct QueueConfig {
     /// Serves the SQS-compatible `/queue` route and starts its workers. Off by
@@ -54,6 +55,7 @@ fn default_messaging_partition() -> String {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PubsubConfig {
     /// Serves the SNS-compatible `/pubsub` route and starts the delivery
@@ -78,6 +80,7 @@ pub struct PubsubConfig {
 /// 1 to 60; `idle_probe_millis` 10 to 60,000; `max_in_flight` 1 to 1,024;
 /// `per_destination` 1 to `max_in_flight`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PubsubRunnerConfig {
     #[serde(default = "default_max_in_flight")]

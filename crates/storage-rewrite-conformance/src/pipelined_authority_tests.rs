@@ -240,3 +240,55 @@ async fn given_other_store_deletes_table_when_warm_operations_run_then_table_not
         std::panic::resume_unwind(panic);
     }
 }
+
+/// The receipt of a tokenized TransactWriteItems joins the item wave, and a
+/// moved catalog version does not discard it.
+#[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
+#[tokio::test]
+#[cfg_attr(feature = "foundationdb", ignore = "requires native fixture")]
+async fn given_warm_table_when_transact_write_has_a_token_then_its_receipt_adds_no_wave() {
+    let census = NativeCensus::new();
+    let store = TestStore::new_with_census(Arc::clone(&census)).await;
+    let table = unique_table_name();
+    store.create_hash_table(table.clone()).await;
+    let transact = async |token: Option<&str>, key: &str| {
+        let mut request = json!({"TransactItems": [{"Put": {
+            "TableName": table, "Item": {"pk": {"S": key}}
+        }}]});
+        if let Some(token) = token {
+            request["ClientRequestToken"] = json!(token);
+        }
+        census.reset();
+        store
+            .operations
+            .transact_write_items(
+                serde_json::from_value::<storage_types::TransactWriteItemsRequest>(request)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        census.snapshot()
+    };
+    transact(None, "warm").await;
+    let plain = transact(None, "plain").await;
+    let tokenized = transact(Some("joined-receipt"), "tokenized").await;
+    let replayed = transact(Some("joined-receipt"), "tokenized").await;
+    println!("TRANSACT_RECEIPT plain[{plain}] tokenized[{tokenized}] replayed[{replayed}]");
+    assert_eq!(tokenized.waves, plain.waves, "{plain} / {tokenized}");
+    assert_eq!(tokenized.keys, plain.keys + 1, "{plain} / {tokenized}");
+    assert!(replayed.waves <= plain.waves, "{plain} / {replayed}");
+    assert_eq!(replayed.rows_written, 0, "{replayed}");
+    if TestStore::selected_backend() == "foundationdb" {
+        assert_eq!(
+            tokenized.conflicts.read_keys,
+            plain.conflicts.read_keys + 1,
+            "the receipt read protects its key: {plain} / {tokenized}"
+        );
+        // Another table's creation moves the version under the warm binding.
+        store.create_hash_table(unique_table_name()).await;
+        let moved = transact(Some("joined-receipt"), "tokenized").await;
+        assert_eq!(moved.rows_written, 0, "{moved}");
+        assert_eq!(moved.begins, 1, "{moved}");
+    }
+    store.finish().await;
+}

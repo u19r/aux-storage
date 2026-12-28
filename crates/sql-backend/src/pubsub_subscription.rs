@@ -7,10 +7,11 @@ use pubsub_provider::{
     SubscriptionIdentity, SubscriptionPage, SubscriptionPageRequest, SubscriptionRecord,
     TopicIncarnation,
 };
-use storage_types::{MissExpectation, ReadProtection, StorageError, StorageResult, storage_serde};
+use storage_types::{ReadProtection, StorageError, StorageResult, storage_serde};
 
 use crate::{
     SqlAttempt, SqlLayout, SqlRow, SqlStatement, SqlValue, constants::PUBSUB_CATALOG_READ_BYTES,
+    named_blob_catalog::expect_one,
 };
 
 pub(crate) async fn initialize_pubsub_subscriptions<A: SqlAttempt>(
@@ -61,17 +62,34 @@ pub(crate) async fn read_subscription<A: SqlAttempt>(
     protection: ReadProtection,
     arn: &SubscriptionArn,
 ) -> StorageResult<Option<SubscriptionRecord>> {
-    let sql = format!(
-        "{} WHERE subscription_arn = {}",
-        select_columns(engine),
-        engine.engine().placeholder(1),
-    );
-    read_one(
-        native,
-        protection,
-        SqlStatement::new(sql, vec![SqlValue::Text(arn.to_string())]),
+    read_one(native, protection, subscription_statement(engine, arn)).await
+}
+
+fn subscription_statement(engine: impl SqlLayout, arn: &SubscriptionArn) -> SqlStatement {
+    SqlStatement::new(
+        format!(
+            "{} WHERE subscription_arn = {}",
+            select_columns(engine),
+            engine.engine().placeholder(1)
+        ),
+        vec![SqlValue::Text(arn.to_string())],
     )
-    .await
+}
+
+pub(crate) async fn read_subscriptions<A: SqlAttempt>(
+    native: &mut A,
+    engine: impl SqlLayout,
+    protection: ReadProtection,
+    arns: &[SubscriptionArn],
+) -> StorageResult<storage_types::Exact<Option<SubscriptionRecord>>> {
+    let statements = arns
+        .iter()
+        .map(|arn| (subscription_statement(engine, arn), protection))
+        .collect();
+    native
+        .query_batch_protected_exact(statements, PUBSUB_CATALOG_READ_BYTES)
+        .await?
+        .try_map(decode_lookup_page)
 }
 
 pub(crate) async fn find_subscription_by_identity<A: SqlAttempt>(
@@ -111,33 +129,6 @@ pub(crate) async fn find_subscription_by_identity<A: SqlAttempt>(
     Ok(row)
 }
 
-pub(crate) async fn find_subscription_by_token<A: SqlAttempt>(
-    native: &mut A,
-    engine: impl SqlLayout,
-    protection: ReadProtection,
-    incarnation: TopicIncarnation,
-    token: &str,
-) -> StorageResult<Option<SubscriptionRecord>> {
-    let sql = format!(
-        "{} WHERE topic_incarnation = {} AND token = {}",
-        select_columns(engine),
-        engine.engine().placeholder(1),
-        engine.engine().placeholder(2),
-    );
-    read_one(
-        native,
-        protection,
-        SqlStatement::new(
-            sql,
-            vec![
-                SqlValue::Blob(incarnation.as_bytes().to_vec()),
-                SqlValue::Text(token.to_owned()),
-            ],
-        ),
-    )
-    .await
-}
-
 pub(crate) async fn write_subscription<A: SqlAttempt>(
     native: &mut A,
     engine: impl SqlLayout,
@@ -145,56 +136,48 @@ pub(crate) async fn write_subscription<A: SqlAttempt>(
     expected: Option<SubscriptionRecord>,
 ) -> StorageResult<()> {
     let row_blob = storage_serde::to_bytes(&record)?;
-    let token = record
-        .subscription
-        .confirmation
-        .token()
+    let fields = record.persisted_fields();
+    let token = fields
+        .token
         .map(|token| SqlValue::Text(token.to_owned()))
         .unwrap_or(SqlValue::Null);
     let (sql, binds) = if let Some(previous) = expected {
         (
-            format!(
-                "UPDATE {relation_sys_pubsub_subscriptions} SET row_blob = {}, token = {} WHERE \
-                 subscription_arn = {} AND row_blob = {}",
-                engine.engine().placeholder(1),
-                engine.engine().placeholder(2),
-                engine.engine().placeholder(3),
-                engine.engine().placeholder(4),
-                relation_sys_pubsub_subscriptions =
-                    engine.relation_name("sys_pubsub_subscriptions"),
+            crate::sql_template::sql_template!(engine,
+                "UPDATE " ["sys_pubsub_subscriptions"], " SET row_blob = " {1},
+                ", token = " {2}, " WHERE subscription_arn = " {3}, " AND row_blob = " {4},
             ),
             vec![
                 SqlValue::Blob(row_blob),
                 token,
-                SqlValue::Text(record.subscription.subscription_arn.to_string()),
+                SqlValue::Text(fields.arn.to_string()),
                 SqlValue::Blob(storage_serde::to_bytes(&previous)?),
             ],
         )
     } else {
         (
-            format!(
-                "INSERT INTO {relation_sys_pubsub_subscriptions} (subscription_arn, topic_arn, \
-                 topic_incarnation, protocol, endpoint_digest, endpoint, token, row_blob) VALUES \
-                 ({}) ON CONFLICT DO NOTHING",
-                engine.engine().placeholders(8),
-                relation_sys_pubsub_subscriptions =
-                    engine.relation_name("sys_pubsub_subscriptions"),
+            crate::sql_template::sql_template!(engine,
+                "INSERT INTO " ["sys_pubsub_subscriptions"],
+                " (subscription_arn, topic_arn, topic_incarnation, protocol, endpoint_digest, endpoint, token, row_blob) VALUES (" {1},
+                ", " {2}, ", " {3}, ", " {4}, ", " {5}, ", " {6}, ", " {7}, ", " {8},
+                ") ON CONFLICT DO NOTHING",
             ),
             vec![
-                SqlValue::Text(record.subscription.subscription_arn.to_string()),
-                SqlValue::Text(record.subscription.topic_arn.to_string()),
-                SqlValue::Blob(record.topic_incarnation.as_bytes().to_vec()),
-                SqlValue::Text(record.subscription.protocol.as_str().to_owned()),
-                SqlValue::Blob(
-                    pubsub_provider::digest_bytes(record.subscription.endpoint.as_bytes()).to_vec(),
-                ),
+                SqlValue::Text(fields.arn.to_string()),
+                SqlValue::Text(fields.topic.to_string()),
+                SqlValue::Blob(fields.identity.topic_incarnation.as_bytes().to_vec()),
+                SqlValue::Text(fields.identity.protocol.as_str().to_owned()),
+                SqlValue::Blob(fields.identity.endpoint_digest().to_vec()),
                 SqlValue::Text(record.subscription.endpoint),
                 token,
                 SqlValue::Blob(row_blob),
             ],
         )
     };
-    expect_one(native.execute(SqlStatement::new(sql, binds)).await?)
+    expect_one(
+        native.execute(SqlStatement::new(sql, binds)).await?,
+        "pubsub_subscription",
+    )
 }
 
 pub(crate) async fn delete_subscription<A: SqlAttempt>(
@@ -202,12 +185,9 @@ pub(crate) async fn delete_subscription<A: SqlAttempt>(
     engine: impl SqlLayout,
     record: SubscriptionRecord,
 ) -> StorageResult<()> {
-    let sql = format!(
-        "DELETE FROM {relation_sys_pubsub_subscriptions} WHERE subscription_arn = {} AND row_blob \
-         = {}",
-        engine.engine().placeholder(1),
-        engine.engine().placeholder(2),
-        relation_sys_pubsub_subscriptions = engine.relation_name("sys_pubsub_subscriptions"),
+    let sql = crate::sql_template::sql_template!(engine,
+        "DELETE FROM " ["sys_pubsub_subscriptions"], " WHERE subscription_arn = " {1},
+        " AND row_blob = " {2},
     );
     expect_one(
         native
@@ -219,6 +199,7 @@ pub(crate) async fn delete_subscription<A: SqlAttempt>(
                 ],
             ))
             .await?,
+        "pubsub_subscription",
     )
 }
 
@@ -227,37 +208,26 @@ pub(crate) async fn read_subscription_page<A: SqlAttempt>(
     engine: impl SqlLayout,
     request: SubscriptionPageRequest<'_>,
 ) -> StorageResult<SubscriptionPage> {
-    let mut binds = Vec::new();
-    let mut conditions = Vec::new();
-    if let Some(incarnation) = request.topic_incarnation {
-        binds.push(SqlValue::Blob(incarnation.as_bytes().to_vec()));
-        conditions.push(format!(
-            "topic_incarnation = {}",
-            engine.engine().placeholder(binds.len())
-        ));
-    }
-    if let Some(after) = request.after {
-        binds.push(SqlValue::Text(after.to_string()));
-        conditions.push(format!(
-            "subscription_arn > {}",
-            engine.engine().placeholder(binds.len())
-        ));
-    }
-    let where_clause = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", conditions.join(" AND "))
-    };
-    binds.push(SqlValue::Integer(i64::from(request.limit.get()) + 1));
-    let sql = format!(
-        "{}{} ORDER BY subscription_arn LIMIT {}",
-        select_columns(engine),
-        where_clause,
-        engine.engine().placeholder(binds.len()),
+    let statement = crate::named_blob_catalog::ordered_page_statement(
+        engine.engine(),
+        &select_columns(engine),
+        "subscription_arn",
+        i64::from(request.limit.get()) + 1,
+        [
+            request.topic.map(|(_, incarnation)| {
+                (
+                    "topic_incarnation =",
+                    SqlValue::Blob(incarnation.as_bytes().to_vec()),
+                )
+            }),
+            request
+                .after
+                .map(|after| ("subscription_arn >", SqlValue::Text(after.to_string()))),
+        ],
     );
     let page = native
         .query(
-            SqlStatement::new(sql, binds),
+            statement,
             ReadProtection::Snapshot,
             PUBSUB_CATALOG_READ_BYTES,
         )
@@ -346,19 +316,18 @@ async fn read_one<A: SqlAttempt>(
     let page = native
         .query(statement, protection, PUBSUB_CATALOG_READ_BYTES)
         .await?;
-    if page.more || page.rows.len() > 1 {
-        return Err(StorageError::internal(
-            "SQL subscription lookup returned multiple rows",
-        ));
-    }
-    page.rows.into_iter().next().map(decode_row).transpose()
+    decode_lookup_page(page)
+}
+
+fn decode_lookup_page(page: crate::SqlQueryPage) -> StorageResult<Option<SubscriptionRecord>> {
+    page.optional_row("SQL subscription lookup returned multiple rows")?
+        .map(decode_row)
+        .transpose()
 }
 
 fn decode_row(row: SqlRow) -> StorageResult<SubscriptionRecord> {
     let [arn, topic, incarnation, protocol, endpoint, token, blob] =
-        row.into_values()
-            .try_into()
-            .map_err(|_| StorageError::internal("SQL subscription row has invalid width"))?;
+        row.into_columns(|| StorageError::internal("SQL subscription row has invalid width"))?;
     let (
         SqlValue::Text(arn),
         SqlValue::Text(topic),
@@ -382,30 +351,17 @@ fn decode_row(row: SqlRow) -> StorageResult<SubscriptionRecord> {
             ));
         }
     };
-    if record.subscription.subscription_arn.as_str() != arn
-        || record.subscription.topic_arn.as_str() != topic
-        || record.topic_incarnation != TopicIncarnation::try_from(incarnation.as_slice())?
-        || record.subscription.protocol.as_str() != protocol
-        || record.subscription.endpoint != endpoint
-        || record.subscription.confirmation.token() != token.as_deref()
+    let fields = record.persisted_fields();
+    if fields.arn.as_str() != arn
+        || fields.topic.as_str() != topic
+        || fields.identity.topic_incarnation != TopicIncarnation::try_from(incarnation.as_slice())?
+        || fields.identity.protocol.as_str() != protocol
+        || fields.identity.endpoint != endpoint
+        || fields.token != token.as_deref()
     {
         return Err(StorageError::internal(
             "SQL subscription row identity differs",
         ));
     }
     Ok(record)
-}
-
-fn expect_one(changed: u64) -> StorageResult<()> {
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(StorageError::write_miss(
-            "pubsub_subscription",
-            MissExpectation::Rows {
-                expected: 1,
-                found: changed,
-            },
-        ))
-    }
 }

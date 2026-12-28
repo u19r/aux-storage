@@ -16,12 +16,15 @@ pub(crate) fn collect_read_candidates<'a>(
     names: impl ExactSizeIterator<Item = &'a storage_types::TableName>,
 ) -> Option<storage_types::Exact<(crate::dynamo_catalog::PreparedTable, u64)>> {
     let expected = names.len();
-    let candidates = names
-        .map(|name| {
-            let (candidate, generation) = cache.candidate(name);
-            candidate.map(|candidate| (candidate, generation))
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let mut candidates = Vec::new();
+    for name in names {
+        let (candidate, generation) = cache.candidate(name);
+        let candidate = candidate?;
+        if candidates.is_empty() {
+            candidates.reserve_exact(expected);
+        }
+        candidates.push((candidate, generation));
+    }
     storage_types::Exact::try_new(expected, candidates).ok()
 }
 

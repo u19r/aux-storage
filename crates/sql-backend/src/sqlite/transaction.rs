@@ -1,6 +1,12 @@
-use std::{future::Future, panic::AssertUnwindSafe, task::Poll};
+use std::{
+    future::Future,
+    num::NonZeroUsize,
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll, Waker},
+};
 
-use futures::future::BoxFuture;
 use rusqlite::{Connection, TransactionBehavior};
 use storage_common::{
     native_attempt_lifecycle::AttemptLifecycle,
@@ -8,42 +14,138 @@ use storage_common::{
     writer_occupancy::{WriterHold, time_native_call},
 };
 use storage_types::{AttemptDeadline, AttemptPhase, NativeCallPhase, StorageError, StorageResult};
-use tokio::sync::{mpsc, oneshot};
 
 use super::{
     attempt::DurableWriteSlot,
     error::{commit_error, map_native_error},
+    statements::NativeStatements,
 };
-use crate::AttemptMode;
+use crate::{AttemptMode, ReadProtection, SqlQueryPage, SqlStatement};
 
-type Statement = Box<dyn FnOnce(&Connection) + Send>;
-pub(super) type Commands = mpsc::UnboundedReceiver<Statement>;
+pub(super) enum Statement {
+    Query(SqlStatement, NonZeroUsize),
+    QueryBatch(Vec<(SqlStatement, ReadProtection)>, NonZeroUsize),
+    Execute(SqlStatement),
+    ExecuteBatch(Vec<SqlStatement>),
+}
 
-/// Statements are drained on the same worker that polls the domain operation.
+pub(super) enum Reply {
+    Page(StorageResult<SqlQueryPage>, bool),
+    Pages(StorageResult<Vec<SqlQueryPage>>, bool),
+    Count(StorageResult<u64>),
+    Counts(StorageResult<Vec<u64>>),
+}
+
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Idle,
+    Queued(Statement, Option<Waker>),
+    Answered(Reply),
+}
+
+/// A mutable attempt can have only one statement outstanding. The worker
+/// polls the operation and runs its statement on the same thread.
 pub(super) struct Session {
-    commands: mpsc::UnboundedSender<Statement>,
+    commands: Arc<Commands>,
+}
+
+pub(super) struct Commands {
+    slot: Mutex<Slot>,
+    writes: bool,
+    fault_probe: Option<Arc<dyn crate::SqlFaultProbe>>,
 }
 
 impl Session {
-    pub(super) fn open() -> (Self, Commands) {
-        let (commands, receiver) = mpsc::unbounded_channel();
-        (Self { commands }, receiver)
+    pub(super) fn open(
+        mode: AttemptMode,
+        fault_probe: Option<Arc<dyn crate::SqlFaultProbe>>,
+    ) -> (Self, Arc<Commands>) {
+        let commands = Arc::new(Commands {
+            slot: Mutex::new(Slot::Idle),
+            writes: mode != AttemptMode::ReadOnly,
+            fault_probe,
+        });
+        (
+            Self {
+                commands: Arc::clone(&commands),
+            },
+            commands,
+        )
     }
 
-    pub(super) async fn call<F, R>(&self, function: F) -> StorageResult<R>
-    where
-        F: FnOnce(&Connection) -> StorageResult<R> + Send + 'static,
-        R: Send + 'static,
-    {
-        let (reply, receiver) = oneshot::channel();
-        self.commands
-            .send(Box::new(move |connection| {
-                let _ = reply.send(function(connection));
-            }))
-            .map_err(|_| StorageError::internal("SQLite attempt is closed"))?;
-        receiver
-            .await
-            .map_err(|_| StorageError::internal("SQLite attempt worker stopped"))?
+    pub(super) fn call(&mut self, statement: Statement) -> impl Future<Output = Reply> + '_ {
+        *self.commands.slot() = Slot::Queued(statement, None);
+        PendingStatement(self)
+    }
+}
+
+struct PendingStatement<'a>(&'a mut Session);
+
+impl Future for PendingStatement<'_> {
+    type Output = Reply;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Reply> {
+        let mut slot = self.0.commands.slot();
+        if let Slot::Queued(_, waker) = &mut *slot {
+            // A nested future may need its own wake to be polled again.
+            *waker = Some(context.waker().clone());
+            return Poll::Pending;
+        }
+        let Slot::Answered(reply) = std::mem::take(&mut *slot) else {
+            unreachable!("SQLite statement polled after completion")
+        };
+        Poll::Ready(reply)
+    }
+}
+
+impl Drop for PendingStatement<'_> {
+    fn drop(&mut self) {
+        // A cancelled call must leave neither runnable SQL nor a stale reply.
+        let abandoned = std::mem::take(&mut *self.0.commands.slot());
+        drop(abandoned);
+    }
+}
+
+impl Commands {
+    fn slot(&self) -> MutexGuard<'_, Slot> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn has_statement(&self) -> bool {
+        matches!(*self.slot(), Slot::Queued(_, Some(_)))
+    }
+
+    fn run_next(&self, connection: &Connection, writer: Option<&WriterHold>) -> bool {
+        let (statement, waker) = {
+            let mut slot = self.slot();
+            match std::mem::take(&mut *slot) {
+                Slot::Queued(statement, Some(waker)) => (statement, waker),
+                other => {
+                    *slot = other;
+                    return false;
+                }
+            }
+        };
+        let reply = time_native_call(writer, || {
+            let native =
+                NativeStatements::new(connection, self.writes, self.fault_probe.as_deref());
+            match statement {
+                Statement::Query(sql, limit) => {
+                    Reply::Page(native.query(sql, limit), native.wrote())
+                }
+                Statement::QueryBatch(sql, limit) => {
+                    Reply::Pages(native.query_batch(sql, limit), native.wrote())
+                }
+                Statement::Execute(sql) => Reply::Count(native.execute(sql)),
+                Statement::ExecuteBatch(sql) => Reply::Counts(native.execute_batch(sql)),
+            }
+        });
+        *self.slot() = Slot::Answered(reply);
+        waker.wake();
+        true
     }
 }
 
@@ -55,8 +157,8 @@ pub(super) fn execute_attempt<R>(
     connection: &mut Connection,
     (mode, deadline): (AttemptMode, AttemptDeadline),
     lifecycle: &AttemptLifecycle,
-    operation: BoxFuture<'_, StorageResult<R>>,
-    commands: Commands,
+    operation: Pin<&mut dyn Future<Output = StorageResult<R>>>,
+    commands: &Commands,
     durable_write: &DurableWriteSlot,
     writer: Option<&WriterHold>,
 ) -> (StorageResult<R>, Option<u64>) {
@@ -105,35 +207,32 @@ pub(super) fn execute_attempt<R>(
     )
 }
 
-/// On the writer, each pending poll must leave a statement queued: a
-/// `Session::call` sends during the poll and this loop runs it in place, so
-/// an empty queue means the operation waits for something else.
+/// The writer must be waiting on its own statement when a poll returns
+/// pending, unless the occupancy guard allows an explicit exemption.
 fn poll_operation<R>(
-    operation: BoxFuture<'_, StorageResult<R>>,
+    mut operation: Pin<&mut dyn Future<Output = StorageResult<R>>>,
     connection: &Connection,
-    mut commands: Commands,
+    commands: &Commands,
     writer: Option<&WriterHold>,
 ) -> Result<StorageResult<R>, Box<dyn std::any::Any + Send>> {
-    let mut operation = operation;
     std::panic::catch_unwind(AssertUnwindSafe(|| {
         futures::executor::block_on(futures::future::poll_fn(|context| {
             loop {
-                let operation = std::pin::Pin::new(&mut operation);
+                let operation = operation.as_mut();
                 let result = match writer {
                     Some(writer) => {
                         writer
                             .occupancy()
-                            .poll_write_operation(operation, context, || !commands.is_empty())
+                            .poll_write_operation(operation, context, || commands.has_statement())
                     }
                     None => operation.poll(context),
                 };
                 if result.is_ready() {
                     return result;
                 }
-                let Ok(statement) = commands.try_recv() else {
+                if !commands.run_next(connection, writer) {
                     return Poll::Pending;
-                };
-                time_native_call(writer, || statement(connection));
+                }
             }
         }))
     }))

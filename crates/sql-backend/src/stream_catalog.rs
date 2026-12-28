@@ -1,11 +1,12 @@
 //! One SQL user-stream catalog layout for SQLite, Turso, and Postgres.
 
 use storage_types::{StorageError, StorageResult, storage_serde};
-use stream_provider::{StreamCatalogLookup, StreamCatalogRecord};
+use stream_provider::{Stream, StreamCatalogLookup};
 
 use crate::{
     ReadProtection, SqlAttempt, SqlEngine, SqlLayout, SqlStatement, SqlValue,
     constants::STREAM_CATALOG_READ_BYTES as CATALOG_BYTES,
+    stream_write::sql_statements::{delete_sequence, initialize_sequence, user_sequence_name},
 };
 
 pub(crate) async fn initialize_stream_catalog<A: SqlAttempt>(
@@ -30,7 +31,7 @@ pub(crate) async fn read_stream_record<A: SqlAttempt>(
     engine: impl SqlLayout,
     protection: ReadProtection,
     lookup: StreamCatalogLookup<'_>,
-) -> StorageResult<Option<StreamCatalogRecord>> {
+) -> StorageResult<Option<Stream>> {
     // A Postgres writer only observes catalog state here. Locking this row
     // serializes every append to the same user stream across all API nodes.
     let protection = if engine.engine() == SqlEngine::Postgres {
@@ -69,21 +70,13 @@ async fn read_catalog_query<A: SqlAttempt>(
     native: &mut A,
     protection: ReadProtection,
     statement: SqlStatement,
-) -> StorageResult<Option<StreamCatalogRecord>> {
+) -> StorageResult<Option<Stream>> {
     let page = native.query(statement, protection, CATALOG_BYTES).await?;
-    if page.more || page.rows.len() > 1 {
-        return Err(StorageError::internal(
-            "SQL stream catalog read is not unique",
-        ));
-    }
-    page.rows
-        .into_iter()
-        .next()
+    page.optional_row("SQL stream catalog read is not unique")?
         .map(|row| {
-            let [value] = row
-                .into_values()
-                .try_into()
-                .map_err(|_| StorageError::internal("SQL stream catalog row has invalid width"))?;
+            let [value] = row.into_columns(|| {
+                StorageError::internal("SQL stream catalog row has invalid width")
+            })?;
             let SqlValue::Blob(bytes) = value else {
                 return Err(StorageError::internal(
                     "SQL stream catalog row is not bytes",
@@ -94,50 +87,84 @@ async fn read_catalog_query<A: SqlAttempt>(
         .transpose()
 }
 
-pub(crate) async fn write_stream_record<A: SqlAttempt>(
+pub(crate) async fn insert_stream_record<A: SqlAttempt>(
     native: &mut A,
     engine: impl SqlLayout,
-    name: &str,
-    record: StreamCatalogRecord,
+    stream: &Stream,
 ) -> StorageResult<()> {
-    if record.stream.name.as_str() != name {
-        return Err(StorageError::internal(
-            "SQL stream catalog write has another name",
-        ));
-    }
-    let deleted = record.deleted;
-    let sql = format!(
-        "INSERT INTO {relation_sys_user_stream_catalog} (name, internal_id, row_blob) VALUES ({}) \
-         ON CONFLICT(name) DO UPDATE SET internal_id = EXCLUDED.internal_id, row_blob = \
-         EXCLUDED.row_blob",
-        engine.engine().placeholders(3),
-        relation_sys_user_stream_catalog = engine.relation_name("sys_user_stream_catalog"),
+    let sql = crate::sql_template::sql_template!(engine,
+        "INSERT INTO " ["sys_user_stream_catalog"],
+        " (name, internal_id, row_blob) VALUES (" {1}, ", " {2}, ", " {3},
+        ") ON CONFLICT(name) DO NOTHING",
     );
     let changed = native
         .execute(SqlStatement::new(
             sql,
             vec![
-                SqlValue::Text(name.to_owned()),
-                SqlValue::Blob(record.stream.internal_id.as_ref().to_vec()),
-                SqlValue::Blob(storage_serde::to_bytes(&record)?),
+                SqlValue::Text(stream.name.as_str().to_owned()),
+                SqlValue::Blob(stream.internal_id.as_ref().to_vec()),
+                SqlValue::Blob(storage_serde::to_bytes(stream)?),
             ],
         ))
         .await?;
     if changed != 1 {
-        return Err(StorageError::internal(
-            "SQL stream catalog write affected no row",
+        return Err(StorageError::logical_conflict(
+            "stream name was concurrently created",
         ));
     }
-    if engine.engine() == SqlEngine::Postgres {
-        return Ok(());
+    if engine.engine() != SqlEngine::Postgres {
+        native
+            .execute(initialize_sequence(
+                engine,
+                &user_sequence_name(&stream.internal_id),
+            ))
+            .await?;
     }
-    let sequence_name =
-        super::stream_write::sql_statements::user_sequence_name(&record.stream.internal_id);
-    let sequence = if deleted {
-        super::stream_write::sql_statements::delete_sequence(engine, &sequence_name)
-    } else {
-        super::stream_write::sql_statements::initialize_sequence(engine, &sequence_name)
-    };
-    native.execute(sequence).await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_stream_record<A: SqlAttempt>(
+    native: &mut A,
+    engine: impl SqlLayout,
+    stream: &Stream,
+) -> StorageResult<()> {
+    let id = &stream.internal_id;
+    let sql = crate::sql_template::sql_template!(engine,
+        "DELETE FROM " ["sys_user_stream_catalog"], " WHERE name = " {1}, " AND internal_id = " {2},
+    );
+    let changed = native
+        .execute(SqlStatement::new(
+            sql,
+            vec![
+                SqlValue::Text(stream.name.as_str().to_owned()),
+                SqlValue::Blob(id.as_ref().to_vec()),
+            ],
+        ))
+        .await?;
+    if changed != 1 {
+        return Err(StorageError::logical_conflict(
+            "stream was concurrently deleted",
+        ));
+    }
+    for sql in [
+        crate::sql_template::sql_template!(engine,
+            "DELETE FROM " ["sys_dynamo_stream_items"], " WHERE stream_name = " {1},
+        ),
+        crate::sql_template::sql_template!(engine,
+            "DELETE FROM " ["sys_user_stream_cursors"], " WHERE stream_name = " {1},
+        ),
+    ] {
+        native
+            .execute(SqlStatement::new(
+                sql,
+                vec![SqlValue::Blob(id.as_ref().to_vec())],
+            ))
+            .await?;
+    }
+    if engine.engine() != SqlEngine::Postgres {
+        native
+            .execute(delete_sequence(engine, &user_sequence_name(id)))
+            .await?;
+    }
     Ok(())
 }

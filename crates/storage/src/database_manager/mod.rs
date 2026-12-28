@@ -9,10 +9,13 @@ mod core;
 mod effect_authorization;
 mod entity_ops;
 mod errors;
+#[cfg(feature = "fault-injection")]
+pub mod fault_plan;
 mod guarded_job_effect;
 #[cfg(any(test, feature = "test-support"))]
 mod test_database;
 pub use effect_authorization::DomainEffectAuthorization;
+mod item_cost;
 mod models;
 mod operation_metrics;
 mod query_ops;
@@ -26,6 +29,7 @@ mod runtime_options;
 mod service_shutdown;
 mod system_stream_trim;
 mod table_ops;
+mod table_stamp_check;
 mod transact_get_ops;
 mod transaction_write_coordinator;
 mod ttl_sweep;
@@ -42,6 +46,7 @@ pub(crate) use crate::database_manager::{
         CAPPED_ENTITY_COUNTER_UPDATE_EXPRESSION, CAPPED_ENTITY_COUNTER_VALUE_ATTR,
         ENTITY_ABSENT_CONDITION, ENTITY_EXISTS_CONDITION, ROUTED_DEFAULT_CONNECTION_ID,
     },
+    construction::validate_reserved_route_id,
     operation_metrics::record_storage_operation,
 };
 pub use crate::database_manager::{
@@ -73,15 +78,15 @@ mod runtime_options_tests;
 mod scheduled_job_store_tests;
 #[cfg(all(test, feature = "sqlite"))]
 mod service_shutdown_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod transact_get_ops_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod transact_item_ops_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod ttl_sweep_tests;
 #[cfg(all(test, feature = "sqlite"))]
 mod user_stream_ops_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod write_ops_tests;
 
 #[cfg(all(test, any(feature = "sqlite", feature = "rocksdb")))]
@@ -91,6 +96,11 @@ mod transaction_write_coordinator_tests;
 
 #[cfg(all(test, feature = "sqlite"))]
 mod read_sequence_ops_tests;
+#[cfg(all(test, feature = "sqlite"))]
+mod table_stamp_check_tests;
 
 mod point_read_source;
 mod protocol_ops;
+
+#[cfg(all(test, feature = "sqlite", feature = "test-support"))]
+mod delayed_indexes_tests;

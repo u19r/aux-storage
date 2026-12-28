@@ -4,12 +4,11 @@
 use std::num::NonZeroU32;
 
 use infrastructure_provider::physical_attempt::PhysicalRecordOperation;
-use storage_types::{SemanticDecision, StorageResult, StreamItemId, TimestampMillis};
+use storage_types::{SemanticDecision, StorageError, StorageResult, StreamItemId, TimestampMillis};
 
 use crate::{
     CursorName, CursorPage, CursorPosition, ReadDirection, Stream, StreamAddress, StreamAttempt,
-    StreamCursor, StreamCursorRead, StreamError, StreamPartitioningMode, StreamReadRequest,
-    StreamRowReadKind, accept_cursor_creation, accept_cursor_page, prepare_cursor_advance,
+    StreamCursor, StreamError, StreamPartitioningMode, StreamReadRequest, StreamValidationKind,
 };
 
 /// This is a short-lived borrow, not a transaction opener or durable owner.
@@ -19,7 +18,7 @@ pub struct StreamCursorOperation<'native, A> {
     attempt: &'native mut A,
     stream: storage_types::StreamName,
     partitioning_mode: StreamPartitioningMode,
-    read: StreamCursorRead,
+    through: Option<StreamItemId>,
 }
 
 impl<'native, A: StreamAttempt> StreamCursorOperation<'native, A> {
@@ -35,7 +34,7 @@ impl<'native, A: StreamAttempt> StreamCursorOperation<'native, A> {
             attempt,
             stream,
             partitioning_mode,
-            read: StreamCursorRead::Native,
+            through: None,
         })
     }
 
@@ -46,7 +45,7 @@ impl<'native, A: StreamAttempt> StreamCursorOperation<'native, A> {
             attempt,
             stream: stream.internal_id,
             partitioning_mode: stream.partitioning_mode,
-            read: StreamCursorRead::CommittedUser,
+            through: Some(StreamItemId::MAX),
         }
     }
 }
@@ -61,16 +60,17 @@ impl<A: StreamAttempt> StreamCursorOperation<'_, A> {
         let mut settlement = PhysicalRecordOperation::new(self.attempt);
         let attempt = settlement.as_mut();
         let result = async {
-            if let SemanticDecision::Rejected(error) =
-                accept_cursor_creation(&name, attempt.read_cursor(&self.stream, &name).await?)
-            {
-                return Ok(SemanticDecision::Rejected(error));
+            if attempt.read_cursor(&self.stream, &name).await?.is_some() {
+                return Ok(SemanticDecision::Rejected(
+                    StreamError::cursor_already_exists(name.as_str()).into_storage_error(),
+                ));
             }
             let position = match position {
                 CursorPosition::Head => StreamItemId::default(),
-                CursorPosition::Tail => {
-                    read_tail(attempt, &self.stream, self.partitioning_mode, self.read).await?
-                }
+                CursorPosition::Tail => attempt
+                    .read_stream_position(&self.stream, self.partitioning_mode, None, self.through)
+                    .await?
+                    .unwrap_or_default(),
             };
             attempt
                 .write_cursor(
@@ -111,27 +111,33 @@ impl<A: StreamAttempt> StreamCursorOperation<'_, A> {
         let mut settlement = PhysicalRecordOperation::new(self.attempt);
         let attempt = settlement.as_mut();
         let result = async {
-            let Some(cursor) = attempt.read_cursor(&self.stream, name).await? else {
+            let Some(mut cursor) = attempt.read_cursor(&self.stream, name).await? else {
                 return Ok(missing_cursor(name));
             };
-            let pending = match prepare_cursor_advance(cursor, to_item_id) {
-                SemanticDecision::Accepted(Some(pending)) => pending,
-                SemanticDecision::Accepted(None) => return Ok(SemanticDecision::Accepted(())),
-                SemanticDecision::Rejected(error) => return Ok(SemanticDecision::Rejected(error)),
-            };
-            let request = StreamRowReadKind::Point {
-                partitioning_mode: self.partitioning_mode,
-                item_id: to_item_id,
-            };
-            let target = self
-                .read
-                .read(attempt, &self.stream, request)
-                .await?
-                .into_item()?;
-            let (cursor, previous) = match pending.accept(target) {
-                SemanticDecision::Accepted(write) => write,
-                SemanticDecision::Rejected(error) => return Ok(SemanticDecision::Rejected(error)),
-            };
+            let previous = cursor.position;
+            if to_item_id < previous {
+                return Ok(SemanticDecision::Rejected(StorageError::validation(
+                    "cursor position cannot move backward",
+                )));
+            }
+            if to_item_id == previous {
+                return Ok(SemanticDecision::Accepted(()));
+            }
+            let target = attempt
+                .read_stream_position(
+                    &self.stream,
+                    self.partitioning_mode,
+                    Some(to_item_id),
+                    self.through,
+                )
+                .await?;
+            if target != Some(to_item_id) {
+                return Ok(SemanticDecision::Rejected(
+                    StreamError::validation(StreamValidationKind::TargetItemNotFound)
+                        .into_storage_error(),
+                ));
+            }
+            cursor.position = to_item_id;
             attempt.write_cursor(cursor, Some(previous)).await?;
             Ok(SemanticDecision::Accepted(()))
         }
@@ -147,7 +153,7 @@ impl<A: StreamAttempt> StreamCursorOperation<'_, A> {
         let mut settlement = PhysicalRecordOperation::new(self.attempt);
         let attempt = settlement.as_mut();
         let result = async {
-            let Some(cursor) = attempt.read_cursor(&self.stream, name).await? else {
+            let Some(mut cursor) = attempt.read_cursor(&self.stream, name).await? else {
                 return Ok(missing_cursor(name));
             };
             let request = StreamReadRequest {
@@ -156,17 +162,21 @@ impl<A: StreamAttempt> StreamCursorOperation<'_, A> {
                 direction: ReadDirection::Forward,
                 limit,
             };
-            let page = self
-                .read
-                .read(attempt, &self.stream, StreamRowReadKind::Page(&request))
+            let page = attempt
+                .read_stream_page(&self.stream, &request, self.through)
                 .await?
-                .into_items()?
                 .finish(&request, &self.stream)?;
-            let (page, write) = accept_cursor_page(cursor, page);
-            if let Some((cursor, previous)) = write {
+            let previous = cursor.position;
+            let position = page.items.last().map_or(previous, |item| item.id);
+            if !page.items.is_empty() {
+                cursor.position = position;
                 attempt.write_cursor(cursor, Some(previous)).await?;
             }
-            Ok(SemanticDecision::Accepted(page))
+            Ok(SemanticDecision::Accepted(CursorPage {
+                items: page.items,
+                cursor_position: position,
+                has_more: page.has_more,
+            }))
         }
         .await;
         settlement.complete(result)
@@ -175,26 +185,4 @@ impl<A: StreamAttempt> StreamCursorOperation<'_, A> {
 
 fn missing_cursor<T>(name: &CursorName) -> SemanticDecision<T> {
     SemanticDecision::Rejected(StreamError::cursor_not_found(name.as_str()).into_storage_error())
-}
-
-async fn read_tail<A: StreamAttempt>(
-    attempt: &mut A,
-    stream: &storage_types::StreamName,
-    partitioning_mode: StreamPartitioningMode,
-    read: StreamCursorRead,
-) -> StorageResult<StreamItemId> {
-    let request = StreamReadRequest {
-        partitioning_mode,
-        exclusive_start: None,
-        direction: ReadDirection::Backward,
-        limit: NonZeroU32::MIN,
-    };
-    Ok(read
-        .read(attempt, stream, StreamRowReadKind::Page(&request))
-        .await?
-        .into_items()?
-        .finish(&request, stream)?
-        .items
-        .first()
-        .map_or(StreamItemId::default(), |item| item.id))
 }

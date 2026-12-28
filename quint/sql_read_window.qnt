@@ -134,8 +134,12 @@ module sql_read_window_model {
   action step = {
     nondet kind = Set("success", "schema", "prepare", "prefix", "decode", "unknown", "callback").oneOf()
     nondet stamp = Set(1, 2).oneOf()
+    // Keep cancellation reachable at every reply without making five
+    // consecutive drains too rare to exercise settlement and fresh reads.
+    nondet allowCancel = Set(true, false).oneOf()
     any { prepare(kind), abortPreparation, dispatch, drain, settle, callback,
-      fresh(stamp), settleFresh, finish, callAfterTerminal, abandon, callDuringFinishing, dropInternalFuture }
+      fresh(stamp), settleFresh, finish, callAfterTerminal, callDuringFinishing,
+      all { allowCancel, any { abandon, dropInternalFuture } } }
   }
   val orderedDispatch = s.dispatched.indices().forall(i => s.dispatched[i] == requests[i])
     and (s.drained == 0 or s.dispatched == requests)

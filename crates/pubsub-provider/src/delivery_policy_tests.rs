@@ -245,3 +245,49 @@ fn given_confirmation_when_it_fails_then_it_never_dead_letters() {
         }
     ));
 }
+
+#[test]
+fn given_http_snapshot_policies_when_failure_is_settled_then_due_times_and_terminal_actions_are_exact()
+ {
+    let subscription = subscription(SubscriptionProtocol::Https, "https://example.com/", true);
+    let now = TimestampMillis::from_timestamp(1000);
+    let state = record(&subscription, now);
+    for (minimum, expected_millis, status) in [(2, 1000, 429), (8, 4000, 503)] {
+        let policy = crate::HttpDeliveryPolicy::effective(None, Some(&serde_json::json!({
+            "healthyRetryPolicy": {"minDelayTarget": minimum, "maxDelayTarget": minimum, "numRetries": 1}
+        }).to_string())).unwrap();
+        let result = DeliveryAttemptResult::from_http_status(status);
+        assert_eq!(
+            state.decide_with_http_policy(
+                result.clone(),
+                Some(&subscription),
+                now,
+                0,
+                Some(&policy)
+            ),
+            DeliveryDecision::Retry {
+                next_attempt_at: TimestampMillis::from_timestamp(1000 + expected_millis),
+                attempts: 1,
+                failure: DeliveryFailureCode::HttpStatus(status)
+            }
+        );
+        let exhausted = DeliveryState {
+            attempts: 1,
+            ..state.clone()
+        };
+        assert!(matches!(
+            exhausted.decide_with_http_policy(result, Some(&subscription), now, 0, Some(&policy)),
+            DeliveryDecision::DeadLetter { .. }
+        ));
+        assert!(matches!(
+            state.decide_with_http_policy(
+                DeliveryAttemptResult::from_http_status(400),
+                Some(&subscription),
+                now,
+                0,
+                Some(&policy)
+            ),
+            DeliveryDecision::DeadLetter { .. }
+        ));
+    }
+}

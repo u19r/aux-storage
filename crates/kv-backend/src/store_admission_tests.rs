@@ -303,7 +303,7 @@ async fn given_foreground_store_when_dynamo_operations_run_then_each_takes_its_w
 
     admitted
         .transact_write_items(
-            storage_types::TransactWriteItemsRequest::try_from(serde_json::json!({
+            serde_json::from_value::<storage_types::TransactWriteItemsRequest>(serde_json::json!({
                 "TransactItems": [{"Put": {
                     "TableName": "admitted", "Item": {"pk": {"S": "c"}}
                 }}]

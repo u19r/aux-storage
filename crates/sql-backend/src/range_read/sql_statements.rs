@@ -1,12 +1,11 @@
 //! SQL text and bindings for bounded Query and Scan pages.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Bound};
 
-use storage_provider::{BoundRangeReadPage, BoundRangeReadPlan};
+use storage_provider::{BoundRangeReadPage, BoundRangeReadPlan, RangeSortBounds};
 use storage_types::{
     AttributeName, AttributeValue, BoundTableInfo, KeyAttributeType, KeySchemaElement,
-    StorageError, StorageResult,
-    condition::{AttributePath, Condition},
+    StorageError, StorageResult, condition::Condition,
 };
 
 use super::projection::RangeProjection;
@@ -14,7 +13,7 @@ use crate::{SqlEngine, SqlLayout, SqlStatement, SqlValue, item_read::encode_key_
 
 pub(super) struct KeyColumn {
     pub logical: String,
-    physical: String,
+    pub(super) physical: String,
     pub kind: KeyAttributeType,
 }
 
@@ -67,7 +66,8 @@ fn schema_columns(
 
 /// The GSI projection that a GSI page applies before the FilterExpression,
 /// the page byte limit. `KEYS_ONLY` selects only key
-/// columns, so the partial index covers the page.
+/// columns, so the partial index covers the page; with table stamps it reads
+/// the image, like `INCLUDE`, to return the stored stamp.
 pub(super) enum GsiRowShape {
     KeysOnly,
     Include(Vec<String>),
@@ -78,10 +78,13 @@ impl GsiRowShape {
     pub(super) fn for_index(
         table: &BoundTableInfo,
         index: &storage_types::GlobalSecondaryIndex,
+        has_table_stamps: bool,
     ) -> Self {
         match index.projection.projection_type.as_ref() {
-            Some(storage_types::ProjectionType::KeysOnly) => Self::KeysOnly,
-            Some(storage_types::ProjectionType::Include) => Self::Include(
+            Some(storage_types::ProjectionType::KeysOnly) if !has_table_stamps => Self::KeysOnly,
+            Some(
+                storage_types::ProjectionType::KeysOnly | storage_types::ProjectionType::Include,
+            ) => Self::Include(
                 storage_common::gsi_projection_fields(
                     Some(&index.projection),
                     &table.info.key_schema,
@@ -112,12 +115,25 @@ pub(super) fn range_statement<P: RangeProjection>(
     engine: impl SqlLayout,
     input: &RangeStatementInput<'_, '_>,
 ) -> StorageResult<SqlStatement> {
+    let content: &[&str] = match input.gsi {
+        Some(shape) if shape.reads_image() => &["item_value"],
+        Some(_) => &[],
+        None => &[P::EVALUATED_BYTES, P::COLUMNS],
+    };
+    select_range(engine, input, content)
+}
+
+pub(super) fn select_range(
+    engine: impl SqlLayout,
+    input: &RangeStatementInput<'_, '_>,
+    content: &[&str],
+) -> StorageResult<SqlStatement> {
     let RangeStatementInput {
         table,
         bound,
         page,
         columns,
-        gsi,
+        ..
     } = input;
     let physical = engine.item_table_name(table.history_id);
     let mut binds = Vec::new();
@@ -130,18 +146,21 @@ pub(super) fn range_statement<P: RangeProjection>(
                 .map(|column| format!("\"{}\" IS NOT NULL", column.physical)),
         );
     }
+    if engine.engine() == SqlEngine::Postgres
+        && bound.index.is_none()
+        && let Some(condition) = page.condition
+    {
+        binds.push(SqlValue::Blob(
+            crate::primary_key_layout::query_partition_digest(table, condition)?,
+        ));
+        predicates.push(format!(
+            "\"{}\"={}",
+            crate::primary_key_layout::PARTITION_KEY_COLUMN,
+            engine.engine().placeholder(binds.len())
+        ));
+    }
     if let Some(condition) = page.condition {
-        let condition_columns = if let Some(index) = bound.index.as_ref() {
-            index.key_schema.len()
-        } else {
-            columns.len()
-        };
-        predicates.push(compile_condition(
-            engine,
-            condition,
-            &columns[..condition_columns],
-            &mut binds,
-        )?);
+        predicates.push(compile_key_bounds(engine, condition, columns, &mut binds)?);
     }
     if let Some(start) = page.start.as_ref() {
         let attributes = start.key_attributes(&table.info)?;
@@ -173,15 +192,10 @@ pub(super) fn range_statement<P: RangeProjection>(
             physical
         }
     });
-    let selected = match gsi {
-        Some(shape) => keys
-            .chain(shape.reads_image().then(|| "item_value".to_owned()))
-            .collect::<Vec<_>>(),
-        None => keys
-            .chain([P::EVALUATED_BYTES.to_owned(), P::COLUMNS.to_owned()])
-            .collect::<Vec<_>>(),
-    }
-    .join(", ");
+    let selected = keys
+        .chain(content.iter().map(|column| (*column).to_owned()))
+        .collect::<Vec<_>>()
+        .join(", ");
     let direction = if page.forward { "ASC" } else { "DESC" };
     let order = columns
         .iter()
@@ -197,104 +211,105 @@ pub(super) fn range_statement<P: RangeProjection>(
     Ok(SqlStatement::new(sql, binds))
 }
 
-fn compile_condition(
+pub(super) fn compile_key_bounds(
     engine: impl SqlLayout,
     condition: &Condition,
     columns: &[KeyColumn],
     binds: &mut Vec<SqlValue>,
 ) -> StorageResult<String> {
-    let field = |name: &str| {
-        columns
+    // Retain the checked expression's grouping and bind order. Only the
+    // physical rendering lives here; logical bounds are shared with KV.
+    if let Condition::And { conditions } = condition
+        && !conditions.is_empty()
+    {
+        return conditions
             .iter()
-            .find(|column| column.logical == name)
-            .ok_or_else(|| {
-                StorageError::internal("bound key condition field is absent from the key schema")
-            })
-    };
-    fn top(path: &AttributePath) -> StorageResult<&str> {
-        path.top_level().ok_or_else(|| {
-            StorageError::internal("bound key condition names a nested attribute path")
-        })
+            .map(|condition| compile_key_bounds(engine, condition, columns, binds))
+            .collect::<StorageResult<Vec<_>>>()
+            .map(|parts| format!("({})", parts.join(" AND ")));
     }
-    let comparison = |name: &AttributePath, op: &str, value: &str, binds: &mut Vec<SqlValue>| {
-        let column = field(top(name)?)?;
-        let placeholder = bind_raw(engine, column, value, binds)?;
-        Ok::<_, StorageError>(format!("\"{}\" {op} {placeholder}", column.physical))
-    };
-    match condition {
-        Condition::Equal { field: name, value } => {
-            let column = field(top(name)?)?;
-            let placeholder = bind_key(engine, column, value, binds)?;
-            Ok(format!("\"{}\" = {placeholder}", column.physical))
+    let (path, sort) = RangeSortBounds::from_condition(condition)
+        .ok_or_else(|| StorageError::internal("bound key condition has an unsupported operator"))?;
+    let name = path.top_level().ok_or_else(|| {
+        StorageError::internal("bound key condition names a nested attribute path")
+    })?;
+    let column = columns
+        .iter()
+        .find(|column| column.logical == name)
+        .ok_or_else(|| {
+            StorageError::internal("bound key condition field is absent from the key schema")
+        })?;
+    match sort {
+        RangeSortBounds::Equal(value) => {
+            let value = bind_key(engine, column, value, binds)?;
+            Ok(format!("\"{}\" = {value}", column.physical))
         }
-        Condition::LessThan { field, value } => comparison(field, "<", value, binds),
-        Condition::LessThanEqual { field, value } => comparison(field, "<=", value, binds),
-        Condition::GreaterThan { field, value } => comparison(field, ">", value, binds),
-        Condition::GreaterThanEqual { field, value } => comparison(field, ">=", value, binds),
-        Condition::Between {
-            field: name,
-            min,
-            max,
+        RangeSortBounds::Interval {
+            lower: Bound::Included(min),
+            upper: Bound::Included(max),
         } => {
-            let column = field(top(name)?)?;
-            let lower = bind_raw(engine, column, min, binds)?;
-            let upper = bind_raw(engine, column, max, binds)?;
+            let lower = bind_key(engine, column, min, binds)?;
+            let upper = bind_key(engine, column, max, binds)?;
             Ok(format!(
                 "\"{}\" BETWEEN {lower} AND {upper}",
                 column.physical
             ))
         }
-        Condition::BeginsWith {
-            field: name,
-            prefix,
-        } => {
-            let column = field(top(name)?)?;
-            match (column.kind, prefix) {
-                (KeyAttributeType::S, AttributeValue::S(value)) => {
-                    let lower = bind_raw(engine, column, value, binds)?;
-                    if let Some(upper) = string_prefix_upper_bound(value) {
-                        let high = bind_raw(engine, column, &upper, binds)?;
-                        Ok(format!(
-                            "(\"{}\" >= {lower} AND \"{}\" < {high})",
-                            column.physical, column.physical
-                        ))
-                    } else {
-                        Ok(format!("\"{}\" >= {lower}", column.physical))
-                    }
-                }
-                (KeyAttributeType::B, AttributeValue::B(value)) => {
-                    let bytes = storage_types::dynamodb_binary::decode_base64_string(value)
-                        .map_err(|_| {
-                            StorageError::internal("bound binary key prefix is invalid")
-                        })?;
-                    let lower = bind_raw_bytes(engine, bytes.clone(), binds);
-                    let mut upper = bytes;
-                    while upper.last() == Some(&0xff) {
-                        upper.pop();
-                    }
-                    if let Some(last) = upper.pop() {
-                        upper.push(last + 1);
-                        let high = bind_raw_bytes(engine, upper, binds);
-                        Ok(format!(
-                            "(\"{}\" >= {lower} AND \"{}\" < {high})",
-                            column.physical, column.physical
-                        ))
-                    } else {
-                        Ok(format!("\"{}\" >= {lower}", column.physical))
-                    }
-                }
-                _ => Err(StorageError::internal(
-                    "bound key prefix has another key type",
-                )),
+        RangeSortBounds::Interval { lower, upper } => {
+            let (value, comparison) = match (lower, upper) {
+                (Bound::Included(value), Bound::Unbounded) => (value, ">="),
+                (Bound::Excluded(value), Bound::Unbounded) => (value, ">"),
+                (Bound::Unbounded, Bound::Included(value)) => (value, "<="),
+                (Bound::Unbounded, Bound::Excluded(value)) => (value, "<"),
+                _ => return Err(StorageError::internal("bound sort interval is unsupported")),
+            };
+            let value = bind_key(engine, column, value, binds)?;
+            Ok(format!("\"{}\" {comparison} {value}", column.physical))
+        }
+        RangeSortBounds::Prefix(prefix) => compile_prefix(engine, column, prefix, binds),
+    }
+}
+
+fn compile_prefix(
+    engine: impl SqlLayout,
+    column: &KeyColumn,
+    prefix: &AttributeValue,
+    binds: &mut Vec<SqlValue>,
+) -> StorageResult<String> {
+    match (column.kind, prefix) {
+        (KeyAttributeType::S, AttributeValue::S(value)) => {
+            let lower = bind_key(engine, column, prefix, binds)?;
+            if let Some(upper) = string_prefix_upper_bound(value) {
+                let high = bind_key(engine, column, &AttributeValue::S(upper), binds)?;
+                Ok(format!(
+                    "(\"{}\" >= {lower} AND \"{}\" < {high})",
+                    column.physical, column.physical
+                ))
+            } else {
+                Ok(format!("\"{}\" >= {lower}", column.physical))
             }
         }
-        Condition::And { conditions } if !conditions.is_empty() => conditions
-            .iter()
-            .map(|part| compile_condition(engine, part, columns, binds))
-            .collect::<StorageResult<Vec<_>>>()
-            .map(|parts| format!("({})", parts.join(" AND "))),
+        (KeyAttributeType::B, AttributeValue::B(value)) => {
+            let bytes = storage_types::dynamodb_binary::decode_base64_string(value)
+                .map_err(|_| StorageError::internal("bound binary key prefix is invalid"))?;
+            let lower = bind_raw_bytes(engine, bytes.clone(), binds);
+            let mut upper = bytes;
+            while upper.last() == Some(&0xff) {
+                upper.pop();
+            }
+            if let Some(last) = upper.pop() {
+                upper.push(last + 1);
+                let high = bind_raw_bytes(engine, upper, binds);
+                Ok(format!(
+                    "(\"{}\" >= {lower} AND \"{}\" < {high})",
+                    column.physical, column.physical
+                ))
+            } else {
+                Ok(format!("\"{}\" >= {lower}", column.physical))
+            }
+        }
         _ => Err(StorageError::internal(
-            "bound key condition has an unsupported operator",
+            "bound key prefix has another key type",
         )),
     }
 }
@@ -310,20 +325,6 @@ fn string_prefix_upper_bound(prefix: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn bind_raw(
-    engine: impl SqlLayout,
-    column: &KeyColumn,
-    raw: &str,
-    binds: &mut Vec<SqlValue>,
-) -> StorageResult<Cow<'static, str>> {
-    let value = match column.kind {
-        KeyAttributeType::S => AttributeValue::S(raw.to_owned()),
-        KeyAttributeType::N => AttributeValue::N(raw.to_owned()),
-        KeyAttributeType::B => AttributeValue::B(raw.to_owned()),
-    };
-    bind_key(engine, column, &value, binds)
 }
 
 fn bind_raw_bytes(
@@ -348,4 +349,53 @@ fn bind_key(
     } else {
         Ok(placeholder)
     }
+}
+
+pub(super) fn primary_scan_statement<P: RangeProjection>(
+    engine: impl SqlLayout,
+    input: &RangeStatementInput<'_, '_>,
+    protection: storage_types::ReadProtection,
+) -> StorageResult<SqlStatement> {
+    let mut selected = input
+        .columns
+        .iter()
+        .map(|column| {
+            let physical = format!("stored.\"{}\"", column.physical);
+            if column.kind == KeyAttributeType::N {
+                format!("CAST({physical} AS TEXT)")
+            } else {
+                physical
+            }
+        })
+        .collect::<Vec<_>>();
+    selected.push(format!("stored.{}", P::EVALUATED_BYTES));
+    selected.extend(
+        P::COLUMNS
+            .split(',')
+            .map(|column| format!("stored.{}", column.trim())),
+    );
+    let start = input
+        .page
+        .start
+        .as_ref()
+        .map(|key| {
+            crate::primary_key_layout::primary_address(
+                input.table,
+                &key.key_attributes(&input.table.info)?,
+            )
+            .map(|address| address.ordered)
+        })
+        .transpose()?;
+    crate::ordered_index::primary_page_statement(
+        engine,
+        crate::ordered_index::PrimaryPage {
+            table: input.table,
+            start,
+            forward: input.page.forward,
+            items: input.page.budget.max_items,
+            bytes: input.page.budget.max_evaluated_bytes,
+            columns: &selected,
+            protection,
+        },
+    )
 }

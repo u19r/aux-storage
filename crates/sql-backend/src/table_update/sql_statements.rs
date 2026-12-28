@@ -10,12 +10,9 @@ pub(super) fn load_index_name_lock(
     name: &IndexName,
 ) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "SELECT locked_until FROM {relation_sys_gsi_name_locks} WHERE table_id = {} AND \
-             index_name = {}",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            relation_sys_gsi_name_locks = engine.relation_name("sys_gsi_name_locks"),
+        crate::sql_template::sql_template!(engine,
+            "SELECT locked_until FROM " ["sys_gsi_name_locks"], " WHERE table_id = " {1},
+            " AND index_name = " {2},
         ),
         vec![
             SqlValue::Text(uuid::Uuid::from_bytes(*table.history_id.as_ref()).to_string()),
@@ -50,10 +47,12 @@ pub(super) fn save_catalog(
                 .map(serde_json::to_string)
                 .transpose()?,
         ),
-        SqlValue::Boolean(table.info.has_enabled_stream()),
+        SqlValue::Boolean(table.binding.lists_stream(&table.info)),
         SqlValue::Integer(table.info.table_stream_duration.as_hours_wire_value()),
         SqlValue::Boolean(table.info.deletion_protection_enabled),
-        SqlValue::Text(String::from(&table.info.table_status)),
+        SqlValue::Text(crate::catalog::live_catalog_status(
+            &table.info.table_status,
+        )),
         crate::catalog::encode_stream_enabled_at(&table.info),
         SqlValue::Text(table.info.table_name.to_string()),
         SqlValue::Text(uuid::Uuid::from_bytes(*table.history_id.as_ref()).to_string()),
@@ -98,11 +97,9 @@ pub(super) fn delete_build(
     index: &str,
 ) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "DELETE FROM {relation_sys_gsi_builds} WHERE table_id = {} AND index_name = {}",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            relation_sys_gsi_builds = engine.relation_name("sys_gsi_builds"),
+        crate::sql_template::sql_template!(engine,
+            "DELETE FROM " ["sys_gsi_builds"], " WHERE table_id = " {1},
+            " AND index_name = " {2},
         ),
         vec![
             SqlValue::Blob(history.as_ref().to_vec()),

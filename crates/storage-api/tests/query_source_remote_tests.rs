@@ -151,35 +151,47 @@ async fn given_remote_source_query_when_paginated_then_native_addresses_and_prog
     server.abort();
 }
 
-#[tokio::test]
-async fn given_remote_source_page_when_progress_is_invalid_then_the_response_is_rejected() {
-    let server = httpmock::MockServer::start_async().await;
-    let response = server
-        .mock_async(|when, then| {
-            when.method(httpmock::Method::POST)
-                .header("x-amz-target", "DynamoDB_20120810.QuerySourcePage");
-            then.status(200).json_body(serde_json::json!({
-                "items": [],
-                "progress": {
-                    "evaluated_count": 1,
-                    "evaluated_bytes": 1,
-                    "last_evaluated_key": null
-                },
-                "continuation": null
-            }));
-        })
-        .await;
-    let remote = RemoteStorageProvider::new(remote_config(server.base_url()).remote.unwrap())
+async fn query_with_response(
+    page: serde_json::Value,
+) -> storage_types::StorageResult<storage_provider::RangeReadPage<storage_provider::RangeReadItem>>
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let router = axum::Router::new().fallback(axum::routing::post(
+        move |headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["x-amz-target"], "DynamoDB_20120810.QuerySourcePage");
+            count.fetch_add(1, Ordering::Relaxed);
+            axum::Json(page)
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let remote = RemoteStorageProvider::new(remote_config(endpoint).remote.unwrap())
         .await
         .unwrap();
-    let error = remote
+    let result = remote
         .query_source_page(query(&TableName::new("source-page-remote")))
-        .await
-        .expect_err("invalid source progress must fail closed");
+        .await;
+    server.abort();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    result
+}
+
+#[tokio::test]
+async fn given_remote_source_page_when_progress_is_invalid_then_the_response_is_rejected() {
+    let error = query_with_response(serde_json::json!({
+        "items": [],
+        "progress": { "evaluated_count": 1, "evaluated_bytes": 1, "last_evaluated_key": null },
+        "continuation": null
+    }))
+    .await
+    .expect_err("invalid source progress must fail closed");
     assert!(
         matches!(error.to_enum(), storage_types::StorageEnum::InternalServerError { message } if message == "range source item count must equal evaluated count")
     );
-    response.assert_calls_async(1).await;
 }
 
 #[tokio::test]
@@ -206,19 +218,9 @@ async fn given_remote_source_address_when_image_disagrees_then_transport_preserv
         },
         continuation: None,
     };
-    let server = httpmock::MockServer::start_async().await;
-    let response = server
-        .mock_async(|when, then| {
-            when.method(httpmock::Method::POST)
-                .header("x-amz-target", "DynamoDB_20120810.QuerySourcePage");
-            then.status(200)
-                .json_body(serde_json::to_value(&page).unwrap());
-        })
-        .await;
-    let remote = RemoteStorageProvider::new(remote_config(server.base_url()).remote.unwrap())
+    let result = query_with_response(serde_json::to_value(&page).unwrap())
         .await
         .unwrap();
-    let result = remote.query_source_page(query(&table)).await.unwrap();
     assert_eq!(
         serde_json::to_value(&result.items[0].key).unwrap(),
         serde_json::to_value(&address).unwrap()
@@ -227,7 +229,6 @@ async fn given_remote_source_address_when_image_disagrees_then_transport_preserv
         result.items[0].item.to_attribute_map().unwrap().get("sk"),
         Some(&AttributeValue::S("different-image-id".into()))
     );
-    response.assert_calls_async(1).await;
 }
 
 #[tokio::test]
@@ -327,4 +328,65 @@ async fn given_remote_transactional_graph_when_reading_index_then_service_owns_o
     ));
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     server.abort();
+}
+
+#[tokio::test]
+async fn given_remote_multi_attribute_index_when_resumed_then_all_address_components_survive()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use serde_json::json;
+    use storage_types::{IndexName, ItemKey, PutItemRequest};
+    let database = Arc::new(DatabaseManager::new_for_test().await?);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            server_router(Arc::new(AppState::new(database)), false),
+        )
+        .await
+        .unwrap();
+    });
+    let run = async {
+        let remote = RemoteStorageProvider::new(remote_config(endpoint).remote.unwrap()).await?;
+        let table = "remote-tuple-index";
+        remote.create_table(serde_json::from_value(json!({
+            "TableName":table,"BillingMode":"PAY_PER_REQUEST",
+            "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"S"},
+                {"AttributeName":"gsi_n","AttributeType":"N"},{"AttributeName":"gsi_b","AttributeType":"B"}],
+            "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],
+            "GlobalSecondaryIndexes":[{"IndexName":"by_tuple","Projection":{"ProjectionType":"ALL"},"KeySchema":[
+                {"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"gsi_n","KeyType":"HASH"},
+                {"AttributeName":"gsi_b","KeyType":"RANGE"},{"AttributeName":"sk","KeyType":"RANGE"}]}]
+        }))?).await?;
+        for sk in ["a","b"] {
+            remote.put_item(PutItemRequest::try_from(json!({"TableName":table,"Item":{
+                "pk":{"S":"tenant"},"sk":{"S":sk},"gsi_n":{"N":"10"},"gsi_b":{"B":"AP8="}
+            }}))?).await?;
+        }
+        let mut request = query(&TableName::new(table));
+        request.consistent_read = false;
+        request.index_name = Some(IndexName::new("by_tuple"));
+        request.key_condition_expression = "pk = :p AND gsi_n = :n".into();
+        request.expression_attribute_values = Some(AttributeMap::from_iter([
+            (":p".into(),AttributeValue::S("tenant".into())),(":n".into(),AttributeValue::N("10".into()))
+        ]));
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let page = remote.query_source_page(request.clone()).await?;
+            for row in page.items {
+                let ItemKey::Index(key) = row.key else { panic!("expected a complete index address") };
+                assert!(key.values.partition() == [AttributeValue::S("tenant".into()),AttributeValue::N("10".into())]);
+                let Some(sk) = row.item.attribute_value("sk")? else { panic!("missing sort key") };
+                assert!(key.values.sort() == [AttributeValue::B("AP8=".into()),sk.clone()]);
+                assert!(key.table_key.range_key.as_ref() == Some(&sk));
+                seen.push(sk);
+            }
+            let Some(next) = page.continuation else {break};
+            request.exclusive_start_key = Some(next);
+        }
+        assert!(seen == ["a","b"].map(|sk| AttributeValue::S(sk.into())));
+        Ok(())
+    }.await;
+    server.abort();
+    run
 }

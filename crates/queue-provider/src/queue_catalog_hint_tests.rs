@@ -7,12 +7,16 @@ use crate::{Queue, QueueCatalogHints, QueueCatalogRecord, QueueId, QueueIncarnat
 
 fn record(name: &str) -> QueueCatalogRecord {
     QueueCatalogRecord {
+        has_message_groups: false,
         queue: Queue {
             queue_name: name.to_owned(),
             ..Default::default()
         },
+        completed_count: None,
         id: QueueId::new(),
         incarnation: QueueIncarnation::new(),
+        last_purged_at: None,
+        retention_version: 0,
     }
 }
 
@@ -25,16 +29,9 @@ fn given_row_observed_when_read_within_five_seconds_then_it_is_returned() {
     let hints = QueueCatalogHints::default();
     let observed = record("q");
     hints.observe("q", Some(&observed), at(1_000));
-    let hinted = hints.get("q", at(5_999)).expect("hint within 5 s");
-    assert_eq!(hinted.queue.queue_name, "q");
-    assert!(hinted.incarnation == observed.incarnation);
-}
-
-#[test]
-fn given_row_observed_when_read_after_five_seconds_then_none() {
-    let hints = QueueCatalogHints::default();
-    hints.observe("q", Some(&record("q")), at(1_000));
-    assert!(hints.get("q", at(6_000)).is_none());
+    for (now, fresh) in [(999, false), (1_000, true), (5_999, true), (6_000, false)] {
+        assert_eq!(hints.get("q", at(now)).as_deref() == Some(&observed), fresh);
+    }
 }
 
 #[test]
@@ -51,7 +48,7 @@ fn given_absent_row_observed_when_read_then_hint_is_gone() {
 }
 
 #[test]
-fn given_full_map_when_new_name_observed_then_old_hints_are_cleared() {
+fn inserting_into_a_full_cache_only_evicts_the_least_recently_read_hint() {
     let hints = QueueCatalogHints::default();
     for index in 0..4_096 {
         let name = format!("q{index}");
@@ -62,7 +59,8 @@ fn given_full_map_when_new_name_observed_then_old_hints_are_cleared() {
         "the map is full, not over"
     );
     hints.observe("new", Some(&record("new")), at(1_001));
-    assert!(hints.get("q0", at(1_002)).is_none());
-    assert!(hints.get("q4095", at(1_002)).is_none());
+    assert!(hints.get("q1", at(1_002)).is_none());
+    assert!(hints.get("q0", at(1_002)).is_some());
+    assert!(hints.get("q4095", at(1_002)).is_some());
     assert!(hints.get("new", at(1_002)).is_some());
 }

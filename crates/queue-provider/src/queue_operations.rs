@@ -3,15 +3,28 @@
 use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroU32,
+    sync::Arc,
 };
 
 use async_trait::async_trait;
-use storage_types::DurationSeconds;
+use storage_types::{DurationSeconds, TimestampMillis};
 
 use crate::{
-    ListDeadLetterSourceQueuesResponse, MessageId, Queue, QueueMessage, QueueMessageCounts,
-    QueuePort, QueueResult, ReceiptHandle, ReceiveProbe, ReceivedMessages,
+    ListDeadLetterSourceQueuesResponse, MessageId, PublishedMessage, Queue, QueueMessage,
+    QueueMessageCounts, QueuePort, QueueResult, ReceiptHandle, ReceiveProbe, ReceivedMessages,
+    ValidatedMessage,
 };
+
+/// One checked selection shared by a long poll and its claim attempts.
+pub type ValidatedReceive = Arc<crate::ValidatedQueueRequest<crate::ReceiveMessageRequest>>;
+
+impl crate::ValidatedQueueRequest<crate::ReceiveMessageRequest> {
+    #[must_use]
+    pub fn max_messages(&self) -> u32 {
+        self.max_number_of_messages
+            .map_or(crate::DEFAULT_RECEIVE_MAX_MESSAGES, crate::validated_u32)
+    }
+}
 
 /// Every `queue_url` argument is a bare queue name or any URL whose last path
 /// segment is the name; a store finds the queue by that name
@@ -29,8 +42,14 @@ pub trait QueueOperations: Send + Sync {
     }
 
     /// See `QueuePort::queue_wake_board`.
-    fn queue_wake_board(&self) -> Option<std::sync::Arc<crate::QueueWakeBoard>> {
+    fn queue_wake_board(&self) -> Option<std::sync::Arc<crate::WakeBoard>> {
         None
+    }
+
+    /// The time that this provider compares stored times with. A caller
+    /// stamps new queues and messages with it.
+    fn current_time(&self) -> TimestampMillis {
+        TimestampMillis::now()
     }
 
     async fn create_queue(&self, queue: Queue) -> QueueResult<Queue>;
@@ -83,13 +102,35 @@ pub trait QueueOperations: Send + Sync {
     ) -> QueueResult<Option<ListDeadLetterSourceQueuesResponse>>;
     /// Coalesce an immutable stable identity while its native message is
     /// pending.
-    async fn publish_message(&self, message: QueueMessage) -> QueueResult<MessageId>;
+    async fn publish_message(&self, message: QueueMessage) -> QueueResult<MessageId> {
+        Ok(self
+            .publish_validated(message.try_into()?)
+            .await?
+            .message_id)
+    }
 
-    async fn send_message(&self, message: QueueMessage) -> QueueResult<MessageId>;
+    async fn send_message(&self, message: QueueMessage) -> QueueResult<MessageId> {
+        self.send_validated(message.try_into()?).await
+    }
+
     async fn send_messages(
         &self,
         messages: Vec<QueueMessage>,
+    ) -> QueueResult<Vec<QueueResult<MessageId>>> {
+        let messages = messages
+            .into_iter()
+            .map(ValidatedMessage::try_from)
+            .collect::<QueueResult<_>>()?;
+        self.send_batch_validated(messages).await
+    }
+
+    async fn publish_validated(&self, message: ValidatedMessage) -> QueueResult<PublishedMessage>;
+    async fn send_validated(&self, message: ValidatedMessage) -> QueueResult<MessageId>;
+    async fn send_batch_validated(
+        &self,
+        messages: Vec<ValidatedMessage>,
     ) -> QueueResult<Vec<QueueResult<MessageId>>>;
+
     /// Claim due messages. An omitted visibility timeout uses the queue
     /// attribute. Local stores ignore the wait time and return at once; a
     /// provider without a local probe performs the long poll itself.
@@ -99,6 +140,23 @@ pub trait QueueOperations: Send + Sync {
         max_messages: u32,
         visibility_timeout: Option<DurationSeconds>,
         wait_time_seconds: Option<DurationSeconds>,
+    ) -> QueueResult<ReceivedMessages> {
+        let request = crate::ValidatedQueueRequest::new(crate::ReceiveMessageRequest {
+            queue_url: queue_url.to_owned(),
+            max_number_of_messages: Some(max_messages.into()),
+            visibility_timeout: visibility_timeout.map(|seconds| (*seconds).into()),
+            wait_time_seconds: wait_time_seconds.map(|seconds| (*seconds).into()),
+            attribute_names: Some(vec!["All".into()]),
+            message_attribute_names: Some(vec!["All".into()]),
+        })?;
+        self.receive_validated(Arc::new(request), false).await
+    }
+
+    /// A recent backlog is a hint for choosing storage reads, never an answer.
+    async fn receive_validated(
+        &self,
+        request: ValidatedReceive,
+        backlogged: bool,
     ) -> QueueResult<ReceivedMessages>;
     /// Read the queue's receive defaults and earliest due time without a
     /// write. `None` means the queue does not exist.
@@ -130,7 +188,11 @@ pub trait QueueOperations: Send + Sync {
 
 #[async_trait]
 impl<P: QueuePort> QueueOperations for P {
-    fn queue_wake_board(&self) -> Option<std::sync::Arc<crate::QueueWakeBoard>> {
+    fn current_time(&self) -> TimestampMillis {
+        storage_types::Clock::now(self)
+    }
+
+    fn queue_wake_board(&self) -> Option<std::sync::Arc<crate::WakeBoard>> {
         QueuePort::queue_wake_board(self)
     }
 
@@ -209,30 +271,35 @@ impl<P: QueuePort> QueueOperations for P {
         .await
     }
 
-    async fn publish_message(&self, message: QueueMessage) -> QueueResult<MessageId> {
-        crate::queue_publication::publish_message(self, message).await
+    async fn publish_validated(&self, message: ValidatedMessage) -> QueueResult<PublishedMessage> {
+        crate::queue_publication::publish_message(self, message.into_inner()).await
     }
 
-    async fn send_message(&self, message: QueueMessage) -> QueueResult<MessageId> {
-        crate::queue_message::send_message(self, message).await
+    async fn send_validated(&self, message: ValidatedMessage) -> QueueResult<MessageId> {
+        crate::queue_message::send_message(self, message.into_inner()).await
     }
 
-    async fn send_messages(
+    async fn send_batch_validated(
         &self,
-        messages: Vec<QueueMessage>,
+        messages: Vec<ValidatedMessage>,
     ) -> QueueResult<Vec<QueueResult<MessageId>>> {
-        crate::queue_message::send_messages(self, messages).await
+        crate::queue_message::send_messages_as(
+            self,
+            messages
+                .into_iter()
+                .map(ValidatedMessage::into_inner)
+                .collect(),
+            true,
+        )
+        .await
     }
 
-    async fn receive_messages(
+    async fn receive_validated(
         &self,
-        queue_url: &str,
-        max_messages: u32,
-        visibility_timeout: Option<DurationSeconds>,
-        _wait_time_seconds: Option<DurationSeconds>,
+        request: ValidatedReceive,
+        backlogged: bool,
     ) -> QueueResult<ReceivedMessages> {
-        super::queue_receive::receive_messages(self, queue_url, max_messages, visibility_timeout)
-            .await
+        super::queue_receive::receive_messages(self, request, backlogged).await
     }
 
     async fn probe_receive(&self, queue_url: &str) -> QueueResult<Option<ReceiveProbe>> {

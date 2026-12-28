@@ -2,12 +2,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
-use utoipa::ToSchema;
 
 use super::{
     super::selector::{ReadSequenceSelectorSegment, validate_selector_depth},
     validation::{
-        build_adjacency, graph_digest, resolve_outputs, topological_schedule, validate_node_name,
+        build_adjacency, resolve_outputs, topological_schedule, validate_node_name,
         validate_operation, validate_operation_consistency, validate_operation_inputs,
         validate_output_closure,
     },
@@ -26,9 +25,8 @@ use crate::{
 static EMPTY_NODE_INPUTS: BTreeMap<String, ReadSequenceNodeInput> = BTreeMap::new();
 
 /// An ordinal assigned from the request's node array.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(transparent)]
 pub struct ReadSequenceNodeId(usize);
 
@@ -45,7 +43,8 @@ impl ReadSequenceNodeId {
 }
 
 /// A graph node with one DynamoDB-shaped read operation.
-#[derive(Clone, Serialize, Deserialize, ToSchema, TypedBuilder)]
+#[derive(Clone, Serialize, Deserialize, TypedBuilder)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 #[builder(field_defaults(default))]
@@ -85,6 +84,18 @@ impl ReadSequenceNode {
         }
     }
 
+    /// Bind an input; a `Many` input also becomes the node's iteration input,
+    /// the only position validation accepts for it.
+    #[must_use]
+    pub fn with_input(mut self, name: impl Into<String>, input: ReadSequenceNodeInput) -> Self {
+        let name = name.into();
+        if input.cardinality == ReadSequenceInputCardinality::Many {
+            self.iterate = Some(name.clone());
+        }
+        self.inputs_mut().insert(name, input);
+        self
+    }
+
     #[must_use]
     pub fn inputs(&self) -> &BTreeMap<String, ReadSequenceNodeInput> {
         self.inputs.as_ref().unwrap_or(&EMPTY_NODE_INPUTS)
@@ -100,7 +111,8 @@ impl ReadSequenceNode {
     }
 }
 
-#[derive(Clone, ToSchema)]
+#[derive(Clone)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub enum ReadSequenceNodeOperation {
     Get(Box<GetItemRequest>),
@@ -134,7 +146,8 @@ impl ReadSequenceNodeOperation {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct ReadSequenceNodeInput {
     pub from: ReadSequenceFromInput,
@@ -146,7 +159,48 @@ pub struct ReadSequenceNodeInput {
     pub on_missing: crate::ReadSequenceOnMissing,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+impl ReadSequenceNodeInput {
+    /// At most one value selected from `node`'s result by `select`.
+    #[must_use]
+    pub fn one(
+        node: impl Into<String>,
+        select: impl Into<String>,
+        on_missing: crate::ReadSequenceOnMissing,
+    ) -> Self {
+        Self::selected(node, select, ReadSequenceInputCardinality::One, on_missing)
+    }
+
+    /// Every value selected from `node`'s result; the bound node runs once per
+    /// value (see [`ReadSequenceNode::with_input`]).
+    #[must_use]
+    pub fn many(
+        node: impl Into<String>,
+        select: impl Into<String>,
+        on_missing: crate::ReadSequenceOnMissing,
+    ) -> Self {
+        Self::selected(node, select, ReadSequenceInputCardinality::Many, on_missing)
+    }
+
+    fn selected(
+        node: impl Into<String>,
+        select: impl Into<String>,
+        cardinality: ReadSequenceInputCardinality,
+        on_missing: crate::ReadSequenceOnMissing,
+    ) -> Self {
+        Self {
+            from: ReadSequenceFromInput {
+                node: node.into(),
+                select: ReadSequenceSelector(select.into()),
+            },
+            mapped_key_source: None,
+            cardinality,
+            on_missing,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct ReadSequenceMappedKeySource {
     attribute_name: String,
@@ -179,14 +233,16 @@ impl From<crate::single_table_entity::EntityIndexer> for ReadSequenceMappedKeySo
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct ReadSequenceFromInput {
     pub node: String,
     pub select: ReadSequenceSelector,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReadSequenceInputCardinality {
     #[default]
@@ -203,13 +259,19 @@ pub struct ReadSequenceGraphPlan {
     pub dependencies: Vec<Vec<ReadSequenceNodeId>>,
     pub consumers: Vec<Vec<ReadSequenceNodeId>>,
     pub outputs: Vec<ReadSequenceNodeId>,
-    pub structural_digest: String,
 }
 
 impl ReadSequenceGraphPlan {
     #[must_use]
     pub fn node_name(&self, node: ReadSequenceNodeId) -> Option<&str> {
         self.node_names.get(node.0).map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn depends_on(&self, node: usize, ancestor: usize) -> bool {
+        self.dependencies[node].iter().any(|dependency| {
+            dependency.index() == ancestor || self.depends_on(dependency.index(), ancestor)
+        })
     }
 }
 
@@ -238,7 +300,6 @@ pub(crate) fn build_graph_plan(
     let (dependencies, consumers) = build_adjacency(nodes, &names)?;
     validate_output_closure(&dependencies, &outputs, nodes)?;
     let (topological_order, waves) = topological_schedule(&dependencies, &consumers, nodes)?;
-    let structural_digest = graph_digest(nodes, requested_outputs);
 
     Ok(ReadSequenceGraphPlan {
         node_names: nodes.iter().map(|node| node.name.clone()).collect(),
@@ -247,7 +308,6 @@ pub(crate) fn build_graph_plan(
         dependencies,
         consumers,
         outputs,
-        structural_digest,
     })
 }
 

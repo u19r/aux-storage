@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use storage_types::{DurationSeconds, StreamItemId, StreamName, TimestampMillis, UserStreamName};
-use utoipa::ToSchema;
 
 use crate::newtypes::CursorName;
 
@@ -103,20 +102,6 @@ pub enum StreamDataType {
     StreamPointer = 5,
 }
 
-impl From<i32> for StreamDataType {
-    fn from(value: i32) -> Self {
-        match value {
-            0 => StreamDataType::Binary,
-            1 => StreamDataType::Json,
-            2 => StreamDataType::Text,
-            3 => StreamDataType::DynamoDbJson,
-            4 => StreamDataType::DeleteMarker,
-            5 => StreamDataType::StreamPointer,
-            _ => StreamDataType::Text, // Default to Text for unknown values
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamCursor {
     pub name: CursorName,
@@ -125,7 +110,7 @@ pub struct StreamCursor {
     pub created_at: TimestampMillis,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamPartitioningMode {
     #[default]
@@ -149,7 +134,7 @@ pub struct CursorPage {
     pub has_more: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CursorPosition {
     #[serde(rename = "head")]
     Head,
@@ -157,7 +142,7 @@ pub enum CursorPosition {
     Tail,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReadDirection {
     #[serde(rename = "forward")]
     Forward,

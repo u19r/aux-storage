@@ -18,6 +18,7 @@ module postgres_stream_positions {
   action initNoOffset = s' = initial("noOffset")
   action initQuiescent = s' = initial("quiescent")
   action initHole = s' = initial("hole")
+  action initSavedCursor = s' = initial("savedCursor")
   def position(x, ordinal) = (x + s.bias + (if (s.mode == "noOffset") 0 else 1)) * width + ordinal
   val frontier = (if (s.oldXid > 0) s.oldXid else s.next) * width +
     (if (s.mode == "unbiased") 0 else s.bias * width)
@@ -38,12 +39,14 @@ module postgres_stream_positions {
 
   // Abstract unrelated transactions advance next xid to 100 before capture.
   // A genuinely empty stream can still issue a closed high in an xid hole.
-  // The external cursor is deliberately not a durable database authority.
+  // Startup reads every bound the database stores (cursors, retention bounds,
+  // stream descriptors) as authority: savedCursor. A token that only a client
+  // holds is deliberately not one: hole.
   action captureBeforeRestore = all { s.phase == 4,
     s' = s.with("phase", 5).with("next", 100).with("high", 100 * width - 1)
       .with("cursor", 100 * width - 1)
       .with("floor", if (s.mode == "hole") 0 else 100 * width - 1)
-      .with("entries", if (s.mode == "hole" or s.mode == "missingRetired") Set() else Set(100 * width - 1)) }
+      .with("entries", if (s.mode == "hole" or s.mode == "missingRetired" or s.mode == "savedCursor") Set() else Set(100 * width - 1)) }
   action restoreAndOpen = {
     val authority = if (s.mode == "missingRetired" or s.mode == "hole") 0 else s.floor
     val raised = if (authority == 0) 0 else (authority + width - 1) / width - 1
@@ -100,6 +103,8 @@ module postgres_stream_positions {
   run retiredFloorNegativeTest = initMissingRetired.then(throughRead).expect(not(aboveStoredAuthority))
   run noOffsetQuiescentTest = initNoOffset.then(throughRead).expect(allVisible and inv)
   run plusOneQuiescentNegativeTest = initQuiescent.then(throughRead).expect(not(visibleAfterOldEnds))
+  run savedCursorTest = initSavedCursor.then(throughRead).then(catchUp)
+    .expect(noCursorSkip and inv)
   run holeCursorNegativeTest = initHole.then(throughRead).expect(cursorInitiallyRejected)
     .then(catchUp).expect(cursorAcceptedButSkips)
 }

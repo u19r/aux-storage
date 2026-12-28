@@ -13,10 +13,7 @@ pub(super) fn decode_build_row(row: SqlRow) -> StorageResult<GsiBuild<Vec<u8>>> 
         incarnation,
         phase,
         state,
-    ] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("SQL GSI build row width is invalid"))?;
+    ] = row.into_columns(|| StorageError::internal("SQL GSI build row width is invalid"))?;
     let (
         SqlValue::Blob(history_id),
         SqlValue::Text(table_name),

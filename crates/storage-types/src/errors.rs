@@ -83,27 +83,91 @@ impl From<&str> for StorageValidationInput {
     }
 }
 
-#[derive(Error, Clone)]
-pub enum StorageEnum {
+// The declaration owns the public variant, label, class and debug shape.
+// Item images use their attribute count.
+macro_rules! storage_errors {
+    ($(
+        $(#[$metadata:meta])*
+        $name:ident
+        $(( $binding:ident : $(#[$source:meta])* $tuple:ty ))?
+        $({ $($field:ident $([$debug:ident])? : $ty:ty),+ $(,)? })?
+        => ($class:ident, $label:expr);
+    )+) => {
+        #[derive(Error, Clone)]
+        pub enum StorageEnum {
+            $(
+                $(#[$metadata])*
+                $name $(( $(#[$source])* $tuple ))? $({ $($field: $ty),+ })?,
+            )+
+        }
+
+        impl StorageEnum {
+            fn ordinary_class(&self) -> ErrorClass {
+                match self {
+                    $(Self::$name $(( $binding ))? $({ $($field: _),+ })? => {
+                        $(let _ = $binding;)?
+                        ErrorClass::$class
+                    },)+
+                }
+            }
+
+            fn label(&self) -> &'static str {
+                match self {
+                    $(Self::$name $(( $binding ))? $({ $($field: _),+ })? => {
+                        $(let _ = $binding;)?
+                        $label
+                    },)+
+                }
+            }
+        }
+
+        impl std::fmt::Debug for StorageEnum {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    $(Self::$name $(( $binding ))? $({ $($field),+ })? =>
+                        storage_errors!(@debug f $name $(( $binding ))? $({ $($field $([$debug])?),+ })?),)+
+                }
+            }
+        }
+    };
+    (@debug $fmt:ident $name:ident) => {
+        $fmt.write_str(stringify!($name))
+    };
+    (@debug $fmt:ident $name:ident ($binding:ident)) => {
+        $fmt.debug_tuple(stringify!($name)).field($binding).finish()
+    };
+    (@debug $fmt:ident $name:ident { $($field:ident $([$debug:ident])?),+ }) => {
+        $fmt.debug_struct(stringify!($name))
+            $(.field(stringify!($field), storage_errors!(@field $field $([$debug])?)))+
+            .finish()
+    };
+    (@field $field:ident) => { $field };
+    (@field $field:ident [redacted]) => { { let _ = $field; &"<redacted>" } };
+    (@field $field:ident [attribute_count]) => {
+        &format_args!("<{} attributes>", $field.len())
+    };
+}
+
+storage_errors! {
     // Not a DynamoDB error type – internal helper. Keep message but mark
     // internal.
     #[error("Database error: {0}")]
-    Database(#[from] Error),
+    Database(value: #[from] Error) => (Internal, "database");
 
     #[error("AWS serialization error: {0}")]
-    AwsSerialization(String),
+    AwsSerialization(value: String) => (Internal, "aws_serialization");
 
     // Not a DynamoDB error type – internal helper.
-    #[error("Serialization error: {}", .0.as_ref())]
-    Serialization(#[from] lru_ttl_cache::SharedCause<serde_json::Error>),
+    #[error(fmt = format_serialization_error)]
+    Serialization(value: #[from] lru_ttl_cache::SharedCause<serde_json::Error>) => (Internal, "serialization");
 
     #[error("{0}")]
-    InfrastructureResult(#[from] InfrastructureResultKind),
+    InfrastructureResult(value: #[from] InfrastructureResultKind) => (Internal, "internal_server_error");
 
     /// A failed native attempt. Display prints its cause; the wire text is
     /// chosen by the API mapping.
     #[error("{0}")]
-    Attempt(#[from] AttemptFailure),
+    Attempt(failure: #[from] AttemptFailure) => (Internal, failure.kind().as_str());
 
     // Maps to ResourceNotFoundException (DynamoDB). Dynamo message is generic;
     // we store context separately.
@@ -111,7 +175,7 @@ pub enum StorageEnum {
     ResourceNotFound {
         resource_type: &'static str,
         resource_id: String,
-    },
+    } => (Client, "resource_not_found");
 
     // Used for internal resources (e.g. cursor) – no direct Dynamo analogue.
     // Use Dynamo wording when surfaced via DynamoDB-compatible APIs.
@@ -119,7 +183,7 @@ pub enum StorageEnum {
     ResourceExists {
         resource_type: &'static str,
         resource_id: String,
-    },
+    } => (Client, "resource_exists");
 
     // ResourceNotFoundException for an index the request names but the table
     // does not have (UpdateTable delete or update of an absent index).
@@ -127,58 +191,70 @@ pub enum StorageEnum {
     IndexNotFound {
         index_name: String,
         table_name: String,
-    },
+    } => (Client, "index_not_found");
 
     // Dynamo returns ValidationException with specific message for key errors;
     // we forward key error message.
     #[error("{0}")]
-    KeyValidation(#[from] ItemKeyError),
+    KeyValidation(value: #[from] ItemKeyError) => (Client, "key_validation");
 
     // The cause; the wire text is DYNAMODB_INTERNAL_SERVER_ERROR_MESSAGE
     // (http-error).
     #[error("internal error: {message}")]
-    InternalServerError { message: String },
+    InternalServerError { message: String } => (Internal, "internal_server_error");
 
     /// A protected logical history has missing or inconsistent durable
     /// evidence. Maintenance must retain its last valid position and block
     /// that consumer.
     #[error("Required logical history is unavailable")]
-    HistoryUnavailable,
+    HistoryUnavailable => (Internal, "history_unavailable");
 
     /// A public canonical history cursor precedes its installed visibility
     /// floor. This says nothing about internal journal retirement.
     #[error("The public history cursor has expired")]
-    HistoryExpired,
+    HistoryExpired => (Client, "history_expired");
 
     #[error("The data you are trying to access has been trimmed.")]
-    TrimmedDataAccess,
+    TrimmedDataAccess => (Client, "trimmed_data_access");
+
+    #[error("The provided iterator exceeds the maximum age allowed.")]
+    ExpiredIterator => (Client, "expired_iterator");
 
     // ConditionalCheckFailedException canonical message.
     #[error("The conditional request failed")]
-    ConditionalCheckFailed,
+    ConditionalCheckFailed => (Client, "conditional_check_failed");
 
     // ConditionalCheckFailedException with the item requested by
     // ReturnValuesOnConditionCheckFailure.
     #[error("The conditional request failed")]
-    ConditionalCheckFailedWithItem { item: AttributeMap },
+    ConditionalCheckFailedWithItem { item[attribute_count]: AttributeMap } => (Client, "conditional_check_failed");
 
     // Internal cache-authority guard conflict. Manager paths must translate
     // this to durable fallback, not Dynamo condition failure.
     #[error("Durable guard conflict: {message}")]
-    GuardConflict { message: String },
+    GuardConflict { message: String } => (Internal, "guard_conflict");
 
     // Internal provider capability boundary. Manager paths must fail closed
     // or use the existing durable path.
     #[error("Unsupported storage provider operation: {message}")]
-    Unsupported { message: String },
+    Unsupported { message: String } => (Internal, "unsupported");
+
+    #[error("{}", crate::DYNAMODB_TABLE_INDEX_BUSY_MESSAGE)]
+    TableIndexInProgress => (Client, "table_index_in_progress");
+
+    #[error("Attempt to change a resource which is still in use: Table is being created: {name}")]
+    TableBeingCreated { name[redacted]: String } => (Client, "table_being_created");
+
+    #[error("Attempt to change a resource which is still in use: Table is being deleted: {name}")]
+    TableBeingDeleted { name[redacted]: String } => (Client, "table_being_deleted");
 
     // ResourceInUseException when table exists: canonical DynamoDB phrasing.
     #[error("Table already exists: {name}")]
-    TableAlreadyExists { name: String },
+    TableAlreadyExists { name: String } => (Client, "table_exists");
 
     // ResourceNotFoundException for table – canonical DynamoDB message.
     #[error("{message}")]
-    TableNotFound { name: String, message: String },
+    TableNotFound { name: String, message: String } => (Client, "table_not_found");
 
     // ValidationException – DO NOT prefix with 'Validation error:' to keep
     // exact message parity.
@@ -186,20 +262,20 @@ pub enum StorageEnum {
     Validation {
         kind: StorageValidationKind,
         message: String,
-    },
+    } => (Client, "validation");
 
     // ValidationException with a DynamoDB message that must not be normalized
     // by API adapters.
     #[error("{message}")]
-    RawValidation { message: String },
+    RawValidation { message: String } => (Client, "validation");
 
     // ValidationException for DynamoDB table deletion protection.
     #[error("{message}")]
-    DeletionProtectionEnabled { table_name: String, message: String },
+    DeletionProtectionEnabled { table_name: String, message: String } => (Client, "validation");
 
     // TransactionInProgressException canonical message.
     #[error("The transaction with the given request token is already in progress.")]
-    TransactionInProgress { message: String },
+    TransactionInProgress { message: String } => (Retryable, "transaction_in_progress");
 
     // IdempotentParameterMismatchException for a reused token with different
     // request parameters.
@@ -207,28 +283,28 @@ pub enum StorageEnum {
         "Specified idempotent token was used with different request parameters within the \
          idempotency window"
     )]
-    IdempotentParameterMismatch,
+    IdempotentParameterMismatch => (Client, "idempotent_parameter_mismatch");
 
     // Internal control result: the native token fence found a live replay
     // while it still owned the attempt. The KV provider consumes the payload
     // before this error can cross a public storage boundary.
     #[error("idempotency replay is available from the native attempt")]
-    IdempotencyReplay { response: Vec<u8> },
+    IdempotencyReplay { response: Vec<u8> } => (Internal, "idempotency_replay");
 
     // TransactionCanceledException canonical message (British spelling
     // 'cancelled' matches AWS response text).
     #[error("Transaction cancelled, please refer cancellation reasons for specific reasons.")]
-    TransactionCanceled { reasons: Vec<CancellationReason> },
+    TransactionCanceled { reasons: Vec<CancellationReason> } => (Client, "transaction_canceled");
 
     #[error(
         "You exceeded your maximum allowed provisioned throughput for a table or for one or more \
          global secondary indexes. To view performance metrics for provisioned throughput vs. \
          consumed throughput, open the Amazon CloudWatch console."
     )]
-    ProvisionedThroughputExceeded { message: String },
+    ProvisionedThroughputExceeded { message: String } => (Retryable, "provisioned_throughput");
 
     #[error("Rate of requests exceeds the allowed throughput.")]
-    Throttled { message: String },
+    Throttled { message: String } => (Retryable, "throttled");
 
     /// Local admission rejected work before a provider operation started.
     /// This is intentionally distinct from upstream throttling, which maps to
@@ -237,170 +313,39 @@ pub enum StorageEnum {
     ServiceUnavailable {
         message: String,
         retry_after_seconds: u64,
-    },
+    } => (Retryable, "service_unavailable");
 
     #[error("Too many operations for a given subscriber.")]
-    LimitExceeded { message: String },
+    LimitExceeded { message: String } => (Retryable, "limit_exceeded");
 
     #[error("The Access Key ID or security token is invalid.")]
-    Authentication { message: String },
+    Authentication { message: String } => (Client, "authentication");
 
     #[error("Access denied.")]
-    AccessDenied { message: String },
+    AccessDenied { message: String } => (Client, "access_denied");
 
     // RequestLimitExceeded (DynamoDB).
     #[error(
         "Throughput exceeds the current throughput limit for your account. To request a limit increase, contact AWS Support at https://aws.amazon.com/support."
     )]
-    RequestLimitExceeded,
+    RequestLimitExceeded => (Retryable, "request_limit_exceeded");
 
     // MissingAuthenticationTokenException (DynamoDB).
     #[error("Request must contain a valid (registered) AWS Access Key ID.")]
-    MissingAuthenticationToken,
+    MissingAuthenticationToken => (Client, "missing_authentication_token");
 
     #[error("AWS service error: {message}")]
     AwsService {
         code: Option<String>,
         message: String,
-    },
+    } => (Internal, "aws_service");
 }
 
-/// Hand-written so that no variant prints item data: a condition failure with
-/// an item prints its attribute count only, and cancellation reasons use their
-/// own redacting `Debug`.
-impl std::fmt::Debug for StorageEnum {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Database(error) => f.debug_tuple("Database").field(error).finish(),
-            Self::AwsSerialization(message) => {
-                f.debug_tuple("AwsSerialization").field(message).finish()
-            }
-            Self::Serialization(cause) => f.debug_tuple("Serialization").field(cause).finish(),
-            Self::InfrastructureResult(kind) => {
-                f.debug_tuple("InfrastructureResult").field(kind).finish()
-            }
-            Self::Attempt(failure) => f.debug_tuple("Attempt").field(failure).finish(),
-            Self::ResourceNotFound {
-                resource_type,
-                resource_id,
-            } => f
-                .debug_struct("ResourceNotFound")
-                .field("resource_type", resource_type)
-                .field("resource_id", resource_id)
-                .finish(),
-            Self::ResourceExists {
-                resource_type,
-                resource_id,
-            } => f
-                .debug_struct("ResourceExists")
-                .field("resource_type", resource_type)
-                .field("resource_id", resource_id)
-                .finish(),
-            Self::IndexNotFound {
-                index_name,
-                table_name,
-            } => f
-                .debug_struct("IndexNotFound")
-                .field("index_name", index_name)
-                .field("table_name", table_name)
-                .finish(),
-            Self::KeyValidation(error) => f.debug_tuple("KeyValidation").field(error).finish(),
-            Self::InternalServerError { message } => f
-                .debug_struct("InternalServerError")
-                .field("message", message)
-                .finish(),
-            Self::HistoryUnavailable => f.write_str("HistoryUnavailable"),
-            Self::HistoryExpired => f.write_str("HistoryExpired"),
-            Self::TrimmedDataAccess => f.write_str("TrimmedDataAccess"),
-            Self::ConditionalCheckFailed => f.write_str("ConditionalCheckFailed"),
-            Self::ConditionalCheckFailedWithItem { item } => f
-                .debug_struct("ConditionalCheckFailedWithItem")
-                .field("item", &format_args!("<{} attributes>", item.len()))
-                .finish(),
-            Self::GuardConflict { message } => f
-                .debug_struct("GuardConflict")
-                .field("message", message)
-                .finish(),
-            Self::Unsupported { message } => f
-                .debug_struct("Unsupported")
-                .field("message", message)
-                .finish(),
-            Self::TableAlreadyExists { name } => f
-                .debug_struct("TableAlreadyExists")
-                .field("name", name)
-                .finish(),
-            Self::TableNotFound { name, message } => f
-                .debug_struct("TableNotFound")
-                .field("name", name)
-                .field("message", message)
-                .finish(),
-            Self::Validation { kind, message } => f
-                .debug_struct("Validation")
-                .field("kind", kind)
-                .field("message", message)
-                .finish(),
-            Self::RawValidation { message } => f
-                .debug_struct("RawValidation")
-                .field("message", message)
-                .finish(),
-            Self::DeletionProtectionEnabled {
-                table_name,
-                message,
-            } => f
-                .debug_struct("DeletionProtectionEnabled")
-                .field("table_name", table_name)
-                .field("message", message)
-                .finish(),
-            Self::TransactionInProgress { message } => f
-                .debug_struct("TransactionInProgress")
-                .field("message", message)
-                .finish(),
-            Self::IdempotentParameterMismatch => f.write_str("IdempotentParameterMismatch"),
-            Self::IdempotencyReplay { response } => f
-                .debug_struct("IdempotencyReplay")
-                .field("response", response)
-                .finish(),
-            Self::TransactionCanceled { reasons } => f
-                .debug_struct("TransactionCanceled")
-                .field("reasons", reasons)
-                .finish(),
-            Self::ProvisionedThroughputExceeded { message } => f
-                .debug_struct("ProvisionedThroughputExceeded")
-                .field("message", message)
-                .finish(),
-            Self::Throttled { message } => f
-                .debug_struct("Throttled")
-                .field("message", message)
-                .finish(),
-            Self::ServiceUnavailable {
-                message,
-                retry_after_seconds,
-            } => f
-                .debug_struct("ServiceUnavailable")
-                .field("message", message)
-                .field("retry_after_seconds", retry_after_seconds)
-                .finish(),
-            Self::LimitExceeded { message } => f
-                .debug_struct("LimitExceeded")
-                .field("message", message)
-                .finish(),
-            Self::Authentication { message } => f
-                .debug_struct("Authentication")
-                .field("message", message)
-                .finish(),
-            Self::AccessDenied { message } => f
-                .debug_struct("AccessDenied")
-                .field("message", message)
-                .finish(),
-            Self::RequestLimitExceeded => f.write_str("RequestLimitExceeded"),
-            Self::MissingAuthenticationToken => f.write_str("MissingAuthenticationToken"),
-            Self::AwsService { code, message } => f
-                .debug_struct("AwsService")
-                .field("code", code)
-                .field("message", message)
-                .finish(),
-        }
-    }
+fn format_serialization_error(
+    cause: &lru_ttl_cache::SharedCause<serde_json::Error>,
+    formatter: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    write!(formatter, "Serialization error: {}", cause.as_ref())
 }
 
 err_context!(StorageError, StorageEnum);
@@ -448,6 +393,23 @@ impl StorageError {
         }
     }
 
+    /// A cancelled transaction whose only failures are conflicts: nothing
+    /// committed and the same request may succeed when repeated.
+    #[must_use]
+    pub fn is_transaction_conflict_cancellation(&self) -> bool {
+        self.cancellation_reasons().is_some_and(|reasons| {
+            reasons
+                .iter()
+                .any(|reason| reason.code == CancellationCode::TransactionConflict)
+                && reasons.iter().all(|reason| {
+                    matches!(
+                        reason.code,
+                        CancellationCode::None | CancellationCode::TransactionConflict
+                    )
+                })
+        })
+    }
+
     /// The class every retry owner and wire mapping starts from.
     #[must_use]
     pub fn class(&self) -> ErrorClass {
@@ -463,89 +425,14 @@ impl StorageError {
                 | crate::AttemptKind::Deadline => ErrorClass::Retryable,
             };
         }
-        match self.to_enum() {
-            StorageEnum::TransactionInProgress { .. }
-            | StorageEnum::ProvisionedThroughputExceeded { .. }
-            | StorageEnum::Throttled { .. }
-            | StorageEnum::ServiceUnavailable { .. }
-            | StorageEnum::LimitExceeded { .. }
-            | StorageEnum::RequestLimitExceeded => ErrorClass::Retryable,
-            StorageEnum::ResourceNotFound { .. }
-            | StorageEnum::ResourceExists { .. }
-            | StorageEnum::IndexNotFound { .. }
-            | StorageEnum::KeyValidation(_)
-            | StorageEnum::HistoryExpired
-            | StorageEnum::TrimmedDataAccess
-            | StorageEnum::ConditionalCheckFailed
-            | StorageEnum::ConditionalCheckFailedWithItem { .. }
-            | StorageEnum::TableAlreadyExists { .. }
-            | StorageEnum::TableNotFound { .. }
-            | StorageEnum::Validation { .. }
-            | StorageEnum::RawValidation { .. }
-            | StorageEnum::DeletionProtectionEnabled { .. }
-            | StorageEnum::IdempotentParameterMismatch
-            | StorageEnum::TransactionCanceled { .. }
-            | StorageEnum::Authentication { .. }
-            | StorageEnum::AccessDenied { .. }
-            | StorageEnum::MissingAuthenticationToken => ErrorClass::Client,
-            StorageEnum::Database(_)
-            | StorageEnum::AwsSerialization(_)
-            | StorageEnum::Serialization(_)
-            | StorageEnum::InfrastructureResult(_)
-            | StorageEnum::InternalServerError { .. }
-            | StorageEnum::HistoryUnavailable
-            | StorageEnum::GuardConflict { .. }
-            | StorageEnum::Unsupported { .. }
-            | StorageEnum::IdempotencyReplay { .. }
-            | StorageEnum::AwsService { .. }
-            // Covered by `attempt_kind` above.
-            | StorageEnum::Attempt(_)
-            => ErrorClass::Internal,
-        }
+        self.to_enum().ordinary_class()
     }
 
     /// Fixed-cardinality name of this error for logs and metric labels. Never
     /// a message: safe on paths that handle item data.
     #[must_use]
     pub fn label(&self) -> &'static str {
-        match self.to_enum() {
-            StorageEnum::Database(_) => "database",
-            StorageEnum::AwsSerialization(_) => "aws_serialization",
-            StorageEnum::Serialization(_) => "serialization",
-            StorageEnum::ResourceNotFound { .. } => "resource_not_found",
-            StorageEnum::ResourceExists { .. } => "resource_exists",
-            StorageEnum::IndexNotFound { .. } => "index_not_found",
-            StorageEnum::KeyValidation(_) => "key_validation",
-            StorageEnum::InternalServerError { .. } | StorageEnum::InfrastructureResult(_) => {
-                "internal_server_error"
-            }
-            StorageEnum::HistoryUnavailable => "history_unavailable",
-            StorageEnum::HistoryExpired => "history_expired",
-            StorageEnum::TrimmedDataAccess => "trimmed_data_access",
-            StorageEnum::GuardConflict { .. } => "guard_conflict",
-            StorageEnum::Unsupported { .. } => "unsupported",
-            StorageEnum::ConditionalCheckFailed
-            | StorageEnum::ConditionalCheckFailedWithItem { .. } => "conditional_check_failed",
-            StorageEnum::TableAlreadyExists { .. } => "table_exists",
-            StorageEnum::TableNotFound { .. } => "table_not_found",
-            StorageEnum::Validation { .. }
-            | StorageEnum::RawValidation { .. }
-            | StorageEnum::DeletionProtectionEnabled { .. } => "validation",
-            StorageEnum::Attempt(failure) => failure.kind().as_str(),
-            StorageEnum::TransactionInProgress { .. } => "transaction_in_progress",
-            StorageEnum::IdempotentParameterMismatch => "idempotent_parameter_mismatch",
-            StorageEnum::IdempotencyReplay { .. } => "idempotency_replay",
-            StorageEnum::TransactionCanceled { .. } => "transaction_canceled",
-            StorageEnum::ProvisionedThroughputExceeded { .. } => "provisioned_throughput",
-            StorageEnum::Throttled { .. } => "throttled",
-            StorageEnum::LimitExceeded { .. } => "limit_exceeded",
-            StorageEnum::RequestLimitExceeded => "request_limit_exceeded",
-            StorageEnum::ServiceUnavailable { .. } => "service_unavailable",
-            StorageEnum::Authentication { .. } => "authentication",
-            StorageEnum::MissingAuthenticationToken => "missing_authentication_token",
-            StorageEnum::AccessDenied { .. } => "access_denied",
-            StorageEnum::AwsService { .. } => "aws_service",
-        }
+        self.to_enum().label()
     }
 
     pub fn validation(input: impl Into<StorageValidationInput>) -> Self {
@@ -736,6 +623,18 @@ impl StorageError {
         )
     }
 
+    pub fn table_being_created(name: &crate::TableName) -> Self {
+        Self::from(StorageEnum::TableBeingCreated {
+            name: name.to_string(),
+        })
+    }
+
+    pub fn table_being_deleted(name: &crate::TableName) -> Self {
+        Self::from(StorageEnum::TableBeingDeleted {
+            name: name.to_string(),
+        })
+    }
+
     pub fn table_already_exists(name: &(impl ToString + ?Sized)) -> Self {
         Self::from(StorageEnum::TableAlreadyExists {
             name: name.to_string(),
@@ -752,9 +651,10 @@ impl StorageError {
 
     /// The single owner of the data-plane wire text: DynamoDB answers a
     /// missing table to item operations (GetItem, PutItem, UpdateItem,
-    /// DeleteItem, Query, Scan, BatchGetItem, BatchWriteItem, TransactGetItems)
-    /// with the bare "Requested resource not found". Control-plane operations
-    /// keep the `Table: <name> not found` text of `table_not_found`.
+    /// DeleteItem, Query, Scan, BatchGetItem, BatchWriteItem, TransactGetItems,
+    /// TransactWriteItems) with the bare "Requested resource not found".
+    /// Control-plane operations keep the `Table: <name> not found` text of
+    /// `table_not_found`.
     pub fn into_data_plane_table_not_found(self) -> Self {
         if let StorageEnum::TableNotFound { name, .. } = self.to_enum() {
             return Self::from(StorageEnum::ResourceNotFound {

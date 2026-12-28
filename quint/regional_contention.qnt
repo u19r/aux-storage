@@ -1,12 +1,5 @@
-/// Design-level protocol model: lock order, transaction-id assignment and hot
-/// records of regional writes on Postgres (W17 model 2).
-/// It checks abstract transitions and assumptions, not production code.
-/// `quint run` is bounded random simulation, not a proof.
-///
-/// Source: docs/plans/incomplete/fable-w17-regional-replication-plan.md,
-/// sections 1.5, 1.6, 4.3 (RR1, RR2, RR5, RR6), 5.2 (model 2), 6.3 (design B),
-/// 7.1 (W6 A8). Approach for the transaction id: quint/item_revision_order.qnt
-/// module `item_stream_order` (R12).
+/// Lock order and transaction ID assignment for competing regional Postgres writes.
+/// The transaction order follows the item_stream_order model.
 ///
 /// ============================================================================
 /// What the model abstracts

@@ -136,8 +136,7 @@ where
             shard: lane.lane.shard_id().clone(),
             lineage: lane.lane.lineage_id().clone(),
         };
-        let started = record(&lineage);
-        let current = started.clone().unwrap_or_default();
+        let current = record(&lineage).unwrap_or_default();
         if current.sealed {
             continue;
         }
@@ -146,9 +145,13 @@ where
         if !behind && !lane.lineage.sealed() {
             continue;
         }
-        // A child is sent after its parent is acknowledged and sealed (R5).
+        // A child is sent after its parent is acknowledged and sealed (R5); its
+        // first page names the parent for the receiver to check. Every parent
+        // has a send record (seeded at pairing or acknowledged before its
+        // child is sent; cleared only at pair end), and lineage ids are unique
+        // in a table's catalog.
         let mut parents = Vec::new();
-        if started.is_none()
+        if current.through.is_none()
             && let Some(parent_id) = lane.lineage.parent_lineage_id()
         {
             let parent = lanes
@@ -158,13 +161,14 @@ where
                     lineage: other.lane.lineage_id().clone(),
                 })
                 .chain(progress.iter().map(|(known, _)| known.clone()))
-                .find(|candidate| &candidate.lineage == parent_id);
-            if let Some(parent) = parent {
-                if !record(&parent).is_some_and(|cursor| cursor.sealed) {
-                    continue;
-                }
-                parents.push(parent);
+                .find(|candidate| &candidate.lineage == parent_id)
+                .ok_or_else(|| {
+                    StorageError::internal("a regional child lineage has no known parent")
+                })?;
+            if !record(&parent).is_some_and(|cursor| cursor.sealed) {
+                continue;
             }
+            parents.push(parent);
         }
         // Never send past a trim (the hold must have prevented it).
         let retired = state
@@ -432,7 +436,7 @@ where for<'native> P::Attempt<'native>: RegionalProgressAttempt
         });
         let publication = DynamoPort::run(
             self,
-            crate::constants::BACKGROUND_PAGE,
+            crate::constants::BACKGROUND_ITEM_PAGE,
             input,
             |attempt, input, _| {
                 Box::pin(store_send_progress_in_attempt(

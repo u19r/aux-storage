@@ -57,12 +57,10 @@ fn receipt_insert_statement(
 ) -> StorageResult<SqlStatement> {
     let sequence = i64::try_from(receipt.input_sequence).map_err(|_| invalid_receipt())?;
     Ok(SqlStatement::new(
-        format!(
-            "INSERT INTO {relation_sys_system_stream_trim_receipts} (operation_key, \
-             input_sequence, receipt_blob) VALUES ({}) ON CONFLICT DO NOTHING",
-            engine.engine().placeholders(3),
-            relation_sys_system_stream_trim_receipts =
-                engine.relation_name("sys_system_stream_trim_receipts"),
+        crate::sql_template::sql_template!(engine,
+            "INSERT INTO " ["sys_system_stream_trim_receipts"],
+            " (operation_key, input_sequence, receipt_blob) VALUES (" {1}, ", " {2},
+            ", " {3}, ") ON CONFLICT DO NOTHING",
         ),
         vec![
             SqlValue::Blob(storage_serde::to_bytes(&receipt.operation_id)?),
@@ -79,13 +77,9 @@ fn receipt_read_statement(
 ) -> StorageResult<SqlStatement> {
     let sequence = i64::try_from(sequence).map_err(|_| invalid_receipt())?;
     Ok(SqlStatement::new(
-        format!(
-            "SELECT receipt_blob FROM {relation_sys_system_stream_trim_receipts} WHERE \
-             operation_key = {} AND input_sequence = {}",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            relation_sys_system_stream_trim_receipts =
-                engine.relation_name("sys_system_stream_trim_receipts"),
+        crate::sql_template::sql_template!(engine,
+            "SELECT receipt_blob FROM " ["sys_system_stream_trim_receipts"],
+            " WHERE operation_key = " {1}, " AND input_sequence = " {2},
         ),
         vec![
             SqlValue::Blob(storage_serde::to_bytes(operation)?),
@@ -102,11 +96,7 @@ fn decode_receipt(page: crate::SqlQueryPage) -> StorageResult<Option<SystemStrea
         .into_iter()
         .next()
         .map(|row| {
-            let [SqlValue::Blob(bytes)]: [SqlValue; 1] = row
-                .into_values()
-                .try_into()
-                .map_err(|_| invalid_receipt())?
-            else {
+            let [SqlValue::Blob(bytes)]: [SqlValue; 1] = row.into_columns(invalid_receipt)? else {
                 return Err(invalid_receipt());
             };
             let receipt: SystemStreamTrimPageReceipt = storage_serde::from_bytes(&bytes)?;
@@ -151,7 +141,7 @@ pub(crate) async fn scan_records<A: SqlAttempt>(
 
 fn decode_trim_record(row: crate::SqlRow) -> StorageResult<SystemStreamTrimRecord> {
     let [shard, lineage, order, offset, created]: [SqlValue; 5] =
-        row.into_values().try_into().map_err(|_| invalid_record())?;
+        row.into_columns(invalid_record)?;
     let (
         SqlValue::Text(shard),
         SqlValue::Text(lineage),

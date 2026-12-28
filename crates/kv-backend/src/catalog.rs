@@ -26,6 +26,10 @@ use crate::{
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct KvTableIdentity {
     pub table_id: u32,
+    // Old catalogs keep their exact zero-prefixed public ID. New tables add
+    // a UUID prefix without changing any counter-addressed physical key.
+    #[serde(default)]
+    pub identity_prefix: [u8; 12],
     pub revision: NonZeroU64,
     pub table_name: TableName,
     pub indexes: Vec<KvIndexIdentity>,
@@ -47,6 +51,28 @@ pub struct KvIndexIdentity {
 pub enum KvIndexKind {
     UserGsi,
     HiddenTtl,
+    // An older reader must reject this catalog before choosing its scalar
+    // key codec. Existing scalar index identities keep their original bytes.
+    MultiAttributeGsi,
+}
+
+impl KvIndexKind {
+    fn from_schema(schema: &[storage_types::KeySchemaElement]) -> Self {
+        let partition_count = schema
+            .iter()
+            .filter(|field| field.key_type == storage_types::KeyType::Hash)
+            .count();
+        let sort_count = schema.len() - partition_count;
+        if partition_count > 1 || sort_count > 1 {
+            Self::MultiAttributeGsi
+        } else {
+            Self::UserGsi
+        }
+    }
+
+    pub(crate) fn is_user_gsi(self) -> bool {
+        matches!(self, Self::UserGsi | Self::MultiAttributeGsi)
+    }
 }
 
 /// The `Metadata | table_id` value: the table image and its writer-visible
@@ -116,23 +142,22 @@ pub struct KvCatalogAttempt<'a, A> {
     /// Bindings that this attempt staged; a later catalog change in the
     /// same attempt starts from them, not from the caller's older copy.
     written_bindings: Vec<(TableName, TableBinding)>,
-    dynamo_mutations: Vec<crate::KvMutation>,
+    pending_items: Option<Box<PendingItemWrites>>,
     pub(crate) primary_layouts: Vec<(Vec<u8>, bool)>,
     pub(crate) projection_changes: crate::gsi::ProjectionChanges,
-    pub(crate) prepared_writes: StorageResult<crate::write_preparation::KvPreparedWrites>,
-    pub(crate) queue_wakes: queue_provider::QueueWakeSlots,
-    /// The queue port's catalog hints and this attempt's start time (W7 P7);
-    /// `None` outside `with_attempt`.
-    pub(crate) queue_catalog_hints: Option<(
-        std::sync::Arc<queue_provider::QueueCatalogHints>,
-        storage_types::TimestampMillis,
-    )>,
-    /// A hinted catalog row that no read of this attempt has verified yet.
-    pub(crate) queue_catalog_check: Option<queue_provider::QueueCatalogRecord>,
+    pub(crate) queue_wakes: queue_provider::WakeSlots,
+    pub(crate) queue_catalog: queue_provider::QueueCatalogCheck,
     /// An absence read of new message ids made in an earlier wave of this
     /// attempt under a hinted incarnation that the same wave confirmed
     /// (W8-E-e); taken by the next `insert_messages`.
     pub(crate) queue_absence: Option<crate::queue::CheckedAbsence>,
+    pub(crate) receipt_read: crate::transact_write::ReceiptRead,
+}
+
+/// Prepared images may span several flushes within the same attempt.
+pub(crate) struct PendingItemWrites {
+    mutations: Vec<KvMutation>,
+    pub(crate) prepared: StorageResult<crate::write_preparation::KvPreparedWrites>,
 }
 
 impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
@@ -142,22 +167,39 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
             protection,
             identities: Vec::new(),
             written_bindings: Vec::new(),
-            dynamo_mutations: Vec::new(),
+            pending_items: None,
             primary_layouts: Vec::new(),
             projection_changes: Default::default(),
-            prepared_writes: Ok(Default::default()),
             queue_wakes: Default::default(),
-            queue_catalog_hints: None,
-            queue_catalog_check: None,
+            queue_catalog: queue_provider::QueueCatalogCheck::default(),
             queue_absence: None,
+            receipt_read: Default::default(),
         }
+    }
+
+    pub(crate) fn pending_items(&mut self) -> &mut PendingItemWrites {
+        self.pending_items.get_or_insert_with(|| {
+            Box::new(PendingItemWrites {
+                mutations: Vec::new(),
+                prepared: Ok(Default::default()),
+            })
+        })
     }
 
     pub(crate) fn append_dynamo_mutations(
         &mut self,
         changes: Vec<crate::KvMutation>,
     ) -> StorageResult<()> {
-        if self.dynamo_mutations.try_reserve(changes.len()).is_err() {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mutations = &mut self.pending_items().mutations;
+        if mutations.is_empty() {
+            // Keep the first batch's buffer instead of allocating a second one.
+            *mutations = changes;
+            return Ok(());
+        }
+        if mutations.try_reserve(changes.len()).is_err() {
             let error = storage_types::AttemptFailure::CAPACITY.into();
             self.attempt
                 .root_attempt()
@@ -165,16 +207,17 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
                 .reject_error(&error);
             return Err(error);
         }
-        self.dynamo_mutations.extend(changes);
+        mutations.extend(changes);
         Ok(())
     }
 
     pub(crate) fn flush_dynamo_mutations(&mut self) -> StorageResult<()> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = (|| {
-            let mut changes = std::mem::take(&mut catalog.dynamo_mutations);
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, sync {
+            let mut changes = catalog
+                .pending_items
+                .as_mut()
+                .map(|pending| std::mem::take(&mut pending.mutations))
+                .unwrap_or_default();
             let projections = std::mem::take(&mut catalog.projection_changes).into_mutations()?;
             // The attempt retains stream ordinals across every flush.
             let count = projections.len();
@@ -188,8 +231,7 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
             catalog
                 .attempt
                 .stage_with_primary_layouts(changes, &mut catalog.primary_layouts)
-        })();
-        operation.complete(result)
+        })
     }
 
     /// Available only after the table has been bound in this attempt.
@@ -207,12 +249,14 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
         table: &BoundTableInfo,
     ) -> StorageResult<KvTableIdentity> {
         if let Ok(identity) = self.identity_for(&table.table_name) {
+            if identity.history_id() != table.history_id {
+                return Err(StorageError::internal(
+                    "KV lifecycle table identity differs",
+                ));
+            }
             return Ok(identity.clone());
         }
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let table_id = table_id_from_history(table.history_id)?;
             let bytes = catalog
                 .attempt
@@ -221,7 +265,7 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
                 .ok_or_else(|| StorageError::internal("KV lifecycle metadata is absent"))?;
             let record: StoredCatalogRecord = storage_serde::from_bytes(&bytes)?;
             if record.identity.deleted
-                || record.identity.table_id != table_id
+                || record.identity.history_id() != table.history_id
                 || record.identity.table_name != table.table_name
                 || record.table_info.table_name != table.table_name
             {
@@ -231,9 +275,7 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
             }
             catalog.bind_identity(record.identity.clone());
             Ok(record.identity)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     fn bind_identity(&mut self, identity: KvTableIdentity) {
@@ -257,6 +299,16 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
             .map_or_else(|| table.binding.clone(), |(_, binding)| binding.clone())
     }
 
+    fn missing_bound_table_metadata(&self) -> StorageError {
+        let error = StorageError::internal("KV name lookup points to missing metadata");
+        storage_common::diagnostics::trace_native_failure(
+            self.attempt.backend_engine(),
+            storage_common::diagnostics::NativeOperation::CatalogReadTable,
+            &error,
+        );
+        error
+    }
+
     fn bind_metadata(
         &mut self,
         name: &TableName,
@@ -264,11 +316,10 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
         bytes: &[u8],
     ) -> StorageResult<Arc<BoundTableInfo>> {
         let result = (|| {
-            let table_id = table_id_from_stamp(stamp)?;
             let record: StoredCatalogRecord = storage_serde::from_bytes(bytes)
                 .map_err(|_| StorageError::internal("KV table metadata is corrupt"))?;
             if record.identity.deleted
-                || record.identity.table_id != table_id
+                || record.identity.history_id() != stamp.history_id
                 || record.identity.revision != stamp.revision
                 || record.identity != *self.identity_for(name)?
                 || record.table_info.table_name != *name
@@ -293,10 +344,7 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
         &mut self,
         table: &StoredTableInfo,
     ) -> StorageResult<CreateTableLayout<Option<Vec<u8>>>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let name_state = catalog
                 .attempt
                 .get_batch(
@@ -313,15 +361,26 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
                 ));
             }
             let mut name_state = name_state.into_iter();
-            let active = name_state.next().flatten().is_some();
+            let lookup = name_state.next().flatten();
             let allocator = name_state.next().flatten();
+            let existing_status = if let Some(bytes) = lookup {
+                let (stamp, identity) = decode_lookup(&table.table_name, &bytes)?;
+                catalog.bind_identity(identity);
+                Some(
+                    catalog
+                        .read_table_at_stamp(&table.table_name, stamp)
+                        .await?
+                        .table_status
+                        .clone(),
+                )
+            } else {
+                None
+            };
             Ok(CreateTableLayout {
-                name_in_use: active,
+                existing_status,
                 seed: allocator,
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     pub async fn insert_table_layout(
@@ -330,10 +389,7 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
         allocator: Option<Vec<u8>>,
         regional: Option<Arc<RegionalBinding>>,
     ) -> StorageResult<KvTableIdentity> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let table_id = allocator
                 .as_deref()
                 .map(decode_table_id)
@@ -375,16 +431,20 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
                     value: storage_serde::to_bytes(&record)?,
                 },
                 KvMutation::PutUnchunked {
+                    key: history_state_key(table_id),
+                    value: encode_table_history_state(&identity)?,
+                },
+                KvMutation::PutUnchunked {
                     key: crate::stream_write::counter::user_stream_sequence_key(
-                        &storage_types::TableHistoryId::from(table_id).append_stream_name(),
+                        &identity.history_id().append_stream_name(),
                     )?,
                     value: 1u64.to_be_bytes().to_vec(),
                 },
             ];
-            if table.has_enabled_stream() {
+            if binding.lists_stream(table) {
                 changes.push(KvMutation::PutUnchunked {
                     key: table_stream_key(&table.table_name),
-                    value: encode_stream_identity(identity.table_id, table)?,
+                    value: encode_stream_identity(identity.history_id(), table)?,
                 });
             }
             // A new table keeps the catalog version: no node caches a binding
@@ -396,9 +456,7 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
                 .stage_with_primary_layouts(changes, &mut catalog.primary_layouts)?;
             catalog.bind_identity(identity.clone());
             Ok(identity)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     /// Remove the public name binding atomically and retain a tombstone for
@@ -408,12 +466,9 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
         table: &BoundTableInfo,
         phase: TableReclaimPhase,
     ) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let mut identity = catalog.load_table_identity(table).await?;
-            if TableHistoryId::from(identity.table_id) != table.history_id {
+            if identity.history_id() != table.history_id {
                 return Err(StorageError::internal(
                     "KV table identity changed during deletion",
                 ));
@@ -448,6 +503,10 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
                 key: metadata_key(identity.table_id),
                 value: storage_serde::to_bytes(&record)?,
             });
+            changes.push(KvMutation::PutUnchunked {
+                key: history_state_key(identity.table_id),
+                value: encode_table_history_state(&identity)?,
+            });
             changes.push(KvMutation::Put {
                 key: crate::table_reclaim::reclaim_key(identity.table_id),
                 value: storage_serde::to_bytes(&TableReclaimTarget {
@@ -460,9 +519,7 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
             catalog
                 .attempt
                 .stage_with_primary_layouts(changes, &mut catalog.primary_layouts)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     /// The one KV catalog change path: store `table` with `binding` and
@@ -475,14 +532,11 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
         table: StoredTableInfo,
         binding: TableBinding,
     ) -> StorageResult<BoundTableInfo> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let bound = catalog.identity_for(&current.info.table_name)?;
-            if bound.table_id != identity.table_id
+            if bound.history_id() != identity.history_id()
                 || bound.revision != identity.revision
-                || TableHistoryId::from(identity.table_id) != current.history_id
+                || identity.history_id() != current.history_id
                 || identity.table_name != current.info.table_name
                 || table.table_name != current.info.table_name
                 || identity.deleted
@@ -513,12 +567,12 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
                     value: storage_serde::to_bytes(&record)?,
                 },
             ];
-            let was_enabled = current.info.has_enabled_stream();
-            let is_enabled = table.has_enabled_stream();
-            match (was_enabled, is_enabled) {
+            let was_listed = current.binding.lists_stream(&current.info);
+            let is_listed = binding.lists_stream(&table);
+            match (was_listed, is_listed) {
                 (false, true) => changes.push(KvMutation::PutUnchunked {
                     key: table_stream_key(&table.table_name),
-                    value: encode_stream_identity(identity.table_id, &table)?,
+                    value: encode_stream_identity(identity.history_id(), &table)?,
                 }),
                 (true, false) => changes.push(KvMutation::DeleteUnchunked {
                     key: table_stream_key(&table.table_name),
@@ -549,13 +603,18 @@ impl<'a, A: KvAttempt> KvCatalogAttempt<'a, A> {
                 binding,
                 info: Arc::new(table),
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }
 
 impl KvTableIdentity {
+    pub(crate) fn history_id(&self) -> TableHistoryId {
+        let mut bytes = [0; 16];
+        bytes[..12].copy_from_slice(&self.identity_prefix);
+        bytes[12..].copy_from_slice(&self.table_id.to_be_bytes());
+        TableHistoryId::from(bytes)
+    }
+
     fn for_new_table(table_id: u32, table: &StoredTableInfo) -> StorageResult<Self> {
         let requested = table
             .global_secondary_indexes
@@ -570,13 +629,16 @@ impl KvTableIdentity {
                 Ok(KvIndexIdentity {
                     index_id,
                     index_name: index.index_name.clone(),
-                    index_kind: KvIndexKind::UserGsi,
+                    index_kind: KvIndexKind::from_schema(&index.key_schema),
                 })
             })
             .collect::<StorageResult<Vec<_>>>()?;
         let index_id_high_water = indexes.last().map_or(0, |index| index.index_id);
+        let mut identity_prefix = [0; 12];
+        identity_prefix.copy_from_slice(&storage_types::ambient::uuid_v4().as_bytes()[..12]);
         Ok(Self {
             table_id,
+            identity_prefix,
             revision: INITIAL_REVISION,
             table_name: table.table_name.clone(),
             indexes,
@@ -599,8 +661,7 @@ impl KvTableIdentity {
             .indexes
             .iter()
             .find(|candidate| {
-                candidate.index_kind == KvIndexKind::UserGsi
-                    && candidate.index_name == index.index_name
+                candidate.index_kind.is_user_gsi() && candidate.index_name == index.index_name
             })
             .ok_or_else(|| StorageError::internal("KV bound GSI has no index identity"))?
             .index_id;
@@ -631,15 +692,14 @@ impl KvTableIdentity {
             .as_deref()
             .unwrap_or_default();
         next.indexes.retain(|index| {
-            index.index_kind != KvIndexKind::UserGsi
+            !index.index_kind.is_user_gsi()
                 || requested
                     .iter()
                     .any(|candidate| candidate.index_name == index.index_name)
         });
         for index in requested {
             if next.indexes.iter().any(|candidate| {
-                candidate.index_kind == KvIndexKind::UserGsi
-                    && candidate.index_name == index.index_name
+                candidate.index_kind.is_user_gsi() && candidate.index_name == index.index_name
             }) {
                 continue;
             }
@@ -650,7 +710,7 @@ impl KvTableIdentity {
             next.indexes.push(KvIndexIdentity {
                 index_id: next.index_id_high_water,
                 index_name: index.index_name.clone(),
-                index_kind: KvIndexKind::UserGsi,
+                index_kind: KvIndexKind::from_schema(&index.key_schema),
             });
         }
         Ok(next)
@@ -661,12 +721,11 @@ impl<A: KvAttempt> CatalogAttempt for KvCatalogAttempt<'_, A> {
     async fn read_writer_routes(
         &mut self,
     ) -> StorageResult<Option<std::sync::Arc<stream_provider::SystemStreamLineageCatalog>>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let result = crate::stream_history::read_writer_routes(&*operation.as_mut().attempt)
-            .await
-            .map(Some);
-        operation.complete(result)
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            crate::stream_history::read_writer_routes(&*catalog.attempt)
+                .await
+                .map(Some)
+        })
     }
 
     fn install_writer_routes(
@@ -677,6 +736,9 @@ impl<A: KvAttempt> CatalogAttempt for KvCatalogAttempt<'_, A> {
     }
 
     fn protect_catalog_stamps(&mut self, names: &[&TableName]) -> StorageResult<()> {
+        if !self.attempt.requires_conflict_protection() {
+            return self.attempt.settlement().require_open();
+        }
         let keys = names
             .iter()
             .map(|name| name_lookup_key(name))
@@ -715,10 +777,7 @@ impl<A: KvAttempt> CatalogAttempt for KvCatalogAttempt<'_, A> {
         name: &TableName,
         expected: CatalogStamp,
     ) -> StorageResult<CatalogStamp> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let table_id = table_id_from_stamp(expected)?;
             let key = metadata_key(table_id);
             // An absent record misses the caller's observation, as a deleted
@@ -734,7 +793,7 @@ impl<A: KvAttempt> CatalogAttempt for KvCatalogAttempt<'_, A> {
             if record.identity.revision != expected.revision
                 || record.identity.table_name != *name
                 || record.identity.deleted
-                || record.identity.table_id != table_id
+                || record.identity.history_id() != expected.history_id
             {
                 return Err(StorageError::write_miss(
                     "catalog_barrier",
@@ -769,19 +828,14 @@ impl<A: KvAttempt> CatalogAttempt for KvCatalogAttempt<'_, A> {
                 revision,
                 ..expected
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn read_catalog_stamp(
         &mut self,
         name: &TableName,
     ) -> StorageResult<Option<CatalogStamp>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let key = name_lookup_key(name);
             let Some(bytes) = catalog.attempt.get(&key, catalog.protection).await? else {
                 return Ok(None);
@@ -789,19 +843,14 @@ impl<A: KvAttempt> CatalogAttempt for KvCatalogAttempt<'_, A> {
             let (stamp, identity) = decode_lookup(name, &bytes)?;
             catalog.bind_identity(identity);
             Ok(Some(stamp))
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn read_catalog_stamps(
         &mut self,
         names: &[TableName],
     ) -> StorageResult<storage_types::Exact<Option<CatalogStamp>>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let keys = names.iter().map(name_lookup_key).collect();
             let values = catalog
                 .attempt
@@ -813,9 +862,7 @@ impl<A: KvAttempt> CatalogAttempt for KvCatalogAttempt<'_, A> {
                 catalog.bind_identity(identity);
                 Ok(Some(stamp))
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn read_table_at_stamp(
@@ -823,39 +870,23 @@ impl<A: KvAttempt> CatalogAttempt for KvCatalogAttempt<'_, A> {
         name: &TableName,
         stamp: CatalogStamp,
     ) -> StorageResult<Arc<BoundTableInfo>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let table_id = table_id_from_stamp(stamp)?;
             let key = metadata_key(table_id);
             let bytes = catalog
                 .attempt
                 .get(&key, catalog.protection)
                 .await?
-                .ok_or_else(|| {
-                    let error = StorageError::internal("KV name lookup points to missing metadata");
-                    storage_common::diagnostics::trace_native_failure(
-                        catalog.attempt.backend_engine(),
-                        storage_common::diagnostics::NativeOperation::CatalogReadTable,
-                        &error,
-                    );
-                    error
-                })?;
+                .ok_or_else(|| catalog.missing_bound_table_metadata())?;
             catalog.bind_metadata(name, stamp, &bytes)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn read_tables_at_stamps(
         &mut self,
         requests: &[(TableName, CatalogStamp)],
     ) -> StorageResult<storage_types::Exact<Arc<BoundTableInfo>>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let keys = requests
                 .iter()
                 .map(|(_, stamp)| table_id_from_stamp(*stamp).map(metadata_key))
@@ -865,20 +896,10 @@ impl<A: KvAttempt> CatalogAttempt for KvCatalogAttempt<'_, A> {
                 .get_batch_exact(keys, catalog.protection)
                 .await?;
             values.try_zip_map(requests, |(name, stamp), bytes| {
-                let bytes = bytes.ok_or_else(|| {
-                    let error = StorageError::internal("KV name lookup points to missing metadata");
-                    storage_common::diagnostics::trace_native_failure(
-                        catalog.attempt.backend_engine(),
-                        storage_common::diagnostics::NativeOperation::CatalogReadTable,
-                        &error,
-                    );
-                    error
-                })?;
+                let bytes = bytes.ok_or_else(|| catalog.missing_bound_table_metadata())?;
                 catalog.bind_metadata(name, *stamp, &bytes)
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }
 
@@ -887,19 +908,14 @@ impl<A: KvAttempt> ListingAttempt for KvCatalogAttempt<'_, A> {
         &mut self,
         name: &TableName,
     ) -> StorageResult<Option<storage_types::TableStreamIdentity>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             catalog
                 .attempt
                 .get(&table_stream_key(name), catalog.protection)
                 .await?
                 .map(|bytes| decode_stream_identity(&bytes))
                 .transpose()
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn list_stream_page(
@@ -907,10 +923,7 @@ impl<A: KvAttempt> ListingAttempt for KvCatalogAttempt<'_, A> {
         after: Option<&TableName>,
         limit: u32,
     ) -> StorageResult<CatalogStreamPage> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let mut begin = vec![TABLE_STREAM_FAMILY];
             if let Some(after) = after {
                 begin.extend_from_slice(after.as_ref().as_bytes());
@@ -921,14 +934,12 @@ impl<A: KvAttempt> ListingAttempt for KvCatalogAttempt<'_, A> {
             let page = catalog
                 .attempt
                 .scan(
-                    KvRange {
-                        entry_bounds: None,
+                    KvRange::forward(
                         begin,
-                        end: vec![TABLE_STREAM_FAMILY + 1],
-                        reverse: false,
-                        limit: requested,
-                        max_bytes: CATALOG_READ_BYTES,
-                    },
+                        vec![TABLE_STREAM_FAMILY + 1],
+                        requested,
+                        CATALOG_READ_BYTES,
+                    ),
                     catalog.protection,
                 )
                 .await?;
@@ -949,9 +960,7 @@ impl<A: KvAttempt> ListingAttempt for KvCatalogAttempt<'_, A> {
                 entries,
                 more: page.more,
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn list_name_page(
@@ -959,10 +968,7 @@ impl<A: KvAttempt> ListingAttempt for KvCatalogAttempt<'_, A> {
         after: Option<&TableName>,
         limit: u32,
     ) -> StorageResult<CatalogNamePage> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let mut begin = vec![LOOKUP_FAMILY];
             if let Some(after) = after {
                 begin.extend_from_slice(after.as_ref().as_bytes());
@@ -973,14 +979,12 @@ impl<A: KvAttempt> ListingAttempt for KvCatalogAttempt<'_, A> {
             let page = catalog
                 .attempt
                 .scan(
-                    KvRange {
-                        entry_bounds: None,
+                    KvRange::forward(
                         begin,
-                        end: vec![LOOKUP_FAMILY + 1],
-                        reverse: false,
-                        limit: requested,
-                        max_bytes: CATALOG_READ_BYTES,
-                    },
+                        vec![LOOKUP_FAMILY + 1],
+                        requested,
+                        CATALOG_READ_BYTES,
+                    ),
                     catalog.protection,
                 )
                 .await?;
@@ -993,9 +997,7 @@ impl<A: KvAttempt> ListingAttempt for KvCatalogAttempt<'_, A> {
                 names,
                 more: page.more,
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }
 
@@ -1037,6 +1039,15 @@ pub(crate) fn metadata_key(table_id: u32) -> Vec<u8> {
     .to_vec()
 }
 
+pub(crate) fn history_state_key(table_id: u32) -> Vec<u8> {
+    let mut key = metadata_key(table_id);
+    key.push(b'h');
+    key
+}
+
+pub(crate) const TABLE_HISTORY_STATE_MAX_BYTES: usize =
+    17 + storage_types::SYSTEM_STREAM_SOURCE_TABLE_NAME_MAX_BYTES;
+
 fn decode_table_id(bytes: &[u8]) -> StorageResult<u32> {
     let raw: [u8; 4] = bytes
         .try_into()
@@ -1056,7 +1067,7 @@ fn decode_lookup(name: &TableName, bytes: &[u8]) -> StorageResult<(CatalogStamp,
         ));
     }
     let stamp = CatalogStamp {
-        history_id: TableHistoryId::from(identity.table_id),
+        history_id: identity.history_id(),
         revision: identity.revision,
     };
     Ok((stamp, identity))
@@ -1066,11 +1077,10 @@ fn table_id_from_stamp(stamp: CatalogStamp) -> StorageResult<u32> {
     table_id_from_history(stamp.history_id)
 }
 
+/// Extract only the physical address. Callers must have checked the full
+/// history against the authoritative catalog before reading table data.
 pub(crate) fn table_id_from_history(history_id: TableHistoryId) -> StorageResult<u32> {
     let bytes = history_id.as_ref();
-    if bytes[..12] != [0; 12] {
-        return Err(StorageError::internal("invalid KV table identity stamp"));
-    }
     Ok(u32::from_be_bytes(bytes[12..].try_into().map_err(
         |_| StorageError::internal("KV table identity stamp has invalid width"),
     )?))
@@ -1082,7 +1092,7 @@ pub(crate) fn verify_deleted_metadata(
 ) -> StorageResult<()> {
     let record: StoredCatalogRecord = storage_serde::from_bytes(bytes)
         .map_err(|_| StorageError::internal("KV deleted table metadata is corrupt"))?;
-    if record.identity.table_id != table_id_from_history(target.history_id)?
+    if record.identity.history_id() != target.history_id
         || !record.identity.deleted
         || record.identity.table_name != target.table_name
         || record.table_info.table_name != target.table_name
@@ -1097,25 +1107,41 @@ pub(crate) fn verify_deleted_metadata(
 pub(crate) fn decode_table_history_state(
     bytes: &[u8],
     history: TableHistoryId,
-) -> StorageResult<storage_types::TableHistoryState> {
-    let record: StoredCatalogRecord = storage_serde::from_bytes(bytes)?;
-    if record.identity.table_id != table_id_from_history(history)?
-        || record.identity.table_name != record.table_info.table_name
-    {
-        return Err(StorageError::internal(
-            "KV history catalog identity differs from its key",
-        ));
+) -> StorageResult<Option<storage_types::TableHistoryState>> {
+    let (identity, state) = bytes
+        .split_at_checked(16)
+        .ok_or_else(|| StorageError::internal("KV history catalog state is truncated"))?;
+    if identity != history.as_ref() {
+        return Ok(None);
     }
-    Ok(if record.identity.deleted {
-        storage_types::TableHistoryState::Deleting
-    } else {
-        storage_types::TableHistoryState::Active(std::sync::Arc::new(
-            storage_types::TableHistorySchema::try_from((
-                record.table_info.table_name,
-                record.table_info.key_schema,
-            ))?,
-        ))
-    })
+    let (&deleted, name) = state
+        .split_first()
+        .ok_or_else(|| StorageError::internal("KV history catalog state is truncated"))?;
+    let name = std::str::from_utf8(name)
+        .ok()
+        .and_then(|name| storage_types::SystemStreamSourceTableName::try_from(name).ok())
+        .ok_or_else(|| StorageError::internal("KV history source table name is invalid"))?;
+    Ok(Some(match deleted {
+        0 => storage_types::TableHistoryState::Active(Arc::new(name)),
+        1 => storage_types::TableHistoryState::Deleting,
+        _ => {
+            return Err(StorageError::internal(
+                "KV history catalog state is invalid",
+            ));
+        }
+    }))
+}
+
+/// The SystemStream reader needs only incarnation visibility and its source
+/// name. Keep index definitions out of its bounded metadata batch.
+pub(crate) fn encode_table_history_state(identity: &KvTableIdentity) -> StorageResult<Vec<u8>> {
+    let name = storage_types::SystemStreamSourceTableName::try_from(&identity.table_name)
+        .map_err(|_| StorageError::internal("KV history source table name is invalid"))?;
+    let mut bytes = Vec::with_capacity(17 + name.as_str().len());
+    bytes.extend_from_slice(identity.history_id().as_ref());
+    bytes.push(u8::from(identity.deleted));
+    bytes.extend_from_slice(name.as_str().as_bytes());
+    Ok(bytes)
 }
 
 /// Decode one protected physical catalog record without publishing/cache
@@ -1128,16 +1154,21 @@ pub(crate) fn decode_index_incarnation(
     let record: StoredCatalogRecord = storage_serde::from_bytes(bytes)?;
     let identity = record.identity;
     if identity.deleted
-        || identity.table_id != table_id_from_history(history)?
+        || identity.history_id() != history
         || identity.table_name != target.table_name
     {
         return Err(StorageError::internal(
             "KV index binding differs from protected catalog",
         ));
     }
-    let mut matches = identity.indexes.iter().filter(|index| {
-        index.index_kind == KvIndexKind::UserGsi && index.index_name == target.index_name
-    });
+    // The name was recreated: this incarnation binds nothing of the target's.
+    if target.history_id != history {
+        return Ok(None);
+    }
+    let mut matches = identity
+        .indexes
+        .iter()
+        .filter(|index| index.index_kind.is_user_gsi() && index.index_name == target.index_name);
     let incarnation = matches
         .next()
         .map(|index| crate::gsi::index_incarnation(identity.table_id, index.index_id).into());
@@ -1149,13 +1180,21 @@ pub(crate) fn decode_index_incarnation(
     Ok(incarnation)
 }
 
-fn encode_stream_identity(table_id: u32, table: &StoredTableInfo) -> StorageResult<Vec<u8>> {
+pub(crate) fn encode_stream_identity(
+    history_id: TableHistoryId,
+    table: &StoredTableInfo,
+) -> StorageResult<Vec<u8>> {
     let enabled_at = table
         .stream_enabled_at
         .ok_or_else(|| StorageError::internal("enabled KV stream has no enable stamp"))?;
-    let mut value = Vec::with_capacity(12);
-    value.extend_from_slice(&table_id.to_be_bytes());
+    let mut value = Vec::with_capacity(28);
+    // The allocator never issues u32::MAX; it marks the full identity header.
+    value.extend_from_slice(&u32::MAX.to_be_bytes());
+    value.extend_from_slice(history_id.as_ref());
     value.extend_from_slice(&enabled_at.timestamp_millis().to_be_bytes());
+    if let Some(owner) = &table.dynamodb_identity {
+        value.extend(storage_serde::to_bytes(owner)?);
+    }
     Ok(value)
 }
 
@@ -1199,25 +1238,55 @@ pub(crate) fn restored_catalog_mutations(
     if record.table_info.has_enabled_stream() {
         changes.push(KvMutation::PutUnchunked {
             key: table_stream_key(name),
-            value: encode_stream_identity(table_id, &record.table_info)?,
+            value: encode_stream_identity(record.identity.history_id(), &record.table_info)?,
         });
     }
     changes.push(KvMutation::Put {
         key: metadata_key(table_id),
         value: storage_serde::to_bytes(&record)?,
     });
+    changes.push(KvMutation::PutUnchunked {
+        key: history_state_key(table_id),
+        value: encode_table_history_state(&record.identity)?,
+    });
     Ok(changes)
 }
 
-fn decode_stream_identity(value: &[u8]) -> StorageResult<storage_types::TableStreamIdentity> {
-    let bytes: &[u8; 12] = value
-        .try_into()
-        .map_err(|_| StorageError::internal("invalid stream catalog identity"))?;
-    let [a, b, c, d, timestamp @ ..] = *bytes;
-    let table_id = u32::from_be_bytes([a, b, c, d]);
-    let timestamp = i64::from_be_bytes(timestamp);
+pub(crate) fn decode_stream_identity(
+    value: &[u8],
+) -> StorageResult<storage_types::TableStreamIdentity> {
+    let (history_id, value) = if value.starts_with(&u32::MAX.to_be_bytes()) {
+        let (header, value) = value[4..]
+            .split_at_checked(16)
+            .ok_or_else(|| StorageError::internal("stream catalog identity is truncated"))?;
+        (
+            TableHistoryId::from(
+                <[u8; 16]>::try_from(header)
+                    .map_err(|_| StorageError::internal("invalid stream catalog identity"))?,
+            ),
+            value,
+        )
+    } else {
+        let (header, value) = value
+            .split_at_checked(4)
+            .ok_or_else(|| StorageError::internal("stream catalog identity is truncated"))?;
+        (TableHistoryId::from(decode_table_id(header)?), value)
+    };
+    let (timestamp, owner) = value
+        .split_at_checked(8)
+        .ok_or_else(|| StorageError::internal("stream catalog identity is truncated"))?;
+    let timestamp = i64::from_be_bytes(
+        timestamp
+            .try_into()
+            .map_err(|_| StorageError::internal("invalid stream catalog timestamp"))?,
+    );
     Ok(storage_types::TableStreamIdentity {
-        history_id: table_id.into(),
+        dynamodb_identity: if owner.is_empty() {
+            None
+        } else {
+            Some(storage_serde::from_bytes(owner)?)
+        },
+        history_id,
         enabled_at: TimestampMillis::from_timestamp(timestamp),
     })
 }

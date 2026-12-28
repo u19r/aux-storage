@@ -37,7 +37,8 @@ pub(crate) async fn delete_table_history_rows<A: KvAttempt>(
         let mut feed = crate::constants::SYSTEM_STREAM_RECORD_PREFIX.to_vec();
         feed.extend_from_slice(suffix);
         deletes.push(KvMutation::Delete { key: entry.key });
-        deletes.push(KvMutation::Delete { key: feed });
+        // A feed row is a fixed-size reference and never has chunks.
+        deletes.push(KvMutation::DeleteUnchunked { key: feed });
     }
     attempt.stage(deletes)?;
     Ok(if page.more {

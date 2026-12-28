@@ -1,5 +1,10 @@
 mod attribute_operations;
+mod confirmation_tokens;
 mod constants;
+pub use confirmation_tokens::{token_subscription, validate_token_identity};
+mod deleted_subscription_count;
+#[cfg(test)]
+mod deleted_subscription_count_tests;
 mod delivery_claim;
 mod delivery_policy;
 mod delivery_schedule;
@@ -7,7 +12,12 @@ mod delivery_settlement;
 mod destination;
 mod errors;
 mod filter_policy;
+mod http_delivery_policy;
 mod message_attribute;
+mod message_structure;
+#[cfg(test)]
+mod message_structure_tests;
+pub use message_structure::MessageStructure;
 mod models;
 mod newtypes;
 mod provider;
@@ -22,14 +32,15 @@ mod subscription_acceptance;
 mod subscription_attributes;
 mod subscription_operations;
 mod topic_attributes;
+mod topic_membership;
 mod topic_operations;
 mod types;
 
-pub use attribute_operations::get_topic_attributes_from_topic;
 pub use constants::{
     LOCAL_BATCH_MAX_BODY_BYTES, LOCAL_BATCH_MAX_RECORDS, PENDING_SUBSCRIPTION_LIFETIME,
-    PUBLISH_INTENT_LEASE_MILLIS, SNS_DEFAULT_MAX_MESSAGE_SIZE_BYTES, STALE_SUBSCRIPTION_PAGE,
+    SNS_DEFAULT_MAX_MESSAGE_SIZE_BYTES, SNS_MAX_MESSAGE_SIZE_BYTES, STALE_SUBSCRIPTION_PAGE,
 };
+pub use deleted_subscription_count::DeletedSubscriptionCount;
 pub use delivery_policy::{
     DeliveryAttemptResult, DeliveryDecision, DeliveryFailureCode, DeliveryRetryPolicy, DropReason,
     after,
@@ -37,8 +48,9 @@ pub use delivery_policy::{
 pub use delivery_schedule::{
     AskMode, ClaimRows, ClaimScan, ClaimTerms, ClaimedDelivery, DEADLINE_HEAD_WINDOW,
     DeliveryClaimRequest, DeliveryFence, DeliveryLease, DeliveryLocator, DeliveryPayload,
-    DeliveryState, DestinationAsk, DestinationClaim, DestinationHead, NewDelivery, PayloadRow,
-    StateChange, StateRow, SweepCursor, SweepLane, SweepPage,
+    DeliveryState, DeliveryStateFields, DestinationAsk, DestinationClaim, DestinationHead,
+    EncodedDelivery, NewDelivery, PayloadRow, StateChange, StateRow, SweepCursor, SweepLane,
+    SweepPage,
 };
 pub use delivery_settlement::{
     LocalDelivery, LocalDeliveryItem, LocalOutcome, RenderedQueueMessage, SettleInput,
@@ -47,28 +59,32 @@ pub use delivery_settlement::{
 pub use destination::{DestinationId, DestinationKey, DestinationKind};
 pub use errors::{PubsubError, PubsubInternalKind, PubsubResult, PubsubValidationKind};
 pub use filter_policy::{FilterPolicy, FilterPolicyScope};
+pub use http_delivery_policy::{
+    HttpBackoffFunction, HttpDeliveryPolicy, HttpDeliveryWindow, HttpDeliveryWindowChange,
+    HttpDeliveryWindowPage, HttpRetryPolicy, TopicHttpDeliveryPolicy,
+};
 pub use message_attribute::MessageAttribute;
 pub use models::{
-    AcceptedPublication, CLAIM_BATCH_LIMIT, ClaimedPublishChunk, PublishAcceptancePlan,
-    PublishChunkClaimLimit, PublishChunkClaimRequest, PublishChunkCommit, PublishIntent,
-    SubscriptionSnapshot, SubscriptionSnapshotGeneration, SubscriptionSnapshotRoot,
+    AcceptedPublication, CLAIM_BATCH_LIMIT, PublishChunkClaimLimit, PublishChunkClaimRequest,
+    PublishIntent,
 };
 pub use newtypes::{PubsubMessageId, SubscriptionArn, TopicArn, TopicName};
-pub use provider::{MaterializeReport, PubsubProvider};
-pub use publication_acceptance::{
-    PublicationAcceptance, PublishAcceptanceInput, accept_publish_on_port,
-    prepare_publish_in_attempt,
+pub use provider::{LocalQueueRenderer, MaterializeReport, PubsubProvider};
+pub use publication_acceptance::{PublishAcceptanceInput, accept_publish_on_port};
+pub use publish_batch::{
+    PublishBatchAcceptance, PublishBatchEntry, PublishBatchResult, accept_publish_batch_on_port,
 };
-pub use publish_batch::{PublishBatchEntry, PublishBatchResult, accept_publish_batch_on_port};
 pub use pubsub_port::{
-    DueRow, PendingSubscription, PendingSubscriptionCursor, PendingSubscriptionPage,
-    PublishCandidate, PublishDueRequest, PublishIntentClaim, PubsubAttempt, PubsubPort,
-    RecordObservations, RecordReads, SubscriptionIdentity, SubscriptionPage,
-    SubscriptionPageRequest, SubscriptionRecord, TopicIncarnation, TopicPage, TopicRecord,
-    UndecodableRow, digest_bytes, read_topic,
+    Audience, AudienceMember, AudiencePage, AudiencePageRequest, DueRow, PendingSubscription,
+    PendingSubscriptionCursor, PendingSubscriptionPage, PublishCandidate, PublishCursor,
+    PublishDueRequest, PublishPage, PublishProgress, PubsubAttempt, PubsubPort, RecordObservations,
+    RecordReads, RetiredAudience, RetiredAudiencePage, SubscriptionIdentity, SubscriptionPage,
+    SubscriptionPageRequest, SubscriptionRecord, SubscriptionRecordFields, TopicIncarnation,
+    TopicPage, TopicRecord, UndecodableRow, digest_bytes, read_topic,
 };
 pub use stale_subscription_sweep::{
-    StaleSubscriptionSweep, StaleSubscriptionSweepHandler, delete_stale_subscription_in_attempt,
+    HttpDeliveryWindowSweep, StaleSubscriptionSweep, StaleSubscriptionSweepHandler,
+    delete_stale_subscription_in_attempt,
 };
 pub use subscription_acceptance::{PreparedSubscription, SubscriptionAcceptanceInput};
 pub use subscription_attributes::{SubscriptionAttributes, SubscriptionRedrivePolicy};
@@ -100,6 +116,10 @@ mod delivery_schedule_tests;
 mod errors_tests;
 #[cfg(test)]
 mod filter_policy_tests;
+#[cfg(test)]
+mod http_delivery_policy_tests;
+#[cfg(test)]
+mod message_attribute_tests;
 #[cfg(test)]
 mod models_tests;
 #[cfg(test)]

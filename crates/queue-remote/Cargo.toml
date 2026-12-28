@@ -12,7 +12,6 @@ doctest = false
 [dependencies]
 async-trait = { workspace = true }
 aws-sigv4-signing = { workspace = true }
-bytes = { workspace = true }
 http = { workspace = true }
 http-request = { workspace = true }
 queue-provider = { path = "../queue-provider" }

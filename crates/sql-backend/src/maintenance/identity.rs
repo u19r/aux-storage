@@ -56,10 +56,9 @@ pub(super) fn decode_identity(page: SqlQueryPage) -> StorageResult<TargetIncarna
         .into_iter()
         .next()
         .ok_or_else(|| StorageError::internal("SQL maintenance identity is missing"))?;
-    let [value]: [SqlValue; 1] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("SQL maintenance identity row has invalid width"))?;
+    let [value]: [SqlValue; 1] = row.into_columns(|| {
+        StorageError::internal("SQL maintenance identity row has invalid width")
+    })?;
     let SqlValue::Blob(bytes) = value else {
         return Err(StorageError::internal(
             "SQL maintenance identity row has invalid type",

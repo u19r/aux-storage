@@ -239,3 +239,16 @@ fn batch_entry(id: &str, body: &str) -> SendMessageBatchRequestEntry {
         .build()
         .unwrap()
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn given_empty_queue_when_sdk_receives_then_omitted_messages_parse_as_empty() {
+    let client = sdk_client().await;
+    let url = create_queue(&client, "sdk-empty").await;
+    let received = client
+        .receive_message()
+        .queue_url(url)
+        .send()
+        .await
+        .unwrap();
+    assert!(received.messages().is_empty());
+}

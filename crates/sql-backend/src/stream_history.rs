@@ -8,7 +8,8 @@ use storage_types::{
     SystemStreamPosition, SystemStreamScope,
 };
 use stream_provider::{
-    SystemStreamHistory, SystemStreamHistoryBounds, SystemStreamLineage, SystemStreamLineageCatalog,
+    SystemStreamHistory, SystemStreamHistoryBounds, SystemStreamHistoryOrdering,
+    SystemStreamLineage, SystemStreamLineageCatalog,
 };
 
 use crate::{
@@ -134,14 +135,10 @@ async fn insert_initial_authority<A: SqlAttempt>(
     initial_stream_lineages: storage_types::InitialStreamLineages,
 ) -> StorageResult<()> {
     let scope_id = uuid::Uuid::new_v4().to_string();
-    let scope_sql = format!(
-        "INSERT INTO {relation_sys_system_stream_scope} (scope_key, version, scope_id, \
-         generation) VALUES ({}, {}, {}, {})",
-        engine.engine().placeholder(1),
-        engine.engine().placeholder(2),
-        engine.engine().placeholder(3),
-        engine.engine().placeholder(4),
-        relation_sys_system_stream_scope = engine.relation_name("sys_system_stream_scope"),
+    let scope_sql = crate::sql_template::sql_template!(engine,
+        "INSERT INTO " ["sys_system_stream_scope"],
+        " (scope_key, version, scope_id, generation) VALUES (" {1}, ", " {2}, ", " {3},
+        ", " {4}, ")",
     );
     attempt
         .execute(SqlStatement::new(
@@ -158,14 +155,10 @@ async fn insert_initial_authority<A: SqlAttempt>(
     let catalog = SystemStreamLineageCatalog::initial_roots(scope, initial_stream_lineages)
         .map_err(|_| unavailable())?;
     for lineage in catalog.iter() {
-        let lineage_sql = format!(
-            "INSERT INTO {relation_sys_system_stream_lineage} (scope_key, shard_id, lineage_id, \
-             sealed) VALUES ({}, {}, {}, {})",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            engine.engine().placeholder(3),
-            engine.engine().placeholder(4),
-            relation_sys_system_stream_lineage = engine.relation_name("sys_system_stream_lineage"),
+        let lineage_sql = crate::sql_template::sql_template!(engine,
+            "INSERT INTO " ["sys_system_stream_lineage"],
+            " (scope_key, shard_id, lineage_id, sealed) VALUES (" {1}, ", " {2}, ", " {3},
+            ", " {4}, ")",
         );
         attempt
             .execute(SqlStatement::new(
@@ -181,14 +174,9 @@ async fn insert_initial_authority<A: SqlAttempt>(
         if engine.engine() == SqlEngine::Postgres {
             continue;
         }
-        let sequence_sql = format!(
-            "INSERT INTO {relation_sys_system_stream_sequences} (scope_key, shard_id, \
-             next_offset) VALUES ({}, {}, {})",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            engine.engine().placeholder(3),
-            relation_sys_system_stream_sequences =
-                engine.relation_name("sys_system_stream_sequences"),
+        let sequence_sql = crate::sql_template::sql_template!(engine,
+            "INSERT INTO " ["sys_system_stream_sequences"],
+            " (scope_key, shard_id, next_offset) VALUES (" {1}, ", " {2}, ", " {3}, ")",
         );
         attempt
             .execute(SqlStatement::new(
@@ -279,9 +267,34 @@ pub(crate) async fn read_history<A: SqlAttempt>(
     decode_history_page(page, engine)
 }
 
+/// Catalog changes already protect the table binding against its writers.
+/// Read committed tails instead of the global reader publication floor: an
+/// unrelated old PostgreSQL transaction must not hide an acknowledged table
+/// write permanently when this generation closes.
+pub(crate) async fn read_committed_history_tails<A: SqlAttempt>(
+    attempt: &mut A,
+    engine: impl SqlLayout,
+) -> StorageResult<SystemStreamHistory> {
+    if engine.engine() != SqlEngine::Postgres {
+        return read_history(attempt, engine).await;
+    }
+    let page = attempt
+        .query(
+            history_statement(engine, HistoryRead::CommittedTails),
+            ReadProtection::Snapshot,
+            SYSTEM_STREAM_SNAPSHOT_BYTES,
+        )
+        .await?;
+    if page.more {
+        return Err(unavailable());
+    }
+    decode_history(page.rows, None)
+}
+
 pub(crate) enum HistoryRead<'a> {
     Writer,
     Reader,
+    CommittedTails,
     Split(&'a storage_types::SystemStreamLineageId),
 }
 
@@ -291,7 +304,22 @@ pub(crate) fn history_statement(engine: impl SqlLayout, read: HistoryRead<'_>) -
         "((pg_snapshot_xmin(pg_current_snapshot())::text::bigint + s.transaction_offset) * 65536)";
     let mut params = vec![];
     let (next_offset, native_join) = if is_postgres {
-        if let HistoryRead::Split(parent) = read {
+        if matches!(read, HistoryRead::CommittedTails) {
+            (
+                format!(
+                    "CASE WHEN l.sealed THEN l.sealed_after_offset ELSE GREATEST({frontier}, \
+                     l.retired_offset + 1, COALESCE(tail.offset, 0) + 1, l.initial_sequence) END"
+                ),
+                crate::sql_template::sql_template!(
+                    engine,
+                    " LEFT JOIN LATERAL (SELECT split_part(r.offset_text, '-', 1)::bigint AS \
+                     offset FROM "["sys_stream_entries"],
+                    " AS r WHERE r.shard_id = l.shard_id AND r.lineage_id = l.lineage_id ORDER BY \
+                     r.offset_order DESC, r.offset_text DESC LIMIT 1) AS tail ON TRUE"
+                )
+                .into_owned(),
+            )
+        } else if let HistoryRead::Split(parent) = read {
             params.push(SqlValue::Text(parent.as_str().to_owned()));
             (
                 format!(
@@ -368,8 +396,9 @@ pub(crate) fn decode_history_page(
         return Err(unavailable());
     }
     if engine.engine() != SqlEngine::Postgres {
-        return decode_history(page.rows);
+        return decode_history(page.rows, None);
     }
+    let ordering = SystemStreamHistoryOrdering::SparseNumeric;
     let mut frontiers = Vec::with_capacity(page.rows.len());
     let mut minimum_new_position = None;
     let lag = integer(page.rows.first().ok_or_else(unavailable)?, 12)?;
@@ -380,7 +409,7 @@ pub(crate) fn decode_history_page(
                 .checked_add(crate::stream_allocation::integer(row, 13)?)
                 .ok_or_else(unavailable)?,
         )?;
-        let (_, bound) = decode_lineage(row)?;
+        let (lineage, bound) = decode_lineage(row)?;
         let minimum = NonZeroU64::new(upper).ok_or_else(unavailable)?;
         minimum_new_position = Some(minimum);
         let high = stream_provider::lineage_frontier_high(
@@ -390,17 +419,21 @@ pub(crate) fn decode_history_page(
             upper,
         )?;
         frontiers.push(
-            SystemStreamPosition::try_new(text(row, 4)?, text(row, 5)?, format!("{high:020}"))
+            ordering
+                .frontier_position(&lineage, high)
                 .map_err(|_| unavailable())?,
         );
     }
-    let history = decode_history(page.rows)?
-        .with_sparse_numeric_ordering(frontiers, minimum_new_position.ok_or_else(unavailable)?);
+    let minimum = minimum_new_position.ok_or_else(unavailable)?;
+    let history = decode_history(page.rows, Some((frontiers, minimum)))?;
     metrics::gauge!("storage.postgres.stream.frontier.lag.xids").set(lag as f64);
     Ok(history)
 }
 
-fn decode_history(rows: Vec<SqlRow>) -> StorageResult<SystemStreamHistory> {
+fn decode_history(
+    rows: Vec<SqlRow>,
+    native: Option<(Vec<SystemStreamPosition>, NonZeroU64)>,
+) -> StorageResult<SystemStreamHistory> {
     let mut scope = None;
     let mut lineages = Vec::with_capacity(rows.len());
     let mut bounds = Vec::with_capacity(rows.len());
@@ -416,7 +449,17 @@ fn decode_history(rows: Vec<SqlRow>) -> StorageResult<SystemStreamHistory> {
     }
     let catalog = SystemStreamLineageCatalog::try_new(scope.ok_or_else(unavailable)?, lineages)
         .map_err(|_| unavailable())?;
-    SystemStreamHistory::try_new(catalog, bounds).map_err(|_| unavailable())
+    match native {
+        Some((frontiers, minimum)) => SystemStreamHistory::try_new_with_frontiers(
+            catalog,
+            bounds,
+            SystemStreamHistoryOrdering::SparseNumeric,
+            frontiers,
+            minimum,
+        ),
+        None => SystemStreamHistory::try_new(catalog, bounds),
+    }
+    .map_err(|_| unavailable())
 }
 
 fn decode_scope(row: &SqlRow) -> StorageResult<SystemStreamScope> {

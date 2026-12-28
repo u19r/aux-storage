@@ -15,7 +15,8 @@ pub(super) async fn store_records<A: SqlAttempt>(
     if batch.as_ref().is_empty() {
         return Ok(ConditionalWriteResult::Applied);
     }
-    let statements = prepare_statements(catalog.engine.engine(), batch.as_ref())?;
+    let engine = catalog.engine.engine();
+    let statements = batch.lower(|change| sql_statements::change(engine, change))?;
     catalog.attempt.execute(sql_statements::savepoint()).await?;
     let counts = catalog.attempt.execute_batch(statements).await?;
     let result = if let Some(index) = find_conflict(&counts, batch.as_ref().len())? {
@@ -27,20 +28,6 @@ pub(super) async fn store_records<A: SqlAttempt>(
     };
     catalog.attempt.execute(sql_statements::release()).await?;
     Ok(result)
-}
-
-fn prepare_statements(
-    engine: crate::SqlEngine,
-    changes: &[RecordChange],
-) -> StorageResult<Vec<crate::SqlStatement>> {
-    let mut statements = Vec::new();
-    statements
-        .try_reserve_exact(changes.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-    for change in changes {
-        statements.push(sql_statements::change(engine, change)?);
-    }
-    Ok(statements)
 }
 
 fn find_conflict(counts: &[u64], expected: usize) -> StorageResult<Option<usize>> {

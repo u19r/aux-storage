@@ -6,7 +6,7 @@ use storage_types::{
     condition::{AttributePath, PathElement},
 };
 
-use super::logic::remove_set_members;
+use super::logic::{remove_set_members, string_set_members_equal};
 use crate::{
     constants_tests::{UPDATE_CLONE_AUDIT_ITERATIONS, UPDATE_EXPRESSION_AUDIT_ITERATIONS},
     update_logic::{
@@ -212,7 +212,7 @@ fn measure_repeated_set_removal(existing: &[String], deleted: &[String]) -> usiz
 
 fn measure_single_pass_set_removal(existing: &[String], deleted: &[String]) -> usize {
     let mut values = existing.to_vec();
-    remove_set_members(&mut values, deleted);
+    remove_set_members(&mut values, deleted, string_set_members_equal);
     std::hint::black_box(values);
     1
 }
@@ -548,9 +548,10 @@ fn parse_set_arithmetic_in_first_clause() {
     let mut values = storage_types::AttributeMap::new();
     values.insert(":zero".to_string(), AttributeValue::N("0".to_string()));
     values.insert(":inc".to_string(), AttributeValue::N("1".to_string()));
+    values.insert(":name".to_string(), AttributeValue::S("alice".to_string()));
 
     let operations = parse_update_expression(
-        "SET version = if_not_exists(version, :zero) + :inc, name = \"alice\"",
+        "SET version = if_not_exists(version, :zero) + :inc, name = :name",
         None,
         Some(&values),
     )
@@ -596,6 +597,36 @@ fn parse_invalid_add_operation_missing_value() {
             .to_string()
             .contains("Invalid ADD operation")
     );
+}
+
+#[test]
+fn given_add_and_delete_functions_when_parsing_then_first_diagnostic_is_preserved() {
+    for (expression, expected) in [
+        (
+            "ADD field if_not_exists(path, :v)",
+            "ADD operation does not support function calls: field if_not_exists(path, :v)",
+        ),
+        (
+            "DELETE field list_append(:left, :right)",
+            "DELETE operation does not support function calls: field list_append(:left, :right)",
+        ),
+        (
+            "SET a = :v, field list_append(:left, :right)",
+            "ADD operation continuation does not support function calls: field list_append(:left, \
+             :right)",
+        ),
+        (
+            "ADD field if_not_exists(path)",
+            "if_not_exists requires exactly 2 arguments: if_not_exists(path)",
+        ),
+        (
+            "ADD field list_append(if_not_exists(path, :v), :other) + :right",
+            "Attribute value :v requires ExpressionAttributeValues",
+        ),
+    ] {
+        let error = parse_update_expression(expression, None, None).unwrap_err();
+        assert_eq!(error.to_string(), expected, "{expression}");
+    }
 }
 
 #[test]
@@ -747,6 +778,33 @@ fn apply_add_rejects_list_attribute() {
             .to_string()
             .contains("ADD operation requires a number or set operand")
     );
+}
+
+#[test]
+fn given_unpadded_binary_members_when_adding_or_deleting_then_equal_bytes_are_one_member() {
+    let set =
+        |members: &[&str]| AttributeValue::BS(members.iter().map(ToString::to_string).collect());
+    let field = || Arc::new(attr_path("blobs"));
+    let item = || HashMap::from([("blobs".to_string(), set(&["YQ==", "Yg=="]))]);
+    for (operation, expected) in [
+        (
+            UpdateOperation::Add {
+                field: field(),
+                value: set(&["YQ", "Yw"]),
+            },
+            set(&["YQ==", "Yg==", "Yw"]),
+        ),
+        (
+            UpdateOperation::Delete {
+                field: field(),
+                value: set(&["YQ"]),
+            },
+            set(&["Yg=="]),
+        ),
+    ] {
+        let updated = apply_update_operations(item().into(), &[operation]).expect("set update");
+        assert_eq!(updated.get("blobs"), Some(&expected));
+    }
 }
 
 #[test]
@@ -1135,4 +1193,100 @@ fn measure_decimal_add_current(
         std::hint::black_box(lhs.add(rhs).unwrap());
     }
     guard.finish()
+}
+
+#[test]
+fn given_reversed_out_of_bounds_indices_when_set_applies_then_appends_follow_numeric_order() {
+    let item: AttributeMap = serde_json::from_value(serde_json::json!({
+        "l": {"L": [{"S": "a"}, {"S": "b"}]}
+    }))
+    .unwrap();
+    let expected: AttributeMap = serde_json::from_value(serde_json::json!({
+        "l": {"L": [{"S": "a"}, {"S": "b"}, {"S": "b"}, {"S": "a"}]}
+    }))
+    .unwrap();
+    let expression = "SET l[99] = l[0], l[98] = l[1]";
+    let operations = parse_update_expression(expression, None, None).unwrap();
+    assert_eq!(
+        apply_update_operations(item.clone(), &operations).unwrap(),
+        expected
+    );
+    let (operations, _) = before_update_item(expression, None, None, None).unwrap();
+    assert_eq!(
+        apply_bound_update_operations(item, &operations).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn given_quoted_literal_when_update_expression_is_parsed_then_it_is_an_invalid_expression() {
+    for expression in [
+        "SET note = \"alice\"",
+        "SET note = \"a,b\"",
+        "SET note = \"x ADD y\"",
+        "SET note = list_append(note, \"x\")",
+        "ADD hits \"1\"",
+    ] {
+        let error = parse_update_expression(expression, None, None)
+            .err()
+            .unwrap_or_else(|| panic!("{expression} must be refused"));
+        assert!(
+            matches!(
+                storage_types::context::WrappedError::to_enum(&error),
+                storage_types::StorageEnum::Validation { .. }
+            ),
+            "{expression}: {error}"
+        );
+    }
+}
+
+#[test]
+fn given_a_large_set_when_one_member_is_added_then_the_other_members_are_not_copied() {
+    let allocations = |members: usize| {
+        let item = AttributeMap::from_iter([(
+            "tags".to_owned(),
+            AttributeValue::SS((0..members).map(|member| member.to_string()).collect()),
+        )]);
+        let values =
+            AttributeMap::from_iter([(":t".to_owned(), AttributeValue::SS(vec!["new".into()]))]);
+        let operations =
+            crate::update_logic::parse_update_expression("ADD tags :t", None, Some(&values))
+                .unwrap();
+        let guard = alloc_counter::AllocationGuard::start(
+            module_path!(),
+            "add_member",
+            file!(),
+            line!(),
+            None,
+        );
+        let updated = crate::update_logic::apply_update_operations(item, &operations).unwrap();
+        let count = guard.finish().allocation_count;
+        assert!(
+            matches!(updated.get("tags"), Some(AttributeValue::SS(set)) if set.len() == members + 1)
+        );
+        count
+    };
+    assert_eq!(allocations(10), allocations(1_000));
+}
+
+#[test]
+fn given_more_expressions_and_names_than_the_plan_cache_holds_then_each_plan_keeps_its_own_names() {
+    let values = AttributeMap::from_iter([(":v".to_owned(), AttributeValue::S("x".into()))]);
+    let updated = |expression: &str, name: &str| {
+        let names = storage_types::VecMap::from_iter([("#n".to_owned(), name.to_owned())]);
+        let operations =
+            crate::update_logic::parse_update_expression(expression, Some(&names), Some(&values))
+                .unwrap();
+        apply_update_operations(AttributeMap::new(), &operations).unwrap()
+    };
+    for variant in (0..20).chain(0..20) {
+        let name = format!("field{variant}");
+        assert!(updated("SET #n = :v", &name).get(&name).is_some());
+    }
+    for variant in 0..1_100 {
+        let expression = format!("SET #n = :v, extra{variant} = :v");
+        let item = updated(&expression, "field");
+        assert!(item.get("field").is_some());
+        assert!(item.get(&format!("extra{variant}")).is_some());
+    }
 }

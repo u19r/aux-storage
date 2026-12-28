@@ -1,4 +1,8 @@
-use storage_types::{StorageError, StorageResult};
+use storage_common::TtlIndexKey;
+use storage_types::{
+    AttributeValue, StorageError, StorageResult, StoredTableInfo, WireItem,
+    canonical_dynamodb_number,
+};
 
 use super::{
     ExpirationCandidateBatch, ExpirationCandidateObservation, ExpirationDelete,
@@ -9,6 +13,7 @@ impl ExpirationCandidateBatch {
     pub(crate) fn plan_deletions(
         self,
         observation: ExpirationCandidateObservation,
+        table: &StoredTableInfo,
     ) -> StorageResult<ExpirationDeletionBatch> {
         let candidate_count = self.candidates.len();
         if observation.candidate_count != candidate_count {
@@ -40,7 +45,7 @@ impl ExpirationCandidateBatch {
             }
             if let Some(observed) =
                 present.next_if(|observed| observed.candidate_index == candidate_index)
-                && observed.item.number_attribute_i64(&self.ttl_attribute)?
+                && expiration_seconds(table, &self.ttl_attribute, &observed.item)?
                     == Some(candidate.index_locator.indexed_expiration_seconds)
             {
                 items.push(ExpirationDelete { key: candidate.key });
@@ -52,4 +57,22 @@ impl ExpirationCandidateBatch {
             items,
         })
     }
+}
+
+/// The expiration of a current item, by the function that writers and the index
+/// fill use. A valid number that is not whole epoch seconds does not expire; a
+/// stored number that is no number fails closed.
+fn expiration_seconds(
+    table: &StoredTableInfo,
+    attribute: &str,
+    item: &WireItem,
+) -> StorageResult<Option<i64>> {
+    if let Some(key) = TtlIndexKey::for_wire_item(table, attribute, item)? {
+        return Ok(Some(key.ttl_seconds()));
+    }
+    if let Some(AttributeValue::N(number)) = item.attribute_value(attribute)? {
+        canonical_dynamodb_number(&number)
+            .map_err(|_| StorageError::internal("stored TTL number is malformed"))?;
+    }
+    Ok(None)
 }

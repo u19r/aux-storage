@@ -196,3 +196,148 @@ async fn given_independent_sqlite_paths_when_managers_start_concurrently_then_al
         panic!("independent SQLite manager startup failures:\n{diagnostics}");
     }
 }
+
+#[tokio::test]
+async fn given_changed_dynamodb_identity_when_reopening_then_table_and_stream_keep_original_owner()
+{
+    use serde_json::json;
+    use storage_types::{
+        CreateTableRequest, DescribeTableRequest, MessagingIdentity, PutItemRequest, TableName,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("identity.sqlite");
+    let owner = MessagingIdentity {
+        partition: "aws-cn".into(),
+        region: "cn-north-1".into(),
+        account_id: "111122223333".into(),
+    };
+    let create = |name: &str| {
+        CreateTableRequest::try_from(json!({
+            "TableName":name,"BillingMode":"PAY_PER_REQUEST",
+            "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],
+            "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
+            "StreamSpecification":{"StreamEnabled":true,"StreamViewType":"NEW_IMAGE"}
+        }))
+        .unwrap()
+    };
+    let opts = DatabaseManagerRuntimeOptions {
+        dynamodb_identity: Some(std::sync::Arc::new(owner.clone())),
+        enable_database_jobs: false,
+        ..Default::default()
+    };
+    let manager = DatabaseManager::new_with_config_and_runtime_options(sqlite_config(&path), opts)
+        .await
+        .unwrap();
+    let arn = owner.dynamodb_table_arn(&TableName::new("first"));
+    let first = manager
+        .create_table_request(create(&arn))
+        .await
+        .unwrap()
+        .table_description;
+    assert_eq!(first.table_name.as_ref(), "first");
+    assert_eq!(first.table_arn, arn);
+    let stream = first.latest_stream_arn.unwrap();
+    assert!(stream.starts_with(&format!("{arn}/stream/")));
+    manager.shutdown_background_services().await.unwrap();
+    drop(manager);
+
+    let manager = DatabaseManager::new_with_config_and_runtime_options(
+        sqlite_config(&path),
+        DatabaseManagerRuntimeOptions {
+            enable_database_jobs: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let describe = |name: &str| DescribeTableRequest {
+        table_name: TableName::new(name),
+    };
+    let first = manager.describe_table(describe(&arn)).await.unwrap().table;
+    assert_eq!(first.latest_stream_arn.as_deref(), Some(stream.as_str()));
+    assert_eq!(first.table_arn, arn);
+    let second = manager
+        .create_table_request(create("second"))
+        .await
+        .unwrap()
+        .table_description;
+    assert_eq!(
+        second.table_arn,
+        MessagingIdentity::dynamodb_default().dynamodb_table_arn(&TableName::new("second"))
+    );
+    let put = |name: &str| {
+        PutItemRequest::try_from(json!({"TableName":name,"Item":{"pk":{"S":"test"}}})).unwrap()
+    };
+    wait_for_table_active(&manager, &arn).await;
+    manager.put_item_request(put(&arn)).await.unwrap();
+    let foreign = arn.replace("111122223333", "999988887777");
+    assert!(manager.put_item_request(put(&foreign)).await.is_err());
+    assert!(
+        manager
+            .describe_table(describe(&format!("{arn}/index/fake")))
+            .await
+            .is_err()
+    );
+    manager.shutdown_background_services().await.unwrap();
+}
+
+async fn wait_for_table_active(manager: &DatabaseManager, table_name: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let response = manager
+                .describe_table(storage_types::DescribeTableRequest {
+                    table_name: storage_types::TableName::new(table_name),
+                })
+                .await
+                .unwrap();
+            if response.table.table_status == storage_types::TableStatus::Active {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("table becomes ACTIVE with database workers disabled");
+}
+
+#[tokio::test]
+async fn given_shared_store_with_different_worker_settings_when_table_changes_then_lifecycle_catalogs_agree()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let config = sqlite_config(&directory.path().join("shared-lifecycle.sqlite"));
+    let enabled = DatabaseManager::new_with_config(config.clone())
+        .await
+        .unwrap();
+    let disabled = DatabaseManager::new_with_config_and_runtime_options(
+        config,
+        DatabaseManagerRuntimeOptions::builder()
+            .enable_database_jobs(false)
+            .build(),
+    )
+    .await
+    .unwrap();
+    let request = storage_types::CreateTableRequest::try_from(serde_json::json!({
+        "TableName":"SharedLifecycle", "BillingMode":"PAY_PER_REQUEST",
+        "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],
+        "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],
+    }))
+    .unwrap();
+    let created = disabled.create_table_request(request).await.unwrap();
+    assert_eq!(
+        created.table_description.table_status,
+        storage_types::TableStatus::Creating
+    );
+    wait_for_table_active(&enabled, "SharedLifecycle").await;
+    disabled
+        .put_item_request(
+            storage_types::PutItemRequest::try_from(serde_json::json!({
+                "TableName":"SharedLifecycle", "Item":{"pk":{"S":"ready"}},
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    disabled.shutdown_background_services().await.unwrap();
+    enabled.shutdown_background_services().await.unwrap();
+}

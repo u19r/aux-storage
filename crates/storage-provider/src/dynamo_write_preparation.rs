@@ -162,7 +162,14 @@ impl PreparedWriteTables {
         self.names
             .iter()
             .zip(&self.tables)
-            .map(|(name, table)| (name, table.as_ref().map(PreparedTable::read_candidate)))
+            .map(|(name, table)| {
+                (
+                    table
+                        .as_ref()
+                        .map_or(name, |entry| &entry.table.info.table_name),
+                    table.as_ref().map(PreparedTable::read_candidate),
+                )
+            })
             .collect()
     }
 
@@ -182,7 +189,9 @@ impl PreparedWriteTables {
                 .zip(stamps)
                 .map(|((name, table), observed)| {
                     crate::dynamo_table_bindings::CatalogConfirmation {
-                        name,
+                        name: table
+                            .as_ref()
+                            .map_or(name, |entry| &entry.table.info.table_name),
                         prepared: table.as_ref().map(|table| table.stamp),
                         observed,
                     }
@@ -192,10 +201,14 @@ impl PreparedWriteTables {
             self.names
                 .iter()
                 .zip(&self.tables)
-                .filter_map(|(name, table)| {
-                    table
-                        .as_ref()
-                        .and_then(|table| table.cache_update_for_version(name, version, generation))
+                .filter_map(|(_, table)| {
+                    table.as_ref().and_then(|table| {
+                        table.cache_update_for_version(
+                            &table.table.info.table_name,
+                            version,
+                            generation,
+                        )
+                    })
                 })
                 .collect()
         }))

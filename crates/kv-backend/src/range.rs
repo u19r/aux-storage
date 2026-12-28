@@ -1,4 +1,7 @@
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::{
+    borrow::Cow,
+    num::{NonZeroU32, NonZeroUsize},
+};
 
 /// An ordered, half-open native key range.
 #[derive(Clone)]
@@ -39,25 +42,32 @@ impl KvRange {
         crate::KvValueAllowance::new(maximum, maximum).require_value_bytes(value.len())
     }
 
-    pub fn try_for_prefix(
+    pub(crate) fn forward(
         begin: Vec<u8>,
+        end: Vec<u8>,
         limit: NonZeroU32,
         max_bytes: NonZeroUsize,
-    ) -> storage_types::StorageResult<Self> {
-        let mut end = Vec::new();
-        end.try_reserve_exact(begin.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        end.extend_from_slice(&begin);
-        let end = increment_prefix(end)
-            .ok_or_else(|| storage_types::StorageError::internal("KV prefix has no upper bound"))?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             begin,
             end,
             reverse: false,
             limit,
             max_bytes,
             entry_bounds: None,
-        })
+        }
+    }
+
+    pub fn try_for_prefix(
+        begin: Vec<u8>,
+        limit: NonZeroU32,
+        max_bytes: NonZeroUsize,
+    ) -> storage_types::StorageResult<Self> {
+        let mut end = storage_types::try_vec_with_capacity(begin.len())?;
+        end.extend_from_slice(&begin);
+        let end = increment_prefix(end)
+            .ok_or_else(|| storage_types::StorageError::internal("KV prefix has no upper bound"))?;
+        Ok(Self::forward(begin, end, limit, max_bytes))
     }
 }
 
@@ -101,24 +111,6 @@ impl KvEntry {
     }
 }
 
-impl TryFrom<(&[u8], &[u8])> for KvEntry {
-    type Error = storage_types::StorageError;
-
-    fn try_from((key, value): (&[u8], &[u8])) -> Result<Self, Self::Error> {
-        let mut owned_key = Vec::new();
-        let mut owned_value = Vec::new();
-        owned_key
-            .try_reserve_exact(key.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        owned_value
-            .try_reserve_exact(value.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        owned_key.extend_from_slice(key);
-        owned_value.extend_from_slice(value);
-        Ok(Self::new(owned_key, owned_value))
-    }
-}
-
 /// Smallest key strictly above every key beginning with this prefix.
 pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     increment_prefix(prefix.to_vec())
@@ -140,6 +132,20 @@ pub struct KvRangePage {
     pub more: bool,
 }
 
+pub(crate) async fn scan_catalog_page<A: crate::KvAttempt>(
+    native: &A,
+    begin: Vec<u8>,
+    end: Vec<u8>,
+    limit: NonZeroU32,
+) -> storage_types::StorageResult<KvRangePage> {
+    native
+        .scan(
+            KvRange::forward(begin, end, limit, crate::constants::CATALOG_BYTES),
+            crate::ReadProtection::Snapshot,
+        )
+        .await
+}
+
 /// Native rows share admission, fallible ownership and first-row progress.
 #[derive(Default)]
 pub(crate) struct KvRangeBuffer {
@@ -152,9 +158,9 @@ impl KvRangeBuffer {
         &mut self,
         range: &KvRange,
         key: &[u8],
-        value: &[u8],
+        value: Cow<'_, [u8]>,
     ) -> storage_types::StorageResult<bool> {
-        range.require_entry(key, value)?;
+        range.require_entry(key, &value)?;
         let bytes = key.len().saturating_add(value.len());
         if !self.can_append(range, bytes) {
             return Ok(false);
@@ -162,7 +168,10 @@ impl KvRangeBuffer {
         self.entries
             .try_reserve(1)
             .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        let entry = KvEntry::try_from((key, value))?;
+        let entry = KvEntry::new(
+            crate::value_allowance::try_into_owned(Cow::Borrowed(key))?,
+            crate::value_allowance::try_into_owned(value)?,
+        );
         self.bytes = self.bytes.saturating_add(bytes);
         self.entries.push(entry);
         Ok(true)
@@ -195,4 +204,9 @@ impl KvRangeBuffer {
     pub(crate) fn is_full(&self, range: &KvRange) -> bool {
         self.remaining_rows(range) == 0 || self.bytes >= range.max_bytes.get()
     }
+}
+
+/// Lexicographic order over signed Unix milliseconds.
+pub(crate) fn ordered_timestamp(value: storage_types::TimestampMillis) -> [u8; 8] {
+    ((value.timestamp_millis() as u64) ^ (1_u64 << 63)).to_be_bytes()
 }

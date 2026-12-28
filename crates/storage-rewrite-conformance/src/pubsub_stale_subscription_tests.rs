@@ -14,9 +14,9 @@ use pubsub_provider::{
 use super::{
     pubsub_contract_tests::{create_topic, subscribe},
     pubsub_delivery_contract_tests::{https_subscription, sqs_subscription, unique},
-    queue_claim_tests::probed_store,
     queue_state_split_tests::shared_database,
     test_support::TestStore,
+    transaction_test_support::probed_store,
 };
 
 const HOUR: Duration = Duration::from_secs(3_600);
@@ -100,6 +100,18 @@ async fn given_pending_subscription_49h_old_when_swept_then_it_and_its_token_are
     sweep_all(&store, STALE_SUBSCRIPTION_PAGE).await;
 
     assert!(!is_present(&store, &old.subscription_arn).await);
+    let attributes = store
+        .pubsub_provider
+        .get_topic_attributes(pubsub_provider::GetTopicAttributesRequest {
+            topic_arn: topic.topic_arn.clone(),
+        })
+        .await
+        .unwrap()
+        .attributes;
+    assert_eq!(
+        attributes["SubscriptionsDeleted"], "0",
+        "pending expiry removes Pending directly without entering Deleted"
+    );
     let listed = store
         .pubsub_provider
         .list_subscriptions(ListSubscriptionsRequest {
@@ -122,16 +134,9 @@ async fn given_pending_subscription_49h_old_when_swept_then_it_and_its_token_are
             token,
         })
         .await;
-    assert!(
-        matches!(
-            confirm,
-            Err(PubsubError::Validation {
-                kind: PubsubValidationKind::InvalidToken,
-                ..
-            })
-        ),
-        "the swept subscription's token still confirms"
-    );
+    let error = confirm.unwrap_err();
+    assert_eq!(error.aws_query_error_type(), "NotFound");
+    assert_eq!(error.aws_query_message(), "Subscription does not exist");
     store.finish().await;
 }
 
@@ -177,26 +182,29 @@ async fn given_five_stale_pending_when_swept_two_per_page_then_each_is_deleted_a
 }
 
 #[tokio::test]
-async fn given_topic_deleted_with_pending_subscription_when_49h_pass_then_the_orphan_is_deleted() {
+async fn deleting_a_topic_removes_pending_members_without_touching_similar_names() {
     let store = TestStore::new().await;
-    let topic = create_topic(&store, &unique("stale-orphan"), HashMap::new())
+    let name = unique("stale-orphan");
+    let topic = create_topic(&store, &name, HashMap::new()).await.unwrap();
+    let neighbor = create_topic(&store, &format!("{name}2"), HashMap::new())
         .await
         .unwrap();
-    let orphan = pending(&store, &topic.topic_arn).await;
+    let target = pending(&store, &topic.topic_arn).await;
+    let other = pending(&store, &neighbor.topic_arn).await;
     store
         .pubsub_provider
         .delete_topic(&topic.topic_arn)
         .await
         .unwrap();
+    create_topic(&store, &name, HashMap::new()).await.unwrap();
+    assert!(!is_present(&store, &target.subscription_arn).await);
+    assert!(is_present(&store, &other.subscription_arn).await);
 
     store.advance_time(49 * HOUR);
     let (_, deleted) = sweep_all(&store, STALE_SUBSCRIPTION_PAGE).await;
-
-    assert!(!is_present(&store, &orphan.subscription_arn).await);
-    if shared_database() {
-        assert!(deleted >= 1);
-    } else {
-        assert_eq!(deleted, 1);
+    assert!(!is_present(&store, &other.subscription_arn).await);
+    if !shared_database() {
+        assert_eq!(deleted, 1, "only the neighbor should need sweeping");
     }
     store.finish().await;
 }
@@ -267,5 +275,75 @@ async fn given_nothing_stale_when_one_turn_runs_then_one_read_and_no_write() {
     if !shared_database() {
         assert!(sweep.next.is_none());
     }
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_two_day_confirmation_tokens_when_confirmed_before_cleanup_then_only_unexpired_token_succeeds()
+ {
+    let store = TestStore::new().await;
+    let topic = create_topic(&store, &unique("token-expiry"), HashMap::new())
+        .await
+        .unwrap();
+    let first = pending(&store, &topic.topic_arn).await;
+    let expired = pending(&store, &topic.topic_arn).await;
+    let wrong = create_topic(&store, &unique("token-wrong-topic"), HashMap::new())
+        .await
+        .unwrap();
+    let wrong_topic = store
+        .pubsub_provider
+        .confirm_subscription(ConfirmSubscriptionRequest {
+            topic_arn: wrong.topic_arn,
+            token: first.confirmation.token().unwrap().to_owned(),
+        })
+        .await;
+    assert_eq!(
+        wrong_topic.unwrap().subscription_arn,
+        first.subscription_arn
+    );
+    let unexpired = pending(&store, &topic.topic_arn).await;
+    store.advance_time(47 * HOUR);
+    store
+        .pubsub_provider
+        .confirm_subscription(ConfirmSubscriptionRequest {
+            topic_arn: topic.topic_arn.clone(),
+            token: unexpired.confirmation.token().unwrap().to_owned(),
+        })
+        .await
+        .unwrap();
+    store
+        .pubsub_provider
+        .confirm_subscription(ConfirmSubscriptionRequest {
+            topic_arn: topic.topic_arn.clone(),
+            token: first.confirmation.token().unwrap().to_owned(),
+        })
+        .await
+        .unwrap();
+    store.advance_time(2 * HOUR);
+    let result = store
+        .pubsub_provider
+        .confirm_subscription(ConfirmSubscriptionRequest {
+            topic_arn: topic.topic_arn,
+            token: expired.confirmation.token().unwrap().to_owned(),
+        })
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(PubsubError::Validation {
+                kind: PubsubValidationKind::InvalidToken,
+                ..
+            })
+        ),
+        "an expired token must fail even before the pending cleanup runs"
+    );
+    assert!(is_present(&store, &first.subscription_arn).await);
+    let expired = store
+        .pubsub_provider
+        .get_subscription(&expired.subscription_arn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(expired.confirmation.pending_confirmation());
     store.finish().await;
 }

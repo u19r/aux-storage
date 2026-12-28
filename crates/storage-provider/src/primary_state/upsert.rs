@@ -12,6 +12,14 @@ pub struct UpsertImage<'a> {
 }
 
 impl UpsertImage<'_> {
+    pub fn encode_record(&self) -> storage_types::StorageResult<Vec<u8>> {
+        storage_types::MaterializedItemRecord::encode(
+            self.table.history_id,
+            self.new_item,
+            self.declaration,
+        )
+    }
+
     /// Primary identity comes from the validated key. Secondary columns are
     /// a nullable projection: old items may violate a subsequently added
     /// GSI's declared type without invalidating their authoritative image.

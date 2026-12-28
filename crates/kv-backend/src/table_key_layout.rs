@@ -11,7 +11,7 @@ use crate::constants::{KV_CHUNK_KEY_FAMILY, MESSAGE_PREFIX, QUEUE_MESSAGE_CHUNK_
 
 /// Root of all table-owned keys; apart from the `\0` and `\x7f` system roots
 /// and from every global single-byte family.
-pub(crate) const TABLE_ROOT: u8 = b'T';
+pub(crate) const TABLE_ROOT: u8 = 0x18;
 /// Sub tags from here up are reserved for table-owned families that outlive
 /// DeleteTable and have their own reclaim; the data range ends here.
 pub(crate) const TABLE_RESERVED_SUB_TAG: u8 = 0x80;
@@ -34,7 +34,7 @@ pub(crate) enum TableSubFamily {
     GsiEntry = b'g',
     Chunk = b'k',
     Catalog = b'm',
-    Item = b'p',
+    Item = 0x14,
 }
 
 impl TableSubFamily {
@@ -49,7 +49,7 @@ impl TableSubFamily {
             b'g' => Self::GsiEntry,
             b'k' => Self::Chunk,
             b'm' => Self::Catalog,
-            b'p' => Self::Item,
+            0x14 => Self::Item,
             _ => return None,
         })
     }
@@ -62,7 +62,6 @@ impl TableSubFamily {
 pub(crate) enum TableStreamFamily {
     Entry = 0x80,
     AppendRow = 0x81,
-    AppendReceipt = 0x82,
     AppendSequence = 0x83,
     TrimState = 0x84,
     Chunk = 0x85,
@@ -73,7 +72,6 @@ impl TableStreamFamily {
         Some(match tag {
             0x80 => Self::Entry,
             0x81 => Self::AppendRow,
-            0x82 => Self::AppendReceipt,
             0x83 => Self::AppendSequence,
             0x84 => Self::TrimState,
             0x85 => Self::Chunk,
@@ -131,9 +129,7 @@ pub(crate) fn table_key(
             bytes.checked_add(part.len())
         })
         .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-    let mut key = Vec::new();
-    key.try_reserve_exact(bytes)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut key = storage_types::try_vec_with_capacity(bytes)?;
     key.extend_from_slice(&table_prefix(table_id, family));
     for part in parts {
         key.extend_from_slice(part);
@@ -218,10 +214,7 @@ pub(crate) fn chunk_prefix(owner: &[u8], owner_bytes: usize) -> StorageResult<Ve
     // home (<= 21) + u16 length + tail + u16 chunk number appended by the
     // caller
     let bytes = omitted.max(KV_CHUNK_KEY_FAMILY.len()) + 1 + 2 * size_of::<u16>() + tail.len();
-    let mut prefix = Vec::new();
-    prefix
-        .try_reserve_exact(bytes)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut prefix = storage_types::try_vec_with_capacity(bytes)?;
     match home {
         ChunkHome::Table(tag) => {
             prefix.extend_from_slice(&owner[..TABLE_OWNER_BYTES]);

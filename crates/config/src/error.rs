@@ -12,8 +12,6 @@ pub enum ConfigError {
     Interpolation { path: String, message: String },
     #[error("Override parse error: {message}")]
     OverrideParse { message: String },
-    #[error("Schema error: {message}")]
-    Schema { message: String },
     #[error("Validation error: {message}")]
     Validation { message: String },
 }
@@ -34,12 +32,6 @@ impl ConfigError {
     pub fn interpolation(path: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Interpolation {
             path: path.into(),
-            message: message.into(),
-        }
-    }
-
-    pub fn schema(message: impl Into<String>) -> Self {
-        Self::Schema {
             message: message.into(),
         }
     }

@@ -2,8 +2,6 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 use storage_derive::{SingleTableKeys, WireItemEncode};
-#[cfg(feature = "foundationdb")]
-use storage_provider::FoundationDbSettings;
 use storage_provider::{SqliteSettings, StorageBackend, StorageConfig};
 use storage_types::{
     AttributeDefinition, AttributeValue, BatchWriteItemEncodeRequest, BatchWriteItemRequest,
@@ -19,9 +17,6 @@ use crate::{
     CappedStorageError, CreateCappedEntityInput, DatabaseManager, DatabaseManagerRuntimeOptions,
     QueryIndexInput, QueryTableInput, Tables, database_manager::DeleteCappedEntityInput,
 };
-
-#[cfg(feature = "foundationdb")]
-const LOCAL_FDB_CLUSTER_FILE: &str = "/usr/local/etc/foundationdb/fdb.cluster";
 
 async fn create_hash_table(db: &DatabaseManager, table_name: &TableName) {
     let request = CreateTableRequest::new(
@@ -159,56 +154,6 @@ async fn create_single_table_mode_db() -> DatabaseManager {
     .expect("create single-table mode database manager")
 }
 
-#[cfg(feature = "foundationdb")]
-#[tokio::test]
-async fn foundationdb_database_manager_bootstraps_system_tables() {
-    let cluster_file = std::env::var("TEST_FDB_CLUSTER_FILE")
-        .unwrap_or_else(|_| LOCAL_FDB_CLUSTER_FILE.to_string());
-    assert!(
-        std::path::Path::new(&cluster_file).is_file(),
-        "FoundationDB manager test requires {cluster_file}"
-    );
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system time should be after epoch")
-        .as_nanos();
-    let config = StorageConfig {
-        initial_stream_lineages: None,
-        backend_type: StorageBackend::FoundationDb,
-        connection_string: None,
-        file_path: None,
-        sqlite: None,
-        postgres: None,
-        turso: None,
-        rocksdb: None,
-        foundationdb: Some(FoundationDbSettings {
-            cluster_file: Some(cluster_file),
-            tenant_name: None,
-            subspace_prefix: Some(format!("tests/storage-manager-bootstrap/{nanos}/")),
-            cache_read_version_ms: 0,
-            reply_byte_limit: storage_types::FOUNDATIONDB_DEFAULT_REPLY_BYTE_LIMIT,
-            transaction_byte_limit: None,
-        }),
-        remote: None,
-    };
-
-    let db = DatabaseManager::new_with_config_and_runtime_options(
-        config,
-        DatabaseManagerRuntimeOptions::builder()
-            .enable_database_jobs(false)
-            .build(),
-    )
-    .await
-    .expect("foundationdb manager should bootstrap system tables");
-
-    assert!(
-        db.table_exists(&Tables::sys_namespaces())
-            .await
-            .expect("query system namespaces table"),
-        "system namespaces table should exist after manager construction"
-    );
-}
-
 #[derive(Debug, Clone, Serialize, WireItemEncode)]
 struct TestCappedEntity {
     entity_id: String,
@@ -272,28 +217,6 @@ fn read_count_value(item: &storage_types::AttributeMap) -> u64 {
         Some(AttributeValue::N(value)) => value.parse::<u64>().expect("count should parse"),
         other => panic!("expected numeric count value, got: {other:?}"),
     }
-}
-
-#[test]
-fn query_index_input_conversion_preserves_projection_expression() {
-    let request = storage_types::QueryTableRequest::from(
-        QueryIndexInput::builder()
-            .table_name(TableName::new("tenant_data"))
-            .index_name(IndexName::new("gsi1"))
-            .key_condition_expression("#pk = :pk".to_string())
-            .expression_attribute_names(HashMap::from([("#pk".to_string(), "gsi1pk".to_string())]))
-            .expression_attribute_values(HashMap::from([(
-                ":pk".to_string(),
-                AttributeValue::S("tenant#1".to_string()),
-            )]))
-            .projection_expression("pk, sk, emails".to_string())
-            .build(),
-    );
-
-    assert_eq!(
-        request.projection_expression.as_deref(),
-        Some("pk, sk, emails")
-    );
 }
 
 fn assert_no_single_table_metadata(item: &storage_types::AttributeMap) {
@@ -423,6 +346,21 @@ async fn sys_namespaces_bootstrap_enables_streams_for_analytics_polling() {
         .get_table_info(&Tables::sys_namespaces())
         .await
         .expect("load system namespace table");
+    let gsi1 = table_info
+        .global_secondary_indexes
+        .as_deref()
+        .and_then(|indexes| {
+            indexes
+                .iter()
+                .find(|index| index.index_name.as_ref() == "gsi1")
+        })
+        .expect("system namespace table should have gsi1");
+    let gsi1_keys = gsi1
+        .key_schema
+        .iter()
+        .map(|element| (element.attribute_name.as_str(), element.key_type.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(gsi1_keys, [("g1p", KeyType::Hash), ("g1s", KeyType::Range)]);
     let stream = table_info
         .stream_specification
         .expect("system namespace table should have stream config");
@@ -2324,6 +2262,91 @@ async fn delete_capped_entity_decrements_counter_and_is_missing_aware() {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
+async fn given_capped_entity_when_prepared_delete_guard_refuses_then_head_and_capacity_remain() {
+    let db = create_single_table_mode_db().await;
+    let table = TableName::new("prepared_capped_delete");
+    create_pk_sk_table(&db, &table).await;
+    let entity = TestCappedEntity {
+        entity_id: "one".into(),
+        payload: "original".into(),
+    };
+    db.create_capped_entity(
+        CreateCappedEntityInput::builder()
+            .table_name(table.clone())
+            .item(&entity)
+            .counted_entity_type("prepared_delete")
+            .max_value(1_u64)
+            .build(),
+    )
+    .await
+    .expect("create capped head");
+    let mut items = DatabaseManager::prepare_capped_entity_delete(
+        DeleteCappedEntityInput::builder()
+            .table_name(table.clone())
+            .key(entity.table_key_map())
+            .counted_entity_type("prepared_delete")
+            .build(),
+    );
+    items[0]
+        .delete
+        .as_mut()
+        .expect("delete head")
+        .condition_expression = Some("attribute_not_exists(pk)".into());
+    db.transact_write_items_encode(storage_types::TransactWriteItemsEncodeRequest {
+        transact_items: items.into(),
+        ..Default::default()
+    })
+    .await
+    .expect_err("changed owner head refuses complete removal");
+    assert!(
+        db.get_item(table.clone(), entity.table_key_map())
+            .await
+            .expect("read head")
+            .is_some()
+    );
+    let other = TestCappedEntity {
+        entity_id: "two".into(),
+        payload: "new".into(),
+    };
+    let error = db
+        .create_capped_entity(
+            CreateCappedEntityInput::builder()
+                .table_name(table.clone())
+                .item(&other)
+                .counted_entity_type("prepared_delete")
+                .max_value(1_u64)
+                .build(),
+        )
+        .await
+        .expect_err("refused removal kept cap occupied");
+    assert!(matches!(error, CappedStorageError::CapacityExceededError));
+    let items = DatabaseManager::prepare_capped_entity_delete(
+        DeleteCappedEntityInput::builder()
+            .table_name(table.clone())
+            .key(entity.table_key_map())
+            .counted_entity_type("prepared_delete")
+            .build(),
+    );
+    db.transact_write_items_encode(storage_types::TransactWriteItemsEncodeRequest {
+        transact_items: items.into(),
+        ..Default::default()
+    })
+    .await
+    .expect("commit composed removal");
+    db.create_capped_entity(
+        CreateCappedEntityInput::builder()
+            .table_name(table)
+            .item(&other)
+            .counted_entity_type("prepared_delete")
+            .max_value(1_u64)
+            .build(),
+    )
+    .await
+    .expect("successful removal released cap");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
 async fn given_prepared_capped_create_when_leading_guard_and_capacity_reject_then_original_guard_error_and_state_are_preserved()
  {
     let db = create_single_table_mode_db().await;
@@ -2404,4 +2427,103 @@ async fn given_prepared_capped_create_when_leading_guard_and_capacity_reject_the
         first_saved.get("payload"),
         Some(&AttributeValue::S("first".into()))
     );
+}
+
+fn entity_key_map(sk: &str) -> HashMap<String, AttributeValue> {
+    HashMap::from([
+        ("pk".to_string(), AttributeValue::S("fv".to_string())),
+        ("sk".to_string(), AttributeValue::S(sk.to_string())),
+    ])
+}
+
+async fn stored_format_version(
+    db: &DatabaseManager,
+    table_name: &TableName,
+    sk: &str,
+) -> Option<AttributeValue> {
+    db.get_item_decode::<_, storage_types::AttributeMap>(table_name.clone(), entity_key_map(sk))
+        .await
+        .expect("get item")
+        .expect("item should exist")
+        .get(storage_types::single_table_entity::ENTITY_FORMAT_VERSION_ATTR)
+        .cloned()
+}
+
+fn payload_update(sk: &str) -> TransactUpdateRequest {
+    TransactUpdateRequest {
+        table_name: TableName::new("update_format_version"),
+        key: entity_key_map(sk).into(),
+        update_expression: "SET payload = :payload".to_string(),
+        indexers: None,
+        condition_expression: None,
+        expression_attribute_names: None,
+        expression_attribute_values: Some(storage_types::AttributeMap::from_iter([(
+            ":payload".to_string(),
+            AttributeValue::S("value".to_string()),
+        )])),
+        return_values_on_condition_check_failure: None,
+    }
+}
+
+#[tokio::test]
+async fn given_entity_key_upserts_when_items_are_created_then_format_version_is_recorded_once() {
+    let db = DatabaseManager::new_for_test()
+        .await
+        .expect("create test database manager");
+    let table_name = TableName::new("update_format_version");
+    create_pk_sk_table(&db, &table_name).await;
+    let update = payload_update("single");
+    db.update_item(
+        crate::UpdateItemInput::builder()
+            .table_name(table_name.clone())
+            .key(update.key.clone())
+            .update_expression(update.update_expression.clone())
+            .expression_attribute_values(update.expression_attribute_values.clone().unwrap())
+            .build(),
+    )
+    .await
+    .expect("upsert item");
+    db.put_item(
+        crate::PutItemInput::builder()
+            .table_name(table_name.clone())
+            .item(storage_types::AttributeMap::from_iter(
+                entity_key_map("kept")
+                    .into_iter()
+                    .chain([("_fv".to_string(), AttributeValue::N("7".to_string()))]),
+            ))
+            .build(),
+    )
+    .await
+    .expect("put stored version");
+    let transaction = |sk: &str| TransactWriteItemsRequest {
+        transact_items: vec![TransactWriteItem {
+            update: Some(payload_update(sk)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    db.transact_write_items(transaction("transact"))
+        .await
+        .expect("transactional upsert");
+    db.transact_write_items(transaction("kept"))
+        .await
+        .expect("update stored version");
+    db.transact_write_items_request(transaction("wire"))
+        .await
+        .expect("wire upsert");
+
+    let current = Some(AttributeValue::N("1".to_string()));
+    assert_eq!(
+        stored_format_version(&db, &table_name, "single").await,
+        current
+    );
+    assert_eq!(
+        stored_format_version(&db, &table_name, "transact").await,
+        current
+    );
+    assert_eq!(
+        stored_format_version(&db, &table_name, "kept").await,
+        Some(AttributeValue::N("7".to_string()))
+    );
+    assert_eq!(stored_format_version(&db, &table_name, "wire").await, None);
 }

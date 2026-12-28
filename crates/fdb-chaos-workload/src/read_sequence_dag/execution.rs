@@ -97,11 +97,11 @@ impl ReadSequenceDagWorkload {
         permuted: bool,
     ) -> Result<(), OperationFailure> {
         let request = self.read_sequence_request(&table_name, &index_name, &status, permuted);
-        let plan = plan_read_sequence(&request)
+        let plan = plan_read_sequence(request)
             .map_err(|error| OperationFailure::fatal(format!("plan: {error}")))?;
         let expected = ReadSequenceDagWorkload::expected_result(&status);
         let ordinary = self
-            .run_ordinary_fixture(&provider, &request, &plan)
+            .run_ordinary_fixture(&provider, &plan.request, &plan)
             .await
             .map_err(|failure| match failure {
                 OrdinaryFailure::Native(error) => OperationFailure::from_storage(error),
@@ -112,7 +112,7 @@ impl ReadSequenceDagWorkload {
         self.oracle_checks += 1;
         let shape_id = shape_id(&status);
         let expectation = OperationExpectation {
-            request: &request,
+            request: &plan.request,
             expected: &expected,
             ordinary: &ordinary,
             shape_id,

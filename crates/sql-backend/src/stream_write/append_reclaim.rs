@@ -10,16 +10,16 @@ pub(crate) async fn delete_table_appends<A: SqlAttempt>(
     engine: impl SqlLayout,
     history: TableHistoryId,
 ) -> StorageResult<TableReclaimStep> {
-    let counts = attempt
+    let [items, cursors, sequence] = attempt
         .execute_batch_exact(super::sql_statements::delete_table_appends(engine, history))
         .await?
-        .into_array::<4>()?;
-    if counts[..3].iter().any(|count| *count > 64) || counts[3] > 1 {
+        .into_array::<3>()?;
+    if items > 64 || cursors > 64 || sequence > 1 {
         return Err(StorageError::internal(
             "SQL append reclaim count is out of range",
         ));
     }
-    Ok(if counts[..3].contains(&64) {
+    Ok(if items == 64 || cursors == 64 {
         TableReclaimStep::Advanced
     } else {
         TableReclaimStep::Complete

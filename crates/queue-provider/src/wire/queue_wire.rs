@@ -11,7 +11,7 @@ use crate::{
     PublishMessageRequest, PurgeQueueRequest, QueueResult, ReceiveMessageRequest,
     ReceiveMessageResponse, SQS_INVALID_ACTION_ERROR_TYPE, SQS_INVALID_PARAMETER_VALUE_ERROR_TYPE,
     SendMessageBatchRequest, SendMessageBatchResponse, SendMessageRequest, SendMessageResponse,
-    SetQueueAttributesRequest, TagQueueRequest, UntagQueueRequest,
+    SetQueueAttributesRequest, TagQueueRequest, UntagQueueRequest, UpdateMessageSnapshotRequest,
     request_validation::QueueRequestValidation,
 };
 
@@ -32,7 +32,7 @@ impl QueueProtocol {
     /// in JSON.
     #[must_use]
     pub fn of(content_type: Option<&str>) -> Self {
-        if content_type.is_some_and(|value| value.starts_with(QUERY_CONTENT_TYPE)) {
+        if has_media_type(content_type, QUERY_CONTENT_TYPE) {
             Self::Query
         } else {
             Self::Json
@@ -84,16 +84,13 @@ pub fn decode_wire_request(
 ) -> Result<QueueWireRequest, QueueWireRejection> {
     let protocol = QueueProtocol::of(parts.content_type);
     let request = match protocol {
-        QueueProtocol::Json if is_json_content_type(parts.content_type) => {
+        QueueProtocol::Json if has_media_type(parts.content_type, JSON_CONTENT_TYPE) => {
             super::json::decode(parts.target, parts.body, parts.queue_url)
         }
         QueueProtocol::Json => Err(HttpApiError::aws_query_error(
-            SQS_INVALID_PARAMETER_VALUE_ERROR_TYPE,
-            format!(
-                "The content type {} is not supported.",
-                parts.content_type.unwrap_or_default()
-            ),
-            400,
+            "UnknownOperationException",
+            "",
+            404,
         )),
         QueueProtocol::Query => super::query::decode(parts.body, parts.queue_url),
     };
@@ -163,8 +160,17 @@ pub fn encode_error(
     response
 }
 
-pub(crate) fn is_json_content_type(content_type: Option<&str>) -> bool {
-    content_type.is_some_and(|value| value.starts_with(JSON_CONTENT_TYPE))
+/// Compare the complete media type, without its parameters. HTTP type and
+/// subtype tokens are case-insensitive (RFC 9110 section 8.3.1).
+fn has_media_type(content_type: Option<&str>, expected: &str) -> bool {
+    content_type.is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim_matches([' ', '\t'])
+            .eq_ignore_ascii_case(expected)
+    })
 }
 
 /// A typed decode error. A missing required member is 400 `MissingParameter`
@@ -192,6 +198,22 @@ pub(crate) fn members_error(action: QueueAction, error: &MembersError) -> HttpAp
             400,
         );
     }
+    if matches!(error.path().iter().next(), Some(serde_path_to_error::Segment::Map { key }) if key == "MessageAttributeNames")
+    {
+        let message = if text.contains("expected a string")
+            && (text.starts_with("invalid type: integer")
+                || text.starts_with("invalid type: floating point"))
+        {
+            "NUMBER_VALUE cannot be converted to String"
+        } else if text.contains("expected a string")
+            && (text.starts_with("invalid type: map") || text.starts_with("invalid type: sequence"))
+        {
+            "Start of structure or map found where not expected"
+        } else {
+            "Unexpected field type"
+        };
+        return HttpApiError::aws_query_error("SerializationException", message, 400);
+    }
     // The serde text names Rust types; the client gets only the class.
     HttpApiError::aws_query_error(
         SQS_INVALID_PARAMETER_VALUE_ERROR_TYPE,
@@ -214,7 +236,7 @@ pub(crate) fn invalid_action(name: Option<&str>) -> HttpApiError {
 pub struct ValidatedQueueRequest<T>(T);
 
 impl<T: QueueRequestValidation> ValidatedQueueRequest<T> {
-    pub fn new(request: T) -> QueueResult<Self> {
+    pub fn new(mut request: T) -> QueueResult<Self> {
         request.validate_request()?;
         Ok(Self(request))
     }
@@ -234,8 +256,90 @@ impl<T> std::ops::Deref for ValidatedQueueRequest<T> {
     }
 }
 
+/// The bytes validated at the protocol boundary must not change before send.
+pub type ValidatedMessage = ValidatedQueueRequest<crate::QueueMessage>;
+
+impl TryFrom<crate::QueueMessage> for ValidatedMessage {
+    type Error = crate::QueueError;
+
+    fn try_from(mut message: crate::QueueMessage) -> QueueResult<Self> {
+        message.validate_for_send()?;
+        Ok(Self(message))
+    }
+}
+
+impl ValidatedQueueRequest<SendMessageRequest> {
+    pub fn into_message(self, now: storage_types::TimestampMillis) -> ValidatedMessage {
+        ValidatedQueueRequest(crate::queue_message_for_send(self.0, now))
+    }
+}
+
+impl ValidatedQueueRequest<PublishMessageRequest> {
+    pub fn into_message(self, now: storage_types::TimestampMillis) -> ValidatedMessage {
+        let mut message = crate::queue_message_for_send(self.0.message, now);
+        message.message_id = self.0.message_id;
+        ValidatedQueueRequest(message)
+    }
+}
+
+impl crate::SendMessageBatchRequestEntry {
+    pub fn into_message(
+        mut self,
+        position: usize,
+        queue_url: &str,
+        now: storage_types::TimestampMillis,
+    ) -> QueueResult<ValidatedMessage> {
+        let message_group_id = self.validate(position)?;
+        let request = SendMessageRequest {
+            queue_url: queue_url.to_owned(),
+            message_body: self.message_body,
+            delay_seconds: self.delay_seconds,
+            message_attributes: self.message_attributes,
+            message_system_attributes: self.message_system_attributes,
+            message_deduplication_id: None,
+            message_group_id,
+        };
+        Ok(ValidatedQueueRequest(request).into_message(now))
+    }
+}
+
 macro_rules! queue_actions {
-    ($($action:ident($request:ty)),+ $(,)?) => {
+    (@ignore $response:ty) => { _ };
+    (@binding $result:ident, $response:ty) => { $result };
+    (@body $result:ident) => { b"{}".to_vec() };
+    (@body $result:ident, $response:ty) => { serde_json::to_vec($result).unwrap_or_default() };
+    (@query $result:ident) => { None };
+    (@query $result:ident, $response:ty) => { Some($result) };
+    (@url $request:ident) => { None };
+    (@url $request:ident, $($field:ident).+) => { Some(&$request.$($field).+) };
+    ($($action:ident($request:ty $(, $($queue_url:ident).+)?) => $method:ident, $checked:ident, $result:ty, [$($response:ty)?], $mode:ident;)+) => {
+        #[derive(Clone)]
+        #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+        pub enum QueueResponse {
+            $($action $(($response))?,)+
+        }
+
+        impl QueueResponse {
+            pub(super) fn json_body(&self) -> Vec<u8> {
+                match self {
+                    $(Self::$action $( (queue_actions!(@binding _result, $response)) )? => queue_actions!(@body _result $(, $response)?),)+
+                }
+            }
+
+            pub(super) fn query_result(&self) -> Option<&dyn super::query_xml::QueryResult> {
+                match self {
+                    $(Self::$action $( (queue_actions!(@binding _result, $response)) )? => queue_actions!(@query _result $(, $response)?),)+
+                }
+            }
+
+            #[must_use]
+            pub const fn action(&self) -> QueueAction {
+                match self {
+                    $(Self::$action $( (queue_actions!(@ignore $response)) )? => QueueAction::$action,)+
+                }
+            }
+        }
+
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum QueueAction {
             $($action,)+
@@ -273,7 +377,9 @@ macro_rules! queue_actions {
 
             /// The `QueueUrl` member of a request that names one queue.
             pub fn queue_url(&self) -> Option<&str> {
-                queue_url_of(self)
+                match self {
+                    $(Self::$action(_request) => queue_actions!(@url _request $(, $($queue_url).+)?),)+
+                }
             }
 
             /// Decode the members of `action` into its typed request and
@@ -292,27 +398,36 @@ macro_rules! queue_actions {
     };
 }
 
-queue_actions!(
-    CreateQueue(CreateQueueRequest),
-    DeleteQueue(DeleteQueueRequest),
-    ListQueues(ListQueuesRequest),
-    GetQueueUrl(GetQueueUrlRequest),
-    GetQueueAttributes(GetQueueAttributesRequest),
-    SetQueueAttributes(SetQueueAttributesRequest),
-    PurgeQueue(PurgeQueueRequest),
-    SendMessage(SendMessageRequest),
-    PublishMessage(PublishMessageRequest),
-    SendMessageBatch(SendMessageBatchRequest),
-    ReceiveMessage(ReceiveMessageRequest),
-    DeleteMessage(DeleteMessageRequest),
-    DeleteMessageBatch(DeleteMessageBatchRequest),
-    ChangeMessageVisibility(ChangeMessageVisibilityRequest),
-    ChangeMessageVisibilityBatch(ChangeMessageVisibilityBatchRequest),
-    ListDeadLetterSourceQueues(ListDeadLetterSourceQueuesRequest),
-    TagQueue(TagQueueRequest),
-    UntagQueue(UntagQueueRequest),
-    ListQueueTags(ListQueueTagsRequest),
-);
+/// SQS operation contract shared by wire decoding and manager dispatch.
+#[macro_export]
+macro_rules! queue_operations {
+    ($consumer:ident) => {
+        $consumer! {
+            CreateQueue(CreateQueueRequest) => create_queue, create_queue_checked, CreateQueueResponse, [CreateQueueResponse], traced;
+            DeleteQueue(DeleteQueueRequest, queue_url) => delete_queue, delete_queue_checked, DeleteQueueResponse, [], direct;
+            ListQueues(ListQueuesRequest) => list_queues, list_queues_checked, ListQueuesResponse, [ListQueuesResponse], direct;
+            GetQueueUrl(GetQueueUrlRequest) => get_queue_url, get_queue_url_checked, GetQueueUrlResponse, [GetQueueUrlResponse], direct;
+            GetQueueAttributes(GetQueueAttributesRequest, queue_url) => get_queue_attributes, get_queue_attributes_checked, GetQueueAttributesResponse, [GetQueueAttributesResponse], direct;
+            SetQueueAttributes(SetQueueAttributesRequest, queue_url) => set_queue_attributes, set_queue_attributes_checked, SetQueueAttributesResponse, [], direct;
+            PurgeQueue(PurgeQueueRequest, queue_url) => purge_queue, purge_queue_checked, PurgeQueueResponse, [], direct;
+            SendMessage(SendMessageRequest, queue_url) => send_message, send_message_checked, SendMessageResponse, [SendMessageResponse], traced;
+            PublishMessage(PublishMessageRequest, message.queue_url) => publish_message, publish_message_checked, SendMessageResponse, [SendMessageResponse], traced;
+            SendMessageBatch(SendMessageBatchRequest, queue_url) => send_message_batch, send_message_batch_checked, SendMessageBatchResponse, [SendMessageBatchResponse], direct;
+            ReceiveMessage(ReceiveMessageRequest, queue_url) => receive_message, receive_message_checked, ReceiveMessageResponse, [ReceiveMessageResponse], wait;
+            DeleteMessage(DeleteMessageRequest, queue_url) => delete_message, delete_message_checked, (), [], direct;
+            DeleteMessageBatch(DeleteMessageBatchRequest, queue_url) => delete_message_batch, delete_message_batch_checked, DeleteMessageBatchResponse, [DeleteMessageBatchResponse], direct;
+            ChangeMessageVisibility(ChangeMessageVisibilityRequest, queue_url) => change_message_visibility, change_message_visibility_checked, (), [], direct;
+            ChangeMessageVisibilityBatch(ChangeMessageVisibilityBatchRequest, queue_url) => change_message_visibility_batch, change_message_visibility_batch_checked, ChangeMessageVisibilityBatchResponse, [ChangeMessageVisibilityBatchResponse], direct;
+            ListDeadLetterSourceQueues(ListDeadLetterSourceQueuesRequest, queue_url) => list_dead_letter_source_queues, list_dead_letter_source_queues_checked, ListDeadLetterSourceQueuesResponse, [ListDeadLetterSourceQueuesResponse], direct;
+            TagQueue(TagQueueRequest, queue_url) => tag_queue, tag_queue_checked, (), [], direct;
+            UntagQueue(UntagQueueRequest, queue_url) => untag_queue, untag_queue_checked, (), [], direct;
+            UpdateMessageSnapshot(UpdateMessageSnapshotRequest, queue_url) => update_message_snapshot, update_message_snapshot_checked, (), [], direct;
+            ListQueueTags(ListQueueTagsRequest, queue_url) => list_queue_tags, list_queue_tags_checked, ListQueueTagsResponse, [ListQueueTagsResponse], direct;
+        }
+    };
+}
+
+queue_operations!(queue_actions);
 
 /// The members of one request in one protocol.
 pub(crate) trait RequestMembers {
@@ -326,81 +441,4 @@ fn validated<T: QueueRequestValidation>(
     request: T,
 ) -> Result<ValidatedQueueRequest<T>, HttpApiError> {
     ValidatedQueueRequest::new(request).map_err(HttpApiError::from)
-}
-
-fn queue_url_of(request: &QueueRequest) -> Option<&str> {
-    match request {
-        QueueRequest::CreateQueue(_)
-        | QueueRequest::ListQueues(_)
-        | QueueRequest::GetQueueUrl(_) => None,
-        QueueRequest::DeleteQueue(request) => Some(&request.0.queue_url),
-        QueueRequest::GetQueueAttributes(request) => Some(&request.0.queue_url),
-        QueueRequest::SetQueueAttributes(request) => Some(&request.0.queue_url),
-        QueueRequest::PurgeQueue(request) => Some(&request.0.queue_url),
-        QueueRequest::SendMessage(request) => Some(&request.0.queue_url),
-        QueueRequest::PublishMessage(request) => Some(&request.0.message.queue_url),
-        QueueRequest::SendMessageBatch(request) => Some(&request.0.queue_url),
-        QueueRequest::ReceiveMessage(request) => Some(&request.0.queue_url),
-        QueueRequest::DeleteMessage(request) => Some(&request.0.queue_url),
-        QueueRequest::DeleteMessageBatch(request) => Some(&request.0.queue_url),
-        QueueRequest::ChangeMessageVisibility(request) => Some(&request.0.queue_url),
-        QueueRequest::ChangeMessageVisibilityBatch(request) => Some(&request.0.queue_url),
-        QueueRequest::ListDeadLetterSourceQueues(request) => Some(&request.0.queue_url),
-        QueueRequest::TagQueue(request) => Some(&request.0.queue_url),
-        QueueRequest::UntagQueue(request) => Some(&request.0.queue_url),
-        QueueRequest::ListQueueTags(request) => Some(&request.0.queue_url),
-    }
-}
-
-/// One success result per `QueueAction`. Actions with no result carry
-/// nothing.
-#[derive(Clone)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub enum QueueResponse {
-    CreateQueue(CreateQueueResponse),
-    DeleteQueue,
-    ListQueues(ListQueuesResponse),
-    GetQueueUrl(GetQueueUrlResponse),
-    GetQueueAttributes(GetQueueAttributesResponse),
-    SetQueueAttributes,
-    PurgeQueue,
-    SendMessage(SendMessageResponse),
-    PublishMessage(SendMessageResponse),
-    SendMessageBatch(SendMessageBatchResponse),
-    ReceiveMessage(ReceiveMessageResponse),
-    DeleteMessage,
-    DeleteMessageBatch(DeleteMessageBatchResponse),
-    ChangeMessageVisibility,
-    ChangeMessageVisibilityBatch(ChangeMessageVisibilityBatchResponse),
-    ListDeadLetterSourceQueues(ListDeadLetterSourceQueuesResponse),
-    TagQueue,
-    UntagQueue,
-    ListQueueTags(ListQueueTagsResponse),
-}
-
-impl QueueResponse {
-    #[must_use]
-    pub const fn action(&self) -> QueueAction {
-        match self {
-            Self::CreateQueue(_) => QueueAction::CreateQueue,
-            Self::DeleteQueue => QueueAction::DeleteQueue,
-            Self::ListQueues(_) => QueueAction::ListQueues,
-            Self::GetQueueUrl(_) => QueueAction::GetQueueUrl,
-            Self::GetQueueAttributes(_) => QueueAction::GetQueueAttributes,
-            Self::SetQueueAttributes => QueueAction::SetQueueAttributes,
-            Self::PurgeQueue => QueueAction::PurgeQueue,
-            Self::SendMessage(_) => QueueAction::SendMessage,
-            Self::PublishMessage(_) => QueueAction::PublishMessage,
-            Self::SendMessageBatch(_) => QueueAction::SendMessageBatch,
-            Self::ReceiveMessage(_) => QueueAction::ReceiveMessage,
-            Self::DeleteMessage => QueueAction::DeleteMessage,
-            Self::DeleteMessageBatch(_) => QueueAction::DeleteMessageBatch,
-            Self::ChangeMessageVisibility => QueueAction::ChangeMessageVisibility,
-            Self::ChangeMessageVisibilityBatch(_) => QueueAction::ChangeMessageVisibilityBatch,
-            Self::ListDeadLetterSourceQueues(_) => QueueAction::ListDeadLetterSourceQueues,
-            Self::TagQueue => QueueAction::TagQueue,
-            Self::UntagQueue => QueueAction::UntagQueue,
-            Self::ListQueueTags(_) => QueueAction::ListQueueTags,
-        }
-    }
 }

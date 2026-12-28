@@ -1,0 +1,190 @@
+[
+  {
+    "operation": "echo",
+    "path": "/FrozenService/echo",
+    "input": {
+      "value": 7
+    },
+    "status": 200,
+    "body": {
+      "value": 7
+    },
+    "headers": {
+      "content-type": "application/json"
+    },
+    "commands": [
+      "Input",
+      "Output"
+    ],
+    "notifications": []
+  },
+  {
+    "operation": "increment",
+    "path": "/FrozenObject/{key}/increment",
+    "input": null,
+    "status": 200,
+    "body": 1,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "commands": [
+      "Input",
+      "GetEagerState",
+      "SetState",
+      "Output"
+    ],
+    "notifications": []
+  },
+  {
+    "operation": "sleep",
+    "path": "/FrozenService/sleep",
+    "input": 7,
+    "status": 200,
+    "body": 7,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "commands": [
+      "Input",
+      "Sleep",
+      "Output"
+    ],
+    "notifications": [
+      "TimerFired"
+    ]
+  },
+  {
+    "operation": "chain",
+    "path": "/FrozenService/chain",
+    "input": 3,
+    "status": 200,
+    "body": 3,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "commands": [
+      "Input",
+      "Call",
+      "Output"
+    ],
+    "notifications": [
+      "CallResult",
+      "ChildId"
+    ]
+  },
+  {
+    "operation": "fanout",
+    "path": "/FrozenService/fanout",
+    "input": 7,
+    "status": 200,
+    "body": [
+      7,
+      7,
+      7,
+      7,
+      7,
+      7,
+      7,
+      7,
+      7,
+      7
+    ],
+    "headers": {
+      "content-type": "application/json"
+    },
+    "commands": [
+      "Input",
+      "Call",
+      "Call",
+      "Call",
+      "Call",
+      "Call",
+      "Call",
+      "Call",
+      "Call",
+      "Call",
+      "Call",
+      "Output"
+    ],
+    "notifications": [
+      "CallResult",
+      "CallResult",
+      "CallResult",
+      "CallResult",
+      "CallResult",
+      "CallResult",
+      "CallResult",
+      "CallResult",
+      "CallResult",
+      "CallResult",
+      "ChildId",
+      "ChildId",
+      "ChildId",
+      "ChildId",
+      "ChildId",
+      "ChildId",
+      "ChildId",
+      "ChildId",
+      "ChildId",
+      "ChildId"
+    ]
+  },
+  {
+    "operation": "workflow",
+    "path": "/FrozenWorkflow/{key}/run",
+    "input": null,
+    "status": 200,
+    "body": 7,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "commands": [
+      "Input",
+      "GetPromise",
+      "Output"
+    ],
+    "notifications": [
+      "PromiseValue"
+    ]
+  },
+  {
+    "operation": "callback",
+    "path": "/FrozenService/callback",
+    "input": 7,
+    "status": 200,
+    "body": {
+      "value": 7,
+      "statuses": [
+        202,
+        202
+      ]
+    },
+    "headers": {
+      "content-type": "application/json"
+    },
+    "commands": [
+      "Input",
+      "Run",
+      "Output"
+    ],
+    "notifications": [
+      "RunResult",
+      "Signal"
+    ]
+  },
+  {
+    "operation": "delayed",
+    "path": "/FrozenService/echo/send?delay=1s",
+    "input": 7,
+    "status": 200,
+    "body": 7,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "commands": [
+      "Input",
+      "Output"
+    ],
+    "notifications": []
+  }
+]

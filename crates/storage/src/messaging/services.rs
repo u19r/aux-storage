@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use pubsub::{DeliveryRunner, DeliveryRunnerConfig, DeliveryWake, PubsubManager};
-use queue::{QueueManager, QueueWakeHandle};
+use queue::{QueueManager, ReceiveWakeHandle};
 use storage_types::{MessagingIdentity, StorageError, StorageResult};
 
 use super::settings::{MessagingConfig, PubsubServiceConfig};
@@ -119,7 +119,7 @@ fn pubsub_manager(
     identity: &MessagingIdentity,
     settings: &PubsubServiceConfig,
     wake: &DeliveryWake,
-    queue_wake: Option<QueueWakeHandle>,
+    queue_wake: Option<ReceiveWakeHandle>,
 ) -> StorageResult<Arc<PubsubManager>> {
     let builder = PubsubManager::builder()
         .provider(provider)

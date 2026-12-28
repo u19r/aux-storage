@@ -18,9 +18,10 @@ impl ExpirationAttemptState {
         &mut self,
         bound: Option<(ExpirationTarget, Arc<BoundTableInfo>)>,
     ) -> Option<ExpirationTarget> {
-        self.target = bound.as_ref().map(|(target, _)| target.clone());
-        self.table = bound.map(|(_, table)| table);
-        self.target.clone()
+        let (target, table) = bound.unzip();
+        self.target = target.clone();
+        self.table = table;
+        target
     }
 
     pub fn table(&self) -> StorageResult<Arc<BoundTableInfo>> {

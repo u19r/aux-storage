@@ -1,0 +1,92 @@
+[
+  {
+    "candidates": [
+      ["{\"client\":{\"ip\":\"10.1.2.3\"},\"which\":\"cidr_match\"}", []],
+      ["{\"client\":{\"vip\":true},\"which\":\"vip_match\"}", []],
+      ["{\"client\":{\"ip\":\"192.168.1.1\",\"vip\":false},\"which\":\"neither\"}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_or_of_cidr_and_value_when_published_then_either_branch_delivers",
+        "aws_sources": ["behavioral/sns/check_filter_policy_message_body_scope_cidr_and_or_conjunction_decide_delivery.py"],
+        "policy": "{\"$or\":[{\"client\":{\"ip\":[{\"cidr\":\"10.0.0.0/8\"}]}},{\"client\":{\"vip\":[true]}}]}",
+        "scope": "MessageBody",
+        "matches": [true, true, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"order\":{\"total\":150},\"tag\":\"ok\",\"which\":\"match\"}", []],
+      ["{\"order\":{\"total\":50},\"tag\":\"ok\",\"which\":\"fail_numeric\"}", []],
+      ["{\"order\":{\"status\":\"shipped\",\"total\":150},\"tag\":\"ok\",\"which\":\"fail_exists\"}", []],
+      ["{\"order\":{\"total\":150},\"tag\":\"blocked\",\"which\":\"fail_anything_but\"}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_numeric_exists_and_anything_but_when_published_then_only_the_full_match_delivers",
+        "aws_sources": ["behavioral/sns/check_filter_policy_message_body_scope_numeric_exists_and_anything_but_decide_delivery.py"],
+        "policy": "{\"order\":{\"total\":[{\"numeric\":[\">\",100]}],\"status\":[{\"exists\":false}]},\"tag\":[{\"anything-but\":\"blocked\"}]}",
+        "scope": "MessageBody",
+        "matches": [true, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["number20", [["price", {"Type": "Number", "Value": "20"}]]],
+      ["string20", [["price", {"Type": "String", "Value": "20"}]]],
+      ["number5", [["price", {"Type": "Number", "Value": "5"}]]]
+    ],
+    "filters": [
+      {
+        "name": "typed_price/numeric",
+        "aws_sources": ["behavioral/sns/check_filter_policy_numeric_operator_ignores_a_string_typed_attribute.py", "behavioral/sns/check_subscription_filter_policy_delivery.py"],
+        "policy": "{\"price\":[{\"numeric\":[\">\",10]}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, false, false]
+      },
+      {
+        "name": "typed_price/string",
+        "aws_sources": ["behavioral/sns/check_filter_policy_numeric_operator_ignores_a_string_typed_attribute.py", "behavioral/sns/check_subscription_filter_policy_delivery.py"],
+        "policy": "{\"price\":[\"20\"]}",
+        "scope": "MessageAttributes",
+        "matches": [false, true, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["loose", [["tags", {"Type": "String.Array", "Value": "billing"}]]],
+      ["nested", [["tags", {"Type": "String.Array", "Value": "[{}]"}]]],
+      ["real-array", [["tags", {"Type": "String.Array", "Value": "[\"billing\"]"}]]]
+    ],
+    "filters": [
+      {
+        "name": "array_attributes/invalid_and_valid",
+        "aws_sources": ["behavioral/sns/check_subscription_filter_policy_delivery.py"],
+        "policy": "{\"tags\":[\"billing\"]}",
+        "scope": "MessageAttributes",
+        "matches": [false, false, true]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"tags\":[\"shipping\",\"billing\"]}", []],
+      ["{\"tags\":[\"shipping\",\"audit\"]}", []],
+      ["{\"tags\":\"billing\"}", []],
+      ["not-json", []],
+      ["{\"other\":\"billing\"}", []]
+    ],
+    "filters": [
+      {
+        "name": "body_arrays/scalar_missing_and_invalid",
+        "aws_sources": ["behavioral/sns/check_filter_policy_message_body_scope_matches_array_members_and_withholds_non_json.py"],
+        "policy": "{\"tags\":[\"billing\"]}",
+        "scope": "MessageBody",
+        "matches": [true, false, true, false, false]
+      }
+    ]
+  }
+]

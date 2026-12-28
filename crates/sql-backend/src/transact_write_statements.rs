@@ -18,10 +18,8 @@ pub(super) fn create_receipts(engine: impl SqlLayout) -> SqlStatement {
 
 pub(super) fn read_receipt(engine: impl SqlLayout, token: &str) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "SELECT receipt_blob FROM {relation_sys_transact_receipts} WHERE token = {}",
-            engine.engine().placeholder(1),
-            relation_sys_transact_receipts = engine.relation_name("sys_transact_receipts"),
+        crate::sql_template::sql_template!(engine,
+            "SELECT receipt_blob FROM " ["sys_transact_receipts"], " WHERE token = " {1},
         ),
         vec![SqlValue::Text(token.to_owned())],
     )
@@ -47,11 +45,9 @@ pub(super) fn scan_receipts(
 /// rewritten after the scan survives.
 pub(super) fn delete_receipt(engine: impl SqlLayout, token: &str, receipt: &[u8]) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "DELETE FROM {relation_sys_transact_receipts} WHERE token = {} AND receipt_blob = {}",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            relation_sys_transact_receipts = engine.relation_name("sys_transact_receipts"),
+        crate::sql_template::sql_template!(engine,
+            "DELETE FROM " ["sys_transact_receipts"], " WHERE token = " {1},
+            " AND receipt_blob = " {2},
         ),
         vec![
             SqlValue::Text(token.to_owned()),
@@ -81,12 +77,9 @@ pub(crate) fn counted_receipt(
     )
 }
 
-fn receipt_sql(engine: impl SqlLayout) -> String {
-    format!(
-        "INSERT INTO {relation_sys_transact_receipts} (token, receipt_blob) VALUES ({}, {}) ON \
-         CONFLICT(token) DO UPDATE SET receipt_blob = excluded.receipt_blob",
-        engine.engine().placeholder(1),
-        engine.engine().placeholder(2),
-        relation_sys_transact_receipts = engine.relation_name("sys_transact_receipts"),
+fn receipt_sql(engine: impl SqlLayout) -> std::borrow::Cow<'static, str> {
+    crate::sql_template::sql_template!(engine,
+        "INSERT INTO " ["sys_transact_receipts"], " (token, receipt_blob) VALUES (" {1},
+        ", " {2}, ") ON CONFLICT(token) DO UPDATE SET receipt_blob = excluded.receipt_blob",
     )
 }

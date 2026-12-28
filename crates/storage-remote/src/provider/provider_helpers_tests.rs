@@ -64,6 +64,7 @@ fn table_info() -> StoredTableInfo {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: Default::default(),
         deletion_protection_enabled: false,
@@ -306,4 +307,65 @@ fn measure_borrowed_query_serialization(
         black_box(serde_json::to_vec(&view).expect("borrowed query JSON"));
     }
     guard.finish()
+}
+
+#[test]
+fn given_multi_attribute_remote_cursor_when_converted_then_every_index_and_base_component_survives()
+{
+    let mut table = table_info();
+    table.attribute_definitions.extend([
+        AttributeDefinition {
+            attribute_name: "region_key".into(),
+            attribute_type: KeyAttributeType::S,
+        },
+        AttributeDefinition {
+            attribute_name: "round_key".into(),
+            attribute_type: KeyAttributeType::S,
+        },
+        AttributeDefinition {
+            attribute_name: "binary_key".into(),
+            attribute_type: KeyAttributeType::B,
+        },
+    ]);
+    let index = IndexName::new("by-round");
+    table.global_secondary_indexes = Some(vec![storage_types::GlobalSecondaryIndex {
+        index_name: index.clone(),
+        key_schema: vec![
+            KeySchemaElement {
+                attribute_name: "pk".into(),
+                key_type: KeyType::Hash,
+            },
+            KeySchemaElement {
+                attribute_name: "region_key".into(),
+                key_type: KeyType::Hash,
+            },
+            KeySchemaElement {
+                attribute_name: "round_key".into(),
+                key_type: KeyType::Range,
+            },
+            KeySchemaElement {
+                attribute_name: "binary_key".into(),
+                key_type: KeyType::Range,
+            },
+        ],
+        projection: storage_types::Projection {
+            projection_type: Some(storage_types::ProjectionType::All),
+            non_key_attributes: None,
+        },
+    }]);
+    let key = KeyAttributes::from_iter([
+        ("pk".into(), AttributeValue::S("tenant".into())),
+        ("sk".into(), AttributeValue::N("10".into())),
+        ("region_key".into(), AttributeValue::S("region".into())),
+        (
+            "round_key".into(),
+            AttributeValue::S("quarterfinals".into()),
+        ),
+        ("binary_key".into(), AttributeValue::B("AAA=".into())),
+    ]);
+    let token = remote_key_to_page_token(&key, &table, Some(&index)).unwrap();
+    let decoded = ItemKey::item_key_from_next_page_token(&token, &table, &Some(index))
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded.key_attributes(&table).unwrap(), key);
 }

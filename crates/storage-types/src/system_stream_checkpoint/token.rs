@@ -2,7 +2,6 @@ use std::fmt;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-use utoipa::ToSchema;
 
 use super::{SystemStreamCheckpoint, SystemStreamContractError};
 use crate::{
@@ -20,8 +19,9 @@ const CUTOFF_BYTES: usize = size_of::<i64>();
 /// and needs no retention job. The token is not secret and not tamper-proof;
 /// the provider validates scope, generation and lineage membership against its
 /// catalog before reading from the decoded frontier.
-#[derive(Clone, PartialEq, Eq, ToSchema)]
-#[schema(value_type = String)]
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(value_type = String))]
 pub struct SystemStreamCheckpointToken(String);
 
 impl fmt::Debug for SystemStreamCheckpointToken {

@@ -26,21 +26,20 @@ pub(crate) async fn initialize_table_reclaim<A: SqlAttempt>(
 }
 
 impl<A: SqlAttempt, L: SqlLayout> ReclaimAttempt for SqlCatalogAttempt<'_, A, L> {
-    async fn load_reclaim_target(&mut self) -> StorageResult<Option<TableReclaimTarget>> {
+    async fn load_reclaim_target(
+        &mut self,
+        after: Option<TableHistoryId>,
+    ) -> StorageResult<Option<TableReclaimTarget>> {
         let page = self
             .attempt
             .query(
-                crate::table_reclaim_sql_statements::load_target(self.engine),
+                crate::table_reclaim_sql_statements::load_target(self.engine, after),
                 ReadProtection::Conflict,
                 CATALOG_READ_BYTES,
             )
             .await?;
-        if page.more || page.rows.len() > 1 {
-            return Err(StorageError::internal(
-                "SQL reclaim discovery returned multiple targets",
-            ));
-        }
-        let Some(row) = page.rows.into_iter().next() else {
+        let Some(row) = page.optional_row("SQL reclaim discovery returned multiple targets")?
+        else {
             return Ok(None);
         };
         let target = decode_reclaim_target(row)?;
@@ -78,13 +77,10 @@ impl<A: SqlAttempt, L: SqlLayout> ReclaimAttempt for SqlCatalogAttempt<'_, A, L>
             TableReclaimPhase::MetadataCleanup => {
                 let mut statements = Vec::new();
                 statements.push(SqlStatement::new(
-                    format!(
-                        "DELETE FROM {relation_sys_stream_trim_due_markers} WHERE (due_at, \
-                         scope_id, policy_version) IN (SELECT due_at, scope_id, policy_version \
-                         FROM {relation_sys_stream_trim_due_markers} WHERE scope_id = {} LIMIT 64)",
-                        self.engine.engine().placeholder(1),
-                        relation_sys_stream_trim_due_markers =
-                            self.engine.relation_name("sys_stream_trim_due_markers"),
+                    crate::sql_template::sql_template!(self.engine,
+                        "DELETE FROM " ["sys_stream_trim_due_markers"],
+                        " WHERE (due_at, scope_id, policy_version) IN (SELECT due_at, scope_id, policy_version FROM " ["sys_stream_trim_due_markers"],
+                        " WHERE scope_id = " {1}, " LIMIT 64)",
                     ),
                     vec![SqlValue::Text(storage_provider::table_retention_scope_id(
                         history,
@@ -107,8 +103,14 @@ impl<A: SqlAttempt, L: SqlLayout> ReclaimAttempt for SqlCatalogAttempt<'_, A, L>
                 drop_relation(self.attempt, self.engine.item_table_name(history)).await?;
             }
             TableReclaimPhase::TtlIndex => {}
-            // GSI partial indexes go with the item relation.
-            TableReclaimPhase::GsiProjections | TableReclaimPhase::GsiNameLocks => {}
+            TableReclaimPhase::GsiProjections => {
+                if crate::ordered_index::delete_page(self.attempt, self.engine, history, None)
+                    .await?
+                {
+                    return Ok(TableReclaimStep::Advanced);
+                }
+            }
+            TableReclaimPhase::GsiNameLocks => {}
         }
         Ok(TableReclaimStep::Complete)
     }
@@ -152,11 +154,7 @@ impl<A: SqlAttempt, L: SqlLayout> ReclaimAttempt for SqlCatalogAttempt<'_, A, L>
                 CATALOG_READ_BYTES,
             )
             .await?;
-        if page.more || page.rows.len() > 1 {
-            return Err(StorageError::internal("SQL index binding page is invalid"));
-        }
-        page.rows
-            .first()
+        page.optional_row("SQL index binding page is invalid")?
             .map(|row| {
                 let SqlValue::Blob(bytes) = row.value(ColumnIndex::new(0))? else {
                     return Err(StorageError::internal("SQL index binding type is invalid"));
@@ -170,12 +168,25 @@ impl<A: SqlAttempt, L: SqlLayout> ReclaimAttempt for SqlCatalogAttempt<'_, A, L>
     async fn delete_index_page(
         &mut self,
         history: TableHistoryId,
-        _target: &GsiBuildTarget,
+        target: &GsiBuildTarget,
         native: Option<storage_provider::NativeGsiRetirement>,
     ) -> StorageResult<TableReclaimStep> {
+        if crate::ordered_index::delete_page(
+            self.attempt,
+            self.engine,
+            history,
+            Some(target.incarnation.as_ref()),
+        )
+        .await?
+        {
+            return Ok(TableReclaimStep::Advanced);
+        }
         let Some(native) = native else {
             return Ok(TableReclaimStep::Complete);
         };
+        if native.index.columns.is_empty() {
+            return Ok(TableReclaimStep::Complete);
+        }
         let page = self
             .attempt
             .query(
@@ -232,10 +243,8 @@ async fn drop_relation<A: SqlAttempt>(attempt: &mut A, relation: String) -> Stor
 }
 
 fn decode_reclaim_target(row: crate::SqlRow) -> StorageResult<TableReclaimTarget> {
-    let values: [SqlValue; 2] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("Invalid SQL reclaim target width"))?;
+    let values: [SqlValue; 2] =
+        row.into_columns(|| StorageError::internal("Invalid SQL reclaim target width"))?;
     let [SqlValue::Text(id), SqlValue::Blob(bytes)] = values else {
         return Err(StorageError::internal("Invalid SQL reclaim target types"));
     };

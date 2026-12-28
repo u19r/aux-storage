@@ -44,23 +44,31 @@ impl FoundationDbTestScope {
     /// Passing inherited settings grants no namespace deletion authority.
     pub async fn open_database(settings: FoundationDbSettings) -> StorageResult<DatabaseManager> {
         DatabaseManager::new_with_config_and_runtime_options(
-            StorageConfig {
-                initial_stream_lineages: None,
-                backend_type: StorageBackend::FoundationDb,
-                connection_string: None,
-                file_path: None,
-                sqlite: None,
-                postgres: None,
-                turso: None,
-                rocksdb: None,
-                foundationdb: Some(Self::native_settings(settings)),
-                remote: None,
-            },
-            DatabaseManagerRuntimeOptions::builder()
-                .enable_database_jobs(false)
-                .build(),
+            Self::config(settings),
+            Self::runtime_options(),
         )
         .await
+    }
+
+    fn config(settings: FoundationDbSettings) -> StorageConfig {
+        StorageConfig {
+            initial_stream_lineages: None,
+            backend_type: StorageBackend::FoundationDb,
+            connection_string: None,
+            file_path: None,
+            sqlite: None,
+            postgres: None,
+            turso: None,
+            rocksdb: None,
+            foundationdb: Some(Self::native_settings(settings)),
+            remote: None,
+        }
+    }
+
+    fn runtime_options() -> DatabaseManagerRuntimeOptions {
+        DatabaseManagerRuntimeOptions::builder()
+            .enable_database_jobs(false)
+            .build()
     }
 
     fn native_settings(mut settings: FoundationDbSettings) -> FoundationDbSettings {
@@ -97,3 +105,121 @@ impl FoundationDbTestScope {
         Ok(())
     }
 }
+
+#[cfg(feature = "foundationdb-counters")]
+mod counters {
+    use std::sync::{Arc, Mutex};
+
+    use kv_backend::{KvAccess, KvAccessKind, KvFaultCall, KvFaultProbe, KvNativeEvent, KvStore};
+
+    use super::{
+        DatabaseManager, FoundationDbBackend, FoundationDbTestScope, StorageError, StorageResult,
+    };
+
+    /// Aggregate native work across attempts. No keys or item contents are
+    /// retained.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct FoundationDbReads {
+        pub waves: usize,
+        pub point_keys: usize,
+        pub primary_points: usize,
+        pub mapped_ranges: usize,
+        pub mapped_children: usize,
+        pub parent_key_bytes: usize,
+        pub parent_value_bytes: usize,
+        pub child_key_bytes: usize,
+        pub child_value_bytes: usize,
+        pub tuple_bytes: usize,
+        pub returned_bytes: usize,
+    }
+
+    #[derive(Default)]
+    pub struct FoundationDbReadCounters(Mutex<FoundationDbReads>);
+
+    impl FoundationDbReadCounters {
+        #[must_use]
+        pub fn take(&self) -> FoundationDbReads {
+            std::mem::take(
+                &mut *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        }
+    }
+
+    impl KvFaultProbe for FoundationDbReadCounters {
+        fn fail(&self, _: KvFaultCall) -> Option<StorageError> {
+            None
+        }
+
+        fn observe(&self, event: KvNativeEvent) {
+            let mut counts = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match event {
+                KvNativeEvent::Wave { .. } => counts.waves += 1,
+                KvNativeEvent::KeysRead { requested, .. } => counts.point_keys += requested,
+                KvNativeEvent::MappedRangeRead {
+                    children,
+                    parent_key_bytes,
+                    parent_value_bytes,
+                    child_key_bytes,
+                    child_value_bytes,
+                    tuple_bytes,
+                } => {
+                    counts.mapped_ranges += 1;
+                    counts.mapped_children += children;
+                    counts.parent_key_bytes += parent_key_bytes;
+                    counts.parent_value_bytes += parent_value_bytes;
+                    counts.child_key_bytes += child_key_bytes;
+                    counts.child_value_bytes += child_value_bytes;
+                    counts.tuple_bytes += tuple_bytes;
+                }
+                KvNativeEvent::ReturnedData { bytes, .. } => counts.returned_bytes += bytes,
+                _ => {}
+            }
+        }
+
+        fn observe_access(&self, access: KvAccess<'_>) {
+            if matches!(access.kind, KvAccessKind::Read)
+                && kv_backend::key_family(access.key) == "item"
+            {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .primary_points += 1;
+            }
+        }
+    }
+
+    impl FoundationDbTestScope {
+        pub async fn open_counted_database(
+            &self,
+        ) -> StorageResult<(DatabaseManager, Arc<FoundationDbReadCounters>)> {
+            let counts = Arc::new(FoundationDbReadCounters::default());
+            let backend =
+                FoundationDbBackend::initialize(kv_backend::foundationdb::FoundationDbOptions {
+                    cluster_file: self.settings.cluster_file.as_deref(),
+                    subspace_prefix: self.settings.subspace_prefix.as_deref().map(str::as_bytes),
+                    ..Default::default()
+                })
+                .await?
+                .with_fault_probe(counts.clone());
+            let store =
+                KvStore::initialize_format(backend, storage_types::InitialStreamLineages::ONE)
+                    .await?;
+            let db = DatabaseManager::from_initialized_store(
+                Self::config(self.settings.clone()),
+                crate::InitializedStore::initialize_native(Arc::new(store)),
+                Self::runtime_options(),
+            )
+            .await?;
+            Ok((db, counts))
+        }
+    }
+}
+
+#[cfg(feature = "foundationdb-counters")]
+pub use counters::{FoundationDbReadCounters, FoundationDbReads};

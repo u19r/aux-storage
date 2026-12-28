@@ -535,7 +535,12 @@ async fn given_expired_deadline_when_attempt_starts_then_callback_never_runs_and
  {
     let root = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::default());
-    let backend = open(&root.path().join("store")).with_clock(clock.clone());
+    let mut backend = open(&root.path().join("store")).with_clock(clock.clone());
+    let gate = gated(&mut backend);
+    // Hold the startup sync before its task can run. Its pending hold must
+    // survive expiry, without the rejected attempt adding another one.
+    gate.permits.try_acquire().unwrap().forget();
+    assert_eq!(backend.durability.stats().pending, 1);
     tokio::time::pause();
     let deadline = storage_types::AttemptDeadlines::default().start(DeadlineClass::Write);
     clock.pass(deadline.expires_at).await;
@@ -543,8 +548,11 @@ async fn given_expired_deadline_when_attempt_starts_then_callback_never_runs_and
     let result = put(&backend, deadline, calls.clone(), None).await;
     assert!(unavailable(&result), "{result:?}");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert_eq!(backend.durability.stats().pending, 0);
+    assert_eq!(backend.durability.stats().pending, 1);
+    assert_eq!(gate.synced.load(Ordering::SeqCst), 0);
+    gate.permits.add_permits(1);
     assert_eq!(read(&backend, AttemptMode::ReadOnly).await, None);
+    assert_eq!(backend.durability.stats().pending, 0);
 }
 
 #[tokio::test]
@@ -1032,4 +1040,106 @@ async fn given_read_of_unsynced_write_when_settle_by_passes_then_known_settle_ex
     until(|| backend.durability.stats().pending == 0).await;
     drop(backend);
     tokio::time::resume();
+}
+
+#[tokio::test]
+async fn mixed_read_wave_preserves_order_and_reads_staged_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = open(directory.path());
+    backend.with_attempt(
+        AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write)
+            .start(backend.attempt_deadlines()),
+        |attempt| Box::pin(async move {
+            attempt.native_stage(vec![KvMutation::Put {
+                key: b"mixed/a".to_vec(), value: b"value".to_vec(),
+            }])?;
+            let results = attempt.native_read_wave(&[
+                crate::NativeRead::Point {
+                    key: b"mixed/a".to_vec(), protection: ReadProtection::Conflict,
+                },
+                crate::NativeRead::RangeToFirst {
+                    range: b"mixed/".to_vec()..b"mixed0".to_vec(),
+                    limit: std::num::NonZeroU32::new(1).unwrap(),
+                    conflict: crate::RangeConflict::UpToReturned,
+                },
+                crate::NativeRead::RangeToFirst {
+                    range: b"empty/".to_vec()..b"empty0".to_vec(),
+                    limit: std::num::NonZeroU32::new(1).unwrap(),
+                    conflict: crate::RangeConflict::UpToReturned,
+                },
+            ]).await?;
+            assert_eq!(results.len(), 3);
+            assert!(matches!(&results[0], crate::NativeReadResult::Point(Some(value)) if value == b"value"));
+            assert!(matches!(&results[1], crate::NativeReadResult::Range(page) if page.entries.len() == 1 && page.entries[0].key == b"mixed/a"));
+            assert!(matches!(&results[2], crate::NativeReadResult::Range(page) if page.entries.is_empty() && !page.more));
+            Ok(())
+        }),
+    ).await.unwrap();
+}
+
+#[tokio::test]
+async fn given_serial_writers_when_stamping_keys_and_values_then_stamps_increase_and_match() {
+    let root = tempfile::tempdir().unwrap();
+    let mut backend = open(root.path());
+    let mut previous = None;
+    for _ in 0..2 {
+        let (stamp, commit) = backend
+            .with_committed_attempt(
+                AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write)
+                    .start(backend.attempt_deadlines()),
+                |attempt| {
+                    Box::pin(async move {
+                        let sequence = attempt.native_snapshot_sequence().await?.unwrap() + 1;
+                        let mut stamp = [0; 10];
+                        stamp[..8].copy_from_slice(&sequence.to_be_bytes());
+                        attempt.native_stage_versionstamped(vec![
+                            crate::KvVersionstampedMutation {
+                                prefix: b"ordered/".to_vec(),
+                                user_bytes: [0, 3],
+                                suffix: b"/row".to_vec(),
+                                value: b"payload".to_vec(),
+                            },
+                        ])?;
+                        attempt.native_stage_versionstamped_value(
+                            b"waiting".to_vec(),
+                            vec![0; 14],
+                            2,
+                        )?;
+                        let key = [b"ordered/".as_slice(), &stamp, &[0, 3], b"/row"].concat();
+                        let rows = attempt
+                            .native_read_wave(&[
+                                crate::NativeRead::Point {
+                                    key,
+                                    protection: ReadProtection::Conflict,
+                                },
+                                crate::NativeRead::Point {
+                                    key: b"waiting".to_vec(),
+                                    protection: ReadProtection::Conflict,
+                                },
+                            ])
+                            .await?;
+                        let rows = rows
+                            .into_iter()
+                            .map(|row| match row {
+                                crate::NativeReadResult::Point(value) => value,
+                                _ => panic!("expected physical point"),
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(rows[0].as_deref(), Some(b"payload".as_slice()));
+                        assert_eq!(&rows[1].as_ref().unwrap()[2..12], &stamp);
+                        Ok(stamp)
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit.versionstamp, Some(stamp));
+        assert_eq!(commit.version, None);
+        if let Some(previous) = previous {
+            assert!(stamp > previous);
+        }
+        previous = Some(stamp);
+        drop(backend);
+        backend = open(root.path());
+    }
 }

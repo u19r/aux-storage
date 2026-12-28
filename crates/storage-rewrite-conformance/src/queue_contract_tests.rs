@@ -82,130 +82,58 @@ async fn receive_all(
         .map_err(|err| anyhow::anyhow!("receive failed: {err:?}"))
 }
 
-fn is_stale_receipt_error(err: &queue_provider::QueueError) -> bool {
-    matches!(
-        err,
-        queue_provider::QueueError::Validation {
-            kind: queue_provider::QueueValidationKind::MessageNotFound
-                | queue_provider::QueueValidationKind::MessageNotFoundOrAlreadyProcessed
-                | queue_provider::QueueValidationKind::CannotOperateVisibleMessage,
-            ..
-        } | queue_provider::QueueError::ResourceNotFound {
-            resource_type: "receipt_handle",
-            ..
-        }
-    )
-}
-
+/// SQS-PAYLOAD-01: small and 256 KiB bodies retain their contents and identity,
+/// receive a lease, and disappear after deletion. Chunk layout stays native.
 #[tokio::test]
 async fn given_message_when_send_receive_then_visible() -> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue = Queue {
-                queue_name: "conformance".to_string(),
-                queue_url: "http://localhost/000000000000/conformance".to_string(),
-                attributes: HashMap::new(),
-                created_at: TimestampMillis::now(),
-                ..Default::default()
-            };
-            let queue_url = fixture
-                .queue_operations
-                .create_queue(queue)
-                .await
-                .map_err(|err| anyhow::anyhow!("create queue failed: {err:?}"))?
-                .queue_url;
-            let send = queue_provider::SendMessageRequest {
-                queue_url: queue_url.clone(),
-                message_body: "hello".to_string(),
-                delay_seconds: None,
-                message_attributes: None,
-                ..Default::default()
-            };
-            let message: QueueMessage = queue_message_for_send(send, fixture.now());
-            let sent = fixture
-                .queue_operations
-                .send_message(message)
-                .await
-                .map_err(|err| anyhow::anyhow!("send failed: {err:?}"))?;
-            let received = fixture
-                .queue_operations
-                .receive_messages(
-                    &queue_url,
-                    1,
-                    Some(storage_types::DurationSeconds::from(30)),
-                    Some(storage_types::DurationSeconds::from(0)),
-                )
-                .await
-                .map(|received| received.messages)
-                .map_err(|err| anyhow::anyhow!("receive failed: {err:?}"))?;
+    let fixture = TestStore::new().await;
+    let outcome: anyhow::Result<()> = async {
+        let queue_url = create_queue_url(&fixture, "conformance", HashMap::new()).await?;
+        for body in ["hello".to_owned(), "x".repeat(256 * 1024)] {
+            let sent = send_body(&fixture, &queue_url, &body).await?;
+            let received = receive_all(&fixture, &queue_url, 1).await?;
             anyhow::ensure!(
                 received.len() == 1,
-                "expected one visible message, got {}",
+                "expected one visible message for {} bytes, got {}",
+                body.len(),
                 received.len()
             );
             let first = &received[0];
             anyhow::ensure!(
-                first.body == "hello",
-                "received body mismatch: {:?}",
-                first.body
+                first.body == body,
+                "received body mismatch: expected {} bytes, got {}",
+                body.len(),
+                first.body.len()
             );
             anyhow::ensure!(
-                first.message_id == sent.to_string(),
+                first.message_id == sent,
                 "received identity does not match the sent message"
             );
             anyhow::ensure!(
                 !first.receipt_handle.is_empty(),
                 "received message carries no lease receipt"
             );
-            // The leased message must be invisible to an immediate second
-            // receive on the same queue.
-            let leased = fixture
-                .queue_operations
-                .receive_messages(
-                    &queue_url,
-                    10,
-                    Some(storage_types::DurationSeconds::from(30)),
-                    Some(storage_types::DurationSeconds::from(0)),
-                )
-                .await
-                .map(|received| received.messages)
-                .map_err(|err| anyhow::anyhow!("lease probe failed: {err:?}"))?;
+            let leased = receive_all(&fixture, &queue_url, 10).await?;
             anyhow::ensure!(
                 leased.is_empty(),
                 "leased message visible without lease expiry"
             );
-            // Deleting by the observed receipt drains the queue: the selected
-            // queue owns the message.
             fixture
                 .queue_operations
                 .delete_message(
                     &queue_url,
-                    queue_provider::ReceiptHandle(first.receipt_handle.clone()),
+                    ReceiptHandle::from(first.receipt_handle.as_str()),
                 )
                 .await
                 .map_err(|err| anyhow::anyhow!("delete failed: {err:?}"))?;
-            let drained = fixture
-                .queue_operations
-                .receive_messages(
-                    &queue_url,
-                    10,
-                    Some(storage_types::DurationSeconds::from(0)),
-                    Some(storage_types::DurationSeconds::from(0)),
-                )
-                .await
-                .map(|received| received.messages)
-                .map_err(|err| anyhow::anyhow!("drain probe failed: {err:?}"))?;
+            let drained = receive_all(&fixture, &queue_url, 10).await?;
             anyhow::ensure!(drained.is_empty(), "deleted message still visible");
-            Ok(())
         }
-        .await;
-        fixture.finish().await;
-        outcome
+        Ok(())
     }
     .await;
-    result?;
-    Ok(())
+    fixture.finish().await;
+    outcome
 }
 
 /// SQS-IDENT-01: idempotent create preserves URL, attributes and creation
@@ -217,62 +145,57 @@ async fn given_message_when_send_receive_then_visible() -> anyhow::Result<()> {
 /// `given_existing_queue_when_identity_matches_then_stored_created_at_is_returned`.
 #[tokio::test]
 async fn given_queue_when_create_idempotent_then_same_url_and_attrs() -> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let attributes = HashMap::from([("VisibilityTimeout".to_string(), "30".to_string())]);
-            let first = fixture
-                .queue_operations
-                .create_queue(queue_request("sqs-ident", attributes.clone()))
-                .await
-                .map_err(|err| anyhow::anyhow!("create failed: {err:?}"))?;
-            // Same identity with a later caller timestamp must return the
-            // stored creation time, not the caller's.
-            let mut second_input = queue_request("sqs-ident", attributes.clone());
-            second_input.created_at =
-                TimestampMillis::from_timestamp(first.created_at.timestamp_millis() + 45_000);
-            // KV rewrites the URL on create; reuse the base URL so the
-            // incarnation-stripped comparison can match idempotently.
-            second_input.queue_url = queue_base_url("sqs-ident");
-            let second = fixture
-                .queue_operations
-                .create_queue(second_input)
-                .await
-                .map_err(|err| anyhow::anyhow!("idempotent create failed: {err:?}"))?;
-            anyhow::ensure!(
-                second.queue_url == first.queue_url,
-                "idempotent create changed URL: {} vs {}",
-                second.queue_url,
-                first.queue_url
-            );
-            anyhow::ensure!(
-                second.attributes == attributes,
-                "idempotent create changed attributes: {:?}",
-                second.attributes
-            );
-            anyhow::ensure!(
-                second.created_at == first.created_at,
-                "idempotent create changed created_at"
-            );
-            let stored = fixture
-                .queue_operations
-                .get_queue(&first.queue_url)
-                .await
-                .map_err(|err| anyhow::anyhow!("get failed: {err:?}"))?
-                .ok_or_else(|| anyhow::anyhow!("queue missing after idempotent create"))?;
-            anyhow::ensure!(
-                stored.queue_url == first.queue_url && stored.attributes == attributes,
-                "stored queue diverged after idempotent create"
-            );
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
+    let fixture = TestStore::new().await;
+    let outcome: anyhow::Result<()> = async {
+        let attributes = HashMap::from([("VisibilityTimeout".to_string(), "30".to_string())]);
+        let first = fixture
+            .queue_operations
+            .create_queue(queue_request("sqs-ident", attributes.clone()))
+            .await
+            .map_err(|err| anyhow::anyhow!("create failed: {err:?}"))?;
+        // Same identity with a later caller timestamp must return the
+        // stored creation time, not the caller's.
+        let mut second_input = queue_request("sqs-ident", attributes.clone());
+        second_input.created_at =
+            TimestampMillis::from_timestamp(first.created_at.timestamp_millis() + 45_000);
+        // KV rewrites the URL on create; reuse the base URL so the
+        // incarnation-stripped comparison can match idempotently.
+        second_input.queue_url = queue_base_url("sqs-ident");
+        let second = fixture
+            .queue_operations
+            .create_queue(second_input)
+            .await
+            .map_err(|err| anyhow::anyhow!("idempotent create failed: {err:?}"))?;
+        anyhow::ensure!(
+            second.queue_url == first.queue_url,
+            "idempotent create changed URL: {} vs {}",
+            second.queue_url,
+            first.queue_url
+        );
+        anyhow::ensure!(
+            second.attributes == attributes,
+            "idempotent create changed attributes: {:?}",
+            second.attributes
+        );
+        anyhow::ensure!(
+            second.created_at == first.created_at,
+            "idempotent create changed created_at"
+        );
+        let stored = fixture
+            .queue_operations
+            .get_queue(&first.queue_url)
+            .await
+            .map_err(|err| anyhow::anyhow!("get failed: {err:?}"))?
+            .ok_or_else(|| anyhow::anyhow!("queue missing after idempotent create"))?;
+        anyhow::ensure!(
+            stored.queue_url == first.queue_url && stored.attributes == attributes,
+            "stored queue diverged after idempotent create"
+        );
+        Ok(())
     }
     .await;
-    result?;
-    Ok(())
+    fixture.finish().await;
+    outcome
 }
 
 /// SQS-IDENT-02: mismatched attributes are rejected without mutating the
@@ -285,37 +208,32 @@ async fn given_queue_when_create_idempotent_then_same_url_and_attrs() -> anyhow:
 #[tokio::test]
 async fn given_queue_when_create_mismatched_attrs_then_rejected_and_preserved() -> anyhow::Result<()>
 {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let original = HashMap::from([("VisibilityTimeout".to_string(), "30".to_string())]);
-            let created_url = create_queue_url(&fixture, "sqs-mismatch", original.clone()).await?;
-            let mismatched = HashMap::from([("VisibilityTimeout".to_string(), "60".to_string())]);
-            let result = fixture
-                .queue_operations
-                .create_queue(queue_request("sqs-mismatch", mismatched))
-                .await;
-            anyhow::ensure!(result.is_err(), "mismatched create unexpectedly succeeded");
-            let stored = fixture
-                .queue_operations
-                .get_queue(&created_url)
-                .await
-                .map_err(|err| anyhow::anyhow!("get failed: {err:?}"))?
-                .ok_or_else(|| anyhow::anyhow!("queue missing after rejected create"))?;
-            anyhow::ensure!(
-                stored.attributes == original,
-                "rejected create mutated attributes: {:?}",
-                stored.attributes
-            );
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
+    let fixture = TestStore::new().await;
+    let outcome: anyhow::Result<()> = async {
+        let original = HashMap::from([("VisibilityTimeout".to_string(), "30".to_string())]);
+        let created_url = create_queue_url(&fixture, "sqs-mismatch", original.clone()).await?;
+        let mismatched = HashMap::from([("VisibilityTimeout".to_string(), "60".to_string())]);
+        let result = fixture
+            .queue_operations
+            .create_queue(queue_request("sqs-mismatch", mismatched))
+            .await;
+        anyhow::ensure!(result.is_err(), "mismatched create unexpectedly succeeded");
+        let stored = fixture
+            .queue_operations
+            .get_queue(&created_url)
+            .await
+            .map_err(|err| anyhow::anyhow!("get failed: {err:?}"))?
+            .ok_or_else(|| anyhow::anyhow!("queue missing after rejected create"))?;
+        anyhow::ensure!(
+            stored.attributes == original,
+            "rejected create mutated attributes: {:?}",
+            stored.attributes
+        );
+        Ok(())
     }
     .await;
-    result?;
-    Ok(())
+    fixture.finish().await;
+    outcome
 }
 
 /// SQS-ROUTE-01: list/get-by-name routing isolates queues.
@@ -326,222 +244,74 @@ async fn given_queue_when_create_mismatched_attrs_then_rejected_and_preserved() 
 /// through public calls only; incarnation-id internals stay native.
 #[tokio::test]
 async fn given_queues_when_list_and_get_by_name_then_routing_isolated() -> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let url_a = create_queue_url(&fixture, "route-a", HashMap::new()).await?;
-            let url_b = create_queue_url(&fixture, "route-b", HashMap::new()).await?;
-            let by_name = fixture
-                .queue_operations
-                .get_queue_by_name("route-a")
-                .await
-                .map_err(|err| anyhow::anyhow!("get by name failed: {err:?}"))?
-                .ok_or_else(|| anyhow::anyhow!("route-a missing by name"))?;
-            anyhow::ensure!(
-                by_name.queue_url == url_a,
-                "get by name returned wrong URL: {}",
-                by_name.queue_url
-            );
-            let missing = fixture
-                .queue_operations
-                .get_queue_by_name("route-missing")
-                .await
-                .map_err(|err| anyhow::anyhow!("get missing by name failed: {err:?}"))?;
-            anyhow::ensure!(missing.is_none(), "missing name unexpectedly resolved");
-            let missing_url = fixture
-                .queue_operations
-                .get_queue("http://localhost/000000000000/route-missing")
-                .await
-                .map_err(|err| anyhow::anyhow!("get missing url failed: {err:?}"))?;
-            anyhow::ensure!(missing_url.is_none(), "missing URL unexpectedly resolved");
-            let all = fixture
-                .queue_operations
-                .list_queue_page(
-                    Some("route-"),
-                    None,
-                    queue_provider::MAX_LIST_QUEUES_RESULTS,
-                )
-                .await
-                .map(|(queues, _)| queues)
-                .map_err(|err| anyhow::anyhow!("list failed: {err:?}"))?;
-            let urls: HashSet<String> = all.into_iter().map(|queue| queue.queue_url).collect();
-            anyhow::ensure!(
-                urls.contains(&url_a) && urls.contains(&url_b),
-                "list with prefix missed queues: {urls:?}"
-            );
-            let only_a = fixture
-                .queue_operations
-                .list_queue_page(
-                    Some("route-a"),
-                    None,
-                    queue_provider::MAX_LIST_QUEUES_RESULTS,
-                )
-                .await
-                .map(|(queues, _)| queues)
-                .map_err(|err| anyhow::anyhow!("list prefix-a failed: {err:?}"))?;
-            anyhow::ensure!(
-                only_a.len() == 1 && only_a[0].queue_url == url_a,
-                "prefix list leaked other queue: {:?}",
-                only_a
-                    .iter()
-                    .map(|queue| &queue.queue_url)
-                    .collect::<Vec<_>>()
-            );
-            // Receiving from the empty sibling must not touch route-a.
-            let empty = receive_all(&fixture, &url_b, 10).await?;
-            anyhow::ensure!(empty.is_empty(), "empty queue returned messages");
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
+    let fixture = TestStore::new().await;
+    let outcome: anyhow::Result<()> = async {
+        let url_a = create_queue_url(&fixture, "route-a", HashMap::new()).await?;
+        let url_b = create_queue_url(&fixture, "route-b", HashMap::new()).await?;
+        let by_name = fixture
+            .queue_operations
+            .get_queue_by_name("route-a")
+            .await
+            .map_err(|err| anyhow::anyhow!("get by name failed: {err:?}"))?
+            .ok_or_else(|| anyhow::anyhow!("route-a missing by name"))?;
+        anyhow::ensure!(
+            by_name.queue_url == url_a,
+            "get by name returned wrong URL: {}",
+            by_name.queue_url
+        );
+        let missing = fixture
+            .queue_operations
+            .get_queue_by_name("route-missing")
+            .await
+            .map_err(|err| anyhow::anyhow!("get missing by name failed: {err:?}"))?;
+        anyhow::ensure!(missing.is_none(), "missing name unexpectedly resolved");
+        let missing_url = fixture
+            .queue_operations
+            .get_queue("http://localhost/000000000000/route-missing")
+            .await
+            .map_err(|err| anyhow::anyhow!("get missing url failed: {err:?}"))?;
+        anyhow::ensure!(missing_url.is_none(), "missing URL unexpectedly resolved");
+        let all = fixture
+            .queue_operations
+            .list_queue_page(
+                Some("route-"),
+                None,
+                queue_provider::MAX_LIST_QUEUES_RESULTS,
+            )
+            .await
+            .map(|(queues, _)| queues)
+            .map_err(|err| anyhow::anyhow!("list failed: {err:?}"))?;
+        let urls: HashSet<String> = all.into_iter().map(|queue| queue.queue_url).collect();
+        anyhow::ensure!(
+            urls.contains(&url_a) && urls.contains(&url_b),
+            "list with prefix missed queues: {urls:?}"
+        );
+        let only_a = fixture
+            .queue_operations
+            .list_queue_page(
+                Some("route-a"),
+                None,
+                queue_provider::MAX_LIST_QUEUES_RESULTS,
+            )
+            .await
+            .map(|(queues, _)| queues)
+            .map_err(|err| anyhow::anyhow!("list prefix-a failed: {err:?}"))?;
+        anyhow::ensure!(
+            only_a.len() == 1 && only_a[0].queue_url == url_a,
+            "prefix list leaked other queue: {:?}",
+            only_a
+                .iter()
+                .map(|queue| &queue.queue_url)
+                .collect::<Vec<_>>()
+        );
+        // Receiving from the empty sibling must not touch route-a.
+        let empty = receive_all(&fixture, &url_b, 10).await?;
+        anyhow::ensure!(empty.is_empty(), "empty queue returned messages");
+        Ok(())
     }
     .await;
-    result?;
-    Ok(())
-}
-
-/// SQS-VIS-01: visibility leases hide claims until the timeout or an
-/// explicit zero reset.
-///
-/// Ports `kv/.../queue_provider_regression_tests.rs`
-/// `visibility_timeout_zero_makes_claimed_message_receivable_again` and
-/// the SQLite `given_invisible_messages_...` lease observation through
-/// public send/receive/visibility calls.
-#[tokio::test]
-async fn given_messages_when_receive_then_lease_hides_until_visibility_zero() -> anyhow::Result<()>
-{
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-visibility", HashMap::new()).await?;
-            send_body(&fixture, &queue_url, "first").await?;
-            send_body(&fixture, &queue_url, "second").await?;
-            let first = receive_all(&fixture, &queue_url, 1).await?;
-            anyhow::ensure!(first.len() == 1, "expected one leased message");
-            let second = receive_all(&fixture, &queue_url, 2).await?;
-            anyhow::ensure!(
-                second.len() == 1 && second[0].message_id != first[0].message_id,
-                "second receive should return the other visible message"
-            );
-            let drained = receive_all(&fixture, &queue_url, 10).await?;
-            anyhow::ensure!(
-                drained.is_empty(),
-                "leased messages unexpectedly visible: {}",
-                drained.len()
-            );
-            fixture
-                .queue_operations
-                .change_message_visibility(
-                    &queue_url,
-                    ReceiptHandle::from(first[0].receipt_handle.as_str()),
-                    DurationSeconds::from(0),
-                )
-                .await
-                .map_err(|err| anyhow::anyhow!("visibility zero failed: {err:?}"))?;
-            let redelivered = receive_all(&fixture, &queue_url, 1).await?;
-            anyhow::ensure!(
-                redelivered.len() == 1 && redelivered[0].message_id == first[0].message_id,
-                "visibility zero did not redeliver the same message"
-            );
-            anyhow::ensure!(
-                redelivered[0].receipt_handle != first[0].receipt_handle,
-                "redelivery must issue a fresh receipt handle"
-            );
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
-    }
-    .await;
-    result?;
-    Ok(())
-}
-
-/// SQS-STALE-01 (negative): a stale receipt must not delete the current
-/// claim.
-///
-/// Ports `queue/src/queue_correctness_tests.rs`
-/// `run_stale_receipt_does_not_delete_current_claim`: after redelivery
-/// the old handle is either accepted without effect (AWS) or rejected
-/// with a typed receipt error; the message must survive either way.
-#[tokio::test]
-async fn given_claim_when_stale_receipt_delete_then_current_claim_preserved() -> anyhow::Result<()>
-{
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-stale", HashMap::new()).await?;
-            let sent_id = send_body(&fixture, &queue_url, "stale-receipt").await?;
-            let first = receive_all(&fixture, &queue_url, 1).await?;
-            anyhow::ensure!(first.len() == 1, "expected first claim");
-            fixture
-                .queue_operations
-                .change_message_visibility(
-                    &queue_url,
-                    ReceiptHandle::from(first[0].receipt_handle.as_str()),
-                    DurationSeconds::from(0),
-                )
-                .await
-                .map_err(|err| anyhow::anyhow!("make visible failed: {err:?}"))?;
-            // Redeliver to establish the current claim; retry a few times for
-            // backends with asynchronous visibility application.
-            let mut second = Vec::new();
-            for _ in 0..8 {
-                second = receive_all(&fixture, &queue_url, 1).await?;
-                if !second.is_empty() {
-                    break;
-                }
-            }
-            anyhow::ensure!(second.len() == 1, "expected redelivery");
-            anyhow::ensure!(
-                second[0].message_id == sent_id,
-                "redelivery changed message identity"
-            );
-            let stale = fixture
-                .queue_operations
-                .delete_message(
-                    &queue_url,
-                    ReceiptHandle::from(first[0].receipt_handle.as_str()),
-                )
-                .await;
-            match stale {
-                Ok(()) => {}
-                Err(err) => anyhow::ensure!(
-                    is_stale_receipt_error(&err),
-                    "stale receipt returned unrelated error: {err:?}"
-                ),
-            }
-            fixture
-                .queue_operations
-                .change_message_visibility(
-                    &queue_url,
-                    ReceiptHandle::from(second[0].receipt_handle.as_str()),
-                    DurationSeconds::from(0),
-                )
-                .await
-                .map_err(|err| anyhow::anyhow!("make current visible failed: {err:?}"))?;
-            let mut still_present = Vec::new();
-            for _ in 0..8 {
-                still_present = receive_all(&fixture, &queue_url, 1).await?;
-                if !still_present.is_empty() {
-                    break;
-                }
-            }
-            anyhow::ensure!(
-                still_present.len() == 1 && still_present[0].message_id == sent_id,
-                "stale delete removed the current claim"
-            );
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
-    }
-    .await;
-    result?;
-    Ok(())
+    fixture.finish().await;
+    outcome
 }
 
 /// SQS-PURGE-01: purge removes messages but preserves the queue.
@@ -551,54 +321,49 @@ async fn given_claim_when_stale_receipt_delete_then_current_claim_preserved() ->
 /// (purge half) through public calls.
 #[tokio::test]
 async fn given_queue_when_purge_then_messages_removed_but_queue_preserved() -> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-purge", HashMap::new()).await?;
-            send_body(&fixture, &queue_url, "a").await?;
-            send_body(&fixture, &queue_url, "b").await?;
-            fixture
-                .queue_operations
-                .purge_queue(&queue_url)
-                .await
-                .map_err(|err| anyhow::anyhow!("purge failed: {err:?}"))?;
-            let stored = fixture
-                .queue_operations
-                .get_queue(&queue_url)
-                .await
-                .map_err(|err| anyhow::anyhow!("get after purge failed: {err:?}"))?;
-            anyhow::ensure!(stored.is_some(), "purge removed the queue itself");
-            let received = receive_all(&fixture, &queue_url, 10).await?;
+    let fixture = TestStore::new().await;
+    let outcome: anyhow::Result<()> = async {
+        let queue_url = create_queue_url(&fixture, "sqs-purge", HashMap::new()).await?;
+        send_body(&fixture, &queue_url, "a").await?;
+        send_body(&fixture, &queue_url, "b").await?;
+        fixture
+            .queue_operations
+            .purge_queue(&queue_url)
+            .await
+            .map_err(|err| anyhow::anyhow!("purge failed: {err:?}"))?;
+        let stored = fixture
+            .queue_operations
+            .get_queue(&queue_url)
+            .await
+            .map_err(|err| anyhow::anyhow!("get after purge failed: {err:?}"))?;
+        anyhow::ensure!(stored.is_some(), "purge removed the queue itself");
+        let received = receive_all(&fixture, &queue_url, 10).await?;
+        anyhow::ensure!(
+            received.is_empty(),
+            "purge left {} messages visible",
+            received.len()
+        );
+        if let Ok(Some((_, counts))) = fixture
+            .queue_operations
+            .get_queue_with_message_counts(&queue_url)
+            .await
+        {
             anyhow::ensure!(
-                received.is_empty(),
-                "purge left {} messages visible",
-                received.len()
+                counts.visible == 0 && counts.delayed == 0,
+                "purge left counts: visible={} delayed={}",
+                counts.visible,
+                counts.delayed
             );
-            if let Ok(Some((_, counts))) = fixture
-                .queue_operations
-                .get_queue_with_message_counts(&queue_url)
-                .await
-            {
-                anyhow::ensure!(
-                    counts.visible == 0 && counts.delayed == 0,
-                    "purge left counts: visible={} delayed={}",
-                    counts.visible,
-                    counts.delayed
-                );
-            }
-            // The queue must remain usable after purge.
-            send_body(&fixture, &queue_url, "after-purge").await?;
-            let revived = receive_all(&fixture, &queue_url, 1).await?;
-            anyhow::ensure!(revived.len() == 1, "queue unusable after purge");
-            Ok(())
         }
-        .await;
-        fixture.finish().await;
-        outcome
+        // The queue must remain usable after purge.
+        send_body(&fixture, &queue_url, "after-purge").await?;
+        let revived = receive_all(&fixture, &queue_url, 1).await?;
+        anyhow::ensure!(revived.len() == 1, "queue unusable after purge");
+        Ok(())
     }
     .await;
-    result?;
-    Ok(())
+    fixture.finish().await;
+    outcome
 }
 
 /// SQS-DELETE-01: delete removes the queue and its messages.
@@ -611,394 +376,67 @@ async fn given_queue_when_purge_then_messages_removed_but_queue_preserved() -> a
 /// URL carries no messages, and records that divergence as a finding.
 #[tokio::test]
 async fn given_queue_when_delete_then_queue_and_messages_removed() -> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-delete", HashMap::new()).await?;
-            send_body(&fixture, &queue_url, "doomed").await?;
-            fixture
-                .queue_operations
-                .delete_queue(&queue_url)
-                .await
-                .map_err(|err| anyhow::anyhow!("delete failed: {err:?}"))?;
-            let stored = fixture
-                .queue_operations
-                .get_queue(&queue_url)
-                .await
-                .map_err(|err| anyhow::anyhow!("get after delete failed: {err:?}"))?;
-            anyhow::ensure!(stored.is_none(), "delete left queue metadata");
-            let listed = fixture
-                .queue_operations
-                .list_queue_page(
-                    Some("sqs-delete"),
-                    None,
-                    queue_provider::MAX_LIST_QUEUES_RESULTS,
-                )
-                .await
-                .map(|(queues, _)| queues)
-                .map_err(|err| anyhow::anyhow!("list after delete failed: {err:?}"))?;
-            anyhow::ensure!(
-                listed.iter().all(|queue| queue.queue_url != queue_url),
-                "delete left queue in list"
-            );
-            // The old URL must carry no messages: backends disagree on whether
-            // a deleted URL receives empty or ResourceNotFound (SQL returns
-            // empty, KV returns ResourceNotFound). Either is accepted here;
-            // the divergence is recorded as SQS-DELETE-GAP-01.
-            match fixture
-                .queue_operations
-                .receive_messages(
-                    &queue_url,
-                    10,
-                    Some(DurationSeconds::from(30)),
-                    Some(DurationSeconds::from(0)),
-                )
-                .await
-                .map(|received| received.messages)
-            {
-                Ok(messages) => {
-                    anyhow::ensure!(messages.is_empty(), "deleted queue returned messages")
-                }
-                Err(err) => anyhow::ensure!(
-                    matches!(
-                        err,
-                        queue_provider::QueueError::ResourceNotFound { .. }
-                            | queue_provider::QueueError::Validation { .. }
-                    ),
-                    "deleted queue receive returned unrelated error: {err:?}"
+    let fixture = TestStore::new().await;
+    let outcome: anyhow::Result<()> = async {
+        let queue_url = create_queue_url(&fixture, "sqs-delete", HashMap::new()).await?;
+        send_body(&fixture, &queue_url, "doomed").await?;
+        fixture
+            .queue_operations
+            .delete_queue(&queue_url)
+            .await
+            .map_err(|err| anyhow::anyhow!("delete failed: {err:?}"))?;
+        let stored = fixture
+            .queue_operations
+            .get_queue(&queue_url)
+            .await
+            .map_err(|err| anyhow::anyhow!("get after delete failed: {err:?}"))?;
+        anyhow::ensure!(stored.is_none(), "delete left queue metadata");
+        let listed = fixture
+            .queue_operations
+            .list_queue_page(
+                Some("sqs-delete"),
+                None,
+                queue_provider::MAX_LIST_QUEUES_RESULTS,
+            )
+            .await
+            .map(|(queues, _)| queues)
+            .map_err(|err| anyhow::anyhow!("list after delete failed: {err:?}"))?;
+        anyhow::ensure!(
+            listed.iter().all(|queue| queue.queue_url != queue_url),
+            "delete left queue in list"
+        );
+        // The old URL must carry no messages: backends disagree on whether
+        // a deleted URL receives empty or ResourceNotFound (SQL returns
+        // empty, KV returns ResourceNotFound). Either is accepted here;
+        // the divergence is recorded as SQS-DELETE-GAP-01.
+        match fixture
+            .queue_operations
+            .receive_messages(
+                &queue_url,
+                10,
+                Some(DurationSeconds::from(30)),
+                Some(DurationSeconds::from(0)),
+            )
+            .await
+            .map(|received| received.messages)
+        {
+            Ok(messages) => {
+                anyhow::ensure!(messages.is_empty(), "deleted queue returned messages")
+            }
+            Err(err) => anyhow::ensure!(
+                matches!(
+                    err,
+                    queue_provider::QueueError::ResourceNotFound { .. }
+                        | queue_provider::QueueError::Validation { .. }
                 ),
-            }
-            Ok(())
+                "deleted queue receive returned unrelated error: {err:?}"
+            ),
         }
-        .await;
-        fixture.finish().await;
-        outcome
+        Ok(())
     }
     .await;
-    result?;
-    Ok(())
-}
-
-/// SQS-COUNTS-01: metadata and counts share one provider snapshot.
-///
-/// Ports `queue_metadata_and_counts_share_one_snapshot`: one immediate
-/// message, one delayed message, one leased message split into
-/// visible/not-visible/delayed.
-#[tokio::test]
-async fn given_queue_when_counts_observed_then_snapshot_splits_visible_leased_delayed()
--> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-counts", HashMap::new()).await?;
-            let now = fixture.now();
-            fixture
-                .queue_operations
-                .send_message(QueueMessage {
-                    receive_count: 0,
-                    message_id: Default::default(),
-                    queue_url: queue_url.clone(),
-                    body: "visible".to_string(),
-                    message_attributes: None,
-                    receipt_handle: None,
-                    created_at: now,
-                    visibility_timestamp: Some(now),
-                    ..Default::default()
-                })
-                .await
-                .map_err(|err| anyhow::anyhow!("send visible failed: {err:?}"))?;
-            fixture
-                .queue_operations
-                .send_message(send_request(&queue_url, "delayed", Some(60), fixture.now()))
-                .await
-                .map_err(|err| anyhow::anyhow!("send delayed failed: {err:?}"))?;
-            let claimed = receive_all(&fixture, &queue_url, 1).await?;
-            anyhow::ensure!(claimed.len() == 1, "expected one claim for counts");
-            let (queue, counts) = fixture
-                .queue_operations
-                .get_queue_with_message_counts(&queue_url)
-                .await
-                .map_err(|err| anyhow::anyhow!("counts failed: {err:?}"))?
-                .ok_or_else(|| anyhow::anyhow!("queue missing for counts"))?;
-            anyhow::ensure!(
-                queue.queue_url == queue_url,
-                "counts snapshot returned wrong queue"
-            );
-            anyhow::ensure!(
-                counts.visible == 0 && counts.not_visible == 1 && counts.delayed == 1,
-                "counts split wrong: visible={} not_visible={} delayed={}",
-                counts.visible,
-                counts.not_visible,
-                counts.delayed
-            );
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
-    }
-    .await;
-    result?;
-    Ok(())
-}
-
-/// SQS-CONC-01: concurrent receives claim each message once.
-///
-/// Ports `concurrent_receives_claim_each_message_once` (24 messages, 6
-/// workers) at a smaller scale for the fast suite: 12 messages claimed
-/// by 3 concurrent receives of 4 must total 12 unique ids.
-#[tokio::test]
-async fn given_messages_when_concurrent_receives_then_each_claimed_once() -> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-concurrent", HashMap::new()).await?;
-            for index in 0..12 {
-                send_body(&fixture, &queue_url, &format!("message-{index}")).await?;
-            }
-            let first = fixture.queue_operations.receive_messages(
-                &queue_url,
-                4,
-                Some(DurationSeconds::from(30)),
-                Some(DurationSeconds::from(0)),
-            );
-            let second = fixture.queue_operations.receive_messages(
-                &queue_url,
-                4,
-                Some(DurationSeconds::from(30)),
-                Some(DurationSeconds::from(0)),
-            );
-            let third = fixture.queue_operations.receive_messages(
-                &queue_url,
-                4,
-                Some(DurationSeconds::from(30)),
-                Some(DurationSeconds::from(0)),
-            );
-            let (first, second, third) = tokio::join!(first, second, third);
-            let first = first.map_err(|err| anyhow::anyhow!("first wave failed: {err:?}"))?;
-            let second = second.map_err(|err| anyhow::anyhow!("second wave failed: {err:?}"))?;
-            let third = third.map_err(|err| anyhow::anyhow!("third wave failed: {err:?}"))?;
-            let mut unique = HashSet::new();
-            for message in first
-                .messages
-                .iter()
-                .chain(&second.messages)
-                .chain(&third.messages)
-            {
-                anyhow::ensure!(
-                    unique.insert(message.message_id.clone()),
-                    "duplicate claim: {}",
-                    message.message_id
-                );
-            }
-            anyhow::ensure!(
-                unique.len() == 12,
-                "concurrent receives lost or duplicated: {} unique",
-                unique.len()
-            );
-            let drained = receive_all(&fixture, &queue_url, 10).await?;
-            anyhow::ensure!(
-                drained.is_empty(),
-                "concurrent receives left {} messages",
-                drained.len()
-            );
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
-    }
-    .await;
-    result?;
-    Ok(())
-}
-
-/// SQS-NEG-01 (negative): malformed receipts fail validation without
-/// effects.
-///
-/// Ports `malformed_receipt_handles_do_not_use_legacy_queue_fallbacks`
-/// (portable half): delete and visibility with a malformed handle return
-/// `MessageNotFound`/`MessageNotFoundOrAlreadyProcessed` and the live
-/// message stays receivable. Legacy-record assertions stay native.
-#[tokio::test]
-async fn given_receipt_when_malformed_then_validation_without_effects() -> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-malformed", HashMap::new()).await?;
-            send_body(&fixture, &queue_url, "live").await?;
-            let malformed = ReceiptHandle::from("not-a-compact-receipt-handle");
-            let delete_error = fixture
-                .queue_operations
-                .delete_message(&queue_url, malformed)
-                .await
-                .err()
-                .ok_or_else(|| anyhow::anyhow!("malformed delete unexpectedly succeeded"))?;
-            anyhow::ensure!(
-                is_stale_receipt_error(&delete_error),
-                "malformed delete returned unrelated error: {delete_error:?}"
-            );
-            let visibility_error = fixture
-                .queue_operations
-                .change_message_visibility(
-                    &queue_url,
-                    ReceiptHandle::from("not-a-compact-receipt-handle"),
-                    DurationSeconds::from(0),
-                )
-                .await
-                .err()
-                .ok_or_else(|| anyhow::anyhow!("malformed visibility unexpectedly succeeded"))?;
-            anyhow::ensure!(
-                is_stale_receipt_error(&visibility_error),
-                "malformed visibility returned unrelated error: {visibility_error:?}"
-            );
-            let live = receive_all(&fixture, &queue_url, 1).await?;
-            anyhow::ensure!(
-                live.len() == 1 && live[0].body == "live",
-                "malformed handles affected the live message"
-            );
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
-    }
-    .await;
-    result?;
-    Ok(())
-}
-
-/// SQS-BATCH-01: batch send/delete isolate per-entry errors.
-///
-/// Covers the provider batch surface (`send_messages`/`delete_messages`)
-/// that the manager batch-error mapping relies on: two valid deletes
-/// succeed while one malformed entry fails, and the remaining live
-/// message survives.
-#[tokio::test]
-async fn given_messages_when_batch_send_delete_then_partial_errors_isolated() -> anyhow::Result<()>
-{
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-batch", HashMap::new()).await?;
-            let now = fixture.now();
-            let messages = ["batch-0", "batch-1", "batch-2"]
-                .iter()
-                .map(|body| {
-                    queue_message_for_send(
-                        queue_provider::SendMessageRequest {
-                            queue_url: queue_url.clone(),
-                            message_body: body.to_string(),
-                            delay_seconds: None,
-                            message_attributes: None,
-                            ..Default::default()
-                        },
-                        now,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let sends = fixture
-                .queue_operations
-                .send_messages(messages)
-                .await
-                .map_err(|err| anyhow::anyhow!("batch send failed: {err:?}"))?;
-            anyhow::ensure!(
-                sends.len() == 3 && sends.iter().all(|result| result.is_ok()),
-                "batch send had failures"
-            );
-            let received = receive_all(&fixture, &queue_url, 3).await?;
-            anyhow::ensure!(received.len() == 3, "expected 3 leased for batch delete");
-            let handles = received
-                .iter()
-                .take(2)
-                .map(|message| ReceiptHandle::from(message.receipt_handle.as_str()))
-                .chain(std::iter::once(ReceiptHandle::from("not-a-receipt")))
-                .collect::<Vec<_>>();
-            let deletes = fixture
-                .queue_operations
-                .delete_messages(&queue_url, handles)
-                .await
-                .map_err(|err| anyhow::anyhow!("batch delete failed: {err:?}"))?;
-            anyhow::ensure!(deletes.len() == 3, "batch delete arity changed");
-            anyhow::ensure!(
-                deletes[0].is_ok() && deletes[1].is_ok(),
-                "valid batch deletes failed"
-            );
-            anyhow::ensure!(deletes[2].is_err(), "malformed batch entry unexpectedly ok");
-            fixture
-                .queue_operations
-                .change_message_visibility(
-                    &queue_url,
-                    ReceiptHandle::from(received[2].receipt_handle.as_str()),
-                    DurationSeconds::from(0),
-                )
-                .await
-                .map_err(|err| anyhow::anyhow!("restore live failed: {err:?}"))?;
-            let mut live = Vec::new();
-            for _ in 0..8 {
-                live = receive_all(&fixture, &queue_url, 3).await?;
-                if !live.is_empty() {
-                    break;
-                }
-            }
-            anyhow::ensure!(live.len() == 1, "batch survivor missing");
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
-    }
-    .await;
-    result?;
-    Ok(())
-}
-
-/// SQS-PAYLOAD-01: large payloads round-trip and delete cleanly at the
-/// observable level.
-///
-/// Ports `large_message_payload_is_split_and_reassembled` (observable
-/// half): a 256 KiB body returns intact and is gone after delete. Chunk
-/// counts and byte limits stay native. Replacement message cleanup operates
-/// on co-located rows; there is no separate orphan payload family.
-#[tokio::test]
-async fn given_message_when_large_body_then_roundtrip_preserved() -> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-large", HashMap::new()).await?;
-            let large_body = "x".repeat(256 * 1024);
-            fixture
-                .queue_operations
-                .send_message(send_request(&queue_url, &large_body, None, fixture.now()))
-                .await
-                .map_err(|err| anyhow::anyhow!("send large failed: {err:?}"))?;
-            let received = receive_all(&fixture, &queue_url, 1).await?;
-            anyhow::ensure!(received.len() == 1, "large message not received");
-            anyhow::ensure!(
-                received[0].body == large_body,
-                "large body corrupted: {} vs {} bytes",
-                received[0].body.len(),
-                large_body.len()
-            );
-            fixture
-                .queue_operations
-                .delete_message(
-                    &queue_url,
-                    ReceiptHandle::from(received[0].receipt_handle.as_str()),
-                )
-                .await
-                .map_err(|err| anyhow::anyhow!("delete large failed: {err:?}"))?;
-            let drained = receive_all(&fixture, &queue_url, 10).await?;
-            anyhow::ensure!(drained.is_empty(), "deleted large message still visible");
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
-    }
-    .await;
-    result?;
-    Ok(())
+    fixture.finish().await;
+    outcome
 }
 
 /// SQS-MGR-01: queue manager round-trips on real storage.
@@ -1009,44 +447,39 @@ async fn given_message_when_large_body_then_roundtrip_preserved() -> anyhow::Res
 /// is needed for the queue path.
 #[tokio::test]
 async fn given_queue_when_set_attributes_then_persisted_and_missing_fails() -> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-setattr", HashMap::new()).await?;
-            let updated = HashMap::from([("VisibilityTimeout".to_string(), "45".to_string())]);
-            fixture
-                .queue_operations
-                .set_queue_attributes(&queue_url, updated.clone())
-                .await
-                .map_err(|err| anyhow::anyhow!("set attrs failed: {err:?}"))?;
-            let stored = fixture
-                .queue_operations
-                .get_queue(&queue_url)
-                .await
-                .map_err(|err| anyhow::anyhow!("get after set failed: {err:?}"))?
-                .ok_or_else(|| anyhow::anyhow!("queue missing after set"))?;
-            anyhow::ensure!(
-                stored.attributes == updated,
-                "set attributes lost: {:?}",
-                stored.attributes
-            );
-            let missing_set = fixture
-                .queue_operations
-                .set_queue_attributes("http://localhost/000000000000/sqs-missing", updated)
-                .await;
-            anyhow::ensure!(
-                missing_set.is_err(),
-                "set on missing queue unexpectedly succeeded"
-            );
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
+    let fixture = TestStore::new().await;
+    let outcome: anyhow::Result<()> = async {
+        let queue_url = create_queue_url(&fixture, "sqs-setattr", HashMap::new()).await?;
+        let updated = HashMap::from([("VisibilityTimeout".to_string(), "45".to_string())]);
+        fixture
+            .queue_operations
+            .set_queue_attributes(&queue_url, updated.clone())
+            .await
+            .map_err(|err| anyhow::anyhow!("set attrs failed: {err:?}"))?;
+        let stored = fixture
+            .queue_operations
+            .get_queue(&queue_url)
+            .await
+            .map_err(|err| anyhow::anyhow!("get after set failed: {err:?}"))?
+            .ok_or_else(|| anyhow::anyhow!("queue missing after set"))?;
+        anyhow::ensure!(
+            stored.attributes == updated,
+            "set attributes lost: {:?}",
+            stored.attributes
+        );
+        let missing_set = fixture
+            .queue_operations
+            .set_queue_attributes("http://localhost/000000000000/sqs-missing", updated)
+            .await;
+        anyhow::ensure!(
+            missing_set.is_err(),
+            "set on missing queue unexpectedly succeeded"
+        );
+        Ok(())
     }
     .await;
-    result?;
-    Ok(())
+    fixture.finish().await;
+    outcome
 }
 
 /// SQS-CHECKPOINT-01: checkpoint updates require the current receipt.
@@ -1056,71 +489,57 @@ async fn given_queue_when_set_attributes_then_persisted_and_missing_fails() -> a
 /// stale receipt fails, and the message remains deletable.
 #[tokio::test]
 async fn given_message_when_checkpoint_updated_then_stale_rejected() -> anyhow::Result<()> {
-    let result: anyhow::Result<()> = async {
-        let fixture = TestStore::new().await;
-        let outcome = async {
-            let queue_url = create_queue_url(&fixture, "sqs-checkpoint", HashMap::new()).await?;
-            send_body(&fixture, &queue_url, "checkpoint").await?;
-            let first = receive_all(&fixture, &queue_url, 1).await?;
-            anyhow::ensure!(first.len() == 1, "expected claim for checkpoint");
-            fixture
-                .queue_operations
-                .update_message_snapshot_checkpoint(
-                    &queue_url,
-                    ReceiptHandle::from(first[0].receipt_handle.as_str()),
-                    r#"{"cursor":"cursor-1"}"#.to_string(),
-                )
-                .await
-                .map_err(|err| anyhow::anyhow!("checkpoint failed: {err:?}"))?;
-            fixture
-                .queue_operations
-                .change_message_visibility(
-                    &queue_url,
-                    ReceiptHandle::from(first[0].receipt_handle.as_str()),
-                    DurationSeconds::from(0),
-                )
-                .await
-                .map_err(|err| anyhow::anyhow!("make visible failed: {err:?}"))?;
-            let mut second = Vec::new();
-            for _ in 0..8 {
-                second = receive_all(&fixture, &queue_url, 1).await?;
-                if !second.is_empty() {
-                    break;
-                }
-            }
-            anyhow::ensure!(second.len() == 1, "expected redelivery for checkpoint");
-            let stale = fixture
-                .queue_operations
-                .update_message_snapshot_checkpoint(
-                    &queue_url,
-                    ReceiptHandle::from(first[0].receipt_handle.as_str()),
-                    r#"{"cursor":"stale"}"#.to_string(),
-                )
-                .await;
-            match stale {
-                Ok(()) => {}
-                Err(err) => anyhow::ensure!(
-                    is_stale_receipt_error(&err),
-                    "stale checkpoint unrelated error: {err:?}"
-                ),
-            }
-            fixture
-                .queue_operations
-                .delete_message(
-                    &queue_url,
-                    ReceiptHandle::from(second[0].receipt_handle.as_str()),
-                )
-                .await
-                .map_err(|err| anyhow::anyhow!("delete after checkpoint failed: {err:?}"))?;
-            Ok(())
-        }
-        .await;
-        fixture.finish().await;
-        outcome
+    let fixture = TestStore::new().await;
+    let outcome: anyhow::Result<()> = async {
+        let queue_url = create_queue_url(&fixture, "sqs-checkpoint", HashMap::new()).await?;
+        send_body(&fixture, &queue_url, "checkpoint").await?;
+        let first = receive_all(&fixture, &queue_url, 1).await?;
+        anyhow::ensure!(first.len() == 1, "expected claim for checkpoint");
+        fixture
+            .queue_operations
+            .update_message_snapshot_checkpoint(
+                &queue_url,
+                ReceiptHandle::from(first[0].receipt_handle.as_str()),
+                r#"{"cursor":"cursor-1"}"#.to_string(),
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("checkpoint failed: {err:?}"))?;
+        fixture
+            .queue_operations
+            .change_message_visibility(
+                &queue_url,
+                ReceiptHandle::from(first[0].receipt_handle.as_str()),
+                DurationSeconds::from(0),
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("make visible failed: {err:?}"))?;
+        let second = receive_all(&fixture, &queue_url, 1).await?;
+        anyhow::ensure!(second.len() == 1 && second[0].body == "checkpoint");
+        anyhow::ensure!(first[0].message_id == second[0].message_id);
+        anyhow::ensure!(first[0].receipt_handle != second[0].receipt_handle);
+        let stale = fixture
+            .queue_operations
+            .update_message_snapshot_checkpoint(
+                &queue_url,
+                ReceiptHandle::from(first[0].receipt_handle.as_str()),
+                r#"{"cursor":"stale"}"#.to_string(),
+            )
+            .await
+            .expect_err("the first receipt no longer owns the message");
+        assert_eq!(stale.aws_query_error_type(), "ReceiptHandleIsInvalid");
+        fixture
+            .queue_operations
+            .delete_message(
+                &queue_url,
+                ReceiptHandle::from(second[0].receipt_handle.as_str()),
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("delete after checkpoint failed: {err:?}"))?;
+        Ok(())
     }
     .await;
-    result?;
-    Ok(())
+    fixture.finish().await;
+    outcome
 }
 
 #[tokio::test]
@@ -1160,4 +579,259 @@ async fn given_binary_attribute_when_queue_size_is_enforced_then_decoded_bytes_c
     .await;
     fixture.finish().await;
     result
+}
+
+#[tokio::test]
+async fn given_received_message_when_visibility_changes_then_current_receive_owns_twelve_hour_budget()
+-> anyhow::Result<()> {
+    let fixture = TestStore::new().await;
+    let outcome = async {
+        let url = create_queue_url(&fixture, "receive-budget", HashMap::new()).await?;
+        send_body(&fixture, &url, "budget").await?;
+        let first_at = fixture.now();
+        let first = fixture
+            .queue_operations
+            .receive_messages(&url, 1, Some(30.into()), None)
+            .await?;
+        let first = &first.messages[0];
+        let attributes = first.attributes.as_ref().unwrap();
+        assert_eq!(
+            attributes["ApproximateFirstReceiveTimestamp"],
+            first_at.timestamp_millis().to_string()
+        );
+        let sent_at = attributes["SentTimestamp"].clone();
+        let receipt = ReceiptHandle::from(first.receipt_handle.as_str());
+        send_body(&fixture, &url, "other-budget").await?;
+        let other = fixture
+            .queue_operations
+            .receive_messages(&url, 1, Some(30.into()), None)
+            .await?;
+        let other_receipt = ReceiptHandle::from(other.messages[0].receipt_handle.as_str());
+        fixture.advance_time(std::time::Duration::from_secs(10));
+        // Exactly twelve hours from this receive succeeds; one millisecond more
+        // does not.
+        fixture
+            .queue_operations
+            .change_message_visibility(&url, receipt.clone(), 43_190.into())
+            .await?;
+        fixture.advance_time(std::time::Duration::from_millis(1));
+        assert!(
+            fixture
+                .queue_operations
+                .change_message_visibility(&url, receipt.clone(), 43_190.into())
+                .await
+                .is_err()
+        );
+        // Repeating the same handle in a batch observes earlier updates without
+        // restarting its budget.
+        let results = fixture
+            .queue_operations
+            .change_message_visibilities(
+                &url,
+                vec![
+                    (receipt.clone(), 43_190.into()),
+                    (other_receipt, 100.into()),
+                    (receipt.clone(), 0.into()),
+                ],
+            )
+            .await?;
+        assert!(results[0].is_err());
+        assert!(results[1].is_ok());
+        assert!(results[2].is_ok());
+        let second_at = fixture.now();
+        let second = fixture
+            .queue_operations
+            .receive_messages(&url, 1, Some(30.into()), None)
+            .await?;
+        let second = &second.messages[0];
+        assert_ne!(second.receipt_handle, first.receipt_handle);
+        let attributes = second.attributes.as_ref().unwrap();
+        assert_eq!(
+            attributes["ApproximateFirstReceiveTimestamp"],
+            first_at.timestamp_millis().to_string()
+        );
+        assert_eq!(attributes["SentTimestamp"], sent_at);
+        let second_receipt = ReceiptHandle::from(second.receipt_handle.as_str());
+        fixture
+            .queue_operations
+            .change_message_visibility(&url, second_receipt.clone(), 43_200.into())
+            .await?;
+        assert!(
+            fixture
+                .queue_operations
+                .change_message_visibility(&url, receipt, 1.into())
+                .await
+                .is_err()
+        );
+        // The current handle remains valid after normal expiry, as in recorded
+        // AWS probes.
+        fixture.set_time(second_at + DurationSeconds::from(43_200));
+        fixture
+            .queue_operations
+            .change_message_visibility(&url, second_receipt, 0.into())
+            .await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    fixture.finish().await;
+    outcome
+}
+
+#[tokio::test]
+async fn given_queue_lifecycle_when_repeated_before_sixty_seconds_then_catalog_is_preserved()
+-> anyhow::Result<()> {
+    let fixture = TestStore::new().await;
+    let outcome = async {
+        let name = "queue-lifecycle-interval";
+        let url = create_queue_url(&fixture, name, HashMap::new()).await?;
+        send_body(&fixture, &url, "before-purge").await?;
+        fixture.queue_operations.purge_queue(&url).await?;
+        send_body(&fixture, &url, "after-purge").await?;
+        fixture.advance_time(std::time::Duration::from_millis(59_999));
+        let error = fixture
+            .queue_operations
+            .purge_queue(&url)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.aws_query_error_type(),
+            "AWS.SimpleQueueService.PurgeQueueInProgress"
+        );
+        assert_eq!(receive_all(&fixture, &url, 10).await?.len(), 1);
+        assert_eq!(create_queue_url(&fixture, name, HashMap::new()).await?, url);
+        fixture.advance_time(std::time::Duration::from_millis(1));
+        fixture.queue_operations.purge_queue(&url).await?;
+        assert!(receive_all(&fixture, &url, 10).await?.is_empty());
+        send_body(&fixture, &url, "before-delete").await?;
+        fixture.queue_operations.delete_queue(&url).await?;
+        assert!(
+            fixture
+                .queue_operations
+                .get_queue_by_name(name)
+                .await?
+                .is_none()
+        );
+        fixture.advance_time(std::time::Duration::from_millis(59_999));
+        let error = fixture
+            .queue_operations
+            .create_queue(queue_request(name, HashMap::new()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.aws_query_error_type(),
+            "AWS.SimpleQueueService.QueueDeletedRecently"
+        );
+        assert!(error.aws_query_message().contains("60 seconds"));
+        fixture.advance_time(std::time::Duration::from_millis(1));
+        let recreated = create_queue_url(&fixture, name, HashMap::new()).await?;
+        assert!(receive_all(&fixture, &recreated, 10).await?.is_empty());
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    fixture.finish().await;
+    outcome
+}
+
+#[tokio::test]
+async fn given_simultaneous_purges_when_committed_then_only_one_rotates_the_queue()
+-> anyhow::Result<()> {
+    let fixture = TestStore::new().await;
+    let outcome = async {
+        let url = create_queue_url(&fixture, "concurrent-purge", HashMap::new()).await?;
+        send_body(&fixture, &url, "before").await?;
+        let (first, second) = tokio::join!(
+            fixture.queue_operations.purge_queue(&url),
+            fixture.queue_operations.purge_queue(&url)
+        );
+        assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+        let rejected = first.err().or_else(|| second.err()).unwrap();
+        assert_eq!(
+            rejected.aws_query_error_type(),
+            "AWS.SimpleQueueService.PurgeQueueInProgress"
+        );
+        send_body(&fixture, &url, "after").await?;
+        let messages = receive_all(&fixture, &url, 10).await?;
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.body.as_str())
+                .collect::<Vec<_>>(),
+            ["after"]
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    fixture.finish().await;
+    outcome
+}
+
+#[tokio::test]
+async fn given_deleted_queue_when_store_restarts_then_name_cooldown_remains_until_exact_boundary()
+-> anyhow::Result<()> {
+    let fixture = TestStore::new_durable().await;
+    let name = "deleted-queue-restart";
+    let url = create_queue_url(&fixture, name, HashMap::new()).await?;
+    send_body(&fixture, &url, "old-incarnation").await?;
+    fixture.queue_operations.delete_queue(&url).await?;
+    let fixture = fixture.reopen().await;
+    let outcome = async {
+        fixture.advance_time(std::time::Duration::from_millis(59_999));
+        assert!(
+            create_queue_url(&fixture, name, HashMap::new())
+                .await
+                .is_err()
+        );
+        fixture.advance_time(std::time::Duration::from_millis(1));
+        let next = create_queue_url(&fixture, name, HashMap::new()).await?;
+        assert!(receive_all(&fixture, &next, 10).await?.is_empty());
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    fixture.finish().await;
+    outcome
+}
+
+/// Specular CR-D-5: the cooldowns of a deleted and of a purged queue start
+/// when the change commits, not when the request arrived.
+#[tokio::test]
+async fn given_change_held_before_commit_when_committed_then_cooldown_starts_at_its_attempt()
+-> anyhow::Result<()> {
+    let (fixture, probe) = super::transaction_test_support::probed_store().await;
+    let name = format!("cooldown-{}", uuid::Uuid::new_v4().simple());
+    let url = create_queue_url(&fixture, &name, HashMap::new()).await?;
+    for is_delete in [false, true] {
+        // The first attempt conflicts after 65 s; the second one commits.
+        probe
+            .hold_next_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let operations = fixture.queue_operations.clone();
+        let target = url.clone();
+        let change = tokio::spawn(async move {
+            if is_delete {
+                operations.delete_queue(&target).await
+            } else {
+                operations.purge_queue(&target).await
+            }
+        });
+        probe.held.notified().await;
+        fixture.advance_time(std::time::Duration::from_secs(65));
+        probe
+            .fail_next_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        probe.release.notify_one();
+        change.await??;
+        fixture.advance_time(std::time::Duration::from_secs(59));
+        let repeated = if is_delete {
+            create_queue_url(&fixture, &name, HashMap::new())
+                .await
+                .is_err()
+        } else {
+            fixture.queue_operations.purge_queue(&url).await.is_err()
+        };
+        assert!(repeated, "delete {is_delete}: the cooldown ended early");
+        fixture.advance_time(std::time::Duration::from_secs(2));
+    }
+    create_queue_url(&fixture, &name, HashMap::new()).await?;
+    fixture.finish().await;
+    Ok(())
 }

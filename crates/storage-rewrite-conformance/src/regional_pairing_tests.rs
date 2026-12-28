@@ -341,6 +341,16 @@ async fn given_joining_target_when_read_then_resource_not_found_and_describe_suc
         let error = put(&store, &tgt, "a").await.unwrap_err();
         assert!(is_not_found(&error), "put_item {error:?}");
     }
+    let streams = store
+        .operations
+        .list_streams(storage_types::ListStreamsRequest {
+            table_name: Some(tgt.clone()),
+            limit: None,
+            exclusive_start_stream_arn: None,
+        })
+        .await
+        .unwrap();
+    assert!(streams.streams.is_empty(), "a joining stream is not listed");
     store
         .operations
         .describe_table(storage_types::DescribeTableRequest {
@@ -474,6 +484,16 @@ async fn given_activate_then_active_idempotent_and_scan_rejected() {
         ));
     }
     assert_eq!(state(&store, &tgt, pair).await, Some(PairState::Active));
+    let streams = store
+        .operations
+        .list_streams(storage_types::ListStreamsRequest {
+            table_name: Some(tgt.clone()),
+            limit: None,
+            exclusive_start_stream_arn: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(streams.streams.len(), 1, "an active stream is listed");
     let unknown = activate(&store, &tgt, PairId::generate()).await;
     assert!(
         matches!(
@@ -730,4 +750,73 @@ async fn given_markers_over_two_pages_when_listed_then_keys_decode_in_order() {
 
 fn for_key_attributes(key: &str) -> storage_types::KeyAttributes {
     super::regional_receive_tests::keys(key)
+}
+
+/// Two nodes share one database and keep their own metadata caches.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn given_writer_that_cached_a_joining_replica_when_another_node_activates_it_then_writes_succeed()
+ {
+    let node = TestStore::new_durable().await;
+    let Some(path) = node.sqlite_path().map(str::to_owned) else {
+        node.finish().await;
+        return;
+    };
+    let (src, pair, tgt) = prepared(&node).await;
+    let writer = TestStore::open_sqlite_file(std::path::Path::new(&path)).await;
+    let name = tgt.as_ref();
+    let batch = || {
+        serde_json::from_value::<storage_types::BatchWriteItemRequest>(
+            json!({"RequestItems": {name: [{"PutRequest": {"Item": {"pk": {"S": "batch"}}}}]}}),
+        )
+        .unwrap()
+    };
+    let transaction = || {
+        serde_json::from_value::<storage_types::TransactWriteItemsRequest>(
+            json!({"TransactItems": [{"Put": {"TableName": name, "Item": {"pk": {"S": "tx"}}}}]}),
+        )
+        .unwrap()
+    };
+    // Every refusal leaves the writer's cache holding the Joining replica.
+    for _ in 0..2 {
+        let errors = [
+            put(&writer, &tgt, "k").await.unwrap_err(),
+            writer
+                .operations
+                .batch_write_item(batch())
+                .await
+                .unwrap_err(),
+            writer
+                .operations
+                .transact_write_items(transaction())
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert!(
+                matches!(
+                    error.base_error(),
+                    Some(StorageEnum::ResourceNotFound {
+                        resource_type: "table",
+                        ..
+                    })
+                ),
+                "{error:?}"
+            );
+        }
+    }
+    scan_all(&node, &src, pair, &tgt).await;
+    assert!(matches!(
+        activate(&node, &tgt, pair).await,
+        RegionalResponse::Activated
+    ));
+    put(&writer, &tgt, "k").await.unwrap();
+    writer.operations.batch_write_item(batch()).await.unwrap();
+    writer
+        .operations
+        .transact_write_items(transaction())
+        .await
+        .unwrap();
+    drop(writer);
+    node.finish().await;
 }

@@ -1,6 +1,6 @@
 //! A native TCP forwarding fixture loses selected replies after forwarding the
 //! actual command. Independent native reads still establish its durable result.
-use std::{sync::atomic::Ordering, time::Duration};
+use std::time::Duration;
 
 use storage_types::{AttemptDeadline, AttemptDurability, DeadlineClass, StorageError};
 
@@ -9,7 +9,7 @@ use super::{
     pool::{Manager, Pool},
     test_support::NativeFixture,
 };
-use crate::{SqlAttempt, SqlStatement};
+use crate::{SqlAttempt, SqlStatement, write_batch::WriteShape as _};
 
 async fn open_reply_loss_pool(
     schema: &str,
@@ -46,11 +46,27 @@ async fn open_reply_loss_pool(
     (pool, forwarder)
 }
 
-/// The manual clock moves the deadline: after a sent COMMIT the attempt waits
-/// one grace timer for the answer and then reports unknown; before COMMIT
-/// (a lost ROLLBACK answer) it reports the known abort at once.
-async fn check_lost_reply(commit: bool) {
+#[derive(Clone, Copy)]
+enum Settlement {
+    Commit,
+    BatchCommit,
+    Rollback,
+}
+
+async fn check_lost_reply(settlement: Settlement) {
     let fixture = NativeFixture::open().await;
+    let commit = !matches!(settlement, Settlement::Rollback);
+    if matches!(settlement, Settlement::BatchCommit) {
+        fixture
+            .admin
+            .batch_execute(&format!(
+                "ALTER TABLE {0}.native_commit_probe ADD PRIMARY KEY (value), ADD COLUMN payload \
+                 bigint NOT NULL; CREATE TABLE {0}.sys_system_stream_scope (slot bigint NOT NULL)",
+                fixture.schema
+            ))
+            .await
+            .unwrap();
+    }
     let command: &'static [u8] = if commit { b"COMMIT\0" } else { b"ROLLBACK\0" };
     let (pool, forwarder) = open_reply_loss_pool(&fixture.schema, command).await;
     let client = pool.get().await.unwrap();
@@ -71,12 +87,35 @@ async fn check_lost_reply(commit: bool) {
         None,
         move |attempt| {
             Box::pin(async move {
-                attempt
-                    .execute(SqlStatement::new(
-                        "INSERT INTO native_commit_probe VALUES (1)",
-                        vec![],
-                    ))
-                    .await?;
+                if matches!(settlement, Settlement::BatchCommit) {
+                    let counted = crate::write_batch::UpsertShape::try_new(
+                        vec!["value".into(), "payload".into()],
+                        vec![false, false],
+                        vec!["value".into()],
+                    )?
+                    .render_counted(
+                        crate::SqlEngine::Postgres,
+                        "native_commit_probe",
+                        vec![vec![
+                            crate::SqlValue::Integer(1),
+                            crate::SqlValue::Integer(7),
+                        ]],
+                    )?;
+                    attempt
+                        .finish_write_batch(
+                            vec![counted],
+                            std::num::NonZeroUsize::new(4096).unwrap(),
+                        )
+                        .await?
+                        .map_err(|_| StorageError::internal("unexpected counted failure"))?;
+                } else {
+                    attempt
+                        .execute(SqlStatement::new(
+                            "INSERT INTO native_commit_probe VALUES (1)",
+                            vec![],
+                        ))
+                        .await?;
+                }
                 if commit {
                     Ok(())
                 } else {
@@ -85,13 +124,11 @@ async fn check_lost_reply(commit: bool) {
             })
         },
     ));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while forwarder.commands.load(Ordering::Acquire) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("settlement command forwarded");
+    // Advancing the clock on receipt of the client command could close the
+    // socket before PostgreSQL finished the write. Wait for the server's
+    // answer.
+    forwarder.wait_for_lost_reply().await;
+    assert_eq!(fixture.count_records().await, i64::from(commit));
     tokio::time::pause();
     clock.pass(deadline.expires_at).await;
     if commit {
@@ -122,7 +159,7 @@ async fn check_lost_reply(commit: bool) {
         "a grace timer only after a sent COMMIT"
     );
     assert_eq!(
-        forwarder.commands.load(Ordering::Acquire),
+        forwarder.forwarded_count(),
         1,
         "no second settlement command"
     );
@@ -139,14 +176,14 @@ async fn check_lost_reply(commit: bool) {
 #[ignore = "requires TEST_POSTGRES_DSN"]
 async fn given_submitted_commit_with_lost_reply_when_grace_expires_then_unknown_and_one_durable_write()
  {
-    check_lost_reply(true).await;
+    check_lost_reply(Settlement::Commit).await;
 }
 
 #[tokio::test]
 #[ignore = "requires TEST_POSTGRES_DSN"]
 async fn given_submitted_rollback_with_lost_reply_when_deadline_expires_then_known_abort_without_second_abort()
  {
-    check_lost_reply(false).await;
+    check_lost_reply(Settlement::Rollback).await;
 }
 
 /// The pipelined COMMIT of `finish_write_batch` is a simple query like the
@@ -156,140 +193,5 @@ async fn given_submitted_rollback_with_lost_reply_when_deadline_expires_then_kno
 #[ignore = "requires TEST_POSTGRES_DSN"]
 async fn given_pipelined_batch_commit_with_lost_reply_when_grace_expires_then_unknown_and_one_durable_write()
  {
-    let fixture = NativeFixture::open().await;
-    fixture
-        .admin
-        .batch_execute(&format!(
-            "CREATE TABLE {0}.counted_deadline (value bigint PRIMARY KEY, payload bigint NOT \
-             NULL); CREATE TABLE {0}.sys_system_stream_scope (slot bigint NOT NULL)",
-            fixture.schema
-        ))
-        .await
-        .unwrap();
-    let (pool, forwarder) = open_reply_loss_pool(&fixture.schema, b"COMMIT\0").await;
-    let client = pool.get().await.unwrap();
-    let stopped = client.observe_cleanup();
-    drop(client);
-    let clock = std::sync::Arc::new(crate::test_support::ManualClock::default());
-    let deadline = AttemptDeadline {
-        class: DeadlineClass::Write,
-        expires_at: tokio::time::Instant::now() + Duration::from_secs(30),
-        commit_grace: Duration::from_secs(2),
-    };
-    let task = tokio::spawn(PostgresBackend::run_attempt(
-        pool.clone(),
-        std::sync::Arc::new(storage_common::native_attempt_lifecycle::AttemptLifecycle::new()),
-        (PostgresTransaction::Serializable, None),
-        AttemptDurability::Durable,
-        (deadline, clock.clone()),
-        None,
-        move |attempt| {
-            Box::pin(async move {
-                let counted = crate::write_batch::UpsertShape::try_new(
-                    vec!["value".into(), "payload".into()],
-                    vec![false, false],
-                    vec!["value".into()],
-                )?
-                .render_counted(
-                    crate::SqlEngine::Postgres,
-                    "counted_deadline",
-                    vec![vec![
-                        crate::SqlValue::Integer(1),
-                        crate::SqlValue::Integer(7),
-                    ]],
-                )?;
-                attempt
-                    .finish_write_batch(vec![counted], std::num::NonZeroUsize::new(4096).unwrap())
-                    .await?
-                    .map_err(|_| StorageError::internal("unexpected counted failure"))?;
-                Ok(())
-            })
-        },
-    ));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while forwarder.commands.load(Ordering::Acquire) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("pipelined COMMIT forwarded");
-    let wave_count_sql = format!(
-        "SELECT count(*)::bigint FROM {}.counted_deadline",
-        fixture.schema
-    );
-    let wave_started = std::time::Instant::now();
-    let mut wave_count = fixture
-        .admin
-        .query_one(&wave_count_sql, &[])
-        .await
-        .unwrap()
-        .get::<_, i64>(0);
-    while wave_count != 1 && wave_started.elapsed() < Duration::from_secs(10) {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        wave_count = fixture
-            .admin
-            .query_one(&wave_count_sql, &[])
-            .await
-            .unwrap()
-            .get::<_, i64>(0);
-    }
-    assert_eq!(
-        wave_count,
-        1,
-        "server did not commit the pipelined wave before the client gave up (a code question, not \
-         a test race); last count {wave_count} after {:?}",
-        wave_started.elapsed()
-    );
-    tokio::time::pause();
-    clock.pass(deadline.expires_at).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while clock.sleeps() < 2 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("grace timer started");
-    clock.pass(deadline.settle_by()).await;
-    let result = task.await.unwrap();
-    tokio::time::resume();
-    let error = result.err().unwrap();
-    assert!(error.is_commit_unknown(), "{error:?}");
-    assert_eq!(clock.sleeps(), 2, "a deadline timer and one grace timer");
-    assert_eq!(
-        forwarder.commands.load(Ordering::Acquire),
-        1,
-        "no second settlement command"
-    );
-    assert!(*stopped.borrow(), "response follows actual socket cleanup");
-    assert_eq!(pool.status().size, 0);
-    tokio::time::timeout(Duration::from_secs(10), forwarder.close())
-        .await
-        .unwrap();
-    let count_sql = format!(
-        "SELECT count(*)::bigint FROM {}.counted_deadline",
-        fixture.schema
-    );
-    let started = std::time::Instant::now();
-    let mut count = fixture
-        .admin
-        .query_one(&count_sql, &[])
-        .await
-        .unwrap()
-        .get::<_, i64>(0);
-    while count != 1 && started.elapsed() < Duration::from_secs(10) {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        count = fixture
-            .admin
-            .query_one(&count_sql, &[])
-            .await
-            .unwrap()
-            .get::<_, i64>(0);
-    }
-    assert_eq!(
-        count,
-        1,
-        "durable count after waiting {:?}; last count {count}",
-        started.elapsed()
-    );
-    fixture.close().await;
+    check_lost_reply(Settlement::BatchCommit).await;
 }

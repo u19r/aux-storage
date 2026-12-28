@@ -1,62 +1,16 @@
-use scheduled_bg_jobs::store::{Check, CommitOutcome, Mutation, StoreTransaction};
-use storage_provider::{
-    RawOrderedJobStoreError,
-    job_store::{
-        AtomicCommit, JobCommitError, execute_commit, run_native_job_attempt, settle_native_commit,
-    },
-};
-use storage_types::{AttemptMode, AttemptPlan, DeadlineClass, StorageError};
+use scheduled_bg_jobs::store::{Check, Mutation};
+use storage_provider::job_store::{AtomicCommit, JobCommitError};
+use storage_types::StorageError;
 
-use super::{SqlRawOrderedJobStore, store::decode_many};
+use super::store::decode_many;
 use crate::{
-    ReadProtection, SqlAttempt, SqlBackend, SqlEngine,
+    ReadProtection, SqlAttempt, SqlEngine,
     constants::SCHEDULED_JOB_POINT_READ_BYTES as POINT_READ_BYTES,
 };
 
-pub(super) async fn commit<B: SqlBackend + 'static>(
-    store: &SqlRawOrderedJobStore<B>,
-    transaction: StoreTransaction,
-) -> Result<CommitOutcome, RawOrderedJobStoreError> {
-    settle_native_commit(store.capabilities.max_transaction_duration(), |remaining| {
-        commit_once(store, transaction.clone(), remaining)
-    })
-    .await
-}
-
-async fn commit_once<B: SqlBackend + 'static>(
-    store: &SqlRawOrderedJobStore<B>,
-    transaction: StoreTransaction,
-    remaining: std::time::Duration,
-) -> Result<CommitOutcome, RawOrderedJobStoreError> {
-    let engine = store.engine;
-    let backend = std::sync::Arc::clone(&store.backend);
-    let max_value_bytes = store.capabilities.max_value_bytes();
-    run_native_job_attempt(
-        remaining,
-        store.admission.get().cloned(),
-        move |slot| async move {
-            backend
-                .with_attempt(
-                    AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::BackgroundPage)
-                        .start(backend.attempt_deadlines()),
-                    move |attempt| {
-                        Box::pin(async move {
-                            let mut commit = SqlJobCommit { attempt, engine };
-                            slot.preserve(
-                                execute_commit(&mut commit, &transaction, max_value_bytes).await,
-                            )
-                        })
-                    },
-                )
-                .await
-        },
-    )
-    .await
-}
-
-struct SqlJobCommit<'a, A> {
-    attempt: &'a mut A,
-    engine: SqlEngine,
+pub(super) struct SqlJobCommit<'a, A> {
+    pub(super) attempt: &'a mut A,
+    pub(super) engine: SqlEngine,
 }
 
 impl<A: SqlAttempt> AtomicCommit for SqlJobCommit<'_, A> {
@@ -66,34 +20,27 @@ impl<A: SqlAttempt> AtomicCommit for SqlJobCommit<'_, A> {
         &mut self,
         checks: &[Check],
     ) -> Result<Vec<Option<Vec<u8>>>, Self::Error> {
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(checks.len())
-            .map_err(|_| StorageError::from(storage_types::AttemptFailure::CAPACITY))?;
-        keys.extend(checks.iter().map(|check| check.key().clone()));
         let max_bytes = POINT_READ_BYTES
             .get()
-            .checked_mul(keys.len())
+            .checked_mul(checks.len())
             .and_then(std::num::NonZeroUsize::new)
             .ok_or_else(|| StorageError::internal("scheduled job check byte limit overflowed"))?;
         let page = self
             .attempt
             .query(
-                super::sql_statements::points(self.engine, &keys)?,
+                super::sql_statements::points(self.engine, checks.iter().map(Check::key))?,
                 ReadProtection::Conflict,
                 max_bytes,
             )
             .await?;
-        let values = decode_many(page, &keys, |value: &Vec<u8>| {
+        let values = decode_many(page, checks, Check::key, |value: &Vec<u8>| {
             super::sql_statements::copy_blob(value)
         })?;
         Ok(values)
     }
 
     async fn store_mutations(&mut self, mutations: &[Mutation]) -> Result<(), Self::Error> {
-        let mut statements = Vec::new();
-        statements
-            .try_reserve_exact(mutations.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let mut statements = storage_types::try_vec_with_capacity(mutations.len())?;
         for mutation in mutations {
             statements.push(match mutation {
                 Mutation::Put(key, value) => {

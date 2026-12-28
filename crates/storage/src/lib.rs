@@ -55,41 +55,65 @@ mod constants;
 mod foundationdb_test_scope;
 #[cfg(all(feature = "test-support", feature = "foundationdb"))]
 pub use foundationdb_test_scope::FoundationDbTestScope;
+#[cfg(feature = "foundationdb-counters")]
+pub use foundationdb_test_scope::{FoundationDbReadCounters, FoundationDbReads};
+#[cfg(feature = "test-support")]
+mod native_backend_test_support;
+#[cfg(feature = "test-support")]
+pub use native_backend_test_support::NativeTestBackend;
 mod connection;
 mod database_manager;
+mod entity_envelope_apply;
+#[cfg(test)]
+mod entity_envelope_apply_tests;
+#[cfg(feature = "execution")]
+pub mod execution;
+#[cfg(all(test, feature = "execution", feature = "sqlite"))]
+mod execution_tests;
 #[cfg(all(test, feature = "test-support", feature = "foundationdb"))]
 mod foundationdb_test_scope_tests;
 pub mod messaging;
 pub mod startup;
-mod updated_at_apply;
-#[cfg(test)]
-mod updated_at_apply_tests;
 pub use admission::{
     AdmissionClass, AdmissionConfig, AdmissionOutcome, AdmissionPermit, ControlPermit,
 };
+#[cfg(feature = "fault-injection")]
+pub use database_manager::fault_plan;
 pub use database_manager::{
     CappedEntityCreateOutcome, CappedEntityCreateRejection, CappedStorageError,
-    CreateCappedEntityInput, DatabaseManager, DatabaseManagerRuntimeOptions, DeleteItemInput,
-    DomainEffectAuthorization, PreparedCappedEntityCreate, PutItemEntityEncodeInput, PutItemInput,
-    QueryIndexInput, QueryTableInput, UpdateItemInput,
+    CreateCappedEntityInput, DatabaseManager, DatabaseManagerRuntimeOptions,
+    DeleteCappedEntityInput, DeleteItemInput, DomainEffectAuthorization,
+    PreparedCappedEntityCreate, PutItemEntityEncodeInput, PutItemInput, QueryIndexInput,
+    QueryTableInput, UpdateItemInput,
 };
 pub use storage_types::*;
 
 mod tables;
+#[cfg(test)]
+mod tables_tests;
 pub use tables::Tables;
 
 #[cfg(all(test, feature = "sqlite"))]
 mod contract_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod database_manager_tests;
 #[cfg(test)]
 mod storage_tests;
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "sqlite", feature = "rocksdb")))]
 mod manager_cutover_tests;
 #[cfg(test)]
 mod startup_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod storage_test_support_tests;
 
 pub use provider_bundle::InitializedStore;
+
+/// Native SQLite test controller; absent from production builds.
+#[cfg(all(feature = "sqlite", feature = "test-support"))]
+pub type DelayedIndexes = sql_backend::DelayedIndexes<sql_backend::sqlite::SqliteBackend>;
+
+/// In-memory SQLite estate images for fixture runners; absent from production
+/// builds.
+#[cfg(all(feature = "sqlite", feature = "test-support"))]
+pub use sql_backend::sqlite::{SqliteSnapshot, SqliteSnapshotSource};

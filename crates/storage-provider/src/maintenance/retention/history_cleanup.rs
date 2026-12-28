@@ -25,19 +25,22 @@ pub struct TableHistoryTrimFrontier {
 }
 
 impl TableHistoryTrimFrontier {
+    /// The highest position order this authority names, or zero. A restored
+    /// Postgres clock must continue above it.
+    pub fn highest_order(&self) -> StorageResult<u64> {
+        self.lineages
+            .iter()
+            .flat_map(|lineage| [&lineage.retired_through, &lineage.cleaned_through])
+            .flatten()
+            .try_fold(0, |high: u64, offset| {
+                Ok(high.max(offset.order().map_err(|_| invalid_observation())?))
+            })
+    }
+
     pub(crate) fn has_pending_cleanup(&self) -> StorageResult<bool> {
         for lineage in &self.lineages {
-            if let Some(retired) = &lineage.retired_through {
-                let Some(cleaned) = &lineage.cleaned_through else {
-                    return Ok(true);
-                };
-                if cleaned
-                    .compare_order(retired)
-                    .map_err(|_| invalid_observation())?
-                    .is_lt()
-                {
-                    return Ok(true);
-                }
+            if lineage.has_pending_cleanup()? {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -122,6 +125,20 @@ impl TableHistoryTrimFrontier {
 }
 
 impl TableHistoryTrimLineage {
+    /// Retired rows below `retired_through` can still exist.
+    pub(super) fn has_pending_cleanup(&self) -> StorageResult<bool> {
+        let Some(retired) = &self.retired_through else {
+            return Ok(false);
+        };
+        let Some(cleaned) = &self.cleaned_through else {
+            return Ok(true);
+        };
+        Ok(cleaned
+            .compare_order(retired)
+            .map_err(|_| invalid_observation())?
+            .is_lt())
+    }
+
     fn require_valid_progress(&self) -> StorageResult<()> {
         let Some(retired) = self.retired_through.as_ref() else {
             return if self.cleaned_through.is_none() {

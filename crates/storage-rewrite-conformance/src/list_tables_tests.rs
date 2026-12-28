@@ -102,7 +102,8 @@ async fn given_limit_above_max_when_tables_are_listed_then_exact_validation_and_
         parsed.assert_database_calls_exact(&[]);
         assert_eq!(
             parsed.result.unwrap_err(),
-            "Limit must be between 1 and 100",
+            "1 validation error detected: Value '101' at 'limit' failed to satisfy constraint: \
+             Member must have value less than or equal to 100",
         );
 
         let listed = observe(store.operations.list_tables(ListTablesRequest {
@@ -131,4 +132,51 @@ async fn given_limit_above_max_when_tables_are_listed_then_exact_validation_and_
     if let Err(panic) = outcome {
         resume_unwind(panic);
     }
+}
+
+/// check_list_tables_limit_two_walk_matches_the_default_page_walk.py
+#[tokio::test]
+async fn given_five_tables_when_listed_with_default_or_two_name_pages_then_both_walks_return_every_table_once()
+ {
+    let store = TestStore::new().await;
+    let prefix = unique_table_name().to_string();
+    let expected: Vec<_> = (0..5).map(|n| format!("{prefix}_{n}")).collect();
+    for name in expected.iter().rev() {
+        store.create_hash_table(TableName::new(name)).await;
+    }
+    for limit in [None, Some(2)] {
+        let mut request = json!({});
+        if let Some(limit) = limit {
+            request["Limit"] = json!(limit);
+        }
+        let mut all = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = store
+                .operations
+                .list_tables(ListTablesRequest::try_from(request.clone()).unwrap())
+                .await
+                .unwrap();
+            pages += 1;
+            assert!(pages <= 6);
+            if let Some(limit) = limit {
+                assert!(page.table_names.len() <= limit);
+            }
+            all.extend(
+                page.table_names
+                    .into_iter()
+                    .map(|name| name.to_string())
+                    .filter(|name| name.starts_with(&prefix)),
+            );
+            let Some(cursor) = page.last_evaluated_table_name else {
+                break;
+            };
+            request["ExclusiveStartTableName"] = json!(cursor);
+        }
+        if limit.is_some() {
+            assert!(pages >= 3);
+        }
+        assert_eq!(all, expected);
+    }
+    store.finish().await;
 }

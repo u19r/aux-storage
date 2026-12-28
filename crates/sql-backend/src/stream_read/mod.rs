@@ -8,7 +8,7 @@ pub(crate) mod row;
 mod sql_statements;
 
 pub(crate) use read::{
-    read_stream, read_system_history_pages, read_user_item_through, read_user_page_through,
+    read_stream_page, read_stream_position, read_system_history_pages, read_user_item_through,
 };
 
 #[cfg(test)]

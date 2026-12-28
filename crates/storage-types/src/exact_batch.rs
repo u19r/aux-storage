@@ -1,4 +1,14 @@
-use crate::{StorageError, StorageResult};
+use crate::{AttemptFailure, StorageError, StorageResult};
+
+/// Reserve space for known output with the native capacity error.
+#[inline]
+pub fn try_vec_with_capacity<T>(capacity: usize) -> Result<Vec<T>, AttemptFailure> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(capacity)
+        .map_err(|_| AttemptFailure::CAPACITY)?;
+    Ok(values)
+}
 
 /// One output for each input, in input order.
 ///

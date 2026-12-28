@@ -17,7 +17,7 @@ use super::test_support::{TestStore, assert_dynamo_error_response_exact};
 async fn given_explicit_table_appends_when_deleted_then_old_id_access_is_revoked_and_peer_is_preserved()
  {
     use storage_types::TableHistoryTarget;
-    use stream_provider::{CursorName, CursorPosition, StreamAppendOperationId};
+    use stream_provider::{CursorName, CursorPosition};
 
     let store = TestStore::new().await;
     let outcome = AssertUnwindSafe(async {
@@ -31,11 +31,10 @@ async fn given_explicit_table_appends_when_deleted_then_old_id_access_is_revoked
                 .unwrap();
             targets.push(TableHistoryTarget::try_from(&created.table_description).unwrap());
         }
-        let operation = StreamAppendOperationId::fresh();
         for target in &targets {
             let item = store
                 .stream_operations
-                .append_table_item(operation, target.clone(), b"payload")
+                .append_table_item(target.clone(), b"payload".to_vec())
                 .await
                 .unwrap();
             // Postgres readers pass only transactions known complete.
@@ -56,7 +55,7 @@ async fn given_explicit_table_appends_when_deleted_then_old_id_access_is_revoked
                 .await
                 .unwrap();
             assert_eq!(page.items.len(), 1);
-            assert_eq!(page.items[0].data, b"payload");
+            assert_eq!(page.items[0].data, b"payload".to_vec());
         }
         let old = &targets[0];
         let wrong = TableHistoryTarget {
@@ -66,7 +65,7 @@ async fn given_explicit_table_appends_when_deleted_then_old_id_access_is_revoked
         assert!(
             store
                 .stream_operations
-                .append_table_item(StreamAppendOperationId::fresh(), wrong, b"rejected")
+                .append_table_item(wrong, b"rejected".to_vec())
                 .await
                 .is_err()
         );
@@ -102,7 +101,7 @@ async fn given_explicit_table_appends_when_deleted_then_old_id_access_is_revoked
         assert!(
             store
                 .stream_operations
-                .append_table_item(operation, old.clone(), b"payload")
+                .append_table_item(old.clone(), b"payload".to_vec())
                 .await
                 .is_err()
         );
@@ -118,7 +117,7 @@ async fn given_explicit_table_appends_when_deleted_then_old_id_access_is_revoked
             .await
             .unwrap();
         assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].data, b"payload");
+        assert_eq!(page.items[0].data, b"payload".to_vec());
         assert!(
             store
                 .stream_operations
@@ -161,6 +160,9 @@ async fn given_a_table_with_an_item_when_deleted_and_recreated_then_old_data_is_
         }))
         .unwrap();
         store.operations.update_table(create_index).await.unwrap();
+        super::gsi_lifecycle_tests::finish_backfill(&store, 10)
+            .await
+            .unwrap();
 
         let deleted = observe(store.operations.delete_table(DeleteTableRequest {
             table_name: table.clone(),
@@ -250,6 +252,7 @@ async fn given_a_table_with_an_item_when_deleted_and_recreated_then_old_data_is_
         }))
         .unwrap();
         store.operations.put_item(replacement).await.unwrap();
+        store.advance_time(std::time::Duration::from_secs(24 * 60 * 60));
         let mut advanced = 0;
         for _ in 0..1000 {
             match store.maintenance.reclaim_table_page().await.unwrap() {

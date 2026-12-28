@@ -4,9 +4,9 @@ use super::PostgresBackend;
 use crate::{SqlAttempt, SqlBackend, SqlStatement};
 
 pub(crate) struct NativeFixture {
-    pub(super) backend: Arc<PostgresBackend>,
-    pub(super) admin: tokio_postgres::Client,
-    pub(super) schema: String,
+    pub(crate) backend: Arc<PostgresBackend>,
+    pub(crate) admin: tokio_postgres::Client,
+    pub(crate) schema: String,
     #[cfg(feature = "fault-injection")]
     scoped_dsn: String,
 }

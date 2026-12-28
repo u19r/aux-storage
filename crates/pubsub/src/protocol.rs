@@ -1,57 +1,18 @@
 use std::collections::{BTreeMap, HashMap};
 
-use http_error::HttpApiError;
+use http_error::{HttpApiError, QueryXml};
 use pubsub_provider::{
     ConfirmSubscriptionRequest, CreateTopicRequest, GetSubscriptionAttributesRequest,
     GetTopicAttributesRequest, ListSubscriptionsRequest, ListTopicsRequest, PublishBatchEntry,
-    PublishRequest, PubsubError, PubsubMessageId, PubsubResult, PubsubValidationKind,
-    SetSubscriptionAttributesRequest, SetTopicAttributesRequest, SubscribeRequest, Subscription,
-    SubscriptionArn, SubscriptionProtocol, TopicArn, TopicName,
+    PublishBatchResult, PublishRequest, PubsubError, PubsubMessageId, PubsubResult,
+    PubsubValidationKind, SetSubscriptionAttributesRequest, SetTopicAttributesRequest,
+    SubscribeRequest, SubscribeResponse, Subscription, SubscriptionArn, SubscriptionProtocol,
+    TopicArn, TopicName,
 };
 
-const PUBSUB_QUERY_XMLNS: &str = "https://sns.amazonaws.com/doc/2010-03-31/";
+use crate::PubsubManager;
 
-#[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub enum PubsubAction {
-    CreateTopic(CreateTopicRequest),
-    TagResource {
-        resource_arn: TopicArn,
-        tags: BTreeMap<String, String>,
-    },
-    UntagResource {
-        resource_arn: TopicArn,
-        tag_keys: Vec<String>,
-    },
-    ListTagsForResource {
-        resource_arn: TopicArn,
-    },
-    DeleteTopic {
-        topic_arn: TopicArn,
-    },
-    GetTopicAttributes(GetTopicAttributesRequest),
-    SetTopicAttributes(SetTopicAttributesRequest),
-    ListTopics(ListTopicsRequest),
-    Subscribe {
-        request: SubscribeRequest,
-        /// `ReturnSubscriptionArn=true`: answer a pending subscription with
-        /// its real ARN instead of `pending confirmation`.
-        return_subscription_arn: bool,
-    },
-    ConfirmSubscription(ConfirmSubscriptionRequest),
-    Unsubscribe {
-        subscription_arn: SubscriptionArn,
-    },
-    GetSubscriptionAttributes(GetSubscriptionAttributesRequest),
-    SetSubscriptionAttributes(SetSubscriptionAttributesRequest),
-    ListSubscriptions(ListSubscriptionsRequest),
-    ListSubscriptionsByTopic(ListSubscriptionsRequest),
-    Publish(PublishRequest),
-    PublishBatch {
-        topic_arn: TopicArn,
-        entries: Vec<PublishBatchEntry>,
-    },
-}
+const PUBSUB_QUERY_XMLNS: &str = "https://sns.amazonaws.com/doc/2010-03-31/";
 
 /// A failed member of a `PublishBatch` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,51 +21,6 @@ pub struct PublishBatchFailure {
     pub code: &'static str,
     pub message: String,
     pub sender_fault: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PubsubSuccess {
-    CreateTopic {
-        topic_arn: TopicArn,
-    },
-    TagResource,
-    UntagResource,
-    ListTagsForResource {
-        tags: BTreeMap<String, String>,
-    },
-    DeleteTopic,
-    GetTopicAttributes {
-        attributes: HashMap<String, String>,
-    },
-    SetTopicAttributes,
-    ListTopics {
-        topic_arns: Vec<TopicArn>,
-        next_token: Option<String>,
-    },
-    Subscribe {
-        subscription_arn: String,
-    },
-    ConfirmSubscription {
-        subscription_arn: SubscriptionArn,
-    },
-    Unsubscribe,
-    GetSubscriptionAttributes {
-        attributes: HashMap<String, String>,
-    },
-    SetSubscriptionAttributes,
-    ListSubscriptions {
-        /// `ListSubscriptions` or `ListSubscriptionsByTopic`.
-        by_topic: bool,
-        subscriptions: Vec<SubscriptionView>,
-        next_token: Option<String>,
-    },
-    Publish {
-        message_id: PubsubMessageId,
-    },
-    PublishBatch {
-        successful: Vec<(String, PubsubMessageId)>,
-        failed: Vec<PublishBatchFailure>,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,50 +48,231 @@ impl From<Subscription> for SubscriptionView {
     }
 }
 
-pub fn decode_query_request(body: &[u8]) -> PubsubResult<PubsubAction> {
-    let mut fields = url::form_urlencoded::parse(body)
-        .into_owned()
-        .collect::<BTreeMap<String, String>>();
-    let action = required(&mut fields, "Action")?;
-    match action.as_str() {
-        "CreateTopic" => Ok(PubsubAction::CreateTopic(CreateTopicRequest {
+// One row binds each Query name to its public payloads and the manager call.
+macro_rules! sns_query_actions {
+    (@has_result) => { false };
+    (@has_result {$($field:ident),+}) => { true };
+    (@decode Publish, $decoded:expr; ($request:ident)) => {{
+        let (request, structure) = $decoded;
+        Ok(match structure {
+            pubsub_provider::MessageStructure::String => PubsubAction::Publish(request),
+            pubsub_provider::MessageStructure::Json => PubsubAction::PublishJson(request),
+        })
+    }};
+    (@decode $action:ident, $decoded:expr; ($request:ident)) => {
+        Ok(PubsubAction::$action($decoded))
+    };
+    (@decode $action:ident, $decoded:expr; {$($field:ident),+}) => {{
+        let ($($field,)+) = $decoded;
+        Ok(PubsubAction::$action { $($field),+ })
+    }};
+    (@name $action:ident) => { (concat!(stringify!($action), "Response"), concat!(stringify!($action), "Result")) };
+    (@name $action:ident, $name:expr) => { $name };
+    ($(
+        $action:ident
+        $(($request:ident: $request_type:ty))?
+        $({$( $(#[$field_doc:meta])* $field:ident: $field_type:ty ),+})?
+        $(| $alias:ident($alias_request:ident: $alias_type:ty))?
+        => $(returns {$( $(#[$result_doc:meta])* $result:ident: $result_type:ty ),+})?
+        {
+            decode($fields:ident) $decoded:expr;
+            $(decode_alias($alias_fields:ident) $alias_decoded:expr;)?
+            execute($manager:ident) $executed:expr;
+            $(name $name:expr;)?
+            render($xml:ident) $body:expr;
+        }
+    )+) => {
+        #[derive(Clone, PartialEq, Eq)]
+        #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+        pub enum PubsubAction {
+            PublishJson(PublishRequest),
+            $(
+                $action $(($request_type))? $({$($(#[$field_doc])* $field: $field_type),+})?,
+                $($alias($alias_type),)?
+            )+
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum PubsubSuccess {
+            $($action $({$($(#[$result_doc])* $result: $result_type),+})?,)+
+        }
+
+        pub fn decode_query_request(body: &[u8]) -> PubsubResult<PubsubAction> {
+            let mut fields = url::form_urlencoded::parse(body)
+                .into_owned()
+                .collect::<BTreeMap<String, String>>();
+            let action = required(&mut fields, "Action")?;
+            match action.as_str() {
+                $(
+                    stringify!($action) => {
+                        let mut $fields = fields;
+                        sns_query_actions!(@decode $action, $decoded; $(($request))? $({$($field),+})?)
+                    }
+                    $(
+                        stringify!($alias) => {
+                            let mut $alias_fields = fields;
+                            Ok(PubsubAction::$alias($alias_decoded))
+                        }
+                    )?
+                )+
+                _ => Err(PubsubError::validation_with_detail(
+                    PubsubValidationKind::UnsupportedAttribute,
+                    action,
+                )),
+            }
+        }
+
+        impl PubsubManager {
+            pub async fn execute_query_action(&self, action: PubsubAction) -> PubsubResult<PubsubSuccess> {
+                match action {
+                    PubsubAction::PublishJson(request) => {
+                        let response = self.publish_with_structure(request, pubsub_provider::MessageStructure::Json).await?;
+                        Ok(PubsubSuccess::Publish { message_id: response.message_id })
+                    }
+                    $(
+                        PubsubAction::$action $(($request))? $({$($field),+})?
+                        $(| PubsubAction::$alias($alias_request))? => {
+                            let $manager = self;
+                            let ($($($result,)+)?) = $executed;
+                            Ok(PubsubSuccess::$action $({$($result),+})?)
+                        }
+                    )+
+                }
+            }
+        }
+
+        pub fn render_query_success(success: &PubsubSuccess, request_id: &str) -> String {
+            let mut xml = QueryXml::<false>::new("");
+            match success {
+                $(
+                    PubsubSuccess::$action $({$($result),+})? => {
+                        let (response, result) = sns_query_actions!(@name $action $(, $name)?);
+                        xml.open_with_namespace(response, PUBSUB_QUERY_XMLNS);
+                        if sns_query_actions!(@has_result $({$($result),+})?) {
+                            xml.open(result);
+                        }
+                        let $xml = &mut xml;
+                        $body;
+                        if sns_query_actions!(@has_result $({$($result),+})?) {
+                            xml.close(result);
+                        }
+                        xml.open("ResponseMetadata");
+                        xml.element("RequestId", request_id);
+                        xml.close("ResponseMetadata");
+                        xml.close(response);
+                    }
+                )+
+            }
+            xml.into_string()
+        }
+    };
+}
+
+sns_query_actions! {
+    CreateTopic(request: CreateTopicRequest) => returns { topic_arn: TopicArn } {
+        decode(fields) CreateTopicRequest {
             name: TopicName::new(required(&mut fields, "Name")?)?,
             tags: decode_tags(&fields)?,
             attributes: decode_entry_map(fields, "Attributes"),
-        })),
-        "TagResource" => Ok(PubsubAction::TagResource {
-            resource_arn: TopicArn::new(required(&mut fields, "ResourceArn")?)?,
-            tags: decode_tags(&fields)?,
-        }),
-        "UntagResource" => Ok(PubsubAction::UntagResource {
-            resource_arn: TopicArn::new(required(&mut fields, "ResourceArn")?)?,
-            tag_keys: decode_members(&fields, "TagKeys.member."),
-        }),
-        "ListTagsForResource" => Ok(PubsubAction::ListTagsForResource {
-            resource_arn: TopicArn::new(required(&mut fields, "ResourceArn")?)?,
-        }),
-        "DeleteTopic" => Ok(PubsubAction::DeleteTopic {
-            topic_arn: TopicArn::new(required(&mut fields, "TopicArn")?)?,
-        }),
-        "GetTopicAttributes" => Ok(PubsubAction::GetTopicAttributes(
-            GetTopicAttributesRequest {
-                topic_arn: TopicArn::new(required(&mut fields, "TopicArn")?)?,
-            },
-        )),
-        "SetTopicAttributes" => Ok(PubsubAction::SetTopicAttributes(
-            SetTopicAttributesRequest {
-                topic_arn: TopicArn::new(required(&mut fields, "TopicArn")?)?,
-                attributes: decode_named_attribute(&mut fields)?,
-            },
-        )),
-        "ListTopics" => Ok(PubsubAction::ListTopics(ListTopicsRequest {
-            next_token: fields.remove("NextToken"),
-        })),
-        "Subscribe" => {
+        };
+        execute(manager) (manager.create_topic_with(request).await?.topic_arn,);
+        render(xml) xml.element("TopicArn", topic_arn.as_str());
+    }
+
+    TagResource { resource_arn: TopicArn, tags: BTreeMap<String, String> } => {
+        decode(fields) (required_topic_arn(&mut fields, "ResourceArn")?, decode_tags(&fields)?);
+        execute(manager) {
+            manager.provider.change_topic_tags(&resource_arn, tags, Vec::new()).await?;
+        };
+        render(_xml) {};
+    }
+
+    UntagResource { resource_arn: TopicArn, tag_keys: Vec<String> } => {
+        decode(fields) (
+            required_topic_arn(&mut fields, "ResourceArn")?,
+            decode_members(&fields, "TagKeys.member."),
+        );
+        execute(manager) {
+            manager.provider
+                .change_topic_tags(&resource_arn, BTreeMap::new(), tag_keys)
+                .await?;
+        };
+        render(_xml) {};
+    }
+
+    ListTagsForResource { resource_arn: TopicArn } => returns { tags: BTreeMap<String, String> } {
+        decode(fields) (required_topic_arn(&mut fields, "ResourceArn")?,);
+        execute(manager) {
+            let topic = manager.provider.get_topic(&resource_arn).await?
+                .ok_or_else(|| PubsubError::tagged_resource_not_found(resource_arn.to_string()))?;
+            (topic.tags,)
+        };
+        render(xml) {
+            xml.open("Tags");
+            for (key, value) in tags {
+                xml.open("member");
+                xml.element("Key", key);
+                xml.element("Value", value);
+                xml.close("member");
+            }
+            xml.close("Tags");
+        };
+    }
+
+    DeleteTopic { topic_arn: TopicArn } => {
+        decode(fields) (required_topic_arn(&mut fields, "TopicArn")?,);
+        execute(manager) manager.delete_topic(topic_arn).await?;
+        render(_xml) {};
+    }
+
+    GetTopicAttributes(request: GetTopicAttributesRequest) => returns { attributes: HashMap<String, String> } {
+        decode(fields) GetTopicAttributesRequest {
+            topic_arn: required_topic_arn(&mut fields, "TopicArn")?,
+        };
+        execute(manager) (manager.get_topic_attributes(request).await?.attributes,);
+        render(xml) write_query_attributes(xml, attributes);
+    }
+
+    SetTopicAttributes(request: SetTopicAttributesRequest) => {
+        decode(fields) SetTopicAttributesRequest {
+            topic_arn: required_topic_arn(&mut fields, "TopicArn")?,
+            attributes: decode_named_attribute(&mut fields)?,
+        };
+        execute(manager) manager.set_topic_attributes(request).await?;
+        render(_xml) {};
+    }
+
+    ListTopics(request: ListTopicsRequest) => returns { topic_arns: Vec<TopicArn>, next_token: Option<String> } {
+        decode(fields) ListTopicsRequest { next_token: fields.remove("NextToken") };
+        execute(manager) {
+            let response = manager.list_topics(request).await?;
+            (
+                response.topics.into_iter().map(|topic| topic.topic_arn).collect(),
+                response.next_token,
+            )
+        };
+        render(xml) {
+            xml.open("Topics");
+            for arn in topic_arns {
+                xml.open("member");
+                xml.element("TopicArn", arn.as_str());
+                xml.close("member");
+            }
+            xml.close("Topics");
+            xml.optional("NextToken", next_token.as_deref());
+        };
+    }
+
+    Subscribe {
+        request: SubscribeRequest,
+        /// `ReturnSubscriptionArn=true` returns the real ARN while confirmation is pending.
+        return_subscription_arn: bool
+    } => returns { subscription_arn: String } {
+        decode(fields) {
             let protocol_text = required(&mut fields, "Protocol")?;
             let protocol = SubscriptionProtocol::parse(&protocol_text)
                 .map_err(|rejection| rejection.error(&protocol_text))?;
-            let topic_arn = TopicArn::new(required(&mut fields, "TopicArn")?)?;
+            let topic_arn = required_topic_arn(&mut fields, "TopicArn")?;
             let endpoint = required(&mut fields, "Endpoint")?;
             let extra_json = fields
                 .remove("ExtraJson")
@@ -185,8 +282,8 @@ pub fn decode_query_request(body: &[u8]) -> PubsubResult<PubsubAction> {
             let return_subscription_arn = fields
                 .remove("ReturnSubscriptionArn")
                 .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-            Ok(PubsubAction::Subscribe {
-                request: SubscribeRequest {
+            (
+                SubscribeRequest {
                     topic_arn,
                     protocol,
                     endpoint,
@@ -194,239 +291,216 @@ pub fn decode_query_request(body: &[u8]) -> PubsubResult<PubsubAction> {
                     extra_json,
                 },
                 return_subscription_arn,
-            })
-        }
-        "Unsubscribe" => Ok(PubsubAction::Unsubscribe {
-            subscription_arn: SubscriptionArn::new(required(&mut fields, "SubscriptionArn")?)?,
-        }),
-        "ConfirmSubscription" => Ok(PubsubAction::ConfirmSubscription(
-            ConfirmSubscriptionRequest {
-                topic_arn: TopicArn::new(required(&mut fields, "TopicArn")?)?,
-                token: required(&mut fields, "Token")?,
-            },
-        )),
-        "GetSubscriptionAttributes" => Ok(PubsubAction::GetSubscriptionAttributes(
-            GetSubscriptionAttributesRequest {
-                subscription_arn: SubscriptionArn::new(required(&mut fields, "SubscriptionArn")?)?,
-            },
-        )),
-        "SetSubscriptionAttributes" => Ok(PubsubAction::SetSubscriptionAttributes(
-            SetSubscriptionAttributesRequest {
-                subscription_arn: SubscriptionArn::new(required(&mut fields, "SubscriptionArn")?)?,
-                attributes: decode_named_attribute(&mut fields)?,
-            },
-        )),
-        "ListSubscriptions" => Ok(PubsubAction::ListSubscriptions(ListSubscriptionsRequest {
+            )
+        };
+        execute(manager) {
+            let subscription = manager.subscribe_subscription(request).await?;
+            let subscription_arn = if return_subscription_arn {
+                subscription.subscription_arn.to_string()
+            } else {
+                SubscribeResponse::from(&subscription).subscription_arn
+            };
+            (subscription_arn,)
+        };
+        render(xml) xml.element("SubscriptionArn", subscription_arn);
+    }
+
+    ConfirmSubscription(request: ConfirmSubscriptionRequest) => returns { subscription_arn: SubscriptionArn } {
+        decode(fields) ConfirmSubscriptionRequest {
+            topic_arn: required_topic_arn(&mut fields, "TopicArn")?,
+            token: required(&mut fields, "Token")?,
+        };
+        execute(manager) (manager.confirm_subscription(request).await?.subscription_arn,);
+        render(xml) xml.element("SubscriptionArn", subscription_arn.as_str());
+    }
+
+    Unsubscribe { subscription_arn: SubscriptionArn } => {
+        decode(fields) (required_subscription_arn(&mut fields)?,);
+        execute(manager) manager.unsubscribe(subscription_arn).await?;
+        render(_xml) {};
+    }
+
+    GetSubscriptionAttributes(request: GetSubscriptionAttributesRequest) => returns { attributes: HashMap<String, String> } {
+        decode(fields) GetSubscriptionAttributesRequest {
+            subscription_arn: required_subscription_arn(&mut fields)?,
+        };
+        execute(manager) (manager.get_subscription_attributes(request).await?.attributes,);
+        render(xml) write_query_attributes(xml, attributes);
+    }
+
+    SetSubscriptionAttributes(request: SetSubscriptionAttributesRequest) => {
+        decode(fields) SetSubscriptionAttributesRequest {
+            subscription_arn: required_subscription_arn(&mut fields)?,
+            attributes: decode_named_attribute(&mut fields)?,
+        };
+        execute(manager) manager.set_subscription_attributes(request).await?;
+        render(_xml) {};
+    }
+
+    ListSubscriptions(request: ListSubscriptionsRequest)
+    | ListSubscriptionsByTopic(request: ListSubscriptionsRequest)
+    => returns {
+        /// Selects the Query response name.
+        by_topic: bool,
+        subscriptions: Vec<SubscriptionView>,
+        next_token: Option<String>
+    } {
+        decode(fields) ListSubscriptionsRequest {
             topic_arn: None,
             next_token: fields.remove("NextToken"),
-        })),
-        "ListSubscriptionsByTopic" => Ok(PubsubAction::ListSubscriptionsByTopic(
-            ListSubscriptionsRequest {
-                topic_arn: Some(TopicArn::new(required(&mut fields, "TopicArn")?)?),
-                next_token: fields.remove("NextToken"),
-            },
-        )),
-        "Publish" => {
-            let message = required(&mut fields, "Message")?;
-            if fields.remove("MessageStructure").is_some() {
-                return Err(PubsubError::validation_with_detail(
-                    PubsubValidationKind::UnsupportedAttribute,
-                    "MessageStructure",
+        };
+        decode_alias(fields) ListSubscriptionsRequest {
+            topic_arn: Some(required_topic_arn(&mut fields, "TopicArn")?),
+            next_token: fields.remove("NextToken"),
+        };
+        execute(manager) {
+            let by_topic = request.topic_arn.is_some();
+            let response = manager.list_subscriptions(request).await?;
+            (
+                by_topic,
+                response.subscriptions.into_iter().map(SubscriptionView::from).collect(),
+                response.next_token,
+            )
+        };
+        name if *by_topic { ("ListSubscriptionsByTopicResponse", "ListSubscriptionsByTopicResult") } else { ("ListSubscriptionsResponse", "ListSubscriptionsResult") };
+        render(xml) {
+            xml.open("Subscriptions");
+            for subscription in subscriptions {
+                // AWS lists an unconfirmed subscription under this literal.
+                let listed_arn = if subscription.pending {
+                    "PendingConfirmation"
+                } else {
+                    subscription.subscription_arn.as_str()
+                };
+                xml.open("member");
+                xml.element("TopicArn", subscription.topic_arn.as_str());
+                xml.element("Protocol", subscription.protocol.as_str());
+                xml.element("Endpoint", &subscription.endpoint);
+                xml.element("SubscriptionArn", listed_arn);
+                xml.element("Owner", &subscription.owner);
+                xml.close("member");
+            }
+            xml.close("Subscriptions");
+            xml.optional("NextToken", next_token.as_deref());
+        };
+    }
+
+    Publish(request: PublishRequest) => returns { message_id: PubsubMessageId } {
+        decode(fields) {
+            if fields.contains_key("MessageDeduplicationId") {
+                return Err(PubsubError::validation(
+                    PubsubValidationKind::MessageDeduplicationIdOnStandardTopic,
                 ));
             }
-            let topic_arn = fields.remove("TopicArn").ok_or_else(|| {
+            let message = required(&mut fields, "Message")?;
+            let structure = pubsub_provider::MessageStructure::parse(
+                fields.remove("MessageStructure").as_deref(),
+            )?;
+            let topic_arn = fields.remove("TopicArn");
+            let target_arn = fields.remove("TargetArn");
+            if topic_arn.is_some() && target_arn.is_some() {
+                return Err(PubsubError::validation_with_detail(
+                    PubsubValidationKind::InvalidAttributeValue,
+                    "TopicArn Reason: Both TopicArn and TargetArn specified. Use only one or the \
+                     other.",
+                ));
+            }
+            let topic_arn = topic_arn.or(target_arn).ok_or_else(|| {
                 PubsubError::validation_with_detail(
                     PubsubValidationKind::InvalidAttributeValue,
                     "TopicArn or TargetArn Reason: no value for required parameter",
                 )
             })?;
             let topic_arn = TopicArn::new(topic_arn)?;
+            let message_group_id = fields
+                .remove("MessageGroupId")
+                .map(queue_provider::MessageGroupId::try_from)
+                .transpose()
+                .map_err(|_| {
+                    PubsubError::validation(PubsubValidationKind::InvalidMessageGroupId)
+                })?;
             let subject = fields.remove("Subject");
             let message_attributes = decode_message_attributes(fields)?;
-            Ok(PubsubAction::Publish(PublishRequest {
+            let request = PublishRequest {
+                message_group_id,
                 topic_arn,
                 message,
                 subject,
                 message_attributes,
-            }))
-        }
-        "PublishBatch" => {
-            let topic_arn = TopicArn::new(required(&mut fields, "TopicArn")?)?;
-            Ok(PubsubAction::PublishBatch {
-                entries: decode_publish_batch(&topic_arn, fields)?,
-                topic_arn,
-            })
-        }
-        _ => Err(PubsubError::validation_with_detail(
-            PubsubValidationKind::UnsupportedAttribute,
-            action,
-        )),
+            };
+            (request, structure)
+        };
+        execute(manager) (manager.publish(request).await?.message_id,);
+        render(xml) xml.element("MessageId", message_id.as_str());
+    }
+
+    PublishBatch { topic_arn: TopicArn, entries: Vec<PublishBatchEntry> }
+    => returns { successful: Vec<(String, PubsubMessageId)>, failed: Vec<PublishBatchFailure> } {
+        decode(fields) {
+            let topic_arn = required_topic_arn(&mut fields, "TopicArn")?;
+            let entries = decode_publish_batch(&topic_arn, fields)?;
+            (topic_arn, entries)
+        };
+        execute(manager) {
+            let mut successful = Vec::new();
+            let mut failed = Vec::new();
+            for result in manager.publish_batch(topic_arn, entries).await? {
+                match result {
+                    PublishBatchResult::Successful { id, message_id } => {
+                        successful.push((id, message_id));
+                    }
+                    PublishBatchResult::Failed { id, error } => {
+                        failed.push(PublishBatchFailure {
+                            id,
+                            code: error.aws_query_error_type(),
+                            message: error.aws_query_message(),
+                            sender_fault: error.aws_query_status_code() < 500,
+                        });
+                    }
+                }
+            }
+            (successful, failed)
+        };
+        render(xml) {
+            // Preserve AWS member child order and self-closing empty lists (probe A7).
+            if successful.is_empty() {
+                xml.empty("Successful");
+            } else {
+                xml.open("Successful");
+                for (id, message_id) in successful {
+                    xml.open("member");
+                    xml.element("MessageId", message_id.as_str());
+                    xml.element("Id", id);
+                    xml.close("member");
+                }
+                xml.close("Successful");
+            }
+            if failed.is_empty() {
+                xml.empty("Failed");
+            } else {
+                xml.open("Failed");
+                for failure in failed {
+                    xml.open("member");
+                    xml.element("Code", failure.code);
+                    xml.element("SenderFault", if failure.sender_fault { "true" } else { "false" });
+                    xml.element("Id", &failure.id);
+                    xml.element("Message", &failure.message);
+                    xml.close("member");
+                }
+                xml.close("Failed");
+            }
+        };
     }
 }
 
-pub fn render_query_success(success: &PubsubSuccess, request_id: &str) -> String {
-    match success {
-        PubsubSuccess::CreateTopic { topic_arn } => render_response(
-            "CreateTopic",
-            &format!("<TopicArn>{}</TopicArn>", escape(topic_arn.as_str())),
-            request_id,
-        ),
-        PubsubSuccess::DeleteTopic => render_response("DeleteTopic", "", request_id),
-        PubsubSuccess::TagResource => render_response("TagResource", "", request_id),
-        PubsubSuccess::UntagResource => render_response("UntagResource", "", request_id),
-        PubsubSuccess::ListTagsForResource { tags } => {
-            let members = tags
-                .iter()
-                .map(|(key, value)| {
-                    format!(
-                        "<member><Key>{}</Key><Value>{}</Value></member>",
-                        escape(key),
-                        escape(value)
-                    )
-                })
-                .collect::<String>();
-            render_response(
-                "ListTagsForResource",
-                &format!("<Tags>{members}</Tags>"),
-                request_id,
-            )
-        }
-        PubsubSuccess::GetTopicAttributes { attributes } => render_response(
-            "GetTopicAttributes",
-            &render_attributes("Attributes", attributes),
-            request_id,
-        ),
-        PubsubSuccess::SetTopicAttributes => render_response("SetTopicAttributes", "", request_id),
-        PubsubSuccess::ListTopics {
-            topic_arns,
-            next_token,
-        } => {
-            let members = topic_arns
-                .iter()
-                .map(|arn| {
-                    format!(
-                        "<member><TopicArn>{}</TopicArn></member>",
-                        escape(arn.as_str())
-                    )
-                })
-                .collect::<String>();
-            render_response(
-                "ListTopics",
-                &format!(
-                    "<Topics>{members}</Topics>{}",
-                    render_next_token(next_token)
-                ),
-                request_id,
-            )
-        }
-        PubsubSuccess::Subscribe { subscription_arn } => render_response(
-            "Subscribe",
-            &format!(
-                "<SubscriptionArn>{}</SubscriptionArn>",
-                escape(subscription_arn)
-            ),
-            request_id,
-        ),
-        PubsubSuccess::ConfirmSubscription { subscription_arn } => render_response(
-            "ConfirmSubscription",
-            &format!(
-                "<SubscriptionArn>{}</SubscriptionArn>",
-                escape(subscription_arn.as_str())
-            ),
-            request_id,
-        ),
-        PubsubSuccess::Unsubscribe => render_response("Unsubscribe", "", request_id),
-        PubsubSuccess::GetSubscriptionAttributes { attributes } => render_response(
-            "GetSubscriptionAttributes",
-            &render_attributes("Attributes", attributes),
-            request_id,
-        ),
-        PubsubSuccess::SetSubscriptionAttributes => {
-            render_response("SetSubscriptionAttributes", "", request_id)
-        }
-        PubsubSuccess::ListSubscriptions {
-            by_topic,
-            subscriptions,
-            next_token,
-        } => {
-            let members = subscriptions
-                .iter()
-                .map(render_subscription_member)
-                .collect::<String>();
-            render_response(
-                if *by_topic {
-                    "ListSubscriptionsByTopic"
-                } else {
-                    "ListSubscriptions"
-                },
-                &format!(
-                    "<Subscriptions>{members}</Subscriptions>{}",
-                    render_next_token(next_token)
-                ),
-                request_id,
-            )
-        }
-        PubsubSuccess::Publish { message_id } => render_response(
-            "Publish",
-            &format!("<MessageId>{}</MessageId>", escape(message_id.as_str())),
-            request_id,
-        ),
-        PubsubSuccess::PublishBatch { successful, failed } => render_response(
-            "PublishBatch",
-            &render_batch(successful, failed),
-            request_id,
-        ),
-    }
+fn required_topic_arn(fields: &mut BTreeMap<String, String>, name: &str) -> PubsubResult<TopicArn> {
+    TopicArn::new(required(fields, name)?)
 }
 
-fn render_next_token(next_token: &Option<String>) -> String {
-    next_token
-        .as_ref()
-        .map(|token| format!("<NextToken>{}</NextToken>", escape(token)))
-        .unwrap_or_default()
-}
-
-/// Member children in the AWS order (probe A7): `MessageId`, `Id`; and
-/// `Code`, `SenderFault`, `Id`, `Message`.
-fn render_batch(
-    successful: &[(String, PubsubMessageId)],
-    failed: &[PublishBatchFailure],
-) -> String {
-    let successful = successful
-        .iter()
-        .map(|(id, message_id)| {
-            format!(
-                "<member><MessageId>{}</MessageId><Id>{}</Id></member>",
-                escape(message_id.as_str()),
-                escape(id)
-            )
-        })
-        .collect::<String>();
-    let failed = failed
-        .iter()
-        .map(|failure| {
-            format!(
-                "<member><Code>{}</Code><SenderFault>{}</SenderFault><Id>{}</Id><Message>{}</\
-                 Message></member>",
-                escape(failure.code),
-                failure.sender_fault,
-                escape(&failure.id),
-                escape(&failure.message)
-            )
-        })
-        .collect::<String>();
-    let element = |name: &str, members: String| {
-        if members.is_empty() {
-            format!("<{name}/>")
-        } else {
-            format!("<{name}>{members}</{name}>")
-        }
-    };
-    format!(
-        "{}{}",
-        element("Successful", successful),
-        element("Failed", failed)
-    )
+fn required_subscription_arn(
+    fields: &mut BTreeMap<String, String>,
+) -> PubsubResult<SubscriptionArn> {
+    SubscriptionArn::new(required(fields, "SubscriptionArn")?)
 }
 
 const BATCH_ENTRY_LIST: &str = "PublishBatchRequestEntries";
@@ -477,9 +551,8 @@ fn decode_publish_batch(
             PubsubValidationKind::TooManyEntriesInBatchRequest,
         ));
     }
-    let mut ids = std::collections::HashSet::new();
     let mut total = 0_usize;
-    let mut entries = Vec::with_capacity(members.len());
+    let mut entries: Vec<PublishBatchEntry> = Vec::with_capacity(members.len());
     for (position, mut member) in members.into_values().enumerate() {
         let id = member.remove("Id").unwrap_or_default();
         if id.len() > MAX_BATCH_ENTRY_ID_LENGTH {
@@ -498,7 +571,7 @@ fn decode_publish_batch(
                 &id,
             ));
         }
-        if !ids.insert(id.clone()) {
+        if entries.iter().any(|entry| entry.id == id) {
             return Err(PubsubError::validation(
                 PubsubValidationKind::BatchEntryIdsNotDistinct,
             ));
@@ -509,33 +582,31 @@ fn decode_publish_batch(
                 format!("publishBatchRequestEntries.{}.member.message", position + 1),
             ));
         };
-        check_attribute_types(&member)?;
         let subject = member.remove("Subject");
         let message_structure = member.remove("MessageStructure");
-        // Accepted and ignored on a standard topic (probe A7).
-        member.remove("MessageGroupId");
-        member.remove("MessageDeduplicationId");
+        let message_group_id = member.remove("MessageGroupId");
+        let message_deduplication_id = member.remove("MessageDeduplicationId");
         let message_attributes = decode_message_attributes(member)?;
         // Body plus name, data type and value of each attribute; a binary
         // value counts its decoded bytes (review D10; AWS counting not
         // probed).
-        total += message.len()
-            + message_attributes
-                .iter()
-                .map(|(name, value)| name.len() + value.data_type().len() + value.byte_len())
-                .sum::<usize>();
-        entries.push(PublishBatchEntry {
+        let entry = PublishBatchEntry {
+            message_group_id,
+            message_deduplication_id,
             id,
             request: PublishRequest {
+                message_group_id: None,
                 topic_arn: topic_arn.clone(),
                 message,
                 subject,
                 message_attributes,
             },
             message_structure,
-        });
+        };
+        total += entry.request.payload_bytes();
+        entries.push(entry);
     }
-    if total > pubsub_provider::SNS_DEFAULT_MAX_MESSAGE_SIZE_BYTES {
+    if total > pubsub_provider::SNS_MAX_MESSAGE_SIZE_BYTES {
         return Err(PubsubError::validation(
             PubsubValidationKind::BatchRequestTooLong,
         ));
@@ -543,87 +614,30 @@ fn decode_publish_batch(
     Ok(entries)
 }
 
-/// A data type without the `Binary`, `Number` or `String` prefix fails the
-/// whole request with `ParameterValueInvalid` (probe A7).
-fn check_attribute_types(member: &BTreeMap<String, String>) -> PubsubResult<()> {
-    for (field, data_type) in member {
-        let Some(index) = field
-            .strip_prefix("MessageAttributes.entry.")
-            .and_then(|rest| rest.strip_suffix(".Value.DataType"))
-        else {
-            continue;
-        };
-        if ["Binary", "Number", "String"]
-            .iter()
-            .any(|prefix| data_type.starts_with(prefix))
-        {
-            continue;
-        }
-        let name = member
-            .get(&format!("MessageAttributes.entry.{index}.Name"))
-            .cloned()
-            .unwrap_or_default();
-        return Err(PubsubError::validation_with_detail(
-            PubsubValidationKind::InvalidMessageAttributeType,
-            name,
-        ));
+fn write_query_attributes(xml: &mut QueryXml<false>, attributes: &HashMap<String, String>) {
+    let mut attributes = attributes.iter().collect::<Vec<_>>();
+    attributes.sort_by(|left, right| left.0.cmp(right.0));
+    xml.open("Attributes");
+    for (key, value) in attributes {
+        xml.open("entry");
+        xml.element("key", key);
+        xml.element("value", value);
+        xml.close("entry");
     }
-    Ok(())
+    xml.close("Attributes");
 }
 
 pub fn render_query_api_error(error: &HttpApiError, request_id: &str) -> String {
-    format!(
-        "<ErrorResponse \
-         xmlns=\"{PUBSUB_QUERY_XMLNS}\"><Error><Type>Sender</Type><Code>{}</Code><Message>{}</\
-         Message></Error><RequestId>{}</RequestId></ErrorResponse>",
-        escape(&error.error_type),
-        escape(&error.message),
-        escape(request_id)
-    )
-}
-
-fn render_response(action: &str, result_body: &str, request_id: &str) -> String {
-    format!(
-        "<{action}Response \
-         xmlns=\"{PUBSUB_QUERY_XMLNS}\"><{action}Result>{result_body}</\
-         {action}Result><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></\
-         {action}Response>",
-        escape(request_id)
-    )
-}
-
-fn render_subscription_member(subscription: &SubscriptionView) -> String {
-    // AWS lists an unconfirmed subscription under this literal.
-    let listed_arn = if subscription.pending {
-        "PendingConfirmation"
-    } else {
-        subscription.subscription_arn.as_str()
-    };
-    format!(
-        "<member><TopicArn>{}</TopicArn><Protocol>{}</Protocol><Endpoint>{}</\
-         Endpoint><SubscriptionArn>{}</SubscriptionArn><Owner>{}</Owner></member>",
-        escape(subscription.topic_arn.as_str()),
-        escape(subscription.protocol.as_str()),
-        escape(&subscription.endpoint),
-        escape(listed_arn),
-        escape(&subscription.owner)
-    )
-}
-
-fn render_attributes(root: &str, attributes: &HashMap<String, String>) -> String {
-    let mut attributes = attributes.iter().collect::<Vec<_>>();
-    attributes.sort_by(|left, right| left.0.cmp(right.0));
-    let members = attributes
-        .into_iter()
-        .map(|(key, value)| {
-            format!(
-                "<entry><key>{}</key><value>{}</value></entry>",
-                escape(key),
-                escape(value)
-            )
-        })
-        .collect::<String>();
-    format!("<{root}>{members}</{root}>")
+    let mut xml = QueryXml::<false>::new("");
+    xml.open_with_namespace("ErrorResponse", PUBSUB_QUERY_XMLNS);
+    xml.open("Error");
+    xml.element("Type", "Sender");
+    xml.element("Code", &error.error_type);
+    xml.element("Message", &error.message);
+    xml.close("Error");
+    xml.element("RequestId", request_id);
+    xml.close("ErrorResponse");
+    xml.into_string()
 }
 
 fn required(fields: &mut BTreeMap<String, String>, name: &str) -> PubsubResult<String> {
@@ -637,7 +651,7 @@ fn decode_named_attribute(
 ) -> PubsubResult<HashMap<String, String>> {
     Ok(HashMap::from([(
         required(fields, "AttributeName")?,
-        required(fields, "AttributeValue")?,
+        fields.remove("AttributeValue").unwrap_or_default(),
     )]))
 }
 
@@ -683,7 +697,21 @@ fn decode_tags(fields: &BTreeMap<String, String>) -> PubsubResult<BTreeMap<Strin
         };
         let entry = entries.entry(index).or_default();
         match part {
-            "Key" => entry.0 = Some(value.clone()),
+            "Key" => {
+                // Query list-member constraints retain the submitted position
+                // before the map is built.
+                if value.chars().count() > 128 {
+                    return Err(PubsubError::validation_with_detail(
+                        PubsubValidationKind::TagMemberConstraint,
+                        format!(
+                            "1 validation error detected: Value '{value}' at \
+                             'tags.{index}.member.key' failed to satisfy constraint: Member must \
+                             have length less than or equal to 128"
+                        ),
+                    ));
+                }
+                entry.0 = Some(value.clone());
+            }
             "Value" => entry.1 = Some(value.clone()),
             _ => {}
         }
@@ -731,12 +759,17 @@ impl MessageAttributeFields {
         let rule = |text: String| {
             PubsubError::validation_with_detail(PubsubValidationKind::MessageAttributeRule, text)
         };
-        let (field, wrong, own) = match data_type.as_str() {
+        let (field, wrong, own) = match data_type.split('.').next().unwrap_or_default() {
             "Binary" => ("Binary", self.string_value, self.binary_value),
             "String" | "String.Array" | "Number" => {
                 ("String", self.binary_value, self.string_value)
             }
-            _ => return Err(invalid()),
+            _ => {
+                return Err(PubsubError::validation_with_detail(
+                    PubsubValidationKind::InvalidMessageAttributeType,
+                    name,
+                ));
+            }
         };
         let value = match (own, wrong) {
             (Some(value), None) if !value.is_empty() => value,
@@ -754,15 +787,7 @@ impl MessageAttributeFields {
             }
         };
         let attribute = pubsub_provider::MessageAttribute::try_from_wire(&data_type, value)
-            .map_err(|error| {
-                if data_type == "Number" {
-                    rule(format!(
-                        "Could not cast message attribute '{name}' value to number."
-                    ))
-                } else {
-                    error
-                }
-            })?;
+            .map_err(|error| error.for_message_attribute(&name))?;
         Ok((name, attribute))
     }
 }
@@ -795,13 +820,4 @@ fn decode_message_attributes(
         }
     }
     Ok(attributes)
-}
-
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }

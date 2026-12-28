@@ -18,7 +18,18 @@ pub(crate) async fn initialize_layout<A: SqlAttempt>(
         .await?;
     if let Some(identity) = load_identity(attempt, engine).await? {
         // An established marker cannot authorize recreating missing record
-        // data.
+        // data. The catalog read distinguishes an absent relation from native
+        // failures, which must retain their transaction error classification.
+        let page = attempt
+            .query(
+                sql_statements::existing_record_relation(engine),
+                ReadProtection::Conflict,
+                NonZeroUsize::MIN,
+            )
+            .await?;
+        if page.rows.len() != 1 || page.more {
+            return Err(create_layout_error());
+        }
         attempt
             .query(
                 sql_statements::existing_record(),
@@ -81,13 +92,17 @@ async fn load_identity<A: SqlAttempt>(
     let values = page.rows.remove(0).into_values();
     let [
         SqlValue::Integer(1),
-        SqlValue::Integer(crate::constants::INFRASTRUCTURE_LAYOUT_VERSION),
+        SqlValue::Integer(version),
         SqlValue::Blob(identity),
     ] = values.as_slice()
     else {
         return Err(create_layout_error());
     };
-    decode_identity(identity).map(Some)
+    let identity = decode_identity(identity)?;
+    if *version != crate::constants::INFRASTRUCTURE_LAYOUT_VERSION {
+        return Err(create_layout_error());
+    }
+    Ok(Some(identity))
 }
 
 fn decode_identity(bytes: &[u8]) -> StorageResult<[u8; 16]> {

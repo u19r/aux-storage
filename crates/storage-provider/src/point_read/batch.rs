@@ -9,7 +9,7 @@
 //! options and no cloned request.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     sync::Arc,
 };
@@ -17,7 +17,8 @@ use std::{
 use storage_types::{
     AttributeValue, BatchGetItemRequest, BatchGetItemResponse, BatchGetWireItemResponse,
     KeysAndAttributes, StorageEnum, StorageError, StorageResult, StoredTableInfo, TableName,
-    VecMap, WireItem, canonical_dynamodb_number, validate_transact_key,
+    VecMap, WireItem, canonical_dynamodb_number, dynamodb_binary::canonical_binary_text,
+    validate_transact_key,
 };
 
 use super::table::PointReadTable;
@@ -46,11 +47,32 @@ impl From<BatchGetItemRequest> for BatchGetPlan {
 }
 
 impl BatchGetPlan {
+    /// Duplicate JSON map keys are already disallowed. A table ARN can also
+    /// name a table that appears elsewhere in the map under its short name.
+    pub(crate) fn has_table_aliases(&self) -> bool {
+        self.tables.iter().enumerate().any(|(slot, entry)| {
+            entry.table_name.as_ref().starts_with("arn:")
+                && self.tables.iter().enumerate().any(|(other_slot, other)| {
+                    slot != other_slot
+                        && entry.table_name.dynamodb_resource_name()
+                            == other.table_name.dynamodb_resource_name()
+                })
+        })
+    }
+
     /// Complete the local Dynamo operation after one coherent native read
     /// attempt. The API response includes empty requested table groups.
     pub fn finish_api_response(
         &self,
         tables: Vec<BatchGetTableResult>,
+    ) -> StorageResult<BatchGetItemResponse> {
+        self.finish_with_schemas(tables, std::iter::repeat(None))
+    }
+
+    pub(crate) fn finish_with_schemas<'a>(
+        &self,
+        tables: Vec<BatchGetTableResult>,
+        schemas: impl Iterator<Item = Option<&'a [storage_types::KeySchemaElement]>>,
     ) -> StorageResult<BatchGetItemResponse> {
         if tables.len() != self.tables.len() {
             return Err(StorageError::internal(
@@ -60,11 +82,11 @@ impl BatchGetPlan {
         let mut responses = storage_types::VecMap::with_capacity(tables.len());
         let mut unprocessed_keys = storage_types::VecMap::new();
         let mut remaining_bytes = MAX_BATCH_GET_RESPONSE_ITEM_BYTES;
-        for (plan, result) in self.tables.iter().zip(tables) {
+        for ((plan, result), schema) in self.tables.iter().zip(tables).zip(schemas) {
             match result {
                 BatchGetTableResult::Items(items) => {
                     let (projected, deferred) =
-                        plan.project_items_with_budget(items, &mut remaining_bytes)?;
+                        plan.project_items_with_budget(items, &mut remaining_bytes, schema)?;
                     responses.insert(plan.table_name.clone(), projected);
                     if let Some(deferred) = deferred {
                         unprocessed_keys.insert(plan.table_name.clone(), deferred);
@@ -120,7 +142,28 @@ impl BatchGetTablePlan {
         &self,
         items: Vec<Option<WireItem>>,
         remaining_bytes: &mut usize,
+        schema: Option<&[storage_types::KeySchemaElement]>,
     ) -> StorageResult<(Vec<WireItem>, Option<KeysAndAttributes>)> {
+        const PARTITION_BYTES: u64 = 1024 * 1024;
+        // A simple primary key selects at most one item per logical partition.
+        // Wire length includes JSON framing and binary expansion. Short pages
+        // need no second sizing pass.
+        let partition = schema
+            .filter(|schema| schema.len() > 1)
+            .filter(|_| {
+                items
+                    .iter()
+                    .flatten()
+                    .map(WireItem::payload_len)
+                    .sum::<usize>()
+                    > PARTITION_BYTES as usize
+            })
+            .and_then(|schema| {
+                schema
+                    .iter()
+                    .find(|key| key.key_type == storage_types::KeyType::Hash)
+            });
+        let mut partition_usage = HashMap::new();
         let mut projected = Vec::with_capacity(items.len());
         let mut deferred = Vec::new();
         let projection = storage_types::AttributeProjection::new(
@@ -134,6 +177,16 @@ impl BatchGetTablePlan {
             if bytes > *remaining_bytes {
                 deferred.push(key.clone());
                 continue;
+            }
+            if let Some(partition) = partition {
+                let id = BatchGetKeyIdentity::new(std::slice::from_ref(partition), key);
+                let used = partition_usage.entry(id).or_insert(0u64);
+                let size = u64::from(item.logical_size()?);
+                if size > PARTITION_BYTES - *used {
+                    deferred.push(key.clone());
+                    continue;
+                }
+                *used += size;
             }
             *remaining_bytes -= bytes;
             let item = match projection.as_ref() {
@@ -177,7 +230,7 @@ impl BatchGetTablePlan {
     }
 
     fn bind_table(&self, table: Arc<StoredTableInfo>) -> StorageResult<Option<PointReadTable<'_>>> {
-        if table.table_name != self.table_name {
+        if !table.matches_table_name(&self.table_name) {
             return Err(StorageError::internal(
                 "point-read metadata identity must match the requested table",
             ));
@@ -191,7 +244,7 @@ impl BatchGetTablePlan {
                     "The provided key element does not match the schema",
                 ));
             }
-            validate_transact_key(&table, key)?;
+            validate_transact_key(&table, key).map_err(storage_types::read_key_validation_error)?;
         }
         let mut seen = HashSet::with_capacity(self.keys.keys.len());
         for key in &self.keys.keys {
@@ -297,6 +350,9 @@ fn canonical_key_value_eq(left: &AttributeValue, right: &AttributeValue) -> bool
             (Ok(left), Ok(right)) => left == right,
             _ => left == right,
         },
+        (AttributeValue::B(left), AttributeValue::B(right)) => {
+            canonical_binary_text(left) == canonical_binary_text(right)
+        }
         _ => left == right,
     }
 }
@@ -319,7 +375,7 @@ fn hash_canonical_key_value<H: Hasher>(value: &AttributeValue, state: &mut H) {
         },
         AttributeValue::B(value) => {
             2_u8.hash(state);
-            value.hash(state);
+            canonical_binary_text(value).hash(state);
         }
         value => {
             3_u8.hash(state);

@@ -128,9 +128,7 @@ impl<K: AsRef<[u8]>> ChunkAddress<K> {
 
     pub(crate) fn clear_range(&self) -> StorageResult<KvMutation> {
         let begin = chunk_prefix(self.key.as_ref(), self.length)?;
-        let mut end = Vec::new();
-        end.try_reserve_exact(begin.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let mut end = storage_types::try_vec_with_capacity(begin.len())?;
         end.extend_from_slice(&begin);
         while let Some(byte) = end.pop() {
             if byte != u8::MAX {
@@ -165,67 +163,50 @@ pub(crate) async fn load_value_heads<A: KvAttempt + ?Sized>(
     protection: ReadProtection,
     allowance: crate::KvValueAllowance,
 ) -> StorageResult<Vec<Option<Vec<u8>>>> {
-    if let Some(error) = attempt.fault_probe().and_then(|probe| {
-        probe.fail(crate::KvFaultCall {
-            operation: crate::KvFaultOperation::GetBatch,
-            mutations: 0,
-        })
-    }) {
-        return Err(error);
-    }
-    let raw = attempt
-        .native_get_batch(keys, protection, allowance)
-        .await?;
-    let raw = if let Some(probe) = attempt.fault_probe() {
-        probe.alter_get_batch(
-            crate::KvFaultCall {
-                operation: crate::KvFaultOperation::GetBatch,
-                mutations: 0,
-            },
-            raw,
-        )
-    } else {
-        raw
-    };
-    if raw.len() != keys.len() {
-        return Err(StorageError::internal(
-            "native KV batch returned the wrong count",
-        ));
-    }
-    Ok(raw)
+    load_value_heads_with(attempt, keys.len(), || {
+        attempt.native_get_batch(keys, protection, allowance)
+    })
+    .await
 }
 
-/// `load_value_heads` with one protection per key (W3 C8); the fault probe
-/// sees one `GetBatch` call.
+/// Read each key with its own protection and report one batch to the fault
+/// probe.
 pub(crate) async fn load_value_heads_mixed<A: KvAttempt + ?Sized>(
     attempt: &A,
     keys: &[Vec<u8>],
     protections: &[ReadProtection],
     allowance: crate::KvValueAllowance,
 ) -> StorageResult<Vec<Option<Vec<u8>>>> {
-    if let Some(error) = attempt.fault_probe().and_then(|probe| {
-        probe.fail(crate::KvFaultCall {
-            operation: crate::KvFaultOperation::GetBatch,
-            mutations: 0,
-        })
-    }) {
+    load_value_heads_with(attempt, keys.len(), || {
+        attempt.native_get_batch_mixed(keys, protections, allowance)
+    })
+    .await
+}
+
+// Construct the native future after the probe accepts the call. Passing it
+// by value would reserve another full copy in the enclosing future.
+async fn load_value_heads_with<A: KvAttempt + ?Sized, F>(
+    attempt: &A,
+    count: usize,
+    load: impl FnOnce() -> F + Send,
+) -> StorageResult<Vec<Option<Vec<u8>>>>
+where
+    F: std::future::Future<Output = StorageResult<Vec<Option<Vec<u8>>>>> + Send,
+{
+    let call = crate::KvFaultCall {
+        operation: crate::KvFaultOperation::GetBatch,
+        mutations: 0,
+    };
+    if let Some(error) = attempt.fault_probe().and_then(|probe| probe.fail(call)) {
         return Err(error);
     }
-    let raw = attempt
-        .native_get_batch_mixed(keys, protections, allowance)
-        .await?;
+    let raw = load().await?;
     let raw = if let Some(probe) = attempt.fault_probe() {
-        probe.alter_get_batch(
-            crate::KvFaultCall {
-                operation: crate::KvFaultOperation::GetBatch,
-                mutations: 0,
-            },
-            raw,
-        )
+        probe.alter_get_batch(call, raw)
     } else {
         raw
     };
-    if raw.len() != keys.len() {
+    if raw.len() != count {
         return Err(StorageError::internal(
             "native KV batch returned the wrong count",
         ));

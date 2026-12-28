@@ -267,14 +267,14 @@ fn assert_read_response(family: &str, mut actual: Value, expected: &Value) {
             } else {
                 let actual_parts = actual_token.split('|').collect::<Vec<_>>();
                 let expected_parts = expected_token.split('|').collect::<Vec<_>>();
-                assert_eq!(actual_parts.len(), 4);
-                assert_eq!(&actual_parts[..3], &expected_parts[..3]);
-                if actual_parts[3].is_empty() || expected_parts[3].is_empty() {
-                    assert_eq!(actual_parts[3], expected_parts[3]);
+                assert_eq!(actual_parts.len(), 5);
+                assert_eq!(&actual_parts[..4], &expected_parts[..4]);
+                if actual_parts[4].is_empty() || expected_parts[4].is_empty() {
+                    assert_eq!(actual_parts[4], expected_parts[4]);
                 } else {
                     assert_checkpoint_progress(
-                        &actual_parts[3].parse().unwrap(),
-                        &expected_parts[3].parse().unwrap(),
+                        &actual_parts[4].parse().unwrap(),
+                        &expected_parts[4].parse().unwrap(),
                     );
                 }
             }

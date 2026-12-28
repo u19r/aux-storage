@@ -1,7 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use serde_json::{Value, json};
@@ -13,8 +13,6 @@ pub struct Config {
     pub root: RootConfig,
     pub effective_json: Value,
 }
-
-static SCHEMA_VALIDATOR: OnceLock<jsonschema::Validator> = OnceLock::new();
 
 impl Config {
     pub fn schema_json() -> Result<String, ConfigError> {
@@ -76,15 +74,15 @@ fn load_impl(
     if !cli_overrides.is_empty() {
         apply_kv_overrides(&mut overlay, cli_overrides)?;
     }
-    merge_config_overlay(&mut value, &overlay)?;
+    merge_config_overlay(&mut value, &overlay, "")?;
     let base_dir = path
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     resolve_placeholders_in_value(&mut value, &base_dir, "$")?;
-    validate_against_schema(&value)?;
 
-    let root: RootConfig = serde_json::from_value(value.clone())?;
+    let root: RootConfig = serde_json::from_value(value.clone())
+        .map_err(|error| ConfigError::validation(error.to_string()))?;
     validate_root(&root)?;
 
     Ok(Arc::new(Config {
@@ -94,6 +92,7 @@ fn load_impl(
 }
 
 fn validate_root(root: &RootConfig) -> Result<(), ConfigError> {
+    root.execution.validate()?;
     if root.jobs.gsi_backfill_interval_ms == 0 {
         return Err(ConfigError::validation(
             "jobs.gsi_backfill_interval_ms must be greater than 0",
@@ -127,6 +126,37 @@ fn validate_root(root: &RootConfig) -> Result<(), ConfigError> {
             )?;
         }
     }
+    if let Some(identity) = &root.dynamodb_identity {
+        let valid_segment = |value: &str| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        if !valid_segment(&identity.partition)
+            || !valid_segment(&identity.region)
+            || identity.account_id.len() != 12
+            || !identity.account_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(ConfigError::validation(
+                "dynamodb_identity requires a partition, region and 12-digit account_id",
+            ));
+        }
+    }
+    if let Some(authority) = &root.http.dynamodb_discovery_authority {
+        let parsed = url::Url::parse(&format!("https://{authority}"));
+        if authority.is_empty()
+            || authority.ends_with(':')
+            || authority
+                .bytes()
+                .any(|byte| !byte.is_ascii_graphic() || b"/?#@%\\".contains(&byte))
+            || !parsed.is_ok_and(|url| url.has_host() && url.port() != Some(0))
+        {
+            return Err(ConfigError::validation(
+                "http.dynamodb_discovery_authority must be a host with an optional TCP port",
+            ));
+        }
+    }
     validate_queue_config(root)?;
     validate_pubsub_config(root)?;
     validate_storage_admission_config(&root.features.storage_admission)?;
@@ -137,16 +167,7 @@ fn validate_root(root: &RootConfig) -> Result<(), ConfigError> {
 fn validate_storage_deadlines_config(
     deadlines: &crate::StorageDeadlinesConfig,
 ) -> Result<(), ConfigError> {
-    for (name, value) in [
-        ("point_read_ms", deadlines.point_read_ms),
-        ("range_read_ms", deadlines.range_read_ms),
-        ("write_ms", deadlines.write_ms),
-        ("transaction_ms", deadlines.transaction_ms),
-        ("schema_change_ms", deadlines.schema_change_ms),
-        ("background_page_ms", deadlines.background_page_ms),
-        ("long_poll_probe_ms", deadlines.long_poll_probe_ms),
-        ("commit_grace_ms", deadlines.commit_grace_ms),
-    ] {
+    for (name, value) in deadlines.named_budgets() {
         if value == 0 {
             return Err(ConfigError::validation(format!(
                 "features.storage_deadlines.{name} must be greater than 0"
@@ -164,73 +185,20 @@ fn validate_storage_deadlines_config(
 fn validate_storage_admission_config(
     admission: &crate::StorageAdmissionConfig,
 ) -> Result<(), ConfigError> {
-    if admission.initial_sustainable_throughput_rps == 0 {
-        return Err(ConfigError::validation(
-            "features.storage_admission.initial_sustainable_throughput_rps must be greater than 0",
-        ));
-    }
-    if admission.initial_latency_estimate_ms == 0 {
-        return Err(ConfigError::validation(
-            "features.storage_admission.initial_latency_estimate_ms must be greater than 0",
-        ));
-    }
-    if admission.minimum_concurrency == 0 {
-        return Err(ConfigError::validation(
-            "features.storage_admission.minimum_concurrency must be greater than 0",
-        ));
-    }
-    if admission.maximum_concurrency < admission.minimum_concurrency {
-        return Err(ConfigError::validation(
-            "features.storage_admission.maximum_concurrency must be at least minimum_concurrency",
-        ));
-    }
-    if admission.control_reserve_concurrency >= admission.maximum_concurrency {
-        return Err(ConfigError::validation(
-            "features.storage_admission.control_reserve_concurrency must be less than \
-             maximum_concurrency",
-        ));
-    }
-    if admission
-        .maximum_concurrency
-        .saturating_sub(admission.control_reserve_concurrency)
-        < admission.minimum_concurrency
-    {
-        return Err(ConfigError::validation(
-            "features.storage_admission effective foreground maximum must be at least \
-             minimum_concurrency",
-        ));
-    }
-    if admission.max_queue_wait_ms == 0 {
-        return Err(ConfigError::validation(
-            "features.storage_admission.max_queue_wait_ms must be greater than 0",
-        ));
-    }
-    let product = u128::from(admission.initial_sustainable_throughput_rps)
-        .checked_mul(u128::from(admission.initial_latency_estimate_ms))
-        .ok_or_else(|| {
-            ConfigError::validation(
-                "features.storage_admission bootstrap concurrency arithmetic overflow",
-            )
-        })?;
-    let bootstrap = product.checked_add(999).ok_or_else(|| {
-        ConfigError::validation(
-            "features.storage_admission bootstrap concurrency arithmetic overflow",
-        )
-    })? / 1_000;
-    if usize::try_from(
-        bootstrap.min(
-            admission
-                .maximum_concurrency
-                .saturating_sub(admission.control_reserve_concurrency) as u128,
-        ),
-    )
-    .is_err()
-    {
-        return Err(ConfigError::validation(
-            "features.storage_admission bootstrap concurrency does not fit usize",
-        ));
-    }
-    Ok(())
+    admission.bootstrap_limit().map(|_| ()).map_err(|error| {
+        let separator = match error {
+            crate::StorageAdmissionError::Foreground
+            | crate::StorageAdmissionError::Overflow
+            | crate::StorageAdmissionError::Size => " ",
+            _ => ".",
+        };
+        ConfigError::validation(format!(
+            "features.storage_admission{separator}{}",
+            error
+                .message()
+                .replace("greater than zero", "greater than 0")
+        ))
+    })
 }
 
 fn validate_queue_config(root: &RootConfig) -> Result<(), ConfigError> {
@@ -260,6 +228,19 @@ fn validate_pubsub_config(root: &RootConfig) -> Result<(), ConfigError> {
 }
 
 fn validate_backend_details(backends: &crate::Backends, path: &str) -> Result<(), ConfigError> {
+    let selected = [
+        backends.sqlite.is_some(),
+        backends.turso.is_some(),
+        backends.postgres.is_some(),
+        backends.rocksdb.is_some(),
+        backends.foundationdb.is_some(),
+        backends.remote.is_some(),
+    ];
+    if selected.into_iter().filter(|selected| *selected).count() != 1 {
+        return Err(ConfigError::validation(format!(
+            "{path} must select exactly one backend"
+        )));
+    }
     if let Some(postgres) = &backends.postgres {
         if postgres.dsn.trim().is_empty() {
             return Err(ConfigError::validation(format!(
@@ -319,39 +300,22 @@ fn validate_backend_details(backends: &crate::Backends, path: &str) -> Result<()
     Ok(())
 }
 
-fn validate_against_schema(value: &Value) -> Result<(), ConfigError> {
-    let validator = if let Some(validator) = SCHEMA_VALIDATOR.get() {
-        validator
-    } else {
-        let schema_value = schema::schema_value()?;
-        let validator = jsonschema::validator_for(&schema_value)
-            .map_err(|error| ConfigError::schema(error.to_string()))?;
-        let _ = SCHEMA_VALIDATOR.set(validator);
-        SCHEMA_VALIDATOR.get().ok_or_else(|| {
-            ConfigError::schema("schema validator is missing after initialization".to_string())
-        })?
-    };
-    let errors: Vec<String> = validator
-        .iter_errors(value)
-        .map(|error| error.to_string())
-        .collect();
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(ConfigError::validation(errors.join("; ")))
-    }
-}
-
-fn merge_config_overlay(base: &mut Value, overlay: &Value) -> Result<(), ConfigError> {
+fn merge_config_overlay(
+    base: &mut Value,
+    overlay: &Value,
+    parent: &str,
+) -> Result<(), ConfigError> {
     match (base, overlay) {
         (Value::Object(base_map), Value::Object(overlay_map)) => {
             for (key, overlay_value) in overlay_map {
                 if overlay_value.is_null() {
                     base_map.insert(key.clone(), Value::Null);
-                } else if key == "mode" {
+                } else if key == "mode"
+                    || (parent == "execution" && matches!(key.as_str(), "ingress" | "admin"))
+                {
                     base_map.insert(key.clone(), overlay_value.clone());
                 } else if let Some(base_value) = base_map.get_mut(key) {
-                    merge_config_overlay(base_value, overlay_value)?;
+                    merge_config_overlay(base_value, overlay_value, key)?;
                 } else {
                     base_map.insert(key.clone(), overlay_value.clone());
                 }

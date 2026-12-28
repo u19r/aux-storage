@@ -342,3 +342,115 @@ async fn given_foreground_wait_inside_the_budget_when_a_one_try_stream_read_runs
 
     assert!(stream.is_none());
 }
+
+struct ManualClock(std::sync::atomic::AtomicI64);
+
+impl storage_types::Clock for ManualClock {
+    fn now(&self) -> storage_types::TimestampMillis {
+        storage_types::TimestampMillis::from_timestamp(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// Each acquisition takes 2.5 s of the store's clock.
+struct SlowAdmission(Arc<ManualClock>);
+
+impl NativeAdmission for SlowAdmission {
+    fn connection_id(&self) -> &str {
+        "slow"
+    }
+
+    fn require_reserved_attempts(&self, _required: std::num::NonZeroUsize) -> StorageResult<()> {
+        Ok(())
+    }
+
+    fn acquire(&self, _work: NativeWork) -> NativeAdmissionFuture<'_> {
+        self.0.0.fetch_add(2_500, Ordering::SeqCst);
+        let permit: Box<dyn NativeAdmissionPermit> = Box::new(RecordingPermit);
+        Box::pin(async move { Ok(permit) })
+    }
+
+    fn drain_native(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = StorageResult<()>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Specular MC-1: a lease starts when its attempt runs. The wait for
+/// admission before it does not shorten the lease.
+#[tokio::test]
+async fn given_slow_admission_when_a_lease_is_granted_then_the_holder_has_all_of_it() {
+    use queue_provider::QueueOperations as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock(
+        storage_types::TimestampMillis::now()
+            .timestamp_millis()
+            .into(),
+    ));
+    let store = store(&root).await.with_clock(clock.clone());
+    let slow = store.admitted(AttemptAdmission::Foreground(Arc::new(
+        NativeAdmissionBinding::bound(Arc::new(SlowAdmission(clock.clone()))),
+    )));
+    let url = store
+        .create_queue(queue_provider::Queue {
+            queue_name: "admission".to_owned(),
+            queue_url: "http://localhost/queue/admission".to_owned(),
+            created_at: store.now(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .queue_url;
+    store
+        .send_message(queue_provider::queue_message_for_send(
+            queue_provider::SendMessageRequest {
+                queue_url: url.clone(),
+                message_body: "leased".to_owned(),
+                ..Default::default()
+            },
+            store.now(),
+        ))
+        .await
+        .unwrap();
+    let lease = storage_types::DurationSeconds::from(2);
+    let held = slow
+        .receive_messages(&url, 1, Some(lease), None)
+        .await
+        .unwrap()
+        .messages
+        .remove(0);
+    let is_held = async || {
+        store
+            .receive_messages(&url, 1, Some(lease), None)
+            .await
+            .unwrap()
+            .messages
+            .is_empty()
+    };
+    clock.0.fetch_add(1_900, Ordering::SeqCst);
+    assert!(is_held().await, "receive");
+
+    slow.change_message_visibility(
+        &url,
+        queue_provider::ReceiptHandle(held.receipt_handle.clone()),
+        lease,
+    )
+    .await
+    .unwrap();
+    clock.0.fetch_add(1_900, Ordering::SeqCst);
+    assert!(is_held().await, "one visibility change");
+
+    let changed = slow
+        .change_message_visibilities(
+            &url,
+            vec![(queue_provider::ReceiptHandle(held.receipt_handle), lease)],
+        )
+        .await
+        .unwrap();
+    assert!(changed.iter().all(Result::is_ok));
+    clock.0.fetch_add(1_900, Ordering::SeqCst);
+    assert!(is_held().await, "a visibility batch");
+    clock.0.fetch_add(1_000, Ordering::SeqCst);
+    assert!(!is_held().await, "the lease ends");
+}

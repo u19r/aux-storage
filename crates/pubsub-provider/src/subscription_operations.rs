@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use storage_types::{StorageError, StorageResult};
+use storage_types::{StorageError, StorageResult, TimestampMillis};
 
 use crate::{
     ConfirmSubscriptionRequest, ConfirmSubscriptionResponse, ListSubscriptionsRequest,
@@ -35,12 +35,24 @@ pub(crate) async fn create_subscription<P: PubsubPort>(
     .map_err(PubsubError::from)?
 }
 
+struct ConfirmationInput {
+    request: ConfirmSubscriptionRequest,
+    subscription_arn: SubscriptionArn,
+    now: TimestampMillis,
+}
+
 pub(crate) async fn confirm_subscription<P: PubsubPort>(
     port: &P,
     request: ConfirmSubscriptionRequest,
 ) -> PubsubResult<ConfirmSubscriptionResponse> {
-    port.run(CATALOG_WRITE, Arc::new(request), |attempt, input, _| {
-        Box::pin(confirm_subscription_in_attempt(attempt, input.clone()))
+    let subscription_arn = crate::token_subscription(&request.token)?;
+    let input = Arc::new(ConfirmationInput {
+        request,
+        subscription_arn,
+        now: port.now(),
+    });
+    port.run(CATALOG_WRITE, input, |attempt, input, _| {
+        Box::pin(confirm_subscription_from_token(attempt, input))
     })
     .await
     .map_err(PubsubError::from)?
@@ -50,8 +62,9 @@ pub(crate) async fn delete_subscription<P: PubsubPort>(
     port: &P,
     arn: &SubscriptionArn,
 ) -> PubsubResult<()> {
-    port.run(CATALOG_WRITE, Arc::new(arn.clone()), |attempt, input, _| {
-        Box::pin(delete_subscription_in_attempt(attempt, input))
+    let input = Arc::new((arn.clone(), storage_types::Clock::now(port)));
+    port.run(CATALOG_WRITE, input, |attempt, input, _| {
+        Box::pin(delete_subscription_in_attempt(attempt, &input.0, input.1))
     })
     .await
     .map_err(PubsubError::from)
@@ -61,8 +74,9 @@ pub(crate) async fn unsubscribe<P: PubsubPort>(
     port: &P,
     arn: &SubscriptionArn,
 ) -> PubsubResult<()> {
-    port.run(CATALOG_WRITE, Arc::new(arn.clone()), |attempt, input, _| {
-        Box::pin(unsubscribe_in_attempt(attempt, input))
+    let input = Arc::new((arn.clone(), storage_types::Clock::now(port)));
+    port.run(CATALOG_WRITE, input, |attempt, input, _| {
+        Box::pin(unsubscribe_in_attempt(attempt, &input.0, input.1))
     })
     .await
     .map_err(PubsubError::from)?
@@ -145,9 +159,9 @@ async fn get_subscription_in_attempt<A: PubsubAttempt>(
     else {
         return Ok(None);
     };
-    Ok(is_active(attempt, &record)
+    Ok(active_topic(attempt, &record)
         .await?
-        .then_some(record.subscription))
+        .map(|_| record.subscription))
 }
 
 async fn list_subscriptions_in_attempt<A: PubsubAttempt>(
@@ -165,7 +179,7 @@ async fn list_subscriptions_in_attempt<A: PubsubAttempt>(
     };
     let page = attempt
         .read_subscription_page(SubscriptionPageRequest {
-            topic_incarnation,
+            topic: input.topic_arn.as_ref().zip(topic_incarnation),
             after: input.after.as_ref(),
             limit: PUBSUB_PAGE_LIMIT,
         })
@@ -209,13 +223,13 @@ async fn list_subscriptions_in_attempt<A: PubsubAttempt>(
     }))
 }
 
-pub(crate) async fn is_active<A: PubsubAttempt>(
+async fn active_topic<A: PubsubAttempt>(
     attempt: &mut A,
     record: &SubscriptionRecord,
-) -> StorageResult<bool> {
+) -> StorageResult<Option<crate::TopicRecord>> {
     Ok(read_topic(attempt, &record.subscription.topic_arn)
         .await?
-        .is_some_and(|topic| topic.incarnation == record.topic_incarnation))
+        .filter(|topic| topic.incarnation == record.topic_incarnation))
 }
 
 pub(crate) fn validate_page(
@@ -251,24 +265,60 @@ pub async fn create_subscription_in_attempt<A: PubsubAttempt>(
 pub async fn confirm_subscription_in_attempt<A: PubsubAttempt>(
     attempt: &mut A,
     request: ConfirmSubscriptionRequest,
+    now: TimestampMillis,
 ) -> StorageResult<PubsubResult<ConfirmSubscriptionResponse>> {
-    let Some(topic) = read_topic(attempt, &request.topic_arn).await? else {
-        return Ok(Err(PubsubError::validation(
-            PubsubValidationKind::InvalidToken,
-        )));
+    let subscription_arn = match crate::token_subscription(&request.token) {
+        Ok(arn) => arn,
+        Err(error) => return Ok(Err(error)),
     };
+    confirm_subscription_from_token(
+        attempt,
+        &ConfirmationInput {
+            request,
+            subscription_arn,
+            now,
+        },
+    )
+    .await
+}
+
+async fn confirm_subscription_from_token<A: PubsubAttempt>(
+    attempt: &mut A,
+    input: &ConfirmationInput,
+) -> StorageResult<PubsubResult<ConfirmSubscriptionResponse>> {
+    let request = &input.request;
+    let arn = &input.subscription_arn;
     let Some(previous) = attempt
-        .find_subscription_by_token(topic.incarnation, &request.token)
+        .read_subscription(arn, attempt.default_protection())
         .await?
     else {
+        return Ok(Err(PubsubError::subscription_not_found(arn.to_string())));
+    };
+    let arn = previous.subscription.subscription_arn.clone();
+    if previous.subscription.confirmation.confirmation_token() != Some(request.token.as_str()) {
         return Ok(Err(PubsubError::validation(
             PubsubValidationKind::InvalidToken,
         )));
+    }
+    let Some(topic) = active_topic(attempt, &previous).await? else {
+        return Ok(Err(PubsubError::subscription_not_found(arn.to_string())));
     };
+    if !previous.subscription.confirmation.pending_confirmation() {
+        return Ok(Ok(ConfirmSubscriptionResponse {
+            subscription_arn: arn,
+        }));
+    }
+    if crate::stale_subscription_sweep::is_stale(previous.subscription.created_at, input.now) {
+        return Ok(Err(PubsubError::validation(
+            PubsubValidationKind::InvalidToken,
+        )));
+    }
     let mut current = previous.clone();
-    current.subscription.confirmation = SubscriptionConfirmation::Confirmed;
-    let arn = current.subscription.subscription_arn.clone();
-    current.validate_revision(&previous)?;
+    current.subscription.confirmation = SubscriptionConfirmation::ConfirmedWithToken {
+        token: request.token.clone(),
+    };
+    crate::topic_membership::update_membership(attempt, topic, Some(&previous), Some(&mut current))
+        .await?;
     attempt.write_subscription(current, Some(previous)).await?;
     Ok(Ok(ConfirmSubscriptionResponse {
         subscription_arn: arn,
@@ -278,12 +328,13 @@ pub async fn confirm_subscription_in_attempt<A: PubsubAttempt>(
 pub async fn delete_subscription_in_attempt<A: PubsubAttempt>(
     attempt: &mut A,
     arn: &SubscriptionArn,
+    now: TimestampMillis,
 ) -> StorageResult<()> {
     if let Some(record) = attempt
         .read_subscription(arn, attempt.default_protection())
         .await?
     {
-        attempt.delete_subscription(record).await?;
+        crate::topic_membership::delete_subscription_record(attempt, record, now).await?;
     }
     Ok(())
 }
@@ -291,10 +342,12 @@ pub async fn delete_subscription_in_attempt<A: PubsubAttempt>(
 /// The customer `Unsubscribe`: a subscription still pending confirmation
 /// cannot be unsubscribed (suite script
 /// `unsubscribe_pending_subscription_rejected`). The deletion itself is
-/// `delete_subscription_in_attempt`, which the stale sweep also uses.
+/// the shared subscription removal; pending expiry removes without adding a
+/// Deleted count.
 pub async fn unsubscribe_in_attempt<A: PubsubAttempt>(
     attempt: &mut A,
     arn: &SubscriptionArn,
+    now: storage_types::TimestampMillis,
 ) -> StorageResult<PubsubResult<()>> {
     if let Some(record) = attempt
         .read_subscription(arn, attempt.default_protection())
@@ -307,7 +360,7 @@ pub async fn unsubscribe_in_attempt<A: PubsubAttempt>(
                  confirmation",
             )));
         }
-        attempt.delete_subscription(record).await?;
+        crate::topic_membership::delete_subscription_record(attempt, record, now).await?;
     }
     Ok(Ok(()))
 }
@@ -323,13 +376,35 @@ pub async fn set_subscription_attributes_in_attempt<A: PubsubAttempt>(
     else {
         return Ok(Err(PubsubError::subscription_not_found(arn.to_string())));
     };
-    if !is_active(attempt, &previous).await? {
+    let Some(mut topic) = active_topic(attempt, &previous).await? else {
         return Ok(Err(PubsubError::subscription_not_found(arn.to_string())));
-    }
+    };
     let mut current = previous.clone();
-    attributes.apply(&mut current.subscription);
+    if let Err(error) = attributes.apply(&mut current.subscription) {
+        return Ok(Err(error));
+    }
+    if current.subscription.protocol != crate::SubscriptionProtocol::Queue {
+        let topic_policy = topic.topic.http_delivery_policy.as_ref();
+        if let Err(error) = crate::HttpDeliveryPolicy::effective(
+            topic_policy,
+            current.subscription.delivery_policy.as_deref(),
+        )
+        .and_then(|policy| policy.validate_raw_delivery(current.subscription.raw_message_delivery))
+        {
+            return Ok(Err(error));
+        }
+    }
+    if current == previous {
+        return Ok(Ok(current.subscription));
+    }
+    if let Err(error) =
+        crate::topic_membership::change_filter_policy(&mut topic, &previous, &current)?
+    {
+        return Ok(Err(error));
+    }
+    crate::topic_membership::update_membership(attempt, topic, Some(&previous), Some(&mut current))
+        .await?;
     let subscription = current.subscription.clone();
-    current.validate_revision(&previous)?;
     attempt.write_subscription(current, Some(previous)).await?;
     Ok(Ok(subscription))
 }

@@ -17,7 +17,10 @@
 //! the GSI variant explicit and self‑documenting.
 use std::collections::HashMap;
 
-use storage_types::{AttributeValue, KeySchemaElement, Projection, ProjectionType};
+use storage_types::{
+    AttributeValue, KeySchemaElement, Projection, ProjectionType,
+    single_table_entity::TABLE_STAMP_ATTR,
+};
 
 /// Apply a projection within the context of a GSI, ensuring BOTH the base table
 /// primary key attributes and the GSI key attributes are retained for KeysOnly
@@ -46,8 +49,10 @@ pub fn apply_gsi_projection(
 }
 
 /// Select the logical fields retained by a GSI projection. Keys are emitted
-/// first, with table keys before index keys; INCLUDE attributes follow them.
-/// Duplicate names are kept once, which also handles table/index key overlap.
+/// first, with table keys before index keys; INCLUDE attributes follow them,
+/// then the table stamp, so single-table reads can check an index row (only
+/// stamped items have it). Duplicate names are kept once, which also handles
+/// table/index key overlap.
 pub fn gsi_projection_fields<'a>(
     projection: Option<&'a Projection>,
     table_key_schema: &'a [KeySchemaElement],
@@ -56,6 +61,7 @@ pub fn gsi_projection_fields<'a>(
     let mut fields = Vec::with_capacity(
         table_key_schema.len()
             + gsi_key_schema.len()
+            + 1
             + projection
                 .and_then(|projection| projection.non_key_attributes.as_ref())
                 .map_or(0, Vec::len),
@@ -73,6 +79,7 @@ pub fn gsi_projection_fields<'a>(
             push_unique(&mut fields, name);
         }
     }
+    push_unique(&mut fields, TABLE_STAMP_ATTR);
     fields
 }
 

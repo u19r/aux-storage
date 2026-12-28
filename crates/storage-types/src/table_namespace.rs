@@ -160,6 +160,7 @@ impl std::str::FromStr for TableNamespace {
     }
 }
 
+#[cfg(feature = "openapi")]
 impl utoipa::PartialSchema for TableNamespace {
     fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
         use utoipa::openapi::schema::{ObjectBuilder, Type};
@@ -175,6 +176,7 @@ impl utoipa::PartialSchema for TableNamespace {
     }
 }
 
+#[cfg(feature = "openapi")]
 impl utoipa::ToSchema for TableNamespace {}
 
 impl schemars::JsonSchema for TableNamespace {

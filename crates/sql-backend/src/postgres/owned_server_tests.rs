@@ -6,13 +6,18 @@ use std::{
     time::Duration,
 };
 
+use storage_common::native_outcome::classify_commit;
 use storage_types::{
-    AttemptDeadline, AttemptMode, AttemptPlan, AttemptRequest, DeadlineClass,
+    AttemptDeadline, AttemptKind, AttemptMode, AttemptPlan, AttemptRequest, DeadlineClass,
     context::WrappedError as _,
 };
 
-use super::{driver::PostgresBackend, owned_server_test_support::OwnedServer};
-use crate::{SqlAttempt as _, SqlBackend as _, SqlStatement};
+use super::{
+    driver::PostgresBackend,
+    error::{PostgresCallError, commit_error, map_deferred_ddl_error, map_driver_error},
+    owned_server_test_support::OwnedServer,
+};
+use crate::{SqlAttempt as _, SqlBackend as _, SqlStatement, write_batch::WriteShape as _};
 
 fn request() -> AttemptRequest {
     AttemptPlan::new(AttemptMode::ReadWriteItems, DeadlineClass::Write).started(AttemptDeadline {
@@ -404,6 +409,11 @@ async fn given_uncommitted_write_and_blocked_query_when_owned_server_stops_then_
         !error.is_commit_unknown(),
         "no COMMIT was sent, so the outcome is a known abort: {error:?}"
     );
+    assert_eq!(
+        error.attempt_kind(),
+        Some(AttemptKind::Unavailable),
+        "a stopped server is unavailable, not an internal error: {error:?}"
+    );
     assert!(*cleanup.borrow());
     assert_eq!(backend.pool.status().size, 0);
     admin.close().await;
@@ -470,4 +480,102 @@ async fn given_owned_server_when_shutdown_command_cannot_spawn_then_child_stays_
     );
     server.finish();
     missing_bin.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_BIN; starts an isolated owned server"]
+async fn given_each_server_code_when_mapped_then_only_a_lost_server_is_unavailable() {
+    let server = OwnedServer::start().await;
+    let session = server.connect().await;
+    let lost = [
+        "57P01", "57P02", "57P03", "57P05", "25P03", "53300", "08000", "08001", "08003", "08006",
+    ];
+    // database_dropped, protocol_violation, a refused login, a syntax error.
+    let permanent = ["57P04", "08P01", "08004", "28P01", "42601"];
+    for (code, is_lost) in lost
+        .map(|code| (code, true))
+        .into_iter()
+        .chain(permanent.map(|code| (code, false)))
+    {
+        let error = session
+            .client
+            .batch_execute(&format!(
+                "DO $$ BEGIN RAISE EXCEPTION 'test failure' USING ERRCODE = '{code}'; END $$"
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code().unwrap().code(), code);
+
+        let settlement = storage_types::NativeAttemptSettlement::default();
+        let expected = is_lost.then_some(AttemptKind::Unavailable);
+        assert_eq!(map_driver_error(&error).attempt_kind(), expected, "{code}");
+        assert_eq!(
+            map_deferred_ddl_error(&error).attempt_kind(),
+            None,
+            "{code}: the transaction before the DDL is committed"
+        );
+        assert!(
+            classify_commit(true, commit_error(&error)).is_commit_unknown(),
+            "{code}: a lost COMMIT stays unknown"
+        );
+        PostgresCallError::from(error).reject_settlement(&settlement);
+        // An unclassified error only closes the attempt.
+        assert_eq!(
+            settlement
+                .require_open()
+                .unwrap_err()
+                .is_attempt_abandoned(),
+            !is_lost,
+            "{code}"
+        );
+    }
+    session.close().await;
+    server.finish();
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_POSTGRES_BIN; starts an isolated owned server"]
+async fn given_open_transaction_when_the_server_ends_the_session_then_each_later_call_is_unavailable()
+ {
+    let server = OwnedServer::start().await;
+    let admin = server.connect().await;
+    admin
+        .client
+        .batch_execute("CREATE TABLE native_commit_probe(value bigint NOT NULL)")
+        .await
+        .unwrap();
+    let session = server.connect().await;
+    let pid: i32 = session
+        .client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    session
+        .client
+        .batch_execute("BEGIN; INSERT INTO native_commit_probe VALUES (1)")
+        .await
+        .unwrap();
+    admin
+        .client
+        .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let error = session.client.batch_execute("SELECT 1").await.unwrap_err();
+        let error = map_driver_error(&error);
+        assert_eq!(error.attempt_kind(), Some(AttemptKind::Unavailable));
+        assert!(!error.is_commit_unknown());
+    }
+    let count: i64 = admin
+        .client
+        .query_one("SELECT count(*) FROM native_commit_probe", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0, "the insert rolled back");
+    session.close().await;
+    admin.close().await;
+    server.finish();
 }

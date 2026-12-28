@@ -7,8 +7,8 @@ use super::decode::{decode_range_entry, range_evidence};
 use crate::item_read::HydratedPrimaryItem;
 
 pub(crate) enum RangeContent {
-    Primary(Box<HydratedPrimaryItem>),
-    Projection(Box<crate::gsi::DecodedProjection>),
+    Primary(HydratedPrimaryItem),
+    Projection(storage_types::StoredWireItem),
 }
 
 pub(crate) trait RangeProjection {
@@ -92,7 +92,7 @@ impl RangeProjection for GsiState {
                 "GSI state lacks hydrated content",
             ));
         };
-        let crate::gsi::DecodedProjection { image } = *projection;
+        let image = projection.item;
         let (key, size) = range_evidence(table, bound, physical, &image)?;
         let row = storage_provider::GsiProjectionRow {
             key: key.clone(),

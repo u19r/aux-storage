@@ -18,7 +18,7 @@ fn metadata_uses_stable_schema_version() {
         test_file: "noop.toml".to_string(),
         library_path: "target/release".to_string(),
         library_name: "aux_storage_fdb_chaos".to_string(),
-        rerun_command: "just fdb-chaos-smoke noop 1".to_string(),
+        rerun_command: "just fdb-chaos run noop --seed 1".to_string(),
         options: BTreeMap::from([("operationCount".to_string(), "0".to_string())]),
     });
 

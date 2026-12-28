@@ -135,6 +135,7 @@ fn given_unpaired_when_described_then_no_replicas() {
 fn given_stream_identity_when_arn_is_built_then_label_is_the_iso_timestamp_alone() {
     let table = crate::TableName::new("orders");
     let identity = crate::TableStreamIdentity {
+        dynamodb_identity: None,
         history_id: crate::TableHistoryId::from(uuid::Uuid::from_u128(7)),
         enabled_at: TimestampMillis::from_timestamp(1_763_048_247_939),
     };

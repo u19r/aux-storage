@@ -11,8 +11,8 @@ use super::{
         batch_of, claim, manager, materialize, publish, publish_batch_records, queue_bodies,
         sqs_subscription, unique,
     },
-    queue_claim_tests::probed_store,
     test_support::TestStore,
+    transaction_test_support::probed_store,
 };
 
 /// Finding 4: a batch over 1 MiB of bodies is refused before any I/O, so
@@ -30,7 +30,10 @@ async fn given_11_records_of_100_kib_when_batched_then_the_provider_refuses_over
         .deliver_to_local_queue(batch_of(&store, &queue_name, &records))
         .await
         .unwrap();
-    assert_eq!(outcome, LocalOutcome::TooLarge, "11 x 100 KiB > 1 MiB");
+    assert!(
+        matches!(outcome, LocalOutcome::TooLarge),
+        "11 x 100 KiB > 1 MiB"
+    );
     let outcome = store
         .pubsub_provider
         .deliver_to_local_queue(batch_of(&store, &queue_name, &records[..10]))
@@ -50,14 +53,9 @@ async fn given_capacity_rejection_when_batch_delivered_then_halves_deliver() {
     let bodies: Vec<String> = (0..16).map(|index| format!("m-{index}")).collect();
     let (_queue_name, url) = publish_batch_records(&store, "halves", &bodies).await;
     let (manager, _queues) = manager(&store, None);
-    // The pass commits an empty materialization (measured here), then the
-    // claim; the commit after them is the local batch.
-    probe.reset();
-    assert_eq!(materialize(&store).await, 0);
-    let before_claim = probe.commits();
-    probe
-        .reject_capacity_after
-        .store(before_claim + 2, Ordering::SeqCst);
+    // The pass writes an empty materialization and the claim; the write
+    // after them is the local batch.
+    probe.reject_capacity_after.store(3, Ordering::SeqCst);
     assert_eq!(manager.process_due_deliveries(16).await.unwrap(), 16);
     assert_eq!(probe.reject_capacity_after.load(Ordering::SeqCst), 0);
     assert_eq!(queue_bodies(&store, &url).await.len(), 16);
@@ -145,5 +143,97 @@ async fn given_opposite_batch_order_when_settled_on_two_connections_then_both_co
             started.elapsed()
         );
     }
+    store.finish().await;
+}
+
+/// Specular CR-D-26: the reports are in the order of the items, whatever
+/// order the store writes them in.
+#[tokio::test]
+async fn given_items_in_any_order_when_batch_delivered_then_reports_follow_the_items() {
+    for is_reversed in [false, true] {
+        let store = TestStore::new().await;
+        let bodies = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let (queue_name, _url) = publish_batch_records(&store, "order", &bodies).await;
+        let records = claim(&store, "first").await;
+        let mut batch = batch_of(&store, &queue_name, &records);
+        if is_reversed {
+            batch.items.reverse();
+        }
+        // The first item is settled already, so its fence is lost.
+        let mut lost = batch.clone();
+        lost.items.truncate(1);
+        store
+            .pubsub_provider
+            .deliver_to_local_queue(lost)
+            .await
+            .unwrap();
+        let expected: Vec<_> = batch
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let outcome = if index == 0 {
+                    SettleOutcome::ClaimLost
+                } else {
+                    SettleOutcome::Delivered
+                };
+                (Some(item.message_id.clone()), outcome)
+            })
+            .collect();
+        let reports = store
+            .pubsub_provider
+            .deliver_to_local_queue(batch)
+            .await
+            .unwrap()
+            .settled()
+            .unwrap();
+        let actual: Vec<_> = reports
+            .into_iter()
+            .map(|report| (report.message_id, report.outcome))
+            .collect();
+        assert_eq!(actual, expected, "reversed {is_reversed}");
+        store.finish().await;
+    }
+}
+
+/// Specular MC-5: a store that refuses the size of a materialization gets a
+/// smaller one, down to one record. A record that never fits is set aside
+/// and does not stop the publications after it.
+#[tokio::test]
+async fn given_capacity_rejections_when_materialized_then_work_shrinks_and_others_progress() {
+    let (store, probe) = probed_store().await;
+    let topic = create_topic(&store, &unique("shrink"), HashMap::new())
+        .await
+        .unwrap();
+    sqs_subscription(&store, &topic.topic_arn, &unique("shrink"), &[]).await;
+    publish(&store, &topic.topic_arn, "fits", HashMap::new()).await;
+    probe.reject_capacity_after.store(1, Ordering::SeqCst);
+    assert_eq!(materialize(&store).await, 1, "a smaller pass fits");
+
+    publish(&store, &topic.topic_arn, "never fits", HashMap::new()).await;
+    let due = store
+        .pubsub_provider
+        .next_publish_due()
+        .await
+        .unwrap()
+        .unwrap();
+    probe.reject_capacity_passes.store(3, Ordering::SeqCst);
+    let report = store
+        .pubsub_provider
+        .materialize_publish_intents(32)
+        .await
+        .unwrap();
+    assert_eq!((report.records, report.more), (0, true));
+    assert!(
+        store
+            .pubsub_provider
+            .next_publish_due()
+            .await
+            .unwrap()
+            .is_some_and(|next| next >= due + 3_600_000),
+        "the publication is set aside"
+    );
+    publish(&store, &topic.topic_arn, "next", HashMap::new()).await;
+    assert_eq!(materialize(&store).await, 1);
     store.finish().await;
 }

@@ -30,14 +30,31 @@ impl<'de> Deserialize<'de> for Item {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: Deserializer<'de> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
-        if !raw.get().trim_start().starts_with('{') {
-            return Err(serde::de::Error::custom("wire item must be a JSON object"));
-        }
+        require_object::<D::Error>(&raw)?;
         let boxed: Box<str> = raw.into();
         Ok(Self(WireItem::dynamo_json(
             String::from(boxed).into_bytes(),
         )))
     }
+}
+
+/// Stored images can reuse the native record's allocation after decoding.
+pub(crate) struct BorrowedItem<'a>(pub &'a [u8]);
+
+impl<'de> Deserialize<'de> for BorrowedItem<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        let raw = <&RawValue>::deserialize(deserializer)?;
+        require_object::<D::Error>(raw)?;
+        Ok(Self(raw.get().as_bytes()))
+    }
+}
+
+fn require_object<E: serde::de::Error>(raw: &RawValue) -> Result<(), E> {
+    if !raw.get().trim_start().starts_with('{') {
+        return Err(E::custom("wire item must be a JSON object"));
+    }
+    Ok(())
 }
 
 pub(super) struct ItemsRef<'a>(pub(super) &'a [WireItem]);

@@ -1,16 +1,15 @@
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
-use crate::{
-    AttributeMap, AttributeValue, KeyAttributes, ReturnConsumedCapacity, TableName, VecMap,
-    WireItem,
-};
+#[cfg(feature = "openapi")]
+use crate::AttributeValue;
+use crate::{AttributeMap, KeyAttributes, ReturnConsumedCapacity, TableName, VecMap, WireItem};
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct BatchWriteItemRequest {
-    #[schema(value_type = HashMap<TableName, Vec<WriteRequest>>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<TableName, Vec<WriteRequest>>))]
     pub request_items: VecMap<TableName, Vec<WriteRequest>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -20,7 +19,8 @@ pub struct BatchWriteItemRequest {
     pub return_item_collection_metrics: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct WriteRequest {
@@ -31,12 +31,13 @@ pub struct WriteRequest {
     pub delete_request: Option<DeleteRequest>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct PutRequest {
     #[serde(with = "crate::wire_item::dynamo_json")]
-    #[schema(value_type = HashMap<String, AttributeValue>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, AttributeValue>))]
     pub item: WireItem,
 
     /// Names total at most 1,024 UTF-8 bytes per item, including absent
@@ -45,14 +46,15 @@ pub struct PutRequest {
     pub indexers: Option<Vec<String>>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct TransactPutRequest {
     pub table_name: TableName,
 
     #[serde(with = "crate::wire_item::dynamo_json")]
-    #[schema(value_type = HashMap<String, AttributeValue>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, AttributeValue>))]
     pub item: WireItem,
 
     /// Names total at most 1,024 UTF-8 bytes per item, including absent
@@ -64,7 +66,7 @@ pub struct TransactPutRequest {
     pub condition_expression: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = HashMap<String, String>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, String>))]
     pub expression_attribute_names: Option<crate::VecMap<String, String>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,14 +77,16 @@ pub struct TransactPutRequest {
     pub return_values_on_condition_check_failure: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct DeleteRequest {
     pub key: KeyAttributes,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct TransactDeleteRequest {
@@ -94,7 +98,7 @@ pub struct TransactDeleteRequest {
     pub condition_expression: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = HashMap<String, String>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, String>))]
     pub expression_attribute_names: Option<crate::VecMap<String, String>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,11 +109,12 @@ pub struct TransactDeleteRequest {
     pub return_values_on_condition_check_failure: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct BatchWriteItemResponse {
     #[serde(rename = "UnprocessedItems", skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = HashMap<TableName, Vec<WriteRequest>>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<TableName, Vec<WriteRequest>>))]
     pub unprocessed_items: Option<VecMap<TableName, Vec<WriteRequest>>>,
 
     #[serde(
@@ -122,22 +127,24 @@ pub struct BatchWriteItemResponse {
     pub consumed_capacity: Option<Vec<crate::ConsumedCapacity>>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct BatchGetItemRequest {
-    #[schema(value_type = HashMap<TableName, KeysAndAttributes>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<TableName, KeysAndAttributes>))]
     pub request_items: VecMap<TableName, KeysAndAttributes>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub return_consumed_capacity: Option<ReturnConsumedCapacity>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct KeysAndAttributes {
-    #[schema(value_type = Vec<HashMap<String, AttributeValue>>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<HashMap<String, AttributeValue>>))]
     pub keys: Vec<KeyAttributes>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,14 +154,15 @@ pub struct KeysAndAttributes {
     pub projection_expression: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = HashMap<String, String>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, String>))]
     pub expression_attribute_names: Option<crate::VecMap<String, String>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consistent_read: Option<bool>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct BatchGetItemResponse {
     #[serde(
@@ -163,18 +171,19 @@ pub struct BatchGetItemResponse {
         default,
         with = "crate::wire_item::dynamo_json::optional_table_items"
     )]
-    #[schema(value_type = HashMap<TableName, Vec<AttributeMap>>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<TableName, Vec<AttributeMap>>))]
     pub responses: Option<VecMap<TableName, Vec<WireItem>>>,
 
     #[serde(rename = "UnprocessedKeys", skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = HashMap<TableName, KeysAndAttributes>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<TableName, KeysAndAttributes>))]
     pub unprocessed_keys: Option<VecMap<TableName, KeysAndAttributes>>,
 
     #[serde(rename = "ConsumedCapacity", skip_serializing_if = "Option::is_none")]
     pub consumed_capacity: Option<Vec<crate::ConsumedCapacity>>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct TransactGetItemsRequest {
@@ -184,14 +193,16 @@ pub struct TransactGetItemsRequest {
     pub return_consumed_capacity: Option<ReturnConsumedCapacity>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct TransactGetItem {
     pub get: TransactGetRequest,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct TransactGetRequest {
@@ -203,11 +214,12 @@ pub struct TransactGetRequest {
     pub projection_expression: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = HashMap<String, String>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, String>))]
     pub expression_attribute_names: Option<crate::VecMap<String, String>>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct TransactGetItemsResponse {
     #[serde(rename = "Responses")]
@@ -217,7 +229,8 @@ pub struct TransactGetItemsResponse {
     pub consumed_capacity: Option<Vec<crate::ConsumedCapacity>>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct ItemResponse {
     #[serde(
@@ -226,6 +239,6 @@ pub struct ItemResponse {
         default,
         with = "crate::wire_item::dynamo_json::optional"
     )]
-    #[schema(value_type = Option<AttributeMap>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<AttributeMap>))]
     pub item: Option<WireItem>,
 }

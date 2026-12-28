@@ -39,7 +39,7 @@ async fn given_tampered_continuation_when_read_sequence_resumes_then_no_provider
             }],
             "Outputs": ["page"]
         });
-        let first = ReadSequenceRequest::try_from(request.clone()).unwrap();
+        let first = serde_json::from_value::<ReadSequenceRequest>(request.clone()).unwrap();
         let first = observe(store.operations.read_sequence(first)).await;
         first.assert_no_warning_or_error();
         let first = first.result.unwrap();
@@ -51,7 +51,7 @@ async fn given_tampered_continuation_when_read_sequence_resumes_then_no_provider
 
         let mut resumed = request;
         resumed["NextSequenceToken"] = json!(String::from_utf8(bytes).unwrap());
-        let resumed = ReadSequenceRequest::try_from(resumed).unwrap();
+        let resumed = serde_json::from_value::<ReadSequenceRequest>(resumed).unwrap();
         let rejected = observe(store.operations.read_sequence(resumed)).await;
         rejected.assert_no_warning_or_error();
         rejected.assert_database_calls_exact(&[]);

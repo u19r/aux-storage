@@ -20,18 +20,18 @@ use uuid::Uuid;
 
 use crate::{router::IngressSlot, types::AppState};
 
-#[utoipa::path(
+#[cfg_attr(feature = "openapi", utoipa::path(
     post,
     path = "/queue",
     summary = "Dispatch queue operations.",
-    description = "Dispatches SQS-compatible operations and the native JSON AmazonSQS.PublishMessage extension. PublishMessage accepts MessageId (a hyphenated UUID, excluding the nil UUID) and Message (a SendMessage request). Repeating an existing identity preserves its pending delivery, receipt, visibility, expiry and checkpoint. Different body or attributes conflict. A missing or expired delivery can be recovered from its retained source intent.",
+    description = "Dispatches SQS-compatible operations and the native JSON AmazonSQS.PublishMessage and AmazonSQS.UpdateMessageSnapshot extensions. PublishMessage accepts MessageId (a hyphenated UUID, excluding the nil UUID) and Message (a SendMessage request). Repeating an existing identity preserves its pending delivery, receipt, visibility, expiry and checkpoint. Different body or attributes conflict. A missing or expired delivery can be recovered from its retained source intent. UpdateMessageSnapshot accepts QueueUrl, ReceiptHandle and CheckpointData, and replaces the checkpoint of the message that the receipt holds.",
     request_body(content = String, content_type = "application/x-amz-json-1.0"),
     responses(
         (status = 200, description = "SQS-compatible response; PublishMessage returns the retained message identity and message checksums"),
         (status = 400, description = "Invalid queue request or publication identity reused with different immutable content"),
         (status = 503, description = "Storage or admission unavailable; follow Retry-After")
     )
-)]
+))]
 pub async fn queue_endpoint(
     State(app_state): State<Arc<AppState>>,
     ingress: Option<Extension<IngressSlot>>,
@@ -41,7 +41,7 @@ pub async fn queue_endpoint(
     run_queue_request(app_state, ingress, &headers, body, None).await
 }
 
-#[utoipa::path(
+#[cfg_attr(feature = "openapi", utoipa::path(
     post,
     path = "/queue/{account}/{queue_name}",
     summary = "Dispatch queue operations posted to a queue URL.",
@@ -56,7 +56,7 @@ pub async fn queue_endpoint(
         (status = 400, description = "Invalid queue request, or no such queue"),
         (status = 503, description = "Storage or admission unavailable; follow Retry-After")
     )
-)]
+))]
 pub async fn queue_url_endpoint(
     State(app_state): State<Arc<AppState>>,
     Path((account, queue_name)): Path<(String, String)>,

@@ -1,10 +1,14 @@
 use std::{
     num::{NonZeroU32, NonZeroUsize},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
 };
 
 use async_trait::async_trait;
-use bg_jobs_tokio::{QueueConsumer, QueueOutcome};
+use bg_jobs_tokio::{QueueConsumer, QueueHealth, QueueOutcome};
 use tokio::{sync::watch, task::JoinError};
 
 use crate::{
@@ -32,6 +36,15 @@ impl ImmediateJobQueueError {
 #[async_trait]
 pub trait ImmediateJobHandler: Send + Sync {
     async fn handle(&self, body: &str) -> Result<QueueOutcome, ImmediateJobQueueError>;
+
+    /// Longest that `handle` may take for this message. The runner drops it
+    /// then, so the limit must exceed the longest honest run.
+    fn time_limit(&self, body: &str) -> Duration;
+
+    /// Reports a `handle` that was dropped at its time limit, and settles its
+    /// message. Neither the attempts nor the dead-letter queue of the runner
+    /// apply to it.
+    fn settlement_after_cut(&self, body: &str) -> QueueOutcome;
 }
 
 #[derive(Debug, Clone)]
@@ -58,9 +71,40 @@ impl Default for ImmediateJobRunnerConfig {
     }
 }
 
+/// Successful queue I/O, including an empty receive and visibility renewal.
+/// Reading this handle never makes a queue request.
+#[derive(Debug, Clone)]
+pub struct ImmediateJobRunnerProgress {
+    last_success: Arc<AtomicI64>,
+}
+
+impl Default for ImmediateJobRunnerProgress {
+    fn default() -> Self {
+        Self {
+            last_success: Arc::new(AtomicI64::new(i64::MIN)),
+        }
+    }
+}
+
+impl ImmediateJobRunnerProgress {
+    pub fn last_successful_progress(&self) -> Option<storage_types::TimestampMillis> {
+        let observed_at = self.last_success.load(Ordering::Relaxed);
+        (observed_at != i64::MIN)
+            .then(|| storage_types::TimestampMillis::from_timestamp(observed_at))
+    }
+
+    pub(super) fn record_success(&self) {
+        self.last_success.fetch_max(
+            storage_types::TimestampMillis::now().timestamp_millis(),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 /// A runner whose source and dead-letter queues are ready before workers start.
 pub struct ImmediateJobRunner {
     consumer: QueueConsumer<ImmediateQueueWorker>,
+    progress: ImmediateJobRunnerProgress,
 }
 
 impl ImmediateJobQueueRuntime {
@@ -95,12 +139,22 @@ impl ImmediateJobQueueRuntime {
             dead_letter_queue_url,
         ));
         Ok(ImmediateJobRunner {
+            progress: worker.progress(),
             consumer: QueueConsumer::new(worker, concurrency, heartbeat),
         })
     }
 }
 
 impl ImmediateJobRunner {
+    pub fn progress(&self) -> ImmediateJobRunnerProgress {
+        self.progress.clone()
+    }
+
+    /// Whether the workers of this process still work.
+    pub fn health(&self) -> QueueHealth {
+        self.consumer.health()
+    }
+
     pub async fn run_until_shutdown(
         self,
         shutdown: watch::Receiver<bool>,

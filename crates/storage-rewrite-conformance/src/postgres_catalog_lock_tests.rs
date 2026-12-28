@@ -266,7 +266,7 @@ async fn reject_condition(
             operations.update_item(request::<UpdateItemRequest>(body)).await.map(|_| ())
         }
         "delete" => operations.delete_item(request::<DeleteItemRequest>(body)).await.map(|_| ()),
-        "transaction" => operations.transact_write_items(request::<TransactWriteItemsRequest>(json!({
+        "transaction" => operations.transact_write_items(serde_json::from_value::<TransactWriteItemsRequest>(json!({
             "TransactItems": [
                 {"Put": {"TableName": table.as_ref(), "Item": {"pk": {"S": "new"}, "value": {"S": "rejected"}}}},
                 {"Update": {"TableName": table.as_ref(), "Key": {"pk": {"S": "existing"}},
@@ -276,7 +276,7 @@ async fn reject_condition(
                 {"ConditionCheck": {"TableName": table.as_ref(), "Key": {"pk": {"S": "absent"}},
                     "ConditionExpression": "attribute_exists(pk)"}}
             ]
-        }))).await.map(|_| ()),
+        })).unwrap()).await.map(|_| ()),
         _ => unreachable!("known test operation"),
     }
 }
@@ -344,13 +344,14 @@ async fn given_write_attempt_then_no_xid_before_item_lock() {
         .expect("batch write");
     store
         .operations
-        .transact_write_items(request::<TransactWriteItemsRequest>(
-            json!({"TransactItems": [
+        .transact_write_items(
+            serde_json::from_value::<TransactWriteItemsRequest>(json!({"TransactItems": [
                 {"Put": {"TableName": name, "Item": {"pk": {"S": "t1"}, "value": {"S": "t"}}}},
                 {"ConditionCheck": {"TableName": name, "Key": {"pk": {"S": "hot"}},
                     "ConditionExpression": "attribute_exists(pk)"}}
-            ]}),
-        ))
+            ]}))
+            .unwrap(),
+        )
         .await
         .expect("transact write");
     store
@@ -596,13 +597,14 @@ async fn given_catalog_mutators_and_item_lock_owners_when_recorded_then_locks_pr
         false,
         record(&census, async {
             operations
-                .transact_write_items(request::<TransactWriteItemsRequest>(
-                    json!({"TransactItems": [
+                .transact_write_items(
+                    serde_json::from_value::<TransactWriteItemsRequest>(json!({"TransactItems": [
                         {"Put": {"TableName": name, "Item": {"pk": {"S": "e"}}}},
                         {"ConditionCheck": {"TableName": name, "Key": {"pk": {"S": "a"}},
                             "ConditionExpression": "attribute_exists(pk)"}}
-                    ]}),
-                ))
+                    ]}))
+                    .unwrap(),
+                )
                 .await
                 .expect("transact write");
         })
@@ -798,4 +800,180 @@ async fn given_held_writer_when_vacuum_index_build_and_transition_run_then_only_
         "the transition and the new writer wait on the catalog lock: {locks:?}"
     );
     assert!(waiting.contains(&"ExclusiveLock") && waiting.contains(&"ShareLock"));
+}
+
+#[tokio::test]
+#[ignore = "requires STORAGE_TEST_BACKEND=postgres and TEST_POSTGRES_DSN"]
+async fn given_writer_commits_while_stream_closure_waits_then_closed_generation_contains_the_write()
+{
+    require_postgres();
+    for deleting in [false, true] {
+        let census = NativeCensus::new();
+        let store = TestStore::new_with_census(Arc::clone(&census)).await;
+        let (table, arn) = create_stream_table(&store, "NEW_IMAGE").await;
+        put_value(&store, &table, "seed", "before").await;
+        store.wait_until_changes_are_readable().await;
+        let client = connect(&store).await;
+        let older = connect(&store).await;
+        older.batch_execute("BEGIN").await.unwrap();
+        older.query_one("SELECT txid_current()", &[]).await.unwrap();
+        let held = census.hold(|wave| {
+            matches!(wave,
+        CensusWave::Sql(statements) if statements.iter().any(|(sql, _)| *sql == "COMMIT"))
+        });
+        let writer = spawn_put(&store, &table, "during-close", "committed");
+        held.reached().await;
+        let operations = Arc::clone(&store.operations);
+        let update = request::<UpdateTableRequest>(
+            json!({"TableName": table.as_ref(), "StreamSpecification": {"StreamEnabled": false}}),
+        );
+        let name = table.clone();
+        let closer = tokio::spawn(async move {
+            if deleting {
+                operations
+                    .delete_table(DeleteTableRequest { table_name: name })
+                    .await
+                    .map(|_| ())
+            } else {
+                operations.update_table(update).await.map(|_| ())
+            }
+        });
+        let waited = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if catalog_locks(&client, &table)
+                    .await
+                    .iter()
+                    .any(|(granted, _, _)| !granted)
+                {
+                    break true;
+                }
+                if closer.is_finished() {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        held.release();
+        tokio::time::timeout(TIMEOUT, writer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let closed_result = tokio::time::timeout(TIMEOUT, closer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(waited, Ok(true)),
+            "closure never waited for catalog lock: {closed_result:?}"
+        );
+        closed_result.unwrap();
+        let closed = store
+            .operations
+            .describe_stream(storage_types::DescribeStreamRequest {
+                stream_arn: arn.clone(),
+                exclusive_start_shard_id: None,
+                limit: None,
+                shard_filter: None,
+            })
+            .await
+            .unwrap()
+            .stream_description;
+        assert_eq!(closed.stream_status, "DISABLED");
+        let mut count = 0;
+        for shard in closed.shards {
+            let start = super::dynamodb_stream_history_tests::iterator(
+                &store,
+                &arn,
+                &shard.shard_id,
+                "TRIM_HORIZON",
+                None,
+            )
+            .await;
+            let page = store
+                .operations
+                .get_records(storage_types::GetRecordsRequest {
+                    shard_iterator: start,
+                    limit: None,
+                })
+                .await
+                .unwrap();
+            count += page.records.len();
+            assert!(page.next_shard_iterator.is_none());
+        }
+        older.batch_execute("ROLLBACK").await.unwrap();
+        drop(older);
+        for _ in 0..3 {
+            store.maintenance.reclaim_table_page().await.unwrap();
+        }
+        let id: String = client
+            .query_one(
+                "SELECT id FROM tables WHERE table_name = $1",
+                &[&table.as_ref()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let relation = format!("table_{}", id.replace('-', ""));
+        let primary_bytes: i64 = client
+            .query_one(
+                &format!(
+                    "SELECT COALESCE(SUM(pg_column_size(t)), 0)::bigint FROM \"{relation}\" AS t"
+                ),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let history_bytes: i64 = client
+            .query_one(
+                "SELECT COALESCE(SUM(octet_length(entry_blob)), 0)::bigint FROM sys_stream_entries",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let metadata_bytes: i64 = client
+            .query_one(
+                "SELECT COALESCE(SUM(octet_length(bytes)), 0)::bigint FROM \
+                 sys_infrastructure_records WHERE namespace LIKE 'dynamo-public-stream%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        eprintln!(
+            "D08_RETAINED_BYTES deleting={deleting} item_rows=2 \
+             primary_tuple_bytes={primary_bytes} history_payload_bytes={history_bytes} \
+             stream_metadata_bytes={metadata_bytes}"
+        );
+        assert!(primary_bytes > 0 && history_bytes > 0 && metadata_bytes > 0);
+        if deleting {
+            store.advance_time(Duration::from_secs(24 * 60 * 60));
+            for _ in 0..32 {
+                store.maintenance.reclaim_table_page().await.unwrap();
+            }
+            let history_rows: i64 = client
+                .query_one("SELECT COUNT(*) FROM sys_stream_entries", &[])
+                .await
+                .unwrap()
+                .get(0);
+            let metadata_rows: i64 = client
+                .query_one(
+                    "SELECT COUNT(*) FROM sys_infrastructure_records WHERE namespace LIKE \
+                     'dynamo-public-stream%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!((history_rows, metadata_rows), (0, 0));
+        }
+        store.finish().await;
+        assert_eq!(
+            count, 2,
+            "a committed writer must not fall outside the closure snapshot"
+        );
+    }
 }

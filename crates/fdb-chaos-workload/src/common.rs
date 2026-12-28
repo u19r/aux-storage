@@ -5,6 +5,7 @@ use crate::{
         OPTION_OPERATION_COUNT, OPTION_PROFILE, OPTION_RECREATE_COUNT, OPTION_SEED,
         OPTION_SHARED_KEY_COUNT, OPTION_SHARED_OPERATION_PERCENT, OPTION_WRITER_COUNT,
         QUEUE_IDEMPOTENT_CALL_ATTEMPTS, QUEUE_REDELIVERY_POLL_MILLIS,
+        SIMULATION_METADATA_CACHE_TTL,
     },
     imports::*,
 };
@@ -22,6 +23,49 @@ pub(crate) fn option_or_default_string(
     context
         .get_option(name)
         .unwrap_or_else(|| default.to_string())
+}
+
+/// Fault injection can interrupt a multi-range audit. Start a fresh read-only
+/// snapshot when that happens, never retry a failed consistency check.
+pub(crate) async fn read_audit<T: Send + 'static>(
+    driver: &kv_backend::foundationdb::FoundationDbBackend,
+    read: impl for<'a> FnOnce(
+        &'a mut kv_backend::foundationdb::FoundationDbAttempt,
+    ) -> futures::future::BoxFuture<'a, storage_types::StorageResult<T>>
+    + Clone
+    + Send
+    + 'static,
+) -> storage_types::StorageResult<T> {
+    use kv_backend::KvBackend as _;
+    use storage_types::{AttemptPlan, DeadlineClass};
+
+    let mut left = crate::constants::KV_SMOKE_NATIVE_ATTEMPTS;
+    loop {
+        left -= 1;
+        let request = AttemptPlan::new(kv_backend::AttemptMode::ReadOnly, DeadlineClass::RangeRead)
+            .start(driver.attempt_deadlines());
+        match driver.with_attempt(request, read.clone()).await {
+            Err(error) if left > 0 && error.class().is_retryable() => continue,
+            result => return result,
+        }
+    }
+}
+
+/// Repeat a public read that has no effects when a clogged or dropped
+/// connection outlasts its deadline. A read that answers is never repeated,
+/// so a failed consistency check still fails.
+pub(crate) async fn retry_read<T, F, Fut>(mut read: F) -> storage_types::StorageResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = storage_types::StorageResult<T>>,
+{
+    for _ in 1..crate::constants::KV_SMOKE_NATIVE_ATTEMPTS {
+        match read().await {
+            Err(error) if error.class().is_retryable() && !error.is_commit_unknown() => {}
+            result => return result,
+        }
+    }
+    read().await
 }
 
 pub(crate) fn metric_val_u64(key: &'static str, value: u64) -> Metric<'static> {
@@ -198,4 +242,46 @@ pub(crate) async fn queue_url_retrying(
     .await
     .map(|response| response.queue_url)
     .map_err(|error| error.to_string())
+}
+
+/// Open an independent client with fresh caches on the shared simulation
+/// database.
+pub(crate) async fn simulation_store(
+    db: &SimDatabase,
+    prefix: &[u8],
+    clock: Option<&Arc<crate::simulation_clock::SimulationClock>>,
+) -> Result<kv_backend::KvStore<kv_backend::foundationdb::FoundationDbBackend>, String> {
+    let clock = clock.ok_or("simulation phase clock is absent")?;
+    // Format initialization reads its key and stages only what is absent, so
+    // calling it again after an unknown commit is a fresh observation.
+    let mut unknown_detail = String::new();
+    for _ in 0..QUEUE_IDEMPOTENT_CALL_ATTEMPTS {
+        let driver = kv_backend::foundationdb::FoundationDbBackend::from_simulation(
+            Arc::clone(db),
+            Some(prefix),
+            None,
+            storage_types::ReadVersionPolicy::Fresh,
+            crate::simulation_clock::phase_clock(Some(clock))?,
+        );
+        match kv_backend::KvStore::initialize_format_with_clock(
+            driver,
+            storage_types::InitialStreamLineages::ONE,
+            clock.clone(),
+        )
+        .await
+        {
+            Ok(store) => {
+                let store = store.with_metadata_cache_ttl(SIMULATION_METADATA_CACHE_TTL);
+                return Ok(store);
+            }
+            Err(error) if error.is_commit_unknown() => {
+                unknown_detail = storage_error_detail(&error);
+            }
+            Err(error) => return Err(storage_error_detail(&error)),
+        }
+    }
+    Err(format!(
+        "format initialization outcome unknown after {QUEUE_IDEMPOTENT_CALL_ATTEMPTS} attempts: \
+         {unknown_detail}"
+    ))
 }

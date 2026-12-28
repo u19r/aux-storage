@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http_error::HttpApiError;
-use storage_types::PaginationLimit;
 
 use crate::{
     QueueError, QueueResult,
@@ -30,11 +29,11 @@ use crate::{
 };
 
 pub trait QueueRequestValidation {
-    fn validate_request(&self) -> QueueResult<()>;
+    fn validate_request(&mut self) -> QueueResult<()>;
 }
 
 impl QueueRequestValidation for CreateQueueRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_name(&self.queue_name))?;
         if let Some(attributes) = self.attributes.as_ref() {
             validate_queue_attributes(attributes)?;
@@ -52,7 +51,7 @@ impl QueueRequestValidation for CreateQueueRequest {
 }
 
 impl QueueRequestValidation for TagQueueRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         if self.tags.is_empty() {
             return queue_validation(Err(missing_parameter("Tags")));
@@ -76,7 +75,7 @@ fn validate_tags(tags: &std::collections::BTreeMap<String, String>) -> Result<()
 }
 
 impl QueueRequestValidation for UntagQueueRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         if self.tag_keys.is_empty() {
             return queue_validation(Err(missing_parameter("TagKeys")));
@@ -95,13 +94,13 @@ impl QueueRequestValidation for UntagQueueRequest {
 }
 
 impl QueueRequestValidation for ListQueueTagsRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))
     }
 }
 
 impl QueueRequestValidation for DeleteQueueRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))
     }
 }
@@ -113,7 +112,7 @@ impl Queue {
 }
 
 impl QueueRequestValidation for ListQueuesRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         if let Some(prefix) = self.queue_name_prefix.as_deref() {
             queue_validation(validate_queue_name_prefix(prefix))?;
         }
@@ -137,7 +136,7 @@ fn max_results_error(maximum: u32) -> HttpApiError {
 }
 
 impl QueueRequestValidation for ListDeadLetterSourceQueuesRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_dead_letter_source_request(self))
     }
 }
@@ -158,7 +157,7 @@ pub(crate) fn validate_dead_letter_source_request(
 impl QueueRequestValidation for GetQueueUrlRequest {
     /// The suite shows that a lookup does not check the name's format: a
     /// malformed name is a missing queue.
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         if self.queue_name.is_empty() {
             return queue_validation(Err(HttpApiError::validation_error(
                 "Queue name cannot be empty",
@@ -169,7 +168,7 @@ impl QueueRequestValidation for GetQueueUrlRequest {
 }
 
 impl QueueRequestValidation for GetQueueAttributesRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         let names = self.attribute_names.as_deref().unwrap_or_default();
         match names
@@ -243,7 +242,7 @@ pub(crate) fn unknown_attribute(name: &str) -> QueueError {
 }
 
 impl QueueRequestValidation for SetQueueAttributesRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         if self.attributes.is_empty() {
             return queue_validation(Err(missing_parameter("Attribute.Name")));
@@ -253,13 +252,13 @@ impl QueueRequestValidation for SetQueueAttributesRequest {
 }
 
 impl QueueRequestValidation for PurgeQueueRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))
     }
 }
 
 impl QueueRequestValidation for SendMessageRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         queue_validation(reject_deduplication_id(
             self.message_deduplication_id.as_deref(),
@@ -271,7 +270,7 @@ impl QueueRequestValidation for SendMessageRequest {
         if let Some(delay_seconds) = self.delay_seconds {
             queue_validation(validate_delay_seconds(delay_seconds))?;
         }
-        if let Some(message_attributes) = self.message_attributes.as_ref() {
+        if let Some(message_attributes) = self.message_attributes.as_mut() {
             queue_validation(validate_message_attributes(message_attributes))?;
         }
         Ok(())
@@ -280,9 +279,9 @@ impl QueueRequestValidation for SendMessageRequest {
 
 impl QueueMessage {
     /// Reuse public send validation for already captured message content.
-    pub fn validate_for_send(&self) -> QueueResult<()> {
+    pub fn validate_for_send(&mut self) -> QueueResult<()> {
         queue_validation(validate_message_body(&self.body))?;
-        if let Some(attributes) = &self.message_attributes {
+        if let Some(attributes) = &mut self.message_attributes {
             queue_validation(validate_message_attributes(attributes))?;
         }
         Ok(())
@@ -290,7 +289,7 @@ impl QueueMessage {
 }
 
 impl QueueRequestValidation for SendMessageBatchRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         validate_batch_count("SendMessageBatchRequestEntry", self.entries.len())?;
         queue_validation(validate_batch_entries(
@@ -304,7 +303,7 @@ impl SendMessageBatchRequestEntry {
     /// An entry fails alone: the caller reports it as `Failed` and sends the
     /// others. `position` is the 1-based place of the entry in the request.
     /// An empty body is `EmptyValue` with the AWS text.
-    pub fn validate(&self, position: usize) -> QueueResult<()> {
+    pub fn validate(&mut self, position: usize) -> QueueResult<Option<crate::MessageGroupId>> {
         if self.message_body.is_empty() {
             return Err(QueueError::batch_entry(
                 true,
@@ -321,22 +320,26 @@ impl SendMessageBatchRequestEntry {
         })
     }
 
-    fn validate_fields(&self) -> Result<(), HttpApiError> {
+    fn validate_fields(&mut self) -> Result<Option<crate::MessageGroupId>, HttpApiError> {
         reject_deduplication_id(self.message_deduplication_id.as_deref())?;
         validate_system_attributes(self.message_system_attributes.as_ref())?;
         validate_message_body(&self.message_body)?;
         if let Some(delay_seconds) = self.delay_seconds {
             validate_delay_seconds(delay_seconds)?;
         }
-        if let Some(message_attributes) = self.message_attributes.as_ref() {
+        if let Some(message_attributes) = self.message_attributes.as_mut() {
             validate_message_attributes(message_attributes)?;
         }
-        Ok(())
+        self.message_group_id
+            .clone()
+            .map(crate::MessageGroupId::try_from)
+            .transpose()
+            .map_err(|error| HttpApiError::validation_error(error.to_string()))
     }
 }
 
 impl QueueRequestValidation for ReceiveMessageRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         if let Some(max_messages) = self.max_number_of_messages {
             queue_validation(validate_max_number_of_messages(max_messages))?;
@@ -358,14 +361,35 @@ impl QueueRequestValidation for ReceiveMessageRequest {
 }
 
 impl QueueRequestValidation for DeleteMessageRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         queue_validation(validate_receipt_handle(&self.receipt_handle))
     }
 }
 
+impl QueueRequestValidation for crate::UpdateMessageSnapshotRequest {
+    fn validate_request(&mut self) -> QueueResult<()> {
+        queue_validation(validate_queue_url(&self.queue_url))?;
+        queue_validation(validate_receipt_handle(&self.receipt_handle))?;
+        validate_checkpoint(&self.checkpoint_data)
+    }
+}
+
+/// The bounds of the checkpoint data that one message state can hold.
+pub(crate) fn validate_checkpoint(checkpoint_data: &str) -> QueueResult<()> {
+    if checkpoint_data.len() > crate::constants::MAX_CHECKPOINT_DATA_BYTES
+        || serde_json::to_string(checkpoint_data).map_or(usize::MAX, |json| json.len())
+            > crate::constants::MAX_CHECKPOINT_JSON_BYTES
+    {
+        return Err(QueueError::validation(
+            crate::QueueValidationKind::InvalidParameterValue,
+        ));
+    }
+    Ok(())
+}
+
 impl QueueRequestValidation for DeleteMessageBatchRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         validate_batch_count("DeleteMessageBatchRequestEntry", self.entries.len())?;
         queue_validation(validate_batch_entries(
@@ -385,7 +409,7 @@ impl DeleteMessageBatchRequestEntry {
 }
 
 impl QueueRequestValidation for ChangeMessageVisibilityRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         queue_validation(validate_receipt_handle(&self.receipt_handle))?;
         queue_validation(validate_visibility_timeout(self.visibility_timeout))
@@ -393,7 +417,7 @@ impl QueueRequestValidation for ChangeMessageVisibilityRequest {
 }
 
 impl QueueRequestValidation for ChangeMessageVisibilityBatchRequest {
-    fn validate_request(&self) -> QueueResult<()> {
+    fn validate_request(&mut self) -> QueueResult<()> {
         queue_validation(validate_queue_url(&self.queue_url))?;
         validate_batch_count(
             "ChangeMessageVisibilityBatchRequestEntry",
@@ -402,9 +426,6 @@ impl QueueRequestValidation for ChangeMessageVisibilityBatchRequest {
         queue_validation(validate_batch_entries(
             self.entries.iter().map(|entry| entry.id.as_str()),
         ))?;
-        for entry in &self.entries {
-            entry.validate()?;
-        }
         Ok(())
     }
 }
@@ -419,7 +440,7 @@ impl ChangeMessageVisibilityBatchRequestEntry {
 impl MessageAttributeValue {
     /// Suite scripts: every refusal names the attribute as `message (user)
     /// attribute '<name>'`.
-    pub fn validate_named(&self, name: &str) -> Result<(), HttpApiError> {
+    pub fn validate_named(&mut self, name: &str) -> Result<(), HttpApiError> {
         let bad_type = || {
             HttpApiError::validation_error(format!(
                 "The type of message (user) attribute '{name}' is invalid. You must use only the \
@@ -440,6 +461,8 @@ impl MessageAttributeValue {
             ));
         }
 
+        validate_returned_text("Message attribute type", data_type, usize::MAX)?;
+
         let wrong_field = |field: &str| {
             HttpApiError::validation_error(format!(
                 "Message (user) attribute '{name}' with type '{prefix}' must use field '{field}'."
@@ -457,7 +480,7 @@ impl MessageAttributeValue {
             (None, None) => {
                 return Err(HttpApiError::validation_error(format!(
                     "Message (user) attribute '{name}' must contain a non-empty value of type \
-                     '{prefix}'."
+                     '{data_type}'."
                 )));
             }
             (Some(_), Some(_)) => return Err(wrong_field(field)),
@@ -466,10 +489,10 @@ impl MessageAttributeValue {
             _ => {}
         }
 
-        if let Some(value) = self.string_value.as_deref() {
+        if let Some(value) = &mut self.string_value {
             validate_returned_text("Message attribute value", value, usize::MAX)?;
             if prefix == "Number" {
-                storage_types::canonical_sqs_number(value).map_err(|error| {
+                *value = storage_types::canonical_sqs_number(value).map_err(|error| {
                     if matches!(error, storage_types::DynamodbNumberError::Precision) {
                         HttpApiError::validation_error(format!(
                             "Message (user) attribute '{name}' number value [{value}] must \
@@ -573,7 +596,7 @@ pub(crate) fn validate_queue_name(queue_name: &str) -> Result<(), HttpApiError> 
     }
 
     for ch in queue_name.chars() {
-        if !ch.is_alphanumeric() && ch != '-' && ch != '_' {
+        if !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' {
             return Err(HttpApiError::validation_error(
                 "Can only include alphanumeric characters, hyphens, or underscores. 1 to 80 in \
                  length",
@@ -592,7 +615,7 @@ pub(crate) fn validate_queue_name_prefix(queue_name_prefix: &str) -> Result<(), 
     }
 
     for ch in queue_name_prefix.chars() {
-        if !ch.is_alphanumeric() && ch != '-' && ch != '_' {
+        if !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' {
             return Err(HttpApiError::validation_error(
                 "Queue name prefix can only contain alphanumeric characters, hyphens, and \
                  underscores",
@@ -678,18 +701,12 @@ pub(crate) fn validate_delay_seconds(delay_seconds: i64) -> Result<(), HttpApiEr
 }
 
 pub(crate) fn validate_max_number_of_messages(max_messages: i64) -> Result<(), HttpApiError> {
-    let limits = PaginationLimit::new(1, MAX_RECEIVE_MESSAGES);
-    u32::try_from(max_messages)
-        .ok()
-        .and_then(|max_messages| limits.validate(max_messages).ok())
-        .ok_or_else(|| {
-            HttpApiError::validation_error(format!(
-                "Value {max_messages} for parameter MaxNumberOfMessages is invalid. Reason: Must \
-                 be between {} and {}, if provided.",
-                limits.min_limit(),
-                limits.max_limit(),
-            ))
-        })?;
+    if !(1..=i64::from(MAX_RECEIVE_MESSAGES)).contains(&max_messages) {
+        return Err(HttpApiError::validation_error(format!(
+            "Value {max_messages} for parameter MaxNumberOfMessages is invalid. Reason: Must be \
+             between 1 and {MAX_RECEIVE_MESSAGES}, if provided."
+        )));
+    }
     Ok(())
 }
 
@@ -748,6 +765,19 @@ pub(crate) fn validate_queue_attributes(attributes: &HashMap<String, String>) ->
         }
         queue_validation(validate_queue_attribute(key, value))?;
     }
+    if attributes
+        .get("SqsManagedSseEnabled")
+        .is_some_and(|value| value == "true")
+        && attributes
+            .get("KmsMasterKeyId")
+            .is_some_and(|key| !key.is_empty())
+    {
+        return Err(QueueError::validation_with_detail(
+            crate::QueueValidationKind::InvalidAttributeName,
+            "You can use one type of server-side encryption (SSE) at one time. You can either \
+             enable KMS SSE or SQS SSE.",
+        ));
+    }
     Ok(())
 }
 
@@ -761,7 +791,8 @@ const READ_ONLY_QUEUE_ATTRIBUTES: &[&str] = &[
     "LastModifiedTimestamp",
 ];
 
-const REMOVABLE_QUEUE_ATTRIBUTES: &[&str] = &[QUEUE_REDRIVE_POLICY_ATTRIBUTE, "Policy"];
+const REMOVABLE_QUEUE_ATTRIBUTES: &[&str] =
+    &[QUEUE_REDRIVE_POLICY_ATTRIBUTE, "Policy", "KmsMasterKeyId"];
 
 fn validate_queue_attribute(key: &str, value: &str) -> Result<(), HttpApiError> {
     match key {
@@ -791,12 +822,15 @@ fn validate_queue_attribute(key: &str, value: &str) -> Result<(), HttpApiError> 
             MAX_KMS_DATA_KEY_REUSE_SECONDS,
         ),
         QUEUE_REDRIVE_POLICY_ATTRIBUTE => value.parse::<crate::RedrivePolicy>().map(|_| ()),
+        "RedriveAllowPolicy" => value.parse::<crate::RedriveAllowPolicy>().map(|_| ()),
         // Stored verbatim and not enforced; it must be a JSON object.
-        "Policy" if !is_xml_text(value) => validate_returned_text(key, value, usize::MAX),
-        "Policy" => match serde_json::from_str::<serde_json::Value>(value) {
-            Ok(serde_json::Value::Object(_)) => Ok(()),
-            _ => Err(invalid_attribute_value(key)),
-        },
+        "Policy" => {
+            validate_returned_text(key, value, usize::MAX)?;
+            match serde_json::from_str::<serde_json::Value>(value) {
+                Ok(serde_json::Value::Object(_)) => Ok(()),
+                _ => Err(invalid_attribute_value(key)),
+            }
+        }
         // Stored and returned; Aux does not encrypt.
         "KmsMasterKeyId" => validate_returned_text(key, value, MAX_KMS_MASTER_KEY_ID_BYTES),
         "SqsManagedSseEnabled" if matches!(value, "true" | "false") => Ok(()),
@@ -810,7 +844,7 @@ fn validate_queue_attribute(key: &str, value: &str) -> Result<(), HttpApiError> 
         | "FifoThroughputLimit" => Err(HttpApiError::validation_error(
             "FIFO queue attributes are not supported",
         )),
-        // An ignored allow policy would let any queue redrive here.
+        // Known attributes without an implemented operation remain rejected.
         _ => Err(HttpApiError::validation_error(format!(
             "{key} is not supported"
         ))),
@@ -851,7 +885,7 @@ pub(crate) fn validate_attribute_names(attribute_names: &[String]) -> Result<(),
 }
 
 pub(crate) fn validate_message_attributes(
-    message_attributes: &HashMap<String, MessageAttributeValue>,
+    message_attributes: &mut HashMap<String, MessageAttributeValue>,
 ) -> Result<(), HttpApiError> {
     if message_attributes.len() > MAX_MESSAGE_ATTRIBUTES {
         return Err(HttpApiError::validation_error(format!(
@@ -871,8 +905,11 @@ pub(crate) fn validate_message_attributes(
 
 /// Suite scripts: the exact text of each message attribute name rule.
 fn validate_message_attribute_name(key: &str) -> Result<(), HttpApiError> {
-    let lower = key.to_ascii_lowercase();
-    if lower.starts_with("aws.") || lower.starts_with("amazon.") {
+    if ["aws.", "amazon."].iter().any(|prefix| {
+        key.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+    }) {
         return Err(HttpApiError::validation_error(
             "You can't use message attribute names beginning with 'AWS.' or 'Amazon'. These \
              strings are reserved for internal use.",

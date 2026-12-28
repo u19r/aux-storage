@@ -12,6 +12,13 @@ use storage_types::{
 
 use super::RangeReadBudget;
 
+/// A Query start key outside the sort-key range of the key condition.
+const START_KEY_OUTSIDE_RANGE: &str =
+    "The provided starting key does not match the range key predicate";
+/// A Query start key outside the partition of the key condition.
+const START_KEY_OUTSIDE_PARTITION: &str =
+    "The provided starting key is outside query boundaries based on provided conditions";
+
 /// The physical range of one Query or Scan page: typed fields only. Request
 /// validation (projection, filter, GSI projection) happens before the plan is
 /// built.
@@ -20,6 +27,7 @@ pub struct RangeReadPlan {
     table_name: TableName,
     index_name: Option<IndexName>,
     limit: Option<u32>,
+    consistent_read: bool,
     /// The request's start key as a page token; `BoundRangeReadPlan::page`
     /// decodes it against the bound table.
     start_token: Option<String>,
@@ -64,17 +72,17 @@ impl RangeReadPlan {
     }
 
     pub fn try_from_scan(request: ScanTableRequest) -> StorageResult<Self> {
-        Self::from_target(
-            RangeReadTarget {
-                table_name: request.table_name,
-                index_name: request.index_name,
-                limit: request.limit,
-                start_token: request.exclusive_start_key,
-                consistent_read: request.consistent_read,
-            },
-            true,
-            None,
-        )
+        Self::scan(RangeReadTarget {
+            table_name: request.table_name,
+            index_name: request.index_name,
+            limit: request.limit,
+            start_token: request.exclusive_start_key,
+            consistent_read: request.consistent_read,
+        })
+    }
+
+    pub(crate) fn scan(target: RangeReadTarget) -> StorageResult<Self> {
+        Self::from_target(target, true, None)
     }
 
     fn from_target(
@@ -82,15 +90,11 @@ impl RangeReadPlan {
         forward: bool,
         key_condition: Option<Result<Arc<CompiledCondition>, StorageError>>,
     ) -> StorageResult<Self> {
-        if target.consistent_read && target.index_name.is_some() {
-            return Err(StorageError::validation(
-                "Consistent reads are not supported on global secondary indexes",
-            ));
-        }
         Ok(Self {
             table_name: target.table_name,
             index_name: target.index_name,
             limit: target.limit,
+            consistent_read: target.consistent_read,
             start_token: target.start_token,
             forward,
             key_condition,
@@ -107,7 +111,7 @@ impl RangeReadPlan {
         table: Arc<StoredTableInfo>,
         readiness: RangeReadiness,
     ) -> StorageResult<BoundRangeReadPlan<'_>> {
-        if table.table_name != self.table_name {
+        if !table.matches_table_name(&self.table_name) {
             return Err(StorageError::internal(
                 "range metadata identity must match the requested table",
             ));
@@ -122,12 +126,16 @@ impl RangeReadPlan {
                     .and_then(|indexes| indexes.iter().find(|index| index.index_name == *name))
                     .ok_or_else(|| {
                         StorageError::validation(format!(
-                            "The table '{}' does not have the specified index: {name}",
-                            table.table_name
+                            "The table does not have the specified index: {name}"
                         ))
                     })
             })
             .transpose()?;
+        if self.consistent_read && index.is_some() {
+            return Err(StorageError::validation(
+                "Consistent reads are not supported on global secondary indexes",
+            ));
+        }
         if index.is_some() && readiness == RangeReadiness::BaseTable {
             return Err(StorageError::validation("Requested index is not ready"));
         }
@@ -252,8 +260,14 @@ impl BoundRangeReadPlan<'_> {
         };
         let start = decode_cursor(&self.plan.start_token, &self.table, &self.index_name)?;
         let condition = self.condition.as_deref().map(CompiledCondition::condition);
-        if let (Some(start), Some(condition), None) = (&start, condition, &self.index_name) {
-            validate_start_key_in_range(start, condition, &self.table)?;
+        if let (Some(start), Some(condition)) = (&start, condition) {
+            let schema = self
+                .index
+                .as_ref()
+                .map_or(self.table.key_schema.as_slice(), |index| {
+                    index.key_schema.as_slice()
+                });
+            validate_start_key_in_range(start, condition, schema, &self.table)?;
         }
         let forward = self.plan.forward;
         Ok(BoundRangeReadPage {
@@ -265,33 +279,38 @@ impl BoundRangeReadPlan<'_> {
     }
 }
 
-/// A base-table Query resumes only from a key its sort-key condition selects.
+/// A Query resumes only from a key that its whole key condition selects, on
+/// the base table or the selected index. Scans have no condition.
 fn validate_start_key_in_range(
     start: &ItemKey,
     condition: &Condition,
+    schema: &[KeySchemaElement],
     table: &StoredTableInfo,
 ) -> StorageResult<()> {
-    let Some(hash_key) = table
-        .key_schema
+    let hash_key = schema
         .iter()
         .find(|key| key.key_type == KeyType::Hash)
-        .map(|key| key.attribute_name.as_str())
-    else {
-        return Ok(());
-    };
+        .map(|key| key.attribute_name.as_str());
     let key = start.key_attributes(table)?;
     let clauses = match condition {
         Condition::And { conditions } => conditions.as_slice(),
         single => std::slice::from_ref(single),
     };
+    let mut outside_partition = false;
     for clause in clauses {
-        let mut on_hash_key = false;
-        clause.visit_attribute_paths(&mut |path| on_hash_key |= path.root() == hash_key);
-        if !on_hash_key && !evaluate_condition(&key, clause) {
-            return Err(StorageError::validation(
-                "The provided starting key does not match the range key predicate",
-            ));
+        if evaluate_condition(&key, clause) {
+            continue;
         }
+        let mut on_hash_key = false;
+        clause.visit_attribute_paths(&mut |path| on_hash_key |= Some(path.root()) == hash_key);
+        // The sort key answers first, whatever the clause order.
+        if !on_hash_key {
+            return Err(StorageError::validation(START_KEY_OUTSIDE_RANGE));
+        }
+        outside_partition = true;
+    }
+    if outside_partition {
+        return Err(StorageError::validation(START_KEY_OUTSIDE_PARTITION));
     }
     Ok(())
 }

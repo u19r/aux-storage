@@ -1,0 +1,76 @@
+[
+  {
+    "case": "unknown permission",
+    "policy": {
+      "redrivePermission": "bogus"
+    },
+    "type": "com.amazonaws.sqs#InvalidAttributeValue"
+  },
+  {
+    "case": "missing sources",
+    "policy": {
+      "redrivePermission": "byQueue"
+    },
+    "type": "com.amazon.coral.service#InvalidParameterValueException"
+  },
+  {
+    "case": "sources with allowAll",
+    "policy": {
+      "redrivePermission": "allowAll",
+      "sourceQueueArns": [
+        "arn:aws:sqs:us-east-1:000000000000:source0"
+      ]
+    },
+    "type": "com.amazon.coral.service#InvalidParameterValueException"
+  },
+  {
+    "case": "malformed source",
+    "policy": {
+      "redrivePermission": "byQueue",
+      "sourceQueueArns": [
+        "not-an-arn"
+      ]
+    },
+    "type": "com.amazon.coral.service#InvalidParameterValueException"
+  },
+  {
+    "case": "foreign account",
+    "policy": {
+      "redrivePermission": "byQueue",
+      "sourceQueueArns": [
+        "arn:aws:sqs:us-east-1:111111111111:source"
+      ]
+    },
+    "type": "com.amazon.coral.service#InvalidParameterValueException"
+  },
+  {
+    "case": "foreign region",
+    "policy": {
+      "redrivePermission": "byQueue",
+      "sourceQueueArns": [
+        "arn:aws:sqs:eu-west-1:000000000000:source"
+      ]
+    },
+    "type": "com.amazon.coral.service#InvalidParameterValueException"
+  },
+  {
+    "case": "eleven sources",
+    "policy": {
+      "redrivePermission": "byQueue",
+      "sourceQueueArns": [
+        "arn:aws:sqs:us-east-1:000000000000:source0",
+        "arn:aws:sqs:us-east-1:000000000000:source1",
+        "arn:aws:sqs:us-east-1:000000000000:source2",
+        "arn:aws:sqs:us-east-1:000000000000:source3",
+        "arn:aws:sqs:us-east-1:000000000000:source4",
+        "arn:aws:sqs:us-east-1:000000000000:source5",
+        "arn:aws:sqs:us-east-1:000000000000:source6",
+        "arn:aws:sqs:us-east-1:000000000000:source7",
+        "arn:aws:sqs:us-east-1:000000000000:source8",
+        "arn:aws:sqs:us-east-1:000000000000:source9",
+        "arn:aws:sqs:us-east-1:000000000000:source10"
+      ]
+    },
+    "type": "com.amazon.coral.service#InvalidParameterValueException"
+  }
+]

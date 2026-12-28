@@ -4,8 +4,9 @@ use crate::{
     AttributeValue, AttributeValueLookup, CancellationCode, CancellationReason, KeyAttributeType,
     KeyAttributes, StorageEnum, StorageError, StorageResult, StoredTableInfo, TableName,
     TransactEncodeItem, TransactGetItem, TransactWriteItem, canonical_dynamodb_number,
-    context::WrappedError as _, validate_item_key_attributes_for_schema,
-    validate_key_attribute_value_for_schema, validate_key_attributes_for_schema,
+    context::WrappedError as _, dynamodb_binary::canonical_binary_text,
+    validate_item_key_attributes_for_schema, validate_key_attribute_value_for_schema,
+    validate_key_attributes_for_schema,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -251,6 +252,12 @@ fn preflight_transact_write_key_result(
     result: StorageResult<String>,
 ) -> StorageResult<TransactionKeyPreflight> {
     match result {
+        Err(error) if error.validation_kind() == crate::StorageValidationKind::InvalidNumber => {
+            Err(crate::batch_write_key_validation_error(error))
+        }
+        Err(error) if error.validation_kind() == crate::StorageValidationKind::NumberOverflow => {
+            Err(error.into_raw_validation())
+        }
         Err(error) if error.is_transact_write_key_error_top_level() => {
             Err(error.into_raw_validation())
         }
@@ -262,16 +269,40 @@ pub fn preflight_transact_get_item_key_with_table_info(
     item: &TransactGetItem,
     table_info: &StoredTableInfo,
 ) -> StorageResult<TransactionKeyPreflight> {
+    let check = validate_transact_get_member_key(item, table_info)?;
+    if check.validation_reason.is_some() {
+        return Ok(check);
+    }
+    transaction_key_preflight_from_key_result(transact_key_fingerprint(table_info, &item.get.key))
+}
+
+/// Check the key in request order without constructing a duplicate fingerprint.
+/// Small reads can compare validated keys directly after all members pass.
+pub fn validate_transact_get_member_key(
+    item: &TransactGetItem,
+    table_info: &StoredTableInfo,
+) -> StorageResult<TransactionKeyPreflight> {
     if let Err(error) = validate_transact_key_shape(table_info, &item.get.key) {
         return transaction_key_preflight_from_key_result(Err(error));
     }
     if let Err(error) = validate_key_attributes_for_schema(&table_info.key_schema, &item.get.key) {
+        if matches!(
+            error.validation_kind(),
+            crate::StorageValidationKind::InvalidNumber
+                | crate::StorageValidationKind::NumberOverflow
+        ) {
+            return Err(crate::read_key_validation_error(error));
+        }
         if error.is_transact_get_key_error_top_level() {
             return Err(error);
         }
         return transaction_key_preflight_from_key_result(Err(error));
     }
-    transaction_key_preflight_from_key_result(transact_key_fingerprint(table_info, &item.get.key))
+    Ok(TransactionKeyPreflight::default())
+}
+
+pub fn duplicate_transact_item_error() -> StorageError {
+    StorageError::validation("Transaction request cannot include multiple operations on one item")
 }
 
 pub fn validate_no_duplicate_transact_item_keys(
@@ -283,9 +314,7 @@ pub fn validate_no_duplicate_transact_item_keys(
             continue;
         };
         if !seen.insert(fingerprint) {
-            return Err(StorageError::validation(
-                "Transaction request cannot include multiple operations on one item",
-            ));
+            return Err(duplicate_transact_item_error());
         }
     }
     Ok(())
@@ -378,6 +407,9 @@ fn validate_transact_key_shape(
     table_info: &StoredTableInfo,
     key: &KeyAttributes,
 ) -> StorageResult<()> {
+    if key.len() != table_info.key_schema.len() {
+        return Err(transact_key_schema_error());
+    }
     for key_schema in &table_info.key_schema {
         let Some(value) = key.get(&key_schema.attribute_name) else {
             return Err(transact_key_schema_error());
@@ -429,7 +461,9 @@ fn append_attribute_value_fingerprint(
             })?;
             append_fingerprint_part(fingerprint, "N", value);
         }
-        AttributeValue::B(value) => append_fingerprint_part(fingerprint, "B", value),
+        AttributeValue::B(value) => {
+            append_fingerprint_part(fingerprint, "B", canonical_binary_text(value));
+        }
         _ => {}
     }
     Ok(())

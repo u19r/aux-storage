@@ -9,6 +9,9 @@ use storage_types::{PairState, RegionId, StorageError, StorageResult, TableName}
 
 use super::{PairJobs, RegionalPair};
 
+const LOCAL_REGION_UPDATE: &str = "Cannot add or delete the local region through ReplicaUpdates. \
+                                   Use CreateTable, DeleteTable, or UpdateTable as required.";
+
 /// The peer-facing service of one connection; shares the connection's
 /// [`RegionalPair`] with its pair-job handler.
 pub(crate) struct RegionalService {
@@ -31,6 +34,7 @@ pub(crate) fn unavailable(step: &'static str, error: StorageError) -> RegionalRe
             | "force_unpair"
             | "begin_leave"
             | "history_heads"
+            | "probe"
             | "ensure_pair_job"
     ) {
         match error.attempt_failure() {
@@ -85,6 +89,16 @@ impl RegionalRequestHandler for RegionalService {
                 Ok(false) => RegionalResponse::Rejected(RegionalRejection::UnknownPair),
                 Err(error) => unavailable("force_unpair", error),
             },
+            RegionalRequest::Probe(target) => match self
+                .pair
+                .ops
+                .regional_binding(&target.table, target.pair)
+                .await
+            {
+                Ok(Some(_)) => RegionalResponse::Paired,
+                Ok(None) => RegionalResponse::Rejected(RegionalRejection::UnknownPair),
+                Err(error) => unavailable("probe", error),
+            },
         }
     }
 }
@@ -138,27 +152,38 @@ impl RegionalService {
 
     /// UpdateTable ReplicaUpdates Delete. The peer's name: graceful removal of
     /// the peer. The local name: force (end here now; tell the peer best
-    /// effort).
+    /// effort; a peer the Force misses learns from `UnknownPair` on its next
+    /// call).
     pub(crate) async fn delete_replica(
         &self,
         table: &TableName,
         region_name: &str,
     ) -> StorageResult<()> {
-        let binding = self
-            .pair
-            .ops
-            .current_binding(table)
-            .await?
-            .ok_or_else(|| StorageError::validation("the table has no replica"))?;
+        let binding = self.pair.ops.current_binding(table).await?.ok_or_else(|| {
+            StorageError::validation(if region_name == self.pair.config.local.name {
+                LOCAL_REGION_UPDATE
+            } else {
+                "Replica specified in the Replica Update or Replica Delete action of the request \
+                 was not found."
+            })
+        })?;
+        let physical = table.catalog_name();
+        let table = physical.as_ref();
         let target = PairTable {
             pair: binding.pair,
             table: table.clone(),
         };
         if region_name == self.pair.config.local.name {
-            self.pair
+            if !self
+                .pair
                 .ops
                 .force_unpair(table, Some(binding.pair))
-                .await?;
+                .await?
+            {
+                return Err(StorageError::validation(
+                    "the table's replica changed concurrently",
+                ));
+            }
             match self.pair.client.call(RegionalRequest::Force(target)).await {
                 Ok(
                     RegionalResponse::Forced
@@ -204,10 +229,24 @@ impl RegionalService {
         table: &TableName,
         region_name: &str,
     ) -> StorageResult<()> {
+        if region_name == self.pair.config.local.name {
+            return Err(StorageError::validation(LOCAL_REGION_UPDATE));
+        }
         if region_name != self.pair.config.peer.name {
             return Err(StorageError::validation(format!(
                 "unknown replica region '{region_name}'"
             )));
+        }
+        // An existing Seeding pair's job owns Prepare: a Prepare sent after its
+        // scan began could create a new target table behind the scan cursor.
+        if let Some(binding) = self.pair.ops.current_binding(table).await?
+            && binding.peer == self.pair.config.peer.id
+            && binding.state == PairState::Seeding
+        {
+            return self
+                .jobs
+                .ensure(table.catalog_name().as_ref(), binding.pair)
+                .await;
         }
         let pair = self
             .pair
@@ -219,6 +258,8 @@ impl RegionalService {
                 &self.pair.config.peer.name,
             )
             .await?;
+        let physical = table.catalog_name();
+        let table = physical.as_ref();
         let request = self
             .pair
             .ops
@@ -247,6 +288,19 @@ impl RegionalService {
             other => {
                 tracing::warn!(%table, response = ?other.as_ref().ok(), "regional prepare deferred to the pair job")
             }
+        }
+        if self.pair.ops.regional_binding(table, pair).await?.is_none() {
+            let _ = self
+                .pair
+                .client
+                .call(RegionalRequest::Force(PairTable {
+                    pair,
+                    table: table.clone(),
+                }))
+                .await;
+            return Err(StorageError::validation(
+                "the table's replica changed concurrently",
+            ));
         }
         self.jobs.ensure(table, pair).await
     }

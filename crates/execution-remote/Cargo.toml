@@ -1,0 +1,32 @@
+[package]
+name = "execution-remote"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+execution-provider = { path = "../execution-provider" }
+execution-sdk = { path = "../execution-sdk" }
+futures.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util = { workspace = true, features = ["server-auto"] }
+percent-encoding.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+storage-types.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

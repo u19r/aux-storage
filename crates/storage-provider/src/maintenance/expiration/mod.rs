@@ -14,7 +14,6 @@ mod target;
 mod target_read;
 mod transact_receipt_trim;
 mod transaction;
-mod write;
 
 pub use accepted_direct::AcceptedDirectExpirationPage;
 pub use attempt_state::ExpirationAttemptState;
@@ -32,8 +31,8 @@ pub use models::{
     ExpirationScanRead, ExpirationScannedCandidate, ExpirationTarget, ExpirationTargetRead,
 };
 use models::{
-    ExpectedExpirationPolicy, ExpirationChange, ExpirationEvaluation, ExpirationPagePlan,
-    ExpirationPolicy, ExpirationScanDecision, ExpirationStart, ExpirationTargetDecision,
+    ExpectedExpirationPolicy, ExpirationDecision, ExpirationEvaluation, ExpirationPagePlan,
+    ExpirationPolicy, ExpirationStart,
 };
 pub use page_write::{
     accept_expiration_item_deletes, expiration_index_deletes, prepare_expiration_item_deletes,
@@ -45,6 +44,5 @@ pub use transact_receipt_trim::{
     TransactReceiptRow, TransactReceiptTrimHandler, trim_transact_receipts_page,
 };
 pub use transaction::{ExpirationAttempt, ExpirationPort};
-use write::ExpirationWrite;
 
 pub use crate::constants::EXPIRATION_SCAN_BYTES;

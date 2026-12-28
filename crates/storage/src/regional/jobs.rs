@@ -44,6 +44,10 @@ pub(crate) struct PairJobCheckpoint {
     /// the retry backoff.
     #[serde(default)]
     pub peer_failures: u32,
+    /// Consecutive idle send turns since the last peer call; drives the idle
+    /// probe.
+    #[serde(default)]
+    pub idle_turns: u32,
 }
 
 /// Payload codec of the pair job: the JSON of [`PairJobPayload`], the bytes the
@@ -82,6 +86,21 @@ impl PairJobs {
     /// plain enqueue compares the schedule too and fails every repeat with
     /// `JobIdConflict`: run b4.)
     pub(crate) async fn ensure(&self, table: &TableName, pair: PairId) -> StorageResult<()> {
+        let authority = self
+            .runtime
+            .terminal_authority(Self::job_id(pair))
+            .await
+            .map_err(|error| {
+                StorageError::internal(&format!("regional job inspection failed: {error:?}"))
+            })?;
+        if let Some(authority) = authority {
+            self.runtime
+                .settle_terminal(authority)
+                .await
+                .map_err(|error| {
+                    StorageError::internal(&format!("regional job retirement failed: {error:?}"))
+                })?;
+        }
         self.runtime
             .ensure_seed_typed(
                 &self.handle,

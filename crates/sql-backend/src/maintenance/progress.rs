@@ -14,18 +14,11 @@ pub(super) fn decode_progress<P: DeserializeOwned>(
     page: SqlQueryPage,
     kind: MaintenanceKind,
 ) -> StorageResult<Option<TaskProgress<P>>> {
-    if page.more || page.rows.len() > 1 {
-        return Err(StorageError::internal(
-            "SQL maintenance task has invalid cardinality",
-        ));
-    }
-    let Some(row) = page.rows.into_iter().next() else {
+    let Some(row) = page.optional_row("SQL maintenance task has invalid cardinality")? else {
         return Ok(None);
     };
-    let [target, revision, bytes]: [SqlValue; 3] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("SQL maintenance task row has invalid width"))?;
+    let [target, revision, bytes]: [SqlValue; 3] =
+        row.into_columns(|| StorageError::internal("SQL maintenance task row has invalid width"))?;
     let (SqlValue::Blob(target), SqlValue::Integer(revision), SqlValue::Blob(bytes)) =
         (target, revision, bytes)
     else {

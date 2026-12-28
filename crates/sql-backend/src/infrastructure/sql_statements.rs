@@ -72,6 +72,20 @@ pub(super) fn existing_record() -> SqlStatement {
     SqlStatement::new("SELECT 1 FROM sys_infrastructure_records LIMIT 1", vec![])
 }
 
+pub(super) fn existing_record_relation(engine: SqlEngine) -> SqlStatement {
+    let sql = match engine {
+        SqlEngine::Postgres => {
+            "SELECT 1 FROM pg_class WHERE oid = to_regclass('sys_infrastructure_records') AND \
+             relkind IN ('r', 'p')"
+        }
+        SqlEngine::Sqlite | SqlEngine::Turso => {
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = \
+             'sys_infrastructure_records' LIMIT 1"
+        }
+    };
+    SqlStatement::new(sql, vec![])
+}
+
 pub(super) fn select_next_generation(
     engine: SqlEngine,
     resource_of: &DurableRecordKey,
@@ -101,10 +115,7 @@ pub(super) fn existing_namespace_record(
 }
 
 fn prepare_namespace_binds(namespace: &str) -> StorageResult<Vec<SqlValue>> {
-    let mut binds = Vec::new();
-    binds
-        .try_reserve_exact(1)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut binds = storage_types::try_vec_with_capacity(1)?;
     binds.push(SqlValue::try_from(SqlValueRef::Text(namespace))?);
     Ok(binds)
 }
@@ -145,10 +156,7 @@ pub(super) fn load_batch(
         .len()
         .checked_mul(4)
         .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-    let mut binds = Vec::new();
-    binds
-        .try_reserve_exact(count)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut binds = storage_types::try_vec_with_capacity(count)?;
     for (index, key) in keys.iter().enumerate() {
         if index > 0 {
             sql.push_str(", ");

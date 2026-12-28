@@ -192,6 +192,7 @@ pub enum DropReason {
     SubscriptionDeleted,
     PermanentNoDeadLetter,
     DeadlineNoDeadLetter,
+    RetryLimitNoDeadLetter,
     DeadLetterMissing,
     DeadLetterRejected,
 }
@@ -203,6 +204,7 @@ impl DropReason {
             Self::SubscriptionDeleted => "subscription_deleted",
             Self::PermanentNoDeadLetter => "permanent_no_dlq",
             Self::DeadlineNoDeadLetter => "deadline_no_dlq",
+            Self::RetryLimitNoDeadLetter => "retry_limit_no_dlq",
             Self::DeadLetterMissing => "dead_letter_missing",
             Self::DeadLetterRejected => "dead_letter_rejected",
         }
@@ -255,6 +257,17 @@ impl DeliveryState {
         now: TimestampMillis,
         jitter: u32,
     ) -> DeliveryDecision {
+        self.decide_with_http_policy(result, current, now, jitter, None)
+    }
+
+    pub fn decide_with_http_policy(
+        &self,
+        result: DeliveryAttemptResult,
+        current: Option<&Subscription>,
+        now: TimestampMillis,
+        jitter: u32,
+        http_policy: Option<&crate::HttpDeliveryPolicy>,
+    ) -> DeliveryDecision {
         let (failure, permanent) = match result {
             DeliveryAttemptResult::Delivered => return DeliveryDecision::Complete,
             DeliveryAttemptResult::Transient(failure) => (failure, false),
@@ -265,8 +278,14 @@ impl DeliveryState {
         };
         if !permanent {
             let attempts = self.attempts.saturating_add(1);
-            let next_attempt_at = after(now, self.retry_policy().next_delay(attempts, jitter));
-            if next_attempt_at < self.retry_deadline {
+            let delay = match http_policy.and_then(|policy| policy.retry.as_ref()) {
+                Some(policy) => policy.next_delay(attempts, jitter),
+                None => Some(self.retry_policy().next_delay(attempts, jitter)),
+            };
+            let next_attempt_at = delay.map(|delay| after(now, delay));
+            if let Some(next_attempt_at) =
+                next_attempt_at.filter(|time| *time < self.retry_deadline)
+            {
                 return DeliveryDecision::Retry {
                     next_attempt_at,
                     attempts,
@@ -284,7 +303,19 @@ impl DeliveryState {
                 failure,
             },
             (None, true) => drop(DropReason::PermanentNoDeadLetter, failure),
-            (None, false) => drop(DropReason::DeadlineNoDeadLetter, failure),
+            (None, false) => {
+                let exhausted = http_policy
+                    .and_then(|policy| policy.retry.as_ref())
+                    .is_some_and(|policy| self.attempts >= policy.num_retries);
+                drop(
+                    if exhausted {
+                        DropReason::RetryLimitNoDeadLetter
+                    } else {
+                        DropReason::DeadlineNoDeadLetter
+                    },
+                    failure,
+                )
+            }
         }
     }
 }

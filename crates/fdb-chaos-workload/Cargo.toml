@@ -15,25 +15,25 @@ name = "aux_storage_fdb_chaos"
 crate-type = ["cdylib"]
 
 [dependencies]
+execution-provider = { path = "../execution-provider", features = ["test-support"] }
 fdb-chaos-model = { path = "../fdb-chaos-model" }
 foundationdb = { workspace = true }
 foundationdb-simulation = { workspace = true }
 futures = { workspace = true }
 kv-backend = { path = "../kv-backend", default-features = false, features = ["simulation", "fault-injection"] }
-pubsub = { path = "../pubsub", default-features = false, features = ["foundationdb"] }
+pubsub = { path = "../pubsub", default-features = false }
 pubsub-provider = { path = "../pubsub-provider" }
-queue = { path = "../queue", default-features = false, features = ["foundationdb"] }
+queue = { path = "../queue", default-features = false }
 serde_json = { workspace = true }
 storage-common = { path = "../storage-common" }
 storage-provider = { path = "../storage-provider" }
-storage-types = { path = "../storage-types" }
+storage-types = { path = "../storage-types", features = ["test-support"] }
 stream-provider = { path = "../stream-provider" }
 
 [dev-dependencies]
 kv-backend = { path = "../kv-backend", default-features = false, features = ["rocksdb", "fault-injection"] }
 pubsub-provider = { path = "../pubsub-provider", features = ["test-support"] }
 storage-provider = { path = "../storage-provider", features = ["test-support"] }
-storage-types = { path = "../storage-types", features = ["test-support"] }
 stream-provider = { path = "../stream-provider", features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }

@@ -45,16 +45,31 @@ impl DatabaseManager {
     {
         let mut items = Vec::with_capacity(keys.len());
         let mut keys = keys.into_iter();
-        while keys.len() > 0 {
-            let request = strong_batch_request(
-                table_name.clone(),
-                keys.by_ref().take(DECODE_BATCH_GET_KEYS).collect(),
-            );
-            for page in self.batch_get_all_pages(request).await? {
-                append_decoded_items(&mut items, &page, &table_name)?;
+        // The read future is one type for every entity; each entity adds
+        // only its decode loop.
+        while let Some(pages) = self.strong_batch_chunk(&table_name, &mut keys).await? {
+            for page in &pages {
+                append_decoded_items(&mut items, page, &table_name)?;
             }
         }
         Ok(items)
+    }
+
+    /// All pages of the next strongly read batch of `keys`, or `None` when no
+    /// key remains.
+    async fn strong_batch_chunk(
+        &self,
+        table_name: &TableName,
+        keys: &mut std::vec::IntoIter<KeyAttributes>,
+    ) -> StorageResult<Option<Vec<BatchGetItemResponse>>> {
+        if keys.len() == 0 {
+            return Ok(None);
+        }
+        let request = strong_batch_request(
+            table_name.clone(),
+            keys.by_ref().take(DECODE_BATCH_GET_KEYS).collect(),
+        );
+        self.batch_get_all_pages(request).await.map(Some)
     }
 }
 

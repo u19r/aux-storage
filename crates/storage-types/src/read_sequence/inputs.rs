@@ -1,13 +1,13 @@
 use std::{borrow::Borrow, collections::BTreeMap};
 
-use super::string_template::bind_string_template;
+use super::{selector::ReadSequenceSelectorSegment, string_template::bind_string_template};
 use crate::{
     AttributeMap, AttributeValue, BatchGetItemRequest, ExclusiveStartKey, GetItemRequest,
     KeyAttributes, ParsedReadSequenceSelector, QueryRequest, ReadSequenceInputCardinality,
     ReadSequenceInputReference, ReadSequenceInvocationPayload, ReadSequenceNode,
-    ReadSequenceNodeOperation, ReadSequenceNodeResult, ReadSequenceOnMissing, ReadSequenceSelector,
-    ReadSequenceValidationError, VecMap, WireItem, read_sequence_input_marker_name,
-    read_sequence_string_template_name,
+    ReadSequenceNodeInput, ReadSequenceNodeOperation, ReadSequenceNodeResult,
+    ReadSequenceOnMissing, ReadSequenceSelector, ReadSequenceValidationError, VecMap, WireItem,
+    read_sequence_input_marker_name, read_sequence_string_template_name,
 };
 
 #[derive(Clone)]
@@ -19,10 +19,56 @@ pub struct ResolvedInput {
 
 pub type ResolvedInputs = BTreeMap<String, Vec<ResolvedInput>>;
 
-struct InputResolutionContext<'a, R> {
-    node: &'a ReadSequenceNode,
-    results: &'a [Option<R>],
-    node_names: &'a [String],
+/// Source positions and selectors prepared once, with failures retained until
+/// input resolution.
+pub struct PreparedReadSequenceInputs {
+    inputs: Vec<(
+        Option<usize>,
+        Result<PayloadSelector, ReadSequenceValidationError>,
+    )>,
+}
+
+impl PreparedReadSequenceInputs {
+    pub fn new(node: &ReadSequenceNode, node_names: &[String]) -> Self {
+        Self {
+            inputs: node
+                .inputs()
+                .values()
+                .map(|input| {
+                    (
+                        node_names.iter().position(|name| name == &input.from.node),
+                        parse_payload_selector(&input.from.select),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    pub fn resolve<'a>(
+        &self,
+        node: &ReadSequenceNode,
+        result: impl Fn(usize) -> Option<&'a ReadSequenceNodeResult>,
+    ) -> Result<ResolvedInputs, ReadSequenceValidationError> {
+        let mut resolved = BTreeMap::new();
+        for ((input_name, input), (source_index, selector)) in
+            node.inputs().iter().zip(&self.inputs)
+        {
+            let source_index =
+                source_index.ok_or_else(|| ReadSequenceValidationError::UnknownNode {
+                    node: node.name.clone(),
+                    referenced: input.from.node.clone(),
+                })?;
+            let source = result(source_index)
+                .ok_or(ReadSequenceValidationError::GraphResolutionInvariant { remaining: 1 })?;
+            let selector = selector.as_ref().map_err(Clone::clone)?;
+            let values = collect_input_values(source, input, selector)?;
+            resolved.insert(
+                input_name.clone(),
+                normalize_input_values(node, input_name, input, values)?,
+            );
+        }
+        Ok(resolved)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,15 +85,14 @@ enum ItemSelection {
     Index(usize),
 }
 
-struct PayloadSelector<'a> {
-    raw: &'a str,
+struct PayloadSelector {
     kind: PayloadKind,
     selection: ItemSelection,
     item_path: ParsedReadSequenceSelector,
 }
 
 struct ValueCollector<'a> {
-    source_node: &'a str,
+    input: &'a ReadSequenceNodeInput,
     invocation_ordinal: u32,
     values: &'a mut Option<Vec<ResolvedInput>>,
     capacity: usize,
@@ -75,49 +120,19 @@ pub fn resolve_inputs<R: Borrow<ReadSequenceNodeResult>>(
     results: &[Option<R>],
     node_names: &[String],
 ) -> Result<ResolvedInputs, ReadSequenceValidationError> {
-    let context = InputResolutionContext {
-        node,
-        results,
-        node_names,
-    };
-    let mut resolved = BTreeMap::new();
-    for (input_name, input) in node.inputs() {
-        resolved.insert(
-            input_name.clone(),
-            resolve_input(&context, input_name, input)?,
-        );
-    }
-    Ok(resolved)
-}
-
-fn resolve_input<R: Borrow<ReadSequenceNodeResult>>(
-    context: &InputResolutionContext<'_, R>,
-    input_name: &str,
-    input: &storage_types::ReadSequenceNodeInput,
-) -> Result<Vec<ResolvedInput>, ReadSequenceValidationError> {
-    let source_index = context
-        .node_names
-        .iter()
-        .position(|name| name == &input.from.node)
-        .ok_or_else(|| ReadSequenceValidationError::UnknownNode {
-            node: context.node.name.clone(),
-            referenced: input.from.node.clone(),
-        })?;
-    let source = context
-        .results
-        .get(source_index)
-        .and_then(Option::as_ref)
-        .map(Borrow::borrow)
-        .ok_or(ReadSequenceValidationError::GraphResolutionInvariant { remaining: 1 })?;
-    let values = collect_input_values(source, input)?;
-    normalize_input_values(context.node, input_name, input, values)
+    PreparedReadSequenceInputs::new(node, node_names).resolve(node, |index| {
+        results
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(Borrow::borrow)
+    })
 }
 
 fn collect_input_values(
     source: &ReadSequenceNodeResult,
-    input: &storage_types::ReadSequenceNodeInput,
+    input: &ReadSequenceNodeInput,
+    selector: &PayloadSelector,
 ) -> Result<Vec<ResolvedInput>, ReadSequenceValidationError> {
-    let selector = parse_payload_selector(&input.from.select)?;
     let capacity = source
         .invocations
         .iter()
@@ -126,12 +141,12 @@ fn collect_input_values(
     let mut values = None;
     for invocation in &source.invocations {
         let mut collector = ValueCollector {
-            source_node: &input.from.node,
+            input,
             invocation_ordinal: invocation.ordinal,
             values: &mut values,
             capacity,
         };
-        collect_payload_values(&invocation.result, &selector, &mut collector)?;
+        collect_payload_values(&invocation.result, selector, &mut collector)?;
     }
     Ok(values.unwrap_or_default())
 }
@@ -139,63 +154,39 @@ fn collect_input_values(
 fn normalize_input_values(
     node: &ReadSequenceNode,
     input_name: &str,
-    input: &storage_types::ReadSequenceNodeInput,
+    input: &ReadSequenceNodeInput,
     mut values: Vec<ResolvedInput>,
 ) -> Result<Vec<ResolvedInput>, ReadSequenceValidationError> {
     match input.cardinality {
         ReadSequenceInputCardinality::One => {
-            normalize_single_input(node, input_name, input, &mut values)?
+            if values.len() > 1
+                || (values.is_empty() && matches!(input.on_missing, ReadSequenceOnMissing::Error))
+            {
+                return Err(input_resolution_error(
+                    node,
+                    input_name,
+                    "one",
+                    values.len(),
+                ));
+            }
+            if values.is_empty() && matches!(input.on_missing, ReadSequenceOnMissing::Null) {
+                values.push(ResolvedInput {
+                    value: AttributeValue::NULL(true),
+                    reference: ReadSequenceInputReference {
+                        node: input.from.node.clone(),
+                        invocation_ordinal: 0,
+                        item_ordinal: None,
+                    },
+                });
+            }
         }
         ReadSequenceInputCardinality::Many => {
-            normalize_many_input(node, input_name, input, &values)?;
+            if values.is_empty() && matches!(input.on_missing, ReadSequenceOnMissing::Error) {
+                return Err(input_resolution_error(node, input_name, "many", 0));
+            }
         }
     }
     Ok(values)
-}
-
-fn normalize_single_input(
-    node: &ReadSequenceNode,
-    input_name: &str,
-    input: &storage_types::ReadSequenceNodeInput,
-    values: &mut Vec<ResolvedInput>,
-) -> Result<(), ReadSequenceValidationError> {
-    if values.len() > 1 {
-        return Err(input_resolution_error(
-            node,
-            input_name,
-            "one",
-            values.len(),
-        ));
-    }
-    if values.is_empty() {
-        match input.on_missing {
-            ReadSequenceOnMissing::Error => {
-                return Err(input_resolution_error(node, input_name, "one", 0));
-            }
-            ReadSequenceOnMissing::Skip => {}
-            ReadSequenceOnMissing::Null => values.push(ResolvedInput {
-                value: AttributeValue::NULL(true),
-                reference: ReadSequenceInputReference {
-                    node: input.from.node.clone(),
-                    invocation_ordinal: 0,
-                    item_ordinal: None,
-                },
-            }),
-        }
-    }
-    Ok(())
-}
-
-fn normalize_many_input(
-    node: &ReadSequenceNode,
-    input_name: &str,
-    input: &storage_types::ReadSequenceNodeInput,
-    values: &[ResolvedInput],
-) -> Result<(), ReadSequenceValidationError> {
-    if values.is_empty() && matches!(input.on_missing, ReadSequenceOnMissing::Error) {
-        return Err(input_resolution_error(node, input_name, "many", 0));
-    }
-    Ok(())
 }
 
 fn input_resolution_error(
@@ -216,7 +207,7 @@ fn input_resolution_error(
     }
 }
 
-fn bind_get_request(
+pub(super) fn bind_get_request(
     request: &GetItemRequest,
     inputs: &BTreeMap<String, ResolvedInput>,
 ) -> Result<GetItemRequest, ReadSequenceValidationError> {
@@ -343,7 +334,7 @@ fn bind_value(
 
 fn parse_payload_selector(
     selector: &ReadSequenceSelector,
-) -> Result<PayloadSelector<'_>, ReadSequenceValidationError> {
+) -> Result<PayloadSelector, ReadSequenceValidationError> {
     let mut parts = selector.0.splitn(4, '.');
     if parts.next() != Some("$") {
         return Err(selector_failure(selector));
@@ -360,7 +351,6 @@ fn parse_payload_selector(
         |path| ReadSequenceSelector(format!("$.{path}")),
     );
     Ok(PayloadSelector {
-        raw: &selector.0,
         kind,
         selection,
         item_path: ParsedReadSequenceSelector::parse(&path)?,
@@ -402,15 +392,13 @@ fn selector_failure(selector: &ReadSequenceSelector) -> ReadSequenceValidationEr
 
 fn collect_payload_values(
     payload: &ReadSequenceInvocationPayload,
-    selector: &PayloadSelector<'_>,
+    selector: &PayloadSelector,
     collector: &mut ValueCollector<'_>,
 ) -> Result<(), ReadSequenceValidationError> {
     match (payload, selector.kind) {
         (ReadSequenceInvocationPayload::Get(response), PayloadKind::Get) => {
             if let Some(item) = &response.item {
-                let attributes = AttributeMap::try_from(item)
-                    .map_err(|_| ReadSequenceValidationError::StoredItemDecode)?;
-                collector.collect(&attributes, None, &selector.item_path)?;
+                collector.collect(item, None, &selector.item_path)?;
             }
         }
         (ReadSequenceInvocationPayload::BatchGet(response), PayloadKind::BatchGet) => {
@@ -419,30 +407,25 @@ fn collect_payload_values(
             }
         }
         (ReadSequenceInvocationPayload::Query(response), PayloadKind::Query) => {
+            let items = response.items.as_deref().unwrap_or_default();
             if let ItemSelection::Index(index) = selector.selection {
-                if let Some(item) = response.items.iter().flatten().nth(index) {
-                    let attributes = AttributeMap::try_from(item)
-                        .map_err(|_| ReadSequenceValidationError::StoredItemDecode)?;
-                    collector.collect(&attributes, Some(index as u32), &selector.item_path)?;
+                if let Some(item) = items.get(index) {
+                    collector.collect(item, Some(index as u32), &selector.item_path)?;
                 }
-                return Ok(());
-            }
-            for (index, item) in response.items.iter().flatten().enumerate() {
-                if selector.selection.includes(index) {
-                    let attributes = AttributeMap::try_from(item)
-                        .map_err(|_| ReadSequenceValidationError::StoredItemDecode)?;
-                    collector.collect(&attributes, Some(index as u32), &selector.item_path)?;
+            } else {
+                for (index, item) in items.iter().enumerate() {
+                    collector.collect(item, Some(index as u32), &selector.item_path)?;
                 }
             }
         }
-        _ => return Err(selector_failure_from_parsed(selector)),
+        _ => return Err(selector_failure(&collector.input.from.select)),
     }
     Ok(())
 }
 
 fn collect_batch_values(
     tables: &VecMap<storage_types::TableName, Vec<WireItem>>,
-    selector: &PayloadSelector<'_>,
+    selector: &PayloadSelector,
     collector: &mut ValueCollector<'_>,
 ) -> Result<(), ReadSequenceValidationError> {
     let mut names = tables.keys().collect::<Vec<_>>();
@@ -453,9 +436,7 @@ fn collect_batch_values(
         .enumerate()
     {
         if selector.selection.includes(index) {
-            let attributes = AttributeMap::try_from(item)
-                .map_err(|_| ReadSequenceValidationError::StoredItemDecode)?;
-            collector.collect(&attributes, Some(index as u32), &selector.item_path)?;
+            collector.collect(item, Some(index as u32), &selector.item_path)?;
         }
     }
     Ok(())
@@ -471,28 +452,30 @@ impl ItemSelection {
 impl ValueCollector<'_> {
     fn collect(
         &mut self,
-        item: &AttributeMap,
+        item: &WireItem,
         item_ordinal: Option<u32>,
         selector: &ParsedReadSequenceSelector,
     ) -> Result<(), ReadSequenceValidationError> {
-        selector.for_each_item_value(item, |value| {
+        // A selector that starts at an attribute reads only that root.
+        let attributes = match selector.segments().first() {
+            Some(ReadSequenceSelectorSegment::Attribute(name)) => {
+                item.project_attributes(&[name.as_str()])
+            }
+            _ => AttributeMap::try_from(item),
+        }
+        .map_err(|_| ReadSequenceValidationError::StoredItemDecode)?;
+        selector.for_each_item_value(&attributes, |value| {
             let values = self
                 .values
                 .get_or_insert_with(|| Vec::with_capacity(self.capacity));
             values.push(ResolvedInput {
                 value,
                 reference: ReadSequenceInputReference {
-                    node: self.source_node.to_string(),
+                    node: self.input.from.node.clone(),
                     invocation_ordinal: self.invocation_ordinal,
                     item_ordinal,
                 },
             });
         })
-    }
-}
-
-fn selector_failure_from_parsed(selector: &PayloadSelector<'_>) -> ReadSequenceValidationError {
-    ReadSequenceValidationError::SelectorFailure {
-        selector: selector.raw.to_string(),
     }
 }

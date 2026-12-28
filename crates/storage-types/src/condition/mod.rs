@@ -3,13 +3,15 @@
 mod compiled;
 mod evaluate_condition;
 mod helpers;
+mod key_operands;
 mod parser;
 mod parser_impl;
 mod types;
 
 pub use compiled::CompiledCondition;
 pub use evaluate_condition::*;
-pub(crate) use helpers::{between_upper_is_less_than_lower, dynamodb_attribute_value_display};
+pub(crate) use helpers::validate_between_bounds;
+pub use key_operands::{KEY_CONDITION_TYPE_MISMATCH, KeyConditionOperandTypes};
 pub use parser::*;
 pub use types::*;
 

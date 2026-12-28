@@ -79,6 +79,7 @@ async fn given_queue_store_rejects_sends_when_it_recovers_then_the_notification_
     probe.armed.store(true, Ordering::SeqCst);
     manager
         .publish(PublishRequest {
+            message_group_id: None,
             topic_arn: topic.topic_arn.clone(),
             message: "kept".to_owned(),
             subject: None,

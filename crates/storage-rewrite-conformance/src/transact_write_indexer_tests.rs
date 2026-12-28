@@ -39,7 +39,7 @@ async fn given_transactional_indexers_when_one_is_invalid_then_no_item_gsi_or_cd
         .unwrap();
         store.operations.create_table(create).await.unwrap();
 
-        let rejected = TransactWriteItemsRequest::try_from(json!({
+        let rejected = serde_json::from_value::<TransactWriteItemsRequest>(json!({
             "TransactItems": [
                 {"Put": {
                     "TableName": table.as_ref(),
@@ -89,7 +89,7 @@ async fn given_transactional_indexers_when_one_is_invalid_then_no_item_gsi_or_cd
             json!({"Items": [], "Count": 0, "ScannedCount": 0})
         );
 
-        let accepted = TransactWriteItemsRequest::try_from(json!({
+        let accepted = serde_json::from_value::<TransactWriteItemsRequest>(json!({
             "TransactItems": [
                 {"Put": {
                     "TableName": table.as_ref(),

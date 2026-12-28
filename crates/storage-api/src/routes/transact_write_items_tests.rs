@@ -1,5 +1,7 @@
 use serde_json::json;
-use storage_types::{AttributeValue, TableName, TransactWriteItemsRequest};
+use storage_types::{
+    AttributeValue, DynamoRequestValidate as _, TableName, TransactWriteItemsRequest,
+};
 
 use crate::{
     routes::routes_tests::{
@@ -19,9 +21,10 @@ async fn transact_write_items_invalid_operation_count() {
         ]
     });
 
-    let result: Result<TransactWriteItemsRequest, String> = request.try_into();
-    assert!(result.is_err());
-    let err = result.unwrap_err();
+    let err = serde_json::from_value::<TransactWriteItemsRequest>(request)
+        .unwrap()
+        .validate_for_dynamodb()
+        .unwrap_err();
     assert!(err.contains("can only contain one of"), "Error is: {err:?}");
 }
 
@@ -58,8 +61,7 @@ async fn transact_write_items_valid_request() {
             ]
         });
 
-        let transact_request = request
-            .try_into()
+        let transact_request = serde_json::from_value::<TransactWriteItemsRequest>(request)
             .expect("Failed to parse transact write items request");
 
         let response = handle_transact_write_items(db, transact_request)
@@ -125,8 +127,7 @@ async fn transact_write_items_put_operations() {
             ]
         });
 
-        let transact_request = request
-            .try_into()
+        let transact_request = serde_json::from_value::<TransactWriteItemsRequest>(request)
             .expect("Failed to parse transact write items request");
 
         let response = handle_transact_write_items(db.clone(), transact_request)
@@ -204,7 +205,7 @@ async fn transact_write_condition_failure_returns_all_old_item_when_requested() 
 
         let err = handle_transact_write_items(
             db,
-            json!({
+            serde_json::from_value::<TransactWriteItemsRequest>(json!({
                 "TransactItems": [{
                     "Update": {
                         "TableName": "TxnConditionAllOld",
@@ -219,8 +220,7 @@ async fn transact_write_condition_failure_returns_all_old_item_when_requested() 
                         "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
                     }
                 }]
-            })
-            .try_into()
+            }))
             .unwrap(),
         )
         .await
@@ -278,7 +278,7 @@ async fn competing_transaction_writes_return_the_atomic_winner_as_all_old() {
             let db = db.clone();
             let barrier = barrier.clone();
             tasks.spawn(async move {
-                let request = json!({
+                let request = serde_json::from_value::<TransactWriteItemsRequest>(json!({
                     "TransactItems": [{
                         "Update": {
                             "TableName": "TxnConditionalAtomicPreimage",
@@ -293,8 +293,7 @@ async fn competing_transaction_writes_return_the_atomic_winner_as_all_old() {
                             "ReturnValuesOnConditionCheckFailure": "ALL_OLD"
                         }
                     }]
-                })
-                .try_into()
+                }))
                 .expect("transaction request");
                 barrier.wait().await;
                 (next, handle_transact_write_items(db, request).await)

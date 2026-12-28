@@ -1,16 +1,21 @@
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::{
     IndexName, KeyAttributeType, KeyAttributes, KeySchemaElement, MaxIndexers, StorageError,
     StorageResult, StreamRetentionDuration, TableName, TimestampMillis, WireItem,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct StoredTableInfo {
     pub table_name: TableName,
+    /// Resource owner captured at creation. Absent for historical
+    /// default-account tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<crate::MessagingIdentity>))]
+    pub dynamodb_identity: Option<std::sync::Arc<crate::MessagingIdentity>>,
     pub table_status: TableStatus,
-    #[schema(value_type = i64, example = 1_700_000_000_000i64)]
+    #[cfg_attr(feature = "openapi", schema(value_type = i64, example = 1_700_000_000_000i64))]
     pub created_at: TimestampMillis,
     pub attribute_definitions: Vec<AttributeDefinition>,
     pub key_schema: Vec<KeySchemaElement>,
@@ -22,7 +27,7 @@ pub struct StoredTableInfo {
     /// The store-clock stamp of the latest stream enable: it names the stream
     /// (label and ARN). Disable keeps it; each enable issues a later one.
     /// `None` until the first enable.
-    #[schema(value_type = Option<i64>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
     pub stream_enabled_at: Option<TimestampMillis>,
     #[serde(default = "default_table_stream_duration")]
     pub table_stream_duration: StreamRetentionDuration,
@@ -31,6 +36,22 @@ pub struct StoredTableInfo {
 }
 
 impl StoredTableInfo {
+    pub fn table_arn(&self) -> String {
+        self.dynamodb_identity
+            .as_deref()
+            .unwrap_or_else(|| crate::MessagingIdentity::dynamodb_default())
+            .dynamodb_table_arn(&self.table_name)
+    }
+
+    /// Names and ARNs identify the same table only within its recorded owner.
+    pub fn matches_table_name(&self, requested: &TableName) -> bool {
+        if requested.as_ref().starts_with("arn:") {
+            requested.as_ref() == self.table_arn()
+        } else {
+            requested == &self.table_name
+        }
+    }
+
     /// Extracts the complete primary key from a wire item in one bounded
     /// decode.
     pub fn table_key_from_wire(&self, item: &WireItem) -> StorageResult<KeyAttributes> {
@@ -67,7 +88,7 @@ impl StoredTableInfo {
 
     #[must_use]
     pub fn has_enabled_stream(&self) -> bool {
-        self.has_public_stream_request() && self.table_status == TableStatus::Active
+        self.has_public_stream_request()
     }
 }
 
@@ -75,7 +96,8 @@ fn default_table_stream_duration() -> StreamRetentionDuration {
     StreamRetentionDuration::DEFAULT_TABLE_STREAM_DURATION
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AttributeDefinition {
     #[serde(rename = "AttributeName")]
     pub attribute_name: String,
@@ -84,7 +106,8 @@ pub struct AttributeDefinition {
     pub attribute_type: KeyAttributeType,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GlobalSecondaryIndex {
     #[serde(rename = "IndexName")]
     pub index_name: IndexName,
@@ -96,7 +119,8 @@ pub struct GlobalSecondaryIndex {
     pub projection: Projection,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct StreamSpecification {
     #[serde(rename = "StreamEnabled")]
     pub stream_enabled: bool,
@@ -105,7 +129,20 @@ pub struct StreamSpecification {
     pub stream_view_type: Option<StreamViewType>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+impl StreamSpecification {
+    /// The one view decision for every reader and writer of a stream. A typed
+    /// caller can enable a stream without a view: it carries both images.
+    #[must_use]
+    pub fn effective_view(&self) -> Option<StreamViewType> {
+        self.stream_view_type.clone().or_else(|| {
+            self.stream_enabled
+                .then_some(StreamViewType::NewAndOldImages)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Projection {
     #[serde(rename = "ProjectionType", skip_serializing_if = "Option::is_none")]
     pub projection_type: Option<ProjectionType>,
@@ -114,7 +151,8 @@ pub struct Projection {
     pub non_key_attributes: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ProjectionType {
     KeysOnly,
@@ -122,7 +160,8 @@ pub enum ProjectionType {
     All,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum StreamViewType {
     KeysOnly,
@@ -131,7 +170,8 @@ pub enum StreamViewType {
     NewAndOldImages,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum TableStatus {
     #[serde(rename = "CREATING")]
     Creating,

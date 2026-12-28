@@ -9,14 +9,11 @@ pub(crate) fn delete_table_history_rows(
     history: TableHistoryId,
 ) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "DELETE FROM {relation} WHERE table_id = {} AND (shard_id, lineage_id, offset_order, \
-             offset_text) IN (SELECT shard_id, lineage_id, offset_order, offset_text FROM \
-             {relation} WHERE table_id = {} ORDER BY shard_id, lineage_id, offset_order, \
-             offset_text LIMIT 64)",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            relation = engine.relation_name("sys_stream_entries")
+        crate::sql_template::sql_template!(engine,
+            "DELETE FROM " ["sys_stream_entries"], " WHERE table_id = " {1},
+            " AND (shard_id, lineage_id, offset_order, offset_text) IN (SELECT shard_id, lineage_id, offset_order, offset_text FROM " ["sys_stream_entries"],
+            " WHERE table_id = " {2},
+            " ORDER BY shard_id, lineage_id, offset_order, offset_text LIMIT 64)",
         ),
         vec![
             SqlValue::Blob(history.as_ref().to_vec()),

@@ -101,6 +101,11 @@ async fn get_item_ignores_unknown_fields_for_existing_item() {
             }),
         )
         .await;
+        crate::dynamodb_test_support::wait_for_table_active(
+            &crate::server_router(app_state.clone(), false),
+            "TestTable",
+        )
+        .await;
         execute_dynamodb_json_body(
             app_state.clone(),
             "DynamoDB_20120810.PutItem",
@@ -138,6 +143,11 @@ async fn put_item_ignores_unknown_fields_and_persists_item() {
                 "AttributeDefinitions": [{"AttributeName": "id", "AttributeType": "S"}],
                 "KeySchema": [{"AttributeName": "id", "KeyType": "HASH"}]
             }),
+        )
+        .await;
+        crate::dynamodb_test_support::wait_for_table_active(
+            &crate::server_router(app_state.clone(), false),
+            "TestTable",
         )
         .await;
         execute_dynamodb_json_body(
@@ -181,6 +191,11 @@ async fn transact_write_runtime_update_validation_uses_cancellation_reasons() {
         )
         .await
         .unwrap_or_else(|err| panic!("{} create table: {err:?}", backend.name));
+        crate::dynamodb_test_support::wait_for_table_active(
+            &crate::server_router(app_state.clone(), false),
+            "TxnRuntime",
+        )
+        .await;
         execute_dynamodb_json(
             app_state.clone(),
             "DynamoDB_20120810.PutItem",
@@ -267,6 +282,11 @@ async fn transact_write_expression_validation_takes_priority_over_missing_tables
         )
         .await
         .unwrap_or_else(|err| panic!("{} create table: {err:?}", backend.name));
+        crate::dynamodb_test_support::wait_for_table_active(
+            &crate::server_router(app_state.clone(), false),
+            "TxnExpressionPriority",
+        )
+        .await;
         execute_dynamodb_json(
             app_state.clone(),
             "DynamoDB_20120810.PutItem",
@@ -1366,7 +1386,7 @@ async fn request_parameter_validation_takes_priority_before_backend_lookup() {
 }
 
 #[allow(clippy::result_large_err)]
-async fn execute_dynamodb_json(
+pub(super) async fn execute_dynamodb_json(
     app_state: Arc<AppState>,
     target: &'static str,
     payload: serde_json::Value,
@@ -1415,6 +1435,11 @@ async fn dynamodb_streams_operations_read_table_stream_records() {
                     "StreamViewType": "NEW_AND_OLD_IMAGES"
                 }
             }),
+        )
+        .await;
+        crate::dynamodb_test_support::wait_for_table_active(
+            &crate::server_router(app_state.clone(), false),
+            "StreamsCompat",
         )
         .await;
 

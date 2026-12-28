@@ -22,6 +22,7 @@ fn given_capacity_wire_objects_when_decoded_then_preserve_names_values_and_dupli
     assert_eq!(indexes.get("same").unwrap().capacity_units, 2.0);
 }
 
+#[cfg(feature = "openapi")]
 #[test]
 fn given_consumed_capacity_schema_when_generated_then_preserve_index_map_shape() {
     let schema =

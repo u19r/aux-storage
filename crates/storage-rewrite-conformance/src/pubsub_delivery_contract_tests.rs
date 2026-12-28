@@ -1,8 +1,6 @@
-//! W3 delivery contract (design `fable-w3-sns-design.md`, section 9.1) on the
-//! provider that `STORAGE_TEST_BACKEND` selects. The store clock is the test
-//! clock, so claims, leases and retry deadlines move with `advance_time`.
-//! Each test also ports a claim test that wrote records with the deleted
-//! `put_delivery_record` seam; records now come from a real publish.
+//! Delivery and claim tests publish through the provider selected by
+//! `STORAGE_TEST_BACKEND`. The test clock controls claims, leases and retry
+//! deadlines with `advance_time`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -141,6 +139,7 @@ pub(super) async fn publish(
         .pubsub_provider
         .accept_publish(
             PublishRequest {
+                message_group_id: None,
                 topic_arn: topic.clone(),
                 message: message.to_owned(),
                 subject: None,
@@ -167,6 +166,180 @@ pub(super) async fn claim(store: &TestStore, owner: &str) -> Vec<ClaimedDelivery
     claim_at(store, owner, store.now()).await
 }
 
+#[tokio::test]
+async fn given_rate_limited_backlog_when_subscription_or_topic_deleted_then_saved_rate_still_applies()
+ {
+    let store = TestStore::new().await;
+    let mut claimed_after_deletion = Vec::new();
+    for delete_topic in [false, true] {
+        let topic = create_topic(&store, &unique("saved-rate"), HashMap::new())
+            .await
+            .unwrap();
+        let subscription = https_subscription(
+            &store,
+            &topic.topic_arn,
+            &[(
+                "DeliveryPolicy",
+                r#"{"throttlePolicy":{"maxReceivesPerSecond":1}}"#,
+            )],
+        )
+        .await;
+        store.advance_time(Duration::from_secs(2));
+        for body in ["one", "two", "three"] {
+            publish(&store, &topic.topic_arn, body, HashMap::new()).await;
+        }
+        assert_eq!(materialize(&store).await, 3);
+        let first = claim(&store, "before-deletion").await;
+        assert_eq!(first.len(), 1, "live subscription must enforce its rate");
+        settle(&store, &first[0], DeliveryAttemptResult::Delivered, None).await;
+        // Accepted before deletion, materialized after deletion in the spent
+        // second.
+        publish(&store, &topic.topic_arn, "late", HashMap::new()).await;
+        if delete_topic {
+            store
+                .pubsub_provider
+                .delete_topic(&topic.topic_arn)
+                .await
+                .unwrap();
+        } else {
+            store
+                .pubsub_provider
+                .delete_subscription(&subscription.subscription_arn)
+                .await
+                .unwrap();
+        }
+        assert_eq!(materialize(&store).await, 1);
+        assert!(claim(&store, "spent-after-deletion").await.is_empty());
+        let cleanup = store
+            .pubsub_provider
+            .sweep_http_delivery_windows(None, std::num::NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(cleanup.deleted, 0, "a spent current window must remain");
+        store.advance_time(Duration::from_secs(1));
+        let cleanup = store
+            .pubsub_provider
+            .sweep_http_delivery_windows(None, std::num::NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            cleanup.deleted, 1,
+            "expired deleted-membership window must be removed"
+        );
+        let cleaned_again = store
+            .pubsub_provider
+            .sweep_http_delivery_windows(None, std::num::NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            cleaned_again.deleted, 0,
+            "cleanup must remove the stored row"
+        );
+        let claimed = claim(&store, "after-deletion").await;
+        claimed_after_deletion.push(claimed.len());
+        for delivery in claimed {
+            settle(&store, &delivery, DeliveryAttemptResult::Delivered, None).await;
+        }
+        for _ in 0..2 {
+            store.advance_time(Duration::from_secs(1));
+            let claimed = claim(&store, "drain-deleted-backlog").await;
+            assert_eq!(claimed.len(), 1);
+            settle(&store, &claimed[0], DeliveryAttemptResult::Delivered, None).await;
+        }
+        store.advance_time(Duration::from_secs(1));
+        assert_eq!(
+            store
+                .pubsub_provider
+                .sweep_http_delivery_windows(None, std::num::NonZeroU32::new(100).unwrap(),)
+                .await
+                .unwrap()
+                .deleted,
+            1,
+            "the final window must not leak"
+        );
+    }
+    store.finish().await;
+    assert_eq!(
+        claimed_after_deletion,
+        vec![1, 1],
+        "unsubscribe and topic deletion must preserve the accepted rate"
+    );
+}
+
+#[tokio::test]
+async fn given_expired_rate_windows_when_cleanup_races_rollover_then_current_quota_is_preserved() {
+    let store = TestStore::new().await;
+    let topic = create_topic(&store, &unique("rate-cleanup"), HashMap::new())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        https_subscription(
+            &store,
+            &topic.topic_arn,
+            &[(
+                "DeliveryPolicy",
+                r#"{"throttlePolicy":{"maxReceivesPerSecond":1}}"#,
+            )],
+        )
+        .await;
+    }
+    store.advance_time(Duration::from_secs(2));
+    for body in ["first", "second"] {
+        publish(&store, &topic.topic_arn, body, HashMap::new()).await;
+    }
+    assert_eq!(materialize(&store).await, 4);
+    let first = claim(&store, "initial-rate-window").await;
+    assert_eq!(first.len(), 2);
+    for delivery in first {
+        settle(&store, &delivery, DeliveryAttemptResult::Delivered, None).await;
+    }
+    store.advance_time(Duration::from_secs(1));
+    let limit = std::num::NonZeroU32::MIN;
+    let (cleanup, claimed) = tokio::join!(
+        store
+            .pubsub_provider
+            .sweep_http_delivery_windows(None, limit),
+        claim(&store, "rollover-with-cleanup"),
+    );
+    assert_eq!(claimed.len(), 2);
+    let mut cursor = cleanup.unwrap().next;
+    while let Some(after) = cursor {
+        cursor = store
+            .pubsub_provider
+            .sweep_http_delivery_windows(Some(after), limit)
+            .await
+            .unwrap()
+            .next;
+    }
+    for delivery in claimed {
+        settle(&store, &delivery, DeliveryAttemptResult::Delivered, None).await;
+    }
+    publish(&store, &topic.topic_arn, "same-window", HashMap::new()).await;
+    assert_eq!(materialize(&store).await, 2);
+    assert!(claim(&store, "spent-window-after-cleanup").await.is_empty());
+    store.advance_time(Duration::from_secs(1));
+    let claimed = claim(&store, "next-window-after-cleanup").await;
+    assert_eq!(claimed.len(), 2);
+    for delivery in claimed {
+        settle(&store, &delivery, DeliveryAttemptResult::Delivered, None).await;
+    }
+    store.advance_time(Duration::from_secs(1));
+    let first_page = store
+        .pubsub_provider
+        .sweep_http_delivery_windows(None, limit)
+        .await
+        .unwrap();
+    assert_eq!(first_page.deleted, 1);
+    let last_page = store
+        .pubsub_provider
+        .sweep_http_delivery_windows(first_page.next, limit)
+        .await
+        .unwrap();
+    assert_eq!(last_page.deleted, 1);
+    assert!(last_page.next.is_none());
+    store.finish().await;
+}
+
 /// Every due destination that a full sweep finds, at most 32 records in
 /// all, in one claim (the runner asks the same way from its candidates).
 pub(super) async fn claim_at(
@@ -187,7 +360,7 @@ pub(super) async fn claim_asks(
     now: storage_types::TimestampMillis,
     asks: Vec<DestinationAsk>,
 ) -> Vec<ClaimedDelivery> {
-    store
+    let mut claims: Vec<_> = store
         .pubsub_provider
         .claim_deliveries(DeliveryClaimRequest {
             terms: ClaimTerms {
@@ -201,13 +374,9 @@ pub(super) async fn claim_asks(
         .unwrap()
         .into_iter()
         .flat_map(|claim| claim.claimed)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .fold(Vec::new(), |mut claims, claimed| {
-            claims.push(claimed);
-            claims.sort_by(|left: &ClaimedDelivery, right| left.state.id.cmp(&right.state.id));
-            claims
-        })
+        .collect();
+    claims.sort_by(|left, right| left.state.id.cmp(&right.state.id));
+    claims
 }
 
 /// Asks for the due heads of a full sweep: `total` records shared over the
@@ -258,6 +427,11 @@ pub(super) async fn settle(
     store
         .pubsub_provider
         .settle_delivery(SettleInput {
+            http_policy: claimed
+                .payload
+                .subscription
+                .as_ref()
+                .and_then(|subscription| subscription.effective_http_policy.clone()),
             claimed: claimed.state.clone(),
             fence: claimed.fence.clone(),
             message_id: claimed.payload.message_id.clone(),
@@ -276,6 +450,8 @@ pub(super) fn local_item(claimed: &ClaimedDelivery, body: &str) -> LocalDelivery
         fence: claimed.fence.clone(),
         message_id: claimed.payload.message_id.clone(),
         message: RenderedQueueMessage {
+            message_group_id: None,
+            publication_bytes: 0,
             body: body.to_owned(),
             attributes: None,
         },
@@ -316,6 +492,8 @@ fn record_id(subscription: &Subscription, message: &PubsubMessageId) -> Delivery
 
 pub(super) fn rendered(body: &str) -> Option<RenderedQueueMessage> {
     Some(RenderedQueueMessage {
+        message_group_id: None,
+        publication_bytes: 0,
         body: body.to_owned(),
         attributes: None,
     })
@@ -366,7 +544,8 @@ async fn given_ten_records_when_claimed_concurrently_then_never_double_claimed()
         sqs_subscription(&store, &topic.topic_arn, &format!("race-{index}"), &[]).await;
     }
     publish(&store, &topic.topic_arn, "race", HashMap::new()).await;
-    assert_eq!(materialize(&store).await, 10);
+    let (left, right) = tokio::join!(materialize(&store), materialize(&store));
+    assert_eq!(left + right, 10, "a publication advances once");
     let (first, second) = tokio::join!(claim(&store, "worker-a"), claim(&store, "worker-b"));
     let unique = first
         .iter()
@@ -551,7 +730,7 @@ async fn given_unusable_dead_letter_paths_when_failed_then_each_drop_has_its_rea
         .await
         .unwrap();
     let permanent = DeliveryAttemptResult::Permanent(DeliveryFailureCode::HttpStatus(400));
-    let large = "y".repeat(2_000);
+    let large = "y".repeat(1_048_577);
     let mut reasons = HashMap::new();
     for claimed in claim(&store, "worker").await {
         let report = settle(&store, &claimed, permanent.clone(), rendered(&large)).await;
@@ -650,29 +829,31 @@ async fn given_unknown_materialization_outcome_when_retried_then_records_are_wri
     for index in 0..3 {
         sqs_subscription(&store, &topic.topic_arn, &format!("u-{index}"), &[]).await;
     }
-    publish(&store, &topic.topic_arn, "once", HashMap::new()).await;
-    // The claim commits first; the chunk commit is the second one.
-    probe.fail_commit_number(2);
+    for body in ["one", "two", "three"] {
+        publish(&store, &topic.topic_arn, body, HashMap::new()).await;
+    }
+    // All three publications advance in the same commit as the nine
+    // deliveries. Losing the answer must leave no leases and no retries.
+    probe.fail_commit_number(1);
+    let error = store
+        .pubsub_provider
+        .materialize_publish_intents(32)
+        .await
+        .unwrap_err();
     assert!(
-        store
-            .pubsub_provider
-            .materialize_publish_intents(32)
-            .await
-            .unwrap()
-            .first_error
-            .is_some(),
-        "the failed chunk is reported"
+        matches!(error, pubsub_provider::PubsubError::Storage(source) if source.is_commit_unknown())
     );
-    assert!(probe.failed(), "the fault reached the chunk commit");
+    assert!(probe.failed());
+    assert_eq!(materialize(&store).await, 0);
+    let records = claim(&store, "worker").await;
+    assert_eq!(records.len(), 9);
     assert_eq!(
-        materialize(&store).await,
-        0,
-        "the intent advanced with the records"
-    );
-    assert_eq!(
-        claim(&store, "worker").await.len(),
-        3,
-        "one record per subscription"
+        records
+            .iter()
+            .map(|record| &record.state.id.0)
+            .collect::<HashSet<_>>()
+            .len(),
+        9
     );
     store.finish().await;
 }
@@ -729,6 +910,45 @@ async fn given_error_at_local_enqueue_commit_when_settled_then_message_is_once_o
         if applied {
             assert_eq!(report.outcome, SettleOutcome::ClaimLost);
         }
+
+        // A local worker can enqueue directly from the accepted snapshot.
+        // Suppress the same boundary, then let two workers recover the intent.
+        let id = publish(&store, &topic.topic_arn, "direct", HashMap::new()).await;
+        let (worker, _queues) = manager(&store, None);
+        worker
+            .unsubscribe(subscription.subscription_arn.clone())
+            .await
+            .unwrap();
+        let provider = &store.pubsub_provider;
+        let materialize = || {
+            provider.materialize_publish_chunks(
+                pubsub_provider::PublishChunkClaimRequest {
+                    limit: pubsub_provider::PublishChunkClaimLimit::try_from(10usize).unwrap(),
+                    now: provider.now(),
+                },
+                Some(Arc::new(manager(&store, None).0)),
+            )
+        };
+        probe.fail_commit_number(1);
+        let result = materialize().await;
+        assert!(probe.failed());
+        probe.fail_commit_number(0);
+        if applied {
+            assert!(
+                matches!(result, Err(pubsub_provider::PubsubError::Storage(ref err)) if err.is_commit_unknown()),
+                "{result:?}"
+            );
+        }
+        let (first, second) = tokio::join!(materialize(), materialize());
+        let resumed = [first.unwrap(), second.unwrap()];
+        assert!(resumed.iter().all(|report| report.written.is_empty()));
+        assert!(resumed.iter().map(|report| report.chunks).sum::<usize>() <= usize::from(!applied));
+        assert!(provider.next_publish_due().await.unwrap().is_none());
+        let bodies = queue_bodies(&store, &url).await;
+        assert_eq!(bodies.len(), 1);
+        let envelope: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(envelope["Message"], "direct");
+        assert_eq!(envelope["MessageId"], id.as_str());
     }
     store.finish().await;
 }
@@ -910,6 +1130,7 @@ async fn given_http_400_with_redrive_policy_when_delivered_then_the_envelope_is_
         .unwrap();
     manager
         .publish(PublishRequest {
+            message_group_id: None,
             topic_arn: topic.topic_arn.clone(),
             message: "rejected".to_owned(),
             subject: None,
@@ -992,6 +1213,7 @@ async fn given_sqs_endpoints_when_subscribed_and_delivered_then_arn_rules_hold()
         .collect();
     manager
         .publish(PublishRequest {
+            message_group_id: None,
             topic_arn: topic.topic_arn.clone(),
             message: "body".to_owned(),
             subject: None,
@@ -1107,25 +1329,31 @@ async fn given_subscription_attributes_when_set_then_supported_ones_are_stored_a
         "Invalid parameter: Attributes Reason: Subscription already exists with different \
          attributes"
     );
-    for (name, value) in [("FilterPolicy", ""), ("RedrivePolicy", "{}")] {
-        manager
-            .set_subscription_attributes(pubsub_provider::SetSubscriptionAttributesRequest {
-                subscription_arn: arn.clone(),
-                attributes: HashMap::from([(name.to_owned(), value.to_owned())]),
-            })
-            .await
-            .unwrap();
-    }
+    manager
+        .set_subscription_attributes(pubsub_provider::SetSubscriptionAttributesRequest {
+            subscription_arn: arn.clone(),
+            attributes: HashMap::from([("FilterPolicy".to_owned(), String::new())]),
+        })
+        .await
+        .unwrap();
     let cleared = attributes().await;
     assert!(!cleared.contains_key("FilterPolicy"));
     assert!(
         !cleared.contains_key("FilterPolicyScope"),
         "the scope is returned only with a policy"
     );
-    assert!(
-        !cleared.contains_key("RedrivePolicy"),
-        "{{}} removes the policy"
-    );
+    for value in ["{}", ""] {
+        assert!(
+            manager
+                .set_subscription_attributes(pubsub_provider::SetSubscriptionAttributesRequest {
+                    subscription_arn: arn.clone(),
+                    attributes: HashMap::from([("RedrivePolicy".to_owned(), value.to_owned())]),
+                })
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(attributes().await["RedrivePolicy"], missing_dlq);
     store.finish().await;
 }
 
@@ -1135,7 +1363,8 @@ async fn given_subscription_attributes_when_set_then_supported_ones_are_stored_a
 /// without one the drop is counted with its reason.
 #[tokio::test]
 async fn given_missing_destination_queue_when_delivered_then_one_transaction_moves_or_drops() {
-    let (store, probe) = super::queue_claim_tests::probed_store().await;
+    let (store, probe) =
+        storage_rewrite_conformance::transaction_test_support::probed_store().await;
     let dlq_name = unique("dm-dlq");
     let dlq = queue(&store, &dlq_name, &[]).await;
     let topic = create_topic(&store, &unique("dm"), HashMap::new())
@@ -1192,8 +1421,27 @@ async fn given_unleased_intent_when_probed_then_due_time_is_its_acceptance() {
     let topic = create_topic(&store, &unique("aged"), HashMap::new())
         .await
         .unwrap();
+    publish(
+        &store,
+        &topic.topic_arn,
+        "without subscribers",
+        HashMap::new(),
+    )
+    .await;
+    assert_eq!(
+        store.pubsub_provider.next_publish_due().await.unwrap(),
+        None
+    );
+    let empty = store
+        .pubsub_provider
+        .materialize_publish_intents(32)
+        .await
+        .unwrap();
+    assert_eq!(empty.chunks, 0);
+    assert_eq!(empty.records, 0);
+    sqs_subscription(&store, &topic.topic_arn, &unique("aged-queue"), &[]).await;
     let accepted_at = store.now();
-    publish(&store, &topic.topic_arn, "aged", HashMap::new()).await;
+    let id = publish(&store, &topic.topic_arn, "aged", HashMap::new()).await;
     store.advance_time(Duration::from_secs(5));
     let due = store
         .pubsub_provider
@@ -1206,45 +1454,25 @@ async fn given_unleased_intent_when_probed_then_due_time_is_its_acceptance() {
         store.now().timestamp_millis() - due.timestamp_millis(),
         5_000
     );
-    store.finish().await;
-}
-
-/// Review D8: a chunk whose commit fails does not keep the other claimed
-/// chunks leased; they commit in the same pass and the failure is reported.
-#[tokio::test]
-async fn given_failed_chunk_commit_when_materialized_then_other_chunks_commit() {
-    // An error after the commit (the caller cannot know the outcome); a
-    // fault before the commit is retried inside some drivers.
-    let probe = Arc::new(AfterCommitFault::default());
-    let store = TestStore::new_with_native_probes(
-        #[cfg(any(feature = "sqlite", feature = "postgres", feature = "turso"))]
-        probe.clone(),
-        #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
-        probe.clone(),
-    )
-    .await;
-    let topic = create_topic(&store, &unique("chunks"), HashMap::new())
-        .await
-        .unwrap();
-    sqs_subscription(&store, &topic.topic_arn, "chunk-q", &[]).await;
-    for message in ["one", "two", "three"] {
-        publish(&store, &topic.topic_arn, message, HashMap::new()).await;
-    }
-    // The claim commits first; the first chunk commit is the second one.
-    probe.fail_commit_number(2);
-    let report = store
-        .pubsub_provider
-        .materialize_publish_intents(32)
-        .await
-        .unwrap();
-    assert!(probe.failed(), "the fault reached a chunk commit");
-    assert_eq!(report.failed_chunks, 1);
-    assert_eq!(report.chunks, 2, "the other chunks committed");
-    assert_eq!(
-        claim(&store, "worker").await.len(),
-        3,
-        "the failed commit applied; the others were not left leased"
+    // A reused ID must not overwrite a pending publication or move its due
+    // time.
+    let replacement = PublishRequest {
+        topic_arn: topic.topic_arn,
+        message: "replacement".to_owned(),
+        subject: None,
+        message_group_id: None,
+        message_attributes: HashMap::new(),
+    };
+    assert!(
+        store
+            .pubsub_provider
+            .accept_publish(replacement, id, false)
+            .await
+            .is_err()
     );
+    assert_eq!(materialize(&store).await, 1);
+    let [delivery] = claim(&store, "aged").await.try_into().ok().unwrap();
+    assert_eq!(delivery.payload.message_body.as_deref(), Some("aged"));
     store.finish().await;
 }
 
@@ -1303,104 +1531,76 @@ pub(super) async fn publish_batch_records(
     (queue_name, url)
 }
 
-/// Review E1: one batch with one message that the queue rejects (over its
-/// `MaximumMessageSize`) delivers the other 31 in the same attempt and
-/// settles the one as a permanent failure (no dead-letter queue: dropped).
+/// SNS delivery bypasses the queue's configured send limit up to the service
+/// ceiling (AWS
+/// behavioral/sns__sqs/
+/// check_queue_maximum_message_size_does_not_bound_sns_delivery.py).
+/// A batch also rejects exactly the five leases another worker took over;
+/// that worker completes them, leaving every body in the queue exactly once.
 #[tokio::test]
-async fn given_batch_with_one_oversized_message_when_delivered_then_31_arrive_and_one_is_permanent()
-{
-    let store = TestStore::new().await;
-    let bodies: Vec<String> = (0..32)
-        .map(|index| {
-            if index == 7 {
-                "x".repeat(2_000)
-            } else {
-                format!("m-{index}")
-            }
-        })
-        .collect();
-    let (queue_name, url) = publish_batch_records(&store, "oversized", &bodies).await;
-    let records = claim(&store, "batch").await;
-    assert_eq!(records.len(), 32);
-    let reports = store
-        .pubsub_provider
-        .deliver_to_local_queue(batch_of(&store, &queue_name, &records))
-        .await
-        .unwrap()
-        .settled()
-        .unwrap();
-    let delivered = reports
-        .iter()
-        .filter(|report| report.outcome == SettleOutcome::Delivered)
-        .count();
-    let dropped: Vec<_> = reports
-        .iter()
-        .filter(|report| matches!(report.outcome, SettleOutcome::Dropped(_)))
-        .collect();
-    assert_eq!(delivered, 31);
-    assert_eq!(dropped.len(), 1);
-    assert_eq!(
-        dropped[0].outcome,
-        SettleOutcome::Dropped(DropReason::PermanentNoDeadLetter)
-    );
-    assert_eq!(
-        dropped[0].failure,
-        Some(DeliveryFailureCode::PayloadRejected)
-    );
-    assert_eq!(queue_bodies(&store, &url).await.len(), 31);
-    assert!(claim(&store, "after").await.is_empty(), "no record remains");
-    store.finish().await;
-}
-
-/// Review E1: another node took over 5 records of a batch (their fence
-/// fails): the batch delivers 27 and reports 5 `ClaimLost`; the other node
-/// delivers its 5; every message is in the queue exactly once.
-#[tokio::test]
-async fn given_batch_with_five_records_taken_over_when_delivered_then_27_arrive_and_5_claims_are_lost()
+async fn given_local_delivery_batches_when_size_limit_or_lease_takeover_applies_then_every_message_arrives_once()
  {
     let store = TestStore::new().await;
-    let bodies: Vec<String> = (0..32).map(|index| format!("t-{index}")).collect();
-    let (queue_name, url) = publish_batch_records(&store, "takeover", &bodies).await;
-    let first = claim(&store, "node-a").await;
-    assert_eq!(first.len(), 32);
-    store.advance_time(Duration::from_secs(2));
-    let now = store.now();
-    let asks = due_asks(&store, now, AskMode::Due, 5).await;
-    let taken = claim_asks(&store, "node-b", now, asks).await;
-    assert_eq!(taken.len(), 5);
-    let reports = store
-        .pubsub_provider
-        .deliver_to_local_queue(batch_of(&store, &queue_name, &first))
-        .await
-        .unwrap()
-        .settled()
-        .unwrap();
-    let lost = reports
-        .iter()
-        .filter(|report| report.outcome == SettleOutcome::ClaimLost)
-        .count();
-    let delivered = reports
-        .iter()
-        .filter(|report| report.outcome == SettleOutcome::Delivered)
-        .count();
-    assert_eq!((delivered, lost), (27, 5));
-    let reports = store
-        .pubsub_provider
-        .deliver_to_local_queue(batch_of(&store, &queue_name, &taken))
-        .await
-        .unwrap()
-        .settled()
-        .unwrap();
-    assert!(
-        reports
-            .iter()
-            .all(|report| report.outcome == SettleOutcome::Delivered)
-    );
-    let mut received = queue_bodies(&store, &url).await;
-    received.sort();
-    let mut expected = bodies.clone();
-    expected.sort();
-    assert_eq!(received, expected, "each message once, no duplicate");
+    for taken_count in [0, 5] {
+        let mut bodies: Vec<_> = (0..32).map(|index| format!("m-{index}")).collect();
+        bodies[7] = "x".repeat(2_000);
+        let (queue_name, url) = publish_batch_records(&store, "local-batch", &bodies).await;
+        let first = claim(&store, "node-a").await;
+        assert_eq!(first.len(), 32);
+        let taken = if taken_count > 0 {
+            store.advance_time(Duration::from_secs(2));
+            let now = store.now();
+            let asks = due_asks(&store, now, AskMode::Due, taken_count).await;
+            claim_asks(&store, "node-b", now, asks).await
+        } else {
+            Vec::new()
+        };
+        assert_eq!(taken.len(), taken_count as usize);
+        let reports = store
+            .pubsub_provider
+            .deliver_to_local_queue(batch_of(&store, &queue_name, &first))
+            .await
+            .unwrap()
+            .settled()
+            .unwrap();
+        assert_eq!(reports.len(), 32);
+        for (report, original) in reports.iter().zip(&first) {
+            let was_taken = taken
+                .iter()
+                .any(|claim| claim.state.id == original.state.id);
+            assert_eq!(
+                report.outcome,
+                if was_taken {
+                    SettleOutcome::ClaimLost
+                } else {
+                    SettleOutcome::Delivered
+                }
+            );
+        }
+        if !taken.is_empty() {
+            let reports = store
+                .pubsub_provider
+                .deliver_to_local_queue(batch_of(&store, &queue_name, &taken))
+                .await
+                .unwrap()
+                .settled()
+                .unwrap();
+            assert_eq!(reports.len(), taken.len());
+            assert!(
+                reports
+                    .iter()
+                    .all(|report| report.outcome == SettleOutcome::Delivered)
+            );
+        }
+        let mut received = queue_bodies(&store, &url).await;
+        received.sort();
+        bodies.sort();
+        assert_eq!(
+            received, bodies,
+            "every message once, including the oversized body"
+        );
+        assert!(claim(&store, "after").await.is_empty(), "no record remains");
+    }
     store.finish().await;
 }
 
@@ -1408,7 +1608,6 @@ async fn given_batch_with_five_records_taken_over_when_delivered_then_27_arrive_
 async fn given_subscription_attribute_change_when_published_then_next_publish_uses_it() {
     let store = TestStore::new().await;
     let queue_name = unique("attr-change");
-    queue(&store, &queue_name, &[]).await;
     let topic = create_topic(&store, &unique("attr-change"), HashMap::new())
         .await
         .unwrap();
@@ -1508,5 +1707,105 @@ async fn given_confirmed_subscription_when_topic_attributes_read_then_page_sees_
         ),
         ("1", "0")
     );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_durable_publication_when_delivery_retry_and_dead_letter_cross_restarts_then_every_envelope_keeps_publication_time()
+ {
+    let mut store = TestStore::new_durable().await;
+    let published_at = storage_types::TimestampMillis::from_timestamp(1_700_000_000_123);
+    store.set_time(published_at);
+    let endpoint = ScriptedEndpoint::new(vec![
+        StatusCode::NO_CONTENT,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ]);
+    let (initial_manager, queues) = manager(&store, Some(&endpoint));
+    let topic = initial_manager
+        .create_topic(unique("publication-time"))
+        .await
+        .unwrap()
+        .topic_arn;
+    let healthy_name = unique("publication-time-healthy");
+    let healthy_url = queue(&store, &healthy_name, &[]).await;
+    let dlq_name = unique("publication-time-dlq");
+    let dlq_url = queue(&store, &dlq_name, &[]).await;
+    sqs_subscription(&store, &topic, &healthy_name, &[]).await;
+    initial_manager.subscribe(SubscribeRequest {topic_arn:topic.clone(),protocol:SubscriptionProtocol::Https,endpoint:format!("https://example.test/{}",unique("publication-time")),attributes:HashMap::from([
+        ("DeliveryPolicy".into(),r#"{"healthyRetryPolicy":{"numRetries":1,"minDelayTarget":1,"maxDelayTarget":1,"numNoDelayRetries":0,"numMinDelayRetries":1,"numMaxDelayRetries":0}}"#.into()),
+        ("RedrivePolicy".into(),serde_json::json!({"deadLetterTargetArn":queue_arn(&dlq_name)}).to_string()),
+    ]),extra_json:serde_json::Value::Null}).await.unwrap();
+    assert_eq!(initial_manager.process_due_deliveries(10).await.unwrap(), 1);
+    let pending = store
+        .pubsub_provider
+        .list_subscriptions(pubsub_provider::ListSubscriptionsRequest {
+            topic_arn: Some(topic.clone()),
+            next_token: None,
+        })
+        .await
+        .unwrap()
+        .subscriptions
+        .into_iter()
+        .find(|row| row.protocol == SubscriptionProtocol::Https)
+        .unwrap();
+    initial_manager
+        .confirm_subscription(pubsub_provider::ConfirmSubscriptionRequest {
+            topic_arn: topic.clone(),
+            token: pending.confirmation.token().unwrap().to_owned(),
+        })
+        .await
+        .unwrap();
+    let published = initial_manager
+        .publish(PublishRequest {
+            topic_arn: topic.clone(),
+            message: "publication-time".into(),
+            message_group_id: None,
+            subject: None,
+            message_attributes: HashMap::new(),
+        })
+        .await
+        .unwrap();
+    drop(initial_manager);
+    drop(queues);
+    store.advance_time(Duration::from_secs(2));
+    store = store.reopen().await;
+    let (first_manager, first_queues) = manager(&store, Some(&endpoint));
+    assert_eq!(first_manager.process_due_deliveries(10).await.unwrap(), 2);
+    let healthy = receive_all(&store, &healthy_url).await;
+    assert_eq!(healthy.len(), 1);
+    let healthy_envelope: serde_json::Value = serde_json::from_str(&healthy[0].body).unwrap();
+    assert_eq!(healthy_envelope["Timestamp"], "2023-11-14T22:13:20.123Z");
+    assert_eq!(healthy_envelope["MessageId"], published.message_id.as_str());
+    let http_record = record(&store, &record_id(&pending, &published.message_id))
+        .await
+        .unwrap();
+    assert_eq!(http_record.1.created_at, published_at);
+    assert_eq!(http_record.0.attempts, 1);
+    drop(first_manager);
+    drop(first_queues);
+    store.advance_time(Duration::from_secs(2));
+    store = store.reopen().await;
+    let (last_manager, last_queues) = manager(&store, Some(&endpoint));
+    assert_eq!(last_manager.process_due_deliveries(10).await.unwrap(), 1);
+    let bodies = endpoint.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(
+        bodies[1], bodies[2],
+        "HTTP retry must keep the same notification bytes"
+    );
+    let notification: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert_eq!(notification["Timestamp"], "2023-11-14T22:13:20.123Z");
+    assert_eq!(notification["MessageId"], published.message_id.as_str());
+    let dead = receive_all(&store, &dlq_url).await;
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].body, bodies[1]);
+    assert!(
+        record(&store, &record_id(&pending, &published.message_id))
+            .await
+            .is_none()
+    );
+    drop(last_manager);
+    drop(last_queues);
     store.finish().await;
 }

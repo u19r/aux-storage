@@ -16,20 +16,120 @@ use crate::{
     stream_history::*,
 };
 
+async fn open_backend(prefix: &str) -> FoundationDbBackend {
+    let cluster = std::env::var("TEST_FDB_CLUSTER_FILE").expect("run with just test-fdb-owned");
+    FoundationDbBackend::initialize(FoundationDbOptions {
+        cluster_file: Some(&cluster),
+        subspace_prefix: Some(prefix.as_bytes()),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable FoundationDB: just test-fdb-owned with --run-ignored all"]
+async fn given_native_stream_deletion_then_only_the_neighbor_remains() {
+    let backend = open_backend(&uuid::Uuid::new_v4().to_string()).await;
+    super::user_stream::check_user_stream_deletion(backend).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable FoundationDB: just test-fdb-owned with --run-ignored all"]
+async fn given_full_catalog_when_a_native_split_is_retried_or_rejected_then_writes_still_work() {
+    use storage_provider::DynamoOperations as _;
+    use storage_types::SYSTEM_STREAM_CHECKPOINT_MAX_ENTRIES as MAX;
+    use stream_provider::SystemStreamSplitDisposition::{Applied, Replayed};
+
+    let backend = open_backend(&uuid::Uuid::new_v4().to_string()).await;
+    let store = KvStore::initialize_format(backend, (MAX - 2).try_into().unwrap())
+        .await
+        .unwrap();
+    let scope = store.system_stream_scope().await.unwrap();
+    let catalog = store
+        .system_stream_lineage_catalog(scope.clone())
+        .await
+        .unwrap();
+    let split = |index: usize| {
+        let parent = &catalog[index];
+        let children = ["left", "right"].map(|side| {
+            SystemStreamSplitChild::try_new(
+                SystemStreamLineage::try_new(
+                    format!("{side}-{index}"),
+                    format!("new-{index}-{side}"),
+                    Some(parent.lineage_id().as_str().to_owned()),
+                    false,
+                )
+                .unwrap(),
+                1,
+            )
+            .unwrap()
+        });
+        SystemStreamSplitRequest::try_new(
+            scope.clone(),
+            parent.clone(),
+            children,
+            SystemStreamSplitOperationId::try_new(format!("capacity-{index}")).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        store
+            .split_system_stream(split(0))
+            .await
+            .unwrap()
+            .disposition(),
+        Applied
+    );
+    let full = store
+        .system_stream_lineage_catalog(scope.clone())
+        .await
+        .unwrap();
+    assert_eq!(full.len(), MAX);
+    assert_eq!(
+        store
+            .split_system_stream(split(0))
+            .await
+            .unwrap()
+            .disposition(),
+        Replayed
+    );
+    assert!(store.split_system_stream(split(1)).await.is_err());
+    assert_eq!(
+        store
+            .system_stream_lineage_catalog(scope.clone())
+            .await
+            .unwrap(),
+        full
+    );
+    store.create_table(serde_json::from_value(serde_json::json!({
+        "TableName": "capacity", "StreamSpecification": {"StreamEnabled": true, "StreamViewType": "NEW_IMAGE"},
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]
+    })).unwrap()).await.unwrap();
+    store
+        .put_item(
+            storage_types::PutItemRequest::try_from(serde_json::json!({
+                "TableName": "capacity", "Item": {"pk": {"S": "after"}}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let page = store
+        .get_system_stream_page(
+            stream_provider::SystemStreamPageRequest::try_new(scope, None, MAX as u32).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.records().len(), 1);
+}
+
 #[tokio::test]
 #[ignore = "requires disposable FoundationDB: just test-fdb-owned with --run-ignored all"]
 async fn given_native_future_child_start_when_split_then_catalog_and_receipt_remain_unchanged() {
-    let cluster = std::env::var("TEST_FDB_CLUSTER_FILE").expect("run with just test-fdb-owned");
     let prefix = uuid::Uuid::new_v4().to_string();
-    let open = || async {
-        FoundationDbBackend::initialize(FoundationDbOptions {
-            cluster_file: Some(&cluster),
-            subspace_prefix: Some(prefix.as_bytes()),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-    };
+    let open = || open_backend(&prefix);
     let store = KvStore::initialize_format(open().await, storage_types::InitialStreamLineages::ONE)
         .await
         .unwrap();
@@ -124,19 +224,9 @@ impl crate::KvFaultProbe for SuppressSplitReply {
 #[ignore = "requires disposable FoundationDB: just test-fdb-owned with --run-ignored all"]
 async fn given_native_split_when_acknowledgement_is_lost_then_reopen_replays_stamped_parent_without_counters()
  {
-    let cluster = std::env::var("TEST_FDB_CLUSTER_FILE").expect("run with just test-fdb-owned");
     let prefix = uuid::Uuid::new_v4().to_string();
     let probe = Arc::new(SuppressSplitReply::default());
-    let open = || async {
-        FoundationDbBackend::initialize(FoundationDbOptions {
-            cluster_file: Some(&cluster),
-            subspace_prefix: Some(prefix.as_bytes()),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .with_fault_probe(probe.clone())
-    };
+    let open = || async { open_backend(&prefix).await.with_fault_probe(probe.clone()) };
     let backend = open().await;
     let store = KvStore::initialize_format(backend, storage_types::InitialStreamLineages::ONE)
         .await
@@ -357,17 +447,8 @@ async fn given_native_split_when_acknowledgement_is_lost_then_reopen_replays_sta
 #[tokio::test]
 #[ignore = "requires disposable FoundationDB: just test-fdb-owned with --run-ignored all"]
 async fn given_empty_native_parent_when_split_and_reopened_then_empty_reads_and_replay_complete() {
-    let cluster = std::env::var("TEST_FDB_CLUSTER_FILE").expect("run with just test-fdb-owned");
     let prefix = uuid::Uuid::new_v4().to_string();
-    let open = || async {
-        FoundationDbBackend::initialize(FoundationDbOptions {
-            cluster_file: Some(&cluster),
-            subspace_prefix: Some(prefix.as_bytes()),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-    };
+    let open = || open_backend(&prefix);
     let store = KvStore::initialize_format(open().await, storage_types::InitialStreamLineages::ONE)
         .await
         .unwrap();
@@ -443,15 +524,8 @@ async fn given_empty_native_parent_when_split_and_reopened_then_empty_reads_and_
 async fn given_native_commit_with_extreme_ordinals_when_parent_splits_then_pages_finish_parent_before_children()
  {
     use storage_provider::DynamoOperations as _;
-    let cluster = std::env::var("TEST_FDB_CLUSTER_FILE").expect("run with just test-fdb-owned");
     let prefix = uuid::Uuid::new_v4().to_string();
-    let backend = FoundationDbBackend::initialize(FoundationDbOptions {
-        cluster_file: Some(&cluster),
-        subspace_prefix: Some(prefix.as_bytes()),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    let backend = open_backend(&prefix).await;
     let store = KvStore::initialize_format(backend, storage_types::InitialStreamLineages::ONE)
         .await
         .unwrap();
@@ -484,7 +558,7 @@ async fn given_native_commit_with_extreme_ordinals_when_parent_splits_then_pages
         .remove(0);
     let ((), committed_stamp) = store
         .backend
-        .with_versionstamped_attempt(
+        .with_committed_attempt(
             AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write)
                 .start(store.backend.attempt_deadlines()),
             move |attempt| {
@@ -531,7 +605,7 @@ async fn given_native_commit_with_extreme_ordinals_when_parent_splits_then_pages
         )
         .await
         .unwrap();
-    let committed_stamp = committed_stamp.unwrap();
+    let committed_stamp = committed_stamp.versionstamp.unwrap();
     let children = ["ordinal-left", "ordinal-right"].map(|side| {
         SystemStreamSplitChild::try_new(
             SystemStreamLineage::try_new(
@@ -605,15 +679,8 @@ async fn given_native_commit_with_extreme_ordinals_when_parent_splits_then_pages
 #[ignore = "requires disposable FoundationDB: just test-fdb-owned with --run-ignored all"]
 async fn given_native_stamp_slots_when_inline_and_chunked_values_commit_then_hydration_preserves_surrounding_bytes()
  {
-    let cluster = std::env::var("TEST_FDB_CLUSTER_FILE").expect("run with just test-fdb-owned");
     let prefix = uuid::Uuid::new_v4().to_string();
-    let backend = FoundationDbBackend::initialize(FoundationDbOptions {
-        cluster_file: Some(&cluster),
-        subspace_prefix: Some(prefix.as_bytes()),
-        ..Default::default()
-    })
-    .await
-    .unwrap();
+    let backend = open_backend(&prefix).await;
     let chunk = crate::constants::KV_CHUNK_BYTES;
     let values = [
         (b"inline".to_vec(), vec![23; 48], 1u32),

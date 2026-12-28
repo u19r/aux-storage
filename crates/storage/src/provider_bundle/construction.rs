@@ -116,6 +116,29 @@ pub async fn connect_remote_scheduled_job_store(
     .await
 }
 
+pub(crate) fn resolve_sqlite_destination_path(config: &StorageConfig) -> &str {
+    config.local_path().unwrap_or("main.db")
+}
+
+pub(crate) fn resolve_turso_destination_path(config: &StorageConfig) -> &str {
+    config
+        .connection_string
+        .as_deref()
+        .unwrap_or("main.turso.db")
+}
+
+pub(crate) fn resolve_rocksdb_destination_path(config: &StorageConfig) -> String {
+    config.local_path().map_or_else(
+        || {
+            std::env::temp_dir()
+                .join("rocksdb")
+                .to_string_lossy()
+                .into_owned()
+        },
+        str::to_owned,
+    )
+}
+
 pub(crate) async fn open_store(
     config: StorageConfig,
     _runtime_options: &crate::DatabaseManagerRuntimeOptions,
@@ -131,51 +154,77 @@ pub(crate) async fn open_store(
     let initial_stream_lineages = config
         .initial_stream_lineages
         .unwrap_or_else(|| config.backend_type.default_initial_stream_lineages());
+    #[cfg(any(
+        feature = "sqlite",
+        feature = "turso",
+        feature = "postgres",
+        feature = "rocksdb",
+        feature = "foundationdb"
+    ))]
+    let new_table_identity = match _runtime_options.regional_connections.get(_connection_id) {
+        Some(regional) => {
+            let mut owner = _runtime_options
+                .dynamodb_identity
+                .as_deref()
+                .unwrap_or_else(|| storage_types::MessagingIdentity::dynamodb_default())
+                .clone();
+            owner.region.clone_from(&regional.local.name);
+            Some(Arc::new(owner))
+        }
+        None => _runtime_options.dynamodb_identity.clone(),
+    };
+    #[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
+    let regional = _runtime_options
+        .regional_connections
+        .contains_key(_connection_id);
+    // Disabled features must win over missing embedded settings.
+    macro_rules! open_if_enabled {
+        ($feature:literal, $name:literal, $open:block) => {{
+            #[cfg(feature = $feature)]
+            {
+                $open
+            }
+            #[cfg(not(feature = $feature))]
+            {
+                Err(StorageError::validation(concat!(
+                    $name,
+                    " storage backend is not enabled in this build"
+                )))
+            }
+        }};
+    }
     match config.backend_type {
-        #[cfg(feature = "sqlite")]
-        StorageBackend::SQLite => {
-            let path = config.local_path().unwrap_or("main.db").to_owned();
+        StorageBackend::SQLite => open_if_enabled!("sqlite", "SQLite", {
+            let path = resolve_sqlite_destination_path(&config).to_owned();
             let driver = sql_backend::sqlite::SqliteBackend::initialize(
                 path,
                 _runtime_options.attempt_deadlines,
             )
             .await?;
-            let store = Arc::new(
-                SqlStore::initialize_schema(
-                    driver,
-                    initial_stream_lineages,
-                    _runtime_options
-                        .regional_connections
-                        .contains_key(_connection_id),
-                )
-                .await?,
-            );
-            Ok(InitializedStore::native(store))
-        }
-        #[cfg(feature = "turso")]
-        StorageBackend::Turso => {
-            let path = config
-                .connection_string
-                .unwrap_or_else(|| "main.turso.db".to_owned());
+            publish_sql_store(
+                driver,
+                initial_stream_lineages,
+                regional,
+                new_table_identity,
+            )
+            .await
+        }),
+        StorageBackend::Turso => open_if_enabled!("turso", "Turso", {
+            let path = resolve_turso_destination_path(&config).to_owned();
             let driver = sql_backend::turso::TursoBackend::initialize(
                 &path,
                 _runtime_options.attempt_deadlines,
             )
             .await?;
-            let store = Arc::new(
-                SqlStore::initialize_schema(
-                    driver,
-                    initial_stream_lineages,
-                    _runtime_options
-                        .regional_connections
-                        .contains_key(_connection_id),
-                )
-                .await?,
-            );
-            Ok(InitializedStore::native(store))
-        }
-        #[cfg(feature = "postgres")]
-        StorageBackend::Postgres => {
+            publish_sql_store(
+                driver,
+                initial_stream_lineages,
+                regional,
+                new_table_identity,
+            )
+            .await
+        }),
+        StorageBackend::Postgres => open_if_enabled!("postgres", "Postgres", {
             let settings = config.postgres.ok_or_else(|| {
                 StorageError::validation(
                     "postgres backend requires postgres settings with dsn and pool size",
@@ -188,41 +237,25 @@ pub(crate) async fn open_store(
                 _runtime_options.attempt_deadlines,
             )
             .await?;
-            let store = Arc::new(
-                SqlStore::initialize_schema(
-                    driver,
-                    initial_stream_lineages,
-                    _runtime_options
-                        .regional_connections
-                        .contains_key(_connection_id),
-                )
-                .await?,
-            );
-            Ok(InitializedStore::native(store))
-        }
-        #[cfg(feature = "rocksdb")]
-        StorageBackend::RocksDB => {
-            let path = config.local_path().map_or_else(
-                || {
-                    std::env::temp_dir()
-                        .join("rocksdb")
-                        .to_string_lossy()
-                        .into_owned()
-                },
-                str::to_owned,
-            );
-            let writer_queue_capacity = config.rocksdb.unwrap_or_default().writer_queue_capacity;
+            publish_sql_store(
+                driver,
+                initial_stream_lineages,
+                regional,
+                new_table_identity,
+            )
+            .await
+        }),
+        StorageBackend::RocksDB => open_if_enabled!("rocksdb", "RocksDB", {
+            let path = resolve_rocksdb_destination_path(&config);
+            let settings = config.rocksdb.unwrap_or_default();
             let driver = kv_backend::rocksdb::RocksDbBackend::initialize(
                 path.into(),
                 _runtime_options.attempt_deadlines,
-                writer_queue_capacity,
+                settings.writer_queue_capacity,
             )?;
-            let store =
-                Arc::new(KvStore::initialize_format(driver, initial_stream_lineages).await?);
-            Ok(InitializedStore::native(store))
-        }
-        #[cfg(feature = "foundationdb")]
-        StorageBackend::FoundationDb => {
+            publish_kv_store(driver, initial_stream_lineages, new_table_identity).await
+        }),
+        StorageBackend::FoundationDb => open_if_enabled!("foundationdb", "FoundationDB", {
             let settings = config.foundationdb.unwrap_or_default();
             let driver = kv_backend::foundationdb::FoundationDbBackend::initialize(
                 kv_backend::foundationdb::FoundationDbOptions {
@@ -237,12 +270,9 @@ pub(crate) async fn open_store(
                 },
             )
             .await?;
-            let store =
-                Arc::new(KvStore::initialize_format(driver, initial_stream_lineages).await?);
-            Ok(InitializedStore::native(store))
-        }
-        #[cfg(feature = "remote")]
-        StorageBackend::Remote => {
+            publish_kv_store(driver, initial_stream_lineages, new_table_identity).await
+        }),
+        StorageBackend::Remote => open_if_enabled!("remote", "remote", {
             let settings = config.remote.ok_or_else(|| {
                 StorageError::validation("remote backend requires remote configuration settings")
             })?;
@@ -255,30 +285,31 @@ pub(crate) async fn open_store(
                     jobs: scheduled_job_store,
                 },
             })
-        }
-        #[cfg(not(feature = "remote"))]
-        StorageBackend::Remote => Err(StorageError::validation(
-            "remote storage backend is not enabled in this build",
-        )),
-        #[cfg(not(feature = "sqlite"))]
-        StorageBackend::SQLite => Err(StorageError::validation(
-            "SQLite storage backend is not enabled in this build",
-        )),
-        #[cfg(not(feature = "turso"))]
-        StorageBackend::Turso => Err(StorageError::validation(
-            "Turso storage backend is not enabled in this build",
-        )),
-        #[cfg(not(feature = "postgres"))]
-        StorageBackend::Postgres => Err(StorageError::validation(
-            "Postgres storage backend is not enabled in this build",
-        )),
-        #[cfg(not(feature = "rocksdb"))]
-        StorageBackend::RocksDB => Err(StorageError::validation(
-            "RocksDB storage backend is not enabled in this build",
-        )),
-        #[cfg(not(feature = "foundationdb"))]
-        StorageBackend::FoundationDb => Err(StorageError::validation(
-            "FoundationDB storage backend is not enabled in this build",
-        )),
+        }),
     }
+}
+
+#[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
+async fn publish_sql_store(
+    driver: impl sql_backend::SqlBackend + 'static,
+    initial_stream_lineages: storage_types::InitialStreamLineages,
+    regional: bool,
+    identity: Option<Arc<storage_types::MessagingIdentity>>,
+) -> StorageResult<InitializedStore> {
+    let store = SqlStore::initialize_schema(driver, initial_stream_lineages, regional).await?;
+    Ok(InitializedStore::initialize_native(Arc::new(
+        store.with_dynamodb_identity(identity),
+    )))
+}
+
+#[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
+async fn publish_kv_store(
+    driver: impl kv_backend::KvBackend + 'static,
+    initial_stream_lineages: storage_types::InitialStreamLineages,
+    identity: Option<Arc<storage_types::MessagingIdentity>>,
+) -> StorageResult<InitializedStore> {
+    let store = KvStore::initialize_format(driver, initial_stream_lineages).await?;
+    Ok(InitializedStore::initialize_native(Arc::new(
+        store.with_dynamodb_identity(identity),
+    )))
 }

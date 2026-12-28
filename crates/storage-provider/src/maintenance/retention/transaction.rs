@@ -3,14 +3,10 @@
 
 use std::{collections::HashSet, future::Future};
 
-use infrastructure_provider::physical_attempt::PhysicalRecordOperation;
 use storage_types::{StorageResult, TimestampMillis};
 use stream_provider::StreamAttempt;
 
-use super::{
-    StreamDurationTrimStats, StreamTrimDueMarker, StreamTrimPageLimit, StreamTrimScope,
-    StreamTrimState,
-};
+use super::{StreamDurationTrimStats, StreamTrimDueMarker, StreamTrimPageLimit, StreamTrimState};
 
 /// One bounded marker wave, with at most one marker for each scope.
 /// The worker groups repeated scopes into separate waves. The adapter must
@@ -40,40 +36,50 @@ impl From<(bool, Option<StreamTrimState>)> for StreamRetentionObservation {
     }
 }
 
+#[doc(hidden)]
+#[macro_export]
+macro_rules! stream_retention_attempt_methods {
+    ([$($emit:tt)+] $fields:tt) => {
+        $($emit)+! {
+            $fields
+
+            fn load_stream_trim_observations(&mut self, markers: &[$crate::StreamTrimDueMarker])
+                -> ::storage_types::Exact<$crate::maintenance::StreamRetentionObservation>
+                => direct read(native, markers);
+
+            /// Delete each marker when its bytes and any expected state still match.
+            /// Return one result per finish, in order.
+            fn delete_stream_trim_markers(
+                &mut self, finishes: &[$crate::maintenance::PreparedRetentionFinish],
+            ) -> ::storage_types::Exact<bool> => direct write(native, finishes);
+
+            fn list_due_stream_trim_markers(
+                &mut self, due_before: ::storage_types::TimestampMillis, limit: usize,
+            ) -> Vec<$crate::StreamTrimDueMarker> => direct read(native, due_before, limit);
+
+            fn load_stream_trim_states(&mut self, scopes: &[$crate::StreamTrimScope])
+                -> Vec<Option<$crate::StreamTrimState>>
+                => direct read(native, scopes, ::storage_types::ReadProtection::Snapshot);
+        }
+    };
+}
+
 /// Physical retention I/O joined to the initialized store's native attempt.
 pub trait StreamRetentionPort:
     StreamAttempt
+    + infrastructure_provider::physical_attempt::PhysicalRecordAttempt
     + crate::CatalogAttempt
     + stream_provider::TableHistoryIndexAttempt
     + stream_provider::StreamEntryDeleteAttempt
     + crate::RegionalProgressAttempt
 {
-    fn load_stream_trim_observations(
-        &mut self,
-        markers: &[StreamTrimDueMarker],
-    ) -> impl Future<Output = StorageResult<storage_types::Exact<StreamRetentionObservation>>> + Send;
-    /// Physical compare-and-delete: for each finish, in order, delete its
-    /// marker when the stored marker equals `marker_blob` and, when
-    /// `record.expected_state_blob` is `Some`, the stored state of
-    /// `marker.scope` equals it. Returns `true` for each deleted marker.
-    fn delete_stream_trim_markers(
-        &mut self,
-        finishes: &[super::PreparedRetentionFinish],
-    ) -> impl Future<Output = StorageResult<storage_types::Exact<bool>>> + Send;
+    stream_retention_attempt_methods!([infrastructure_provider::declare_native_attempt_methods]());
+
     /// Physical store of each state record and its `next_marker`.
     fn store_stream_trim_states(
         &mut self,
         states: Vec<super::RetentionStateWrite>,
     ) -> impl Future<Output = StorageResult<()>> + Send;
-    fn list_due_stream_trim_markers(
-        &mut self,
-        due_before: TimestampMillis,
-        limit: usize,
-    ) -> impl Future<Output = StorageResult<Vec<StreamTrimDueMarker>>> + Send;
-    fn load_stream_trim_states(
-        &mut self,
-        scopes: &[StreamTrimScope],
-    ) -> impl Future<Output = StorageResult<Vec<Option<StreamTrimState>>>> + Send;
 
     /// Writers request conflict protection; readers use their coherent native
     /// snapshot.
@@ -82,6 +88,27 @@ pub trait StreamRetentionPort:
         table: &storage_types::BoundTableInfo,
         protection: storage_types::ReadProtection,
     ) -> impl Future<Output = StorageResult<Option<crate::StreamTrimState>>> + Send;
+
+    /// The source page start and a snapshot of the table's retention state.
+    /// Neither read depends on the other, so an adapter that can send
+    /// concurrent reads joins them in one wave.
+    fn read_table_history_start(
+        &mut self,
+        table: &storage_types::BoundTableInfo,
+    ) -> impl Future<
+        Output = StorageResult<(
+            stream_provider::SystemStreamHistory,
+            Option<crate::StreamTrimState>,
+        )>,
+    > + Send {
+        async move {
+            let source = self.read_system_page_start().await?;
+            let retention = self
+                .load_table_history_retention(table, storage_types::ReadProtection::Snapshot)
+                .await?;
+            Ok((source, retention))
+        }
+    }
 }
 
 impl StreamRetentionWave {
@@ -123,15 +150,11 @@ impl StreamRetentionWave {
         &self,
         transaction: &mut impl StreamRetentionPort,
     ) -> StorageResult<StreamDurationTrimStats> {
-        let mut settlement = PhysicalRecordOperation::new(transaction);
-        let transaction = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(transaction, retention, {
             if self.markers.is_empty() {
                 return Ok(StreamDurationTrimStats::default());
             }
-            super::cleanup_wave::execute_wave(self, transaction).await
-        }
-        .await;
-        settlement.complete(result)
+            super::cleanup_wave::execute_wave(self, retention).await
+        })
     }
 }

@@ -19,23 +19,20 @@ impl GsiProjectionKey {
             .iter()
             .find(|index| index.index_name == self.index_name)
             .ok_or_else(|| StorageError::internal("projection index is absent"))?;
-        let secondary = storage_types::TableKey::from_key_schema(
-            table.table_name.clone(),
-            &index.key_schema,
-            &self.index_key,
-        )?;
-        let primary = storage_types::TableKey::from_key_schema(
+        let values =
+            storage_types::IndexKeyValues::from_key_schema(&index.key_schema, &self.index_key)?;
+        let table_key = storage_types::TableKey::from_key_schema(
             table.table_name.clone(),
             &table.key_schema,
             &self.table_item_key,
         )?;
-        Ok(storage_types::ItemKey::index_key(
-            table.table_name.clone(),
-            self.index_name.clone(),
-            secondary.hash_key,
-            secondary.range_key,
-            primary,
-        ))
+        Ok(storage_types::IndexKey {
+            table_name: table.table_name.clone(),
+            index_id: self.index_name.clone(),
+            values,
+            table_key,
+        }
+        .into())
     }
 }
 
@@ -79,9 +76,9 @@ impl GsiProjectedRow {
         if index_name.is_ttl_index() {
             return project_ttl_item(table, index, item, indexers);
         }
-        // An item whose index key attribute has another type than the index
-        // declares is not indexed; it stays in the base table.
-        if !index_key_types_match(table, index, &item)? {
+        // Pre-existing attributes that violate the index key schema stay in
+        // the base table and are skipped by backfill.
+        if !index_key_values_fit_schema(table, index, &item)? {
             return Ok(None);
         }
         let mut actions = plan_gsi_write_actions_for(table, &[index], None, Some(&item))?;
@@ -106,14 +103,14 @@ impl GsiProjectedRow {
                 table_item_key: key_attributes(table_key),
                 ttl_index_key: None,
             },
-            source_item: item,
+            source_item: std::sync::Arc::new(item),
             projection,
             indexers,
         }))
     }
 }
 
-fn index_key_types_match(
+fn index_key_values_fit_schema(
     table: &StoredTableInfo,
     index: &GlobalSecondaryIndex,
     item: &WireItem,
@@ -133,7 +130,9 @@ fn index_key_types_match(
             .iter()
             .find(|definition| definition.attribute_name == key.attribute_name)
             .ok_or_else(|| StorageError::internal("GSI key attribute has no table definition"))?;
-        if !value.matches_key_type(&expected.attribute_type) {
+        if !value.matches_key_type(&expected.attribute_type)
+            || storage_types::validate_key_attribute_value_for_schema(key, &value).is_err()
+        {
             return Ok(false);
         }
     }
@@ -164,7 +163,7 @@ fn project_ttl_item(
             ttl_index_key: Some(ttl_index_key),
         },
         projection: storage_types::FrozenImageProjection::All,
-        source_item: item,
+        source_item: std::sync::Arc::new(item),
         indexers,
     }))
 }
@@ -192,15 +191,27 @@ pub(super) fn plan_gsi_write_actions_for<'a>(
     let new_attributes = new_item
         .map(|item| item.select_attribute_values(&projection_fields))
         .transpose()?;
+    plan_selected_gsi_write_actions(
+        table_info,
+        gsis,
+        &projection_fields,
+        old_item.zip(old_attributes.as_deref()),
+        new_item.zip(new_attributes.as_deref()),
+    )
+}
+
+/// Plan from images whose `projection_fields` are already selected.
+pub(super) fn plan_selected_gsi_write_actions<'a>(
+    table_info: &'a StoredTableInfo,
+    gsis: &[&'a GlobalSecondaryIndex],
+    projection_fields: &[&str],
+    old_item: Option<(&WireItem, &[Option<AttributeValue>])>,
+    new_item: Option<(&WireItem, &[Option<AttributeValue>])>,
+) -> StorageResult<Vec<GsiWriteAction<'a>>> {
     let mut actions = Vec::new();
     for gsi in gsis {
-        let planned = plan_gsi_index_write_actions(
-            table_info,
-            gsi,
-            &projection_fields,
-            old_item.zip(old_attributes.as_deref()),
-            new_item.zip(new_attributes.as_deref()),
-        )?;
+        let planned =
+            plan_gsi_index_write_actions(table_info, gsi, projection_fields, old_item, new_item)?;
         if !planned.is_empty() && actions.is_empty() {
             actions.reserve(gsis.len().saturating_mul(2));
         }
@@ -209,7 +220,7 @@ pub(super) fn plan_gsi_write_actions_for<'a>(
     Ok(actions)
 }
 
-fn gsi_projection_fields<'a>(
+pub(super) fn gsi_projection_fields<'a>(
     table_info: &'a StoredTableInfo,
     gsis: &[&'a GlobalSecondaryIndex],
 ) -> Vec<&'a str> {
@@ -232,9 +243,11 @@ fn push_unique<'a>(fields: &mut Vec<&'a str>, name: &'a str) {
     }
 }
 
+/// `values` are the item's `fields`, which cover every index key.
 pub(super) fn validate_gsi_key_values(
     table_info: &StoredTableInfo,
-    item: &WireItem,
+    fields: &[&str],
+    values: &[Option<AttributeValue>],
 ) -> StorageResult<()> {
     for index in table_info
         .global_secondary_indexes
@@ -244,14 +257,8 @@ pub(super) fn validate_gsi_key_values(
         if index.index_name.is_ttl_index() {
             continue;
         }
-        let fields = index
-            .key_schema
-            .iter()
-            .map(|key| key.attribute_name.as_str())
-            .collect::<Vec<_>>();
-        let values = item.select_attribute_values(&fields)?;
-        for (key, value) in index.key_schema.iter().zip(values) {
-            let Some(value) = value else {
+        for key in &index.key_schema {
+            let Some(value) = selected_attribute(fields, values, &key.attribute_name) else {
                 continue;
             };
             let expected = table_info
@@ -271,8 +278,10 @@ pub(super) fn validate_gsi_key_values(
                     index.index_name,
                 )));
             }
-            storage_types::validate_key_attribute_value_for_schema(key, &value).map_err(
-                |error| error.for_index_key_put(index.index_name.as_ref(), &key.attribute_name),
+            storage_types::validate_index_key_attribute_value_for_schema(
+                &index.index_name,
+                key,
+                value,
             )?;
         }
     }
@@ -377,6 +386,14 @@ fn projected_item_changed(
     old_item: (&WireItem, &[Option<AttributeValue>]),
     new_item: (&WireItem, &[Option<AttributeValue>]),
 ) -> StorageResult<bool> {
+    // Every projection retains the table stamp, so gaining it rewrites the
+    // index row.
+    let stamp = storage_types::single_table_entity::TABLE_STAMP_ATTR;
+    if selected_attribute(fields, old_item.1, stamp)
+        != selected_attribute(fields, new_item.1, stamp)
+    {
+        return Ok(true);
+    }
     match index
         .projection
         .projection_type
@@ -429,7 +446,7 @@ fn named_attributes_changed(
     })
 }
 
-fn selected_attribute<'a>(
+pub(super) fn selected_attribute<'a>(
     fields: &[&str],
     values: &'a [Option<AttributeValue>],
     name: &str,

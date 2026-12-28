@@ -1,0 +1,306 @@
+{
+  "cases": [
+    {
+      "name": "a new step executes at once and is sent",
+      "steps": [
+        {"command": {"run": "a"}},
+        {"step": true},
+        {"sent": ["Run"]},
+        {"wait": 1},
+        {"deliver": "blocked"},
+        {"idle_on": null},
+        {"finish_step": [1, "x"]},
+        {"sent": ["ProposeRunCompletion"]},
+        {"idle_on": [1]},
+        {"receive": [{"result": [1, "x"]}]},
+        {"deliver": "resume"},
+        {"observe": [1, "x"]},
+        {"aborted": false}
+      ]
+    },
+    {
+      "name": "a recorded step is not sent again",
+      "journal": [
+        {"command": {"run": "a"}},
+        {"result": [1, "x"]}
+      ],
+      "steps": [
+        {"command": {"run": "a"}},
+        {"sent": []},
+        {"step": false},
+        {"wait": 1},
+        {"deliver": "resume"},
+        {"observe": [1, "x"]},
+        {"return": "x"},
+        {"sent": ["Output", "End"]},
+        {"aborted": false}
+      ]
+    },
+    {
+      "name": "a recorded step without a result executes again",
+      "journal": [
+        {"command": {"run": "a"}}
+      ],
+      "steps": [
+        {"command": {"run": "a"}},
+        {"step": true},
+        {"sent": []}
+      ]
+    },
+    {
+      "name": "a step waits until the rest of the journal replays",
+      "journal": [
+        {"command": {"run": "a"}},
+        {"command": {"run": "b"}}
+      ],
+      "steps": [
+        {"command": {"run": "a"}},
+        {"step": false},
+        {"command": {"run": "b"}},
+        {"wait": 1},
+        {"deliver": "resume"},
+        {"step": true},
+        {"aborted": false}
+      ]
+    },
+    {
+      "name": "a step with another name does not match",
+      "journal": [
+        {"command": {"run": "a"}}
+      ],
+      "steps": [
+        {"command": {"run": "other"}},
+        {"aborted": true},
+        {"sent": []}
+      ]
+    },
+    {
+      "name": "another command does not match",
+      "journal": [
+        {"command": {"run": "a"}}
+      ],
+      "steps": [
+        {"command": {"sleep": 5}},
+        {"aborted": true}
+      ]
+    },
+    {
+      "name": "a recorded time wins over a new time",
+      "journal": [
+        {"command": {"sleep": 5}}
+      ],
+      "steps": [
+        {"command": {"sleep": 99}},
+        {"aborted": false},
+        {"sent": []}
+      ]
+    },
+    {
+      "name": "a handler that returns early does not match",
+      "journal": [
+        {"command": {"run": "a"}},
+        {"command": {"run": "b"}}
+      ],
+      "steps": [
+        {"return": "x"},
+        {"aborted": true},
+        {"sent": []}
+      ]
+    },
+    {
+      "name": "a handler that waits before its next recorded command does not match",
+      "journal": [
+        {"command": {"run": "a"}},
+        {"command": {"run": "b"}}
+      ],
+      "steps": [
+        {"command": {"run": "a"}},
+        {"wait": 1},
+        {"deliver": "blocked"},
+        {"aborted": true}
+      ]
+    },
+    {
+      "name": "results arrive one at a time in journal order",
+      "journal": [
+        {"command": {"run": "a"}},
+        {"command": {"run": "b"}},
+        {"result": [2, "second"]},
+        {"result": [1, "first"]}
+      ],
+      "steps": [
+        {"command": {"run": "a"}},
+        {"command": {"run": "b"}},
+        {"wait": 1},
+        {"wait": 2},
+        {"deliver": "resume"},
+        {"pending": 1},
+        {"observe": [2, "second"]},
+        {"deliver": "resume"},
+        {"observe": [1, "first"]}
+      ]
+    },
+    {
+      "name": "a result that nobody awaits yet is kept",
+      "journal": [
+        {"command": {"run": "a"}},
+        {"command": {"run": "b"}},
+        {"result": [1, "first"]},
+        {"result": [2, "second"]}
+      ],
+      "steps": [
+        {"command": {"run": "a"}},
+        {"command": {"run": "b"}},
+        {"wait": 2},
+        {"deliver": "resume"},
+        {"observe": [2, "second"]},
+        {"observe": [1, "first"]}
+      ]
+    },
+    {
+      "name": "cancellation ends each wait once",
+      "journal": [
+        {"command": {"run": "a"}},
+        {"command": {"run": "b"}},
+        "cancel"
+      ],
+      "steps": [
+        {"command": {"run": "a"}},
+        {"command": {"run": "b"}},
+        {"wait": 1},
+        {"wait": 2},
+        {"deliver": "resume"},
+        {"cancelled": 1},
+        {"cancelled": 2},
+        {"command": {"run": "c"}},
+        {"wait": 3},
+        {"deliver": "blocked"},
+        {"pending": 3},
+        {"aborted": false}
+      ]
+    },
+    {
+      "name": "cancellation without a wait ends the next wait",
+      "journal": [
+        "cancel"
+      ],
+      "steps": [
+        {"deliver": "blocked"},
+        {"command": {"run": "a"}},
+        {"cancelled": 1},
+        {"command": {"sleep": 1}},
+        {"pending": 2}
+      ]
+    },
+    {
+      "name": "cancellation cancels a child whose id is known",
+      "journal": [
+        {"child": 1},
+        "cancel"
+      ],
+      "steps": [
+        {"call": [1, 2]},
+        {"wait": 2},
+        {"deliver": "resume"},
+        {"cancelled": 2},
+        {"sent": ["Call", "SendSignal"]}
+      ]
+    },
+    {
+      "name": "cancellation cancels a child when its id arrives",
+      "journal": [
+        "cancel"
+      ],
+      "steps": [
+        {"call": [1, 2]},
+        {"wait": 2},
+        {"deliver": "resume"},
+        {"cancelled": 2},
+        {"sent": ["Call"]},
+        {"receive": [{"child": 1}]},
+        {"deliver": "blocked"},
+        {"sent": ["SendSignal"]}
+      ]
+    },
+    {
+      "name": "cancellation does not cancel a finished child",
+      "journal": [
+        {"child": 1},
+        {"result": [2, "done"]}
+      ],
+      "steps": [
+        {"call": [1, 2]},
+        {"wait": 2},
+        {"deliver": "resume"},
+        {"observe": [2, "done"]},
+        {"receive": ["cancel"]},
+        {"deliver": "blocked"},
+        {"sent": ["Call"]}
+      ]
+    },
+    {
+      "name": "complete state is read without a wait",
+      "state": {"k": "v"},
+      "steps": [
+        {"read": ["k", "v"]},
+        {"read": ["absent", null]},
+        {"sent": ["GetEagerState", "GetEagerState"]}
+      ]
+    },
+    {
+      "name": "a missing key of partial state is loaded",
+      "state": {"k": "v"},
+      "partial_state": true,
+      "steps": [
+        {"read": ["k", "v"]},
+        {"load": ["absent", 1]},
+        {"sent": ["GetEagerState", "GetLazyState"]}
+      ]
+    },
+    {
+      "name": "a recorded read keeps its value when the state changed",
+      "state": {"k": "new"},
+      "journal": [
+        {"command": {"read": ["k", "old"]}}
+      ],
+      "steps": [
+        {"read": ["k", "old"]},
+        {"sent": []},
+        {"aborted": false}
+      ]
+    },
+    {
+      "name": "a recorded load stays a load when the state is complete",
+      "state": {"k": "v"},
+      "journal": [
+        {"command": {"load": ["k", 1]}}
+      ],
+      "steps": [
+        {"load": ["k", 1]},
+        {"sent": []},
+        {"aborted": false}
+      ]
+    },
+    {
+      "name": "a handler reads its own writes",
+      "partial_state": true,
+      "steps": [
+        {"set": ["k", "v"]},
+        {"read": ["k", "v"]},
+        "clear",
+        {"read": ["k", null]},
+        {"aborted": false}
+      ]
+    },
+    {
+      "name": "a wait on another key does not match the recorded read",
+      "journal": [
+        {"command": {"read": ["k", "old"]}}
+      ],
+      "steps": [
+        {"read": ["other", null]},
+        {"aborted": true}
+      ]
+    }
+  ]
+}

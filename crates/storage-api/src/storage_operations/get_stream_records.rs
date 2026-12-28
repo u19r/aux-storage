@@ -14,6 +14,23 @@ pub async fn get_stream_records(
 ) -> Result<Response, HttpApiError> {
     validate_request(&request)?;
     if request.is_system_stream() {
+        if request.source_scope().is_none() {
+            return Err(HttpApiError::validation_error(
+                "SystemStream SourceScope is required",
+            ));
+        }
+        if db
+            .is_remote_connection("default")
+            .map_err(crate::errors::dynamodb_storage_error)?
+        {
+            return db
+                .run_dynamo_admitted("default", AdmissionClass::RangeRead, |dynamo| async move {
+                    dynamo.get_stream_records(request).await
+                })
+                .await
+                .map(Response::GetStreamRecords)
+                .map_err(crate::errors::dynamodb_storage_error);
+        }
         return get_system_stream_records(db, &request)
             .await
             .map(Response::GetStreamRecords);

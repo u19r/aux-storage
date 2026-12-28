@@ -2,7 +2,7 @@
 //! relation.
 
 use std::{
-    fmt::Write as _,
+    borrow::Cow,
     num::{NonZeroU32, NonZeroUsize},
     sync::Arc,
 };
@@ -22,6 +22,8 @@ use crate::{
     ReadProtection, SqlAttempt, SqlEngine, SqlLayout, SqlRow, SqlStatement, SqlValue,
     catalog::{SqlCatalogAttempt, SqlDynamoCount, SqlDynamoWriteKind},
     item_observation::match_observation_rows,
+    sql_template::sql_template,
+    statement::{ReadKeyCast, SqlText},
 };
 
 pub(crate) async fn initialize_regional_markers<A: SqlAttempt>(
@@ -84,37 +86,29 @@ fn item_key(table: &BoundTableInfo, key: &KeyAttributes) -> StorageResult<SqlVal
 pub(crate) fn marker_observation_statement<'k>(
     engine: impl SqlLayout,
     table: &BoundTableInfo,
-    keys: impl Iterator<Item = &'k KeyAttributes>,
+    keys: impl ExactSizeIterator<Item = &'k KeyAttributes>,
 ) -> StorageResult<SqlStatement> {
-    let mut binds = vec![table_id(table)];
-    let mut sql = String::from("WITH requested(__aux_ordinal, item_key) AS (VALUES ");
-    for (ordinal, key) in keys.enumerate() {
-        binds.push(item_key(table, key)?);
-        let placeholder = engine.engine().placeholder(binds.len());
-        if ordinal > 0 {
-            sql.push_str(", ");
-        }
-        match engine.engine() {
-            SqlEngine::Postgres => write!(sql, "({ordinal}, CAST({placeholder} AS BYTEA))")?,
-            _ => write!(sql, "({ordinal}, {placeholder})")?,
-        }
-    }
-    write!(
-        sql,
-        ") SELECT requested.__aux_ordinal, marker.stamp, marker.region, marker.expiry, \
+    let mut binds = storage_types::try_vec_with_capacity(1 + keys.len())?;
+    binds.push(table_id(table));
+    let mut sql = SqlText::default();
+    sql.append(format_args!("WITH requested(__aux_ordinal, item_key"))?;
+    let rows = keys.map(|key| [item_key(table, key).map(|value| (value, ReadKeyCast::Blob))]);
+    sql.append_ordinal_keys(engine.engine(), &mut binds, rows)?;
+    sql.append(format_args!(
+        " SELECT requested.__aux_ordinal, marker.stamp, marker.region, marker.expiry, \
          marker.received FROM requested JOIN {relation} AS marker ON marker.table_id = {} AND \
          marker.item_key = requested.item_key",
         engine.engine().placeholder(1),
         relation = engine.relation_name("regional_markers"),
-    )?;
-    Ok(SqlStatement::new(sql, binds))
+    ))?;
+    Ok(SqlStatement::new(sql.finish()?, binds))
 }
 
 /// A row after `match_observation_rows` removed the ordinal: `[stamp, region,
 /// expiry, received]`.
 pub(crate) fn decode_marker_row(row: SqlRow) -> StorageResult<RegionalMarker> {
     let invalid = || StorageError::internal("SQL regional marker row is invalid");
-    decode_marker_values(row.into_values().try_into().map_err(|_| invalid())?)
+    decode_marker_values(row.into_columns(invalid)?)
 }
 
 fn decode_marker_values(values: [SqlValue; 4]) -> StorageResult<RegionalMarker> {
@@ -140,29 +134,20 @@ fn decode_marker_values(values: [SqlValue; 4]) -> StorageResult<RegionalMarker> 
     })
 }
 
-fn marker_write_sql(engine: impl SqlLayout) -> String {
-    let p = |n| engine.engine().placeholder(n);
-    format!(
-        "INSERT INTO {relation} (table_id, item_key, stamp, region, expiry, received) VALUES ({}, \
-         {}, {}, {}, {}, {}) ON CONFLICT (table_id, item_key) DO UPDATE SET stamp = \
-         excluded.stamp, region = excluded.region, expiry = excluded.expiry, received = \
-         excluded.received",
-        p(1),
-        p(2),
-        p(3),
-        p(4),
-        p(5),
-        p(6),
-        relation = engine.relation_name("regional_markers"),
+fn marker_write_sql(engine: impl SqlLayout) -> Cow<'static, str> {
+    sql_template!(engine,
+        "INSERT INTO " ["regional_markers"],
+        " (table_id, item_key, stamp, region, expiry, received) VALUES (" {1}, ", " {2},
+        ", " {3}, ", " {4}, ", " {5}, ", " {6},
+        ") ON CONFLICT (table_id, item_key) DO UPDATE SET stamp = excluded.stamp, region = \
+         excluded.region, expiry = excluded.expiry, received = excluded.received",
     )
 }
 
-fn marker_delete_sql(engine: impl SqlLayout) -> String {
-    format!(
-        "DELETE FROM {relation} WHERE table_id = {} AND item_key = {}",
-        engine.engine().placeholder(1),
-        engine.engine().placeholder(2),
-        relation = engine.relation_name("regional_markers"),
+fn marker_delete_sql(engine: impl SqlLayout) -> Cow<'static, str> {
+    sql_template!(engine,
+        "DELETE FROM " ["regional_markers"], " WHERE table_id = " {1},
+        " AND item_key = " {2},
     )
 }
 
@@ -186,32 +171,14 @@ fn marker_binds(
 }
 
 impl<A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'_, A, L> {
-    /// Stage one statement whose binds are rebuilt for each staging form
-    /// (`SqlValue` is not `Clone`).
     fn stage_counted(
         &mut self,
-        sql: String,
-        binds: impl Fn() -> StorageResult<Vec<SqlValue>>,
+        sql: Cow<'static, str>,
+        binds: impl FnOnce() -> StorageResult<Vec<SqlValue>>,
         count: SqlDynamoCount,
     ) -> StorageResult<()> {
-        self.dynamo_writes.stage(
-            || {
-                Ok((
-                    SqlStatement::new(sql.clone(), binds()?),
-                    count,
-                    SqlDynamoWriteKind::Primary,
-                ))
-            },
-            || {
-                let mut text = crate::statement::SqlText::start_counted_write()?;
-                text.append(format_args!("{sql}"))?;
-                text.finish_counted_write(
-                    binds()?,
-                    count,
-                    SqlDynamoWriteKind::Primary.error_factory(),
-                )
-            },
-        )
+        self.dynamo_writes
+            .stage_statement(sql, binds, count, SqlDynamoWriteKind::Primary)
     }
 }
 
@@ -227,12 +194,20 @@ impl<A: SqlAttempt, L: SqlLayout> RegionalCatalogAttempt for SqlCatalogAttempt<'
             .map(storage_serde::to_bytes)
             .transpose()?
             .map_or(SqlValue::Null, SqlValue::Blob);
+        // A replica leaves Joining here, so its stream becomes listable.
+        let is_listed = storage_types::TableBinding {
+            regional,
+            ..table.binding.clone()
+        }
+        .lists_stream(&table.info);
         let sql = format!(
-            "UPDATE {relation_tables} SET regional_binding_blob = {}, catalog_revision = \
-             catalog_revision + 1 WHERE table_name = {} AND id = {} AND catalog_revision < {}",
+            "UPDATE {relation_tables} SET regional_binding_blob = {}, stream_enabled = {}, \
+             catalog_revision = catalog_revision + 1 WHERE table_name = {} AND id = {} AND \
+             catalog_revision < {}",
             engine.engine().placeholder(1),
             engine.engine().placeholder(2),
             engine.engine().placeholder(3),
+            engine.engine().placeholder(4),
             i64::MAX,
             relation_tables = engine.relation_name("tables"),
         );
@@ -243,6 +218,7 @@ impl<A: SqlAttempt, L: SqlLayout> RegionalCatalogAttempt for SqlCatalogAttempt<'
                     sql,
                     vec![
                         blob,
+                        SqlValue::Boolean(is_listed),
                         SqlValue::Text(table.info.table_name.to_string()),
                         SqlValue::Text(
                             uuid::Uuid::from_bytes(*table.history_id.as_ref()).to_string(),
@@ -295,31 +271,19 @@ pub(crate) fn progress_read_statement(
     lineages: &[LineageRef],
 ) -> StorageResult<SqlStatement> {
     let p = |n: usize| engine.engine().placeholder(n);
-    let mut binds = vec![
-        table_id(table),
-        pair_value(pair),
-        SqlValue::Integer(i64::from(direction as u8)),
-    ];
-    let mut sql = String::from("WITH requested(__aux_ordinal, shard_id, lineage_id) AS (VALUES ");
-    for (ordinal, lineage) in lineages.iter().enumerate() {
-        binds.push(SqlValue::Text(lineage.shard.as_str().to_owned()));
-        let shard = p(binds.len());
-        binds.push(SqlValue::Text(lineage.lineage.as_str().to_owned()));
-        let name = p(binds.len());
-        if ordinal > 0 {
-            sql.push_str(", ");
-        }
-        match engine.engine() {
-            SqlEngine::Postgres => write!(
-                sql,
-                "({ordinal}, CAST({shard} AS TEXT), CAST({name} AS TEXT))"
-            )?,
-            _ => write!(sql, "({ordinal}, {shard}, {name})")?,
-        }
-    }
-    write!(
-        sql,
-        ") SELECT requested.__aux_ordinal, progress.through_text, progress.sealed FROM requested \
+    let mut binds = storage_types::try_vec_with_capacity(3 + 2 * lineages.len())?;
+    binds.extend(progress_scope_binds(table, pair, direction));
+    let mut sql = SqlText::default();
+    sql.append(format_args!(
+        "WITH requested(__aux_ordinal, shard_id, lineage_id"
+    ))?;
+    let rows = lineages.iter().map(|lineage| {
+        [lineage.shard.as_str(), lineage.lineage.as_str()]
+            .map(|name| Ok((SqlValue::Text(name.to_owned()), ReadKeyCast::Text)))
+    });
+    sql.append_ordinal_keys(engine.engine(), &mut binds, rows)?;
+    sql.append(format_args!(
+        " SELECT requested.__aux_ordinal, progress.through_text, progress.sealed FROM requested \
          JOIN {relation} AS progress ON progress.table_id = {} AND progress.pair_id = {} AND \
          progress.direction = {} AND progress.shard_id = requested.shard_id AND \
          progress.lineage_id = requested.lineage_id",
@@ -327,8 +291,23 @@ pub(crate) fn progress_read_statement(
         p(2),
         p(3),
         relation = progress_relation(engine),
-    )?;
-    Ok(SqlStatement::new(sql, binds))
+    ))?;
+    if engine.engine() == SqlEngine::Postgres {
+        sql.append(format_args!(" FOR UPDATE OF progress"))?;
+    }
+    Ok(SqlStatement::new(sql.finish()?, binds))
+}
+
+fn progress_scope_binds(
+    table: &BoundTableInfo,
+    pair: PairId,
+    direction: ProgressDirection,
+) -> [SqlValue; 3] {
+    [
+        table_id(table),
+        pair_value(pair),
+        SqlValue::Integer(i64::from(direction as u8)),
+    ]
 }
 
 pub(crate) fn decode_progress_values(
@@ -356,10 +335,11 @@ fn progress_binds(
     lineage: &LineageRef,
     cursor: &LineageCursor,
 ) -> Vec<SqlValue> {
+    let [table, pair, direction] = progress_scope_binds(table, pair, direction);
     vec![
-        table_id(table),
-        pair_value(pair),
-        SqlValue::Integer(i64::from(direction as u8)),
+        table,
+        pair,
+        direction,
         SqlValue::Text(lineage.shard.as_str().to_owned()),
         SqlValue::Text(lineage.lineage.as_str().to_owned()),
         cursor.through.as_ref().map_or(SqlValue::Null, |offset| {
@@ -369,21 +349,13 @@ fn progress_binds(
     ]
 }
 
-fn progress_write_sql(engine: impl SqlLayout) -> String {
-    let p = |n| engine.engine().placeholder(n);
-    format!(
-        "INSERT INTO {relation} (table_id, pair_id, direction, shard_id, lineage_id, \
-         through_text, sealed) VALUES ({}, {}, {}, {}, {}, {}, {}) ON CONFLICT (table_id, \
-         pair_id, direction, shard_id, lineage_id) DO UPDATE SET through_text = \
-         excluded.through_text, sealed = excluded.sealed",
-        p(1),
-        p(2),
-        p(3),
-        p(4),
-        p(5),
-        p(6),
-        p(7),
-        relation = progress_relation(engine),
+fn progress_write_sql(engine: impl SqlLayout) -> Cow<'static, str> {
+    sql_template!(engine,
+        "INSERT INTO " ["regional_progress"],
+        " (table_id, pair_id, direction, shard_id, lineage_id, through_text, sealed) VALUES (" {1},
+        ", " {2}, ", " {3}, ", " {4}, ", " {5}, ", " {6}, ", " {7},
+        ") ON CONFLICT (table_id, pair_id, direction, shard_id, lineage_id) DO UPDATE SET \
+         through_text = excluded.through_text, sealed = excluded.sealed",
     )
 }
 
@@ -447,22 +419,14 @@ impl<A: SqlAttempt, L: SqlLayout> RegionalProgressAttempt for SqlCatalogAttempt<
         pair: PairId,
         direction: ProgressDirection,
     ) -> StorageResult<Vec<(LineageRef, LineageCursor)>> {
-        let p = |n| self.engine.engine().placeholder(n);
-        let statement = SqlStatement::new(
-            format!(
-                "SELECT shard_id, lineage_id, through_text, sealed FROM {relation} WHERE table_id \
-                 = {} AND pair_id = {} AND direction = {} ORDER BY shard_id, lineage_id",
-                p(1),
-                p(2),
-                p(3),
-                relation = progress_relation(self.engine),
-            ),
-            vec![
-                table_id(table),
-                pair_value(pair),
-                SqlValue::Integer(i64::from(direction as u8)),
-            ],
+        let sql = sql_template!(self.engine,
+            "SELECT shard_id, lineage_id, through_text, sealed FROM " ["regional_progress"],
+            " WHERE table_id = " {1}, " AND pair_id = " {2}, " AND direction = " {3},
+            " ORDER BY shard_id, lineage_id";
+            postgres_suffix(self.catalog_lock.is_writable(), " FOR UPDATE")
         );
+        let statement =
+            SqlStatement::new(sql, Vec::from(progress_scope_binds(table, pair, direction)));
         let page = self
             .attempt
             .query(
@@ -481,8 +445,7 @@ impl<A: SqlAttempt, L: SqlLayout> RegionalProgressAttempt for SqlCatalogAttempt<
         page.rows
             .into_iter()
             .map(|row| {
-                let [shard, lineage, through, sealed]: [SqlValue; 4] =
-                    row.into_values().try_into().map_err(|_| invalid())?;
+                let [shard, lineage, through, sealed]: [SqlValue; 4] = row.into_columns(invalid)?;
                 let (SqlValue::Text(shard), SqlValue::Text(lineage)) = (shard, lineage) else {
                     return Err(invalid());
                 };
@@ -513,29 +476,9 @@ impl<A: SqlAttempt, L: SqlLayout> RegionalProgressAttempt for SqlCatalogAttempt<
         )
     }
 
-    fn clear_regional_progress(
-        &mut self,
-        table: &BoundTableInfo,
-        pair: PairId,
-    ) -> StorageResult<()> {
-        let sql = format!(
-            "DELETE FROM {relation} WHERE table_id = {} AND pair_id = {}",
-            self.engine.engine().placeholder(1),
-            self.engine.engine().placeholder(2),
-            relation = progress_relation(self.engine),
-        );
-        self.stage_counted(
-            sql,
-            || Ok(vec![table_id(table), pair_value(pair)]),
-            SqlDynamoCount::Unbounded,
-        )
-    }
-
     fn clear_table_regional_progress(&mut self, table: &BoundTableInfo) -> StorageResult<()> {
-        let sql = format!(
-            "DELETE FROM {relation} WHERE table_id = {}",
-            self.engine.engine().placeholder(1),
-            relation = progress_relation(self.engine),
+        let sql = sql_template!(self.engine,
+            "DELETE FROM " ["regional_progress"], " WHERE table_id = " {1},
         );
         self.stage_counted(sql, || Ok(vec![table_id(table)]), SqlDynamoCount::Unbounded)
     }
@@ -609,7 +552,7 @@ impl<A: SqlAttempt, L: SqlLayout> RegionalMarkerAttempt for SqlCatalogAttempt<'_
             .into_iter()
             .map(|row| {
                 let [key, stamp, region, expiry, received]: [SqlValue; 5] =
-                    row.into_values().try_into().map_err(|_| invalid())?;
+                    row.into_columns(invalid)?;
                 let SqlValue::Blob(key) = key else {
                     return Err(invalid());
                 };
@@ -625,10 +568,8 @@ impl<A: SqlAttempt, L: SqlLayout> RegionalMarkerAttempt for SqlCatalogAttempt<'_
     }
 
     fn clear_regional_markers(&mut self, table: &BoundTableInfo) -> StorageResult<()> {
-        let sql = format!(
-            "DELETE FROM {relation} WHERE table_id = {}",
-            self.engine.engine().placeholder(1),
-            relation = self.engine.relation_name("regional_markers"),
+        let sql = sql_template!(self.engine,
+            "DELETE FROM " ["regional_markers"], " WHERE table_id = " {1},
         );
         self.stage_counted(sql, || Ok(vec![table_id(table)]), SqlDynamoCount::Unbounded)
     }

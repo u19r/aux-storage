@@ -19,7 +19,7 @@ pub(crate) use pubsub::{
     DeliveryClaimRequest, DeliveryFailureCode, DeliveryPayload, DeliveryRecordId, DestinationAsk,
     DestinationKey, LocalDelivery, LocalDeliveryItem, PublishRequest, PubsubMessageId,
     PubsubProvider, RenderedQueueMessage, SettleInput, SettleOutcome, SubscribeRequest,
-    Subscription, SubscriptionArn, SubscriptionProtocol, Topic, TopicArn, TopicName,
+    SubscriptionArn, SubscriptionProtocol, Topic, TopicArn, TopicName,
 };
 pub(crate) use queue::{
     ChangeMessageVisibilityRequest, CreateQueueRequest, DeleteMessageRequest, GetQueueUrlRequest,

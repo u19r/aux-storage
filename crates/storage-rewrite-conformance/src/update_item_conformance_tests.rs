@@ -13,7 +13,7 @@ use storage_types::{
     AttributeMap, GetItemRequest, KeyAttributes, PutItemRequest, TableName, UpdateItemRequest,
 };
 
-use crate::test_support::{ConformanceFixtures, TestStore};
+use crate::test_support::{ConformanceFixtures, TestStore, normalize_attribute_sets};
 
 static FIXTURES: ConformanceFixtures = ConformanceFixtures::new();
 
@@ -28,9 +28,18 @@ fn assert_expected_response(case: &Value, status: u16, body: &Value) {
         "{} returned {body}",
         case["source"]
     );
+    let mut actual = body.clone();
+    let mut expected = case["expected"]["body"].clone();
+    if case["source"].as_str().is_some_and(|source| {
+        source.starts_with("local/aws-update-types/") || source.starts_with("local/aws-condition/")
+    }) {
+        // AWS set members have no response ordering. List order remains exact.
+        normalize_attribute_sets(&mut actual);
+        normalize_attribute_sets(&mut expected);
+    }
     assert_eq!(
-        serde_json::to_string(body).unwrap(),
-        serde_json::to_string(&case["expected"]["body"]).unwrap(),
+        serde_json::to_string(&actual).unwrap(),
+        serde_json::to_string(&expected).unwrap(),
         "{}",
         case["source"],
     );
@@ -120,10 +129,27 @@ async fn run_case(store: &TestStore, case: &Value, request: UpdateItemRequest) {
         return;
     }
     let read = serde_json::to_value(read.unwrap()).unwrap();
+    if let Some(expected) = case.get("stored_item") {
+        let mut actual = read["Item"].clone();
+        let mut expected = expected.clone();
+        normalize_attribute_sets(&mut actual);
+        normalize_attribute_sets(&mut expected);
+        assert_eq!(actual, expected, "{} persisted item", case["source"]);
+    }
+    if let Some(readback) = case.get("projection_readback") {
+        let request = GetItemRequest::try_from(readback["request"].clone()).unwrap();
+        let response = store.operations.get_item(request).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            readback["expected"],
+            "{} projected readback",
+            case["source"]
+        );
+    }
     if status == 400 {
         let seeded_item = &preconditions.last().unwrap()["request"]["Item"];
         let mut expected_item: AttributeMap = serde_json::from_value(seeded_item.clone()).unwrap();
-        expected_item.normalize_numbers_for_write();
+        expected_item.normalize_for_write();
         assert_eq!(
             read["Item"],
             serde_json::to_value(expected_item).unwrap(),
@@ -143,6 +169,67 @@ async fn run_case(store: &TestStore, case: &Value, request: UpdateItemRequest) {
                 case["source"]
             );
         }
+    }
+}
+
+/// The stored type controls path validity and operand types. Every rejected
+/// operation must preserve the entire item, including a valid sibling action.
+#[tokio::test]
+async fn given_stored_attribute_types_when_update_runs_then_errors_and_persisted_values_match() {
+    let store = TestStore::new().await;
+    let outcome = AssertUnwindSafe(async {
+        let mut failed_sources = Vec::new();
+        for line in include_str!("../fixtures/update_item_cases.jsonl").lines() {
+            let case: Value = serde_json::from_str(line).unwrap();
+            if !case["source"]
+                .as_str()
+                .unwrap()
+                .starts_with("local/aws-update-types/")
+            {
+                continue;
+            }
+            let case = fixture(case["source"].as_str().unwrap());
+            let checked = AssertUnwindSafe(async {
+                let parsed =
+                    observe(async { UpdateItemRequest::try_from(case["request"].clone()) }).await;
+                parsed.assert_no_warning_or_error();
+                parsed.assert_database_calls_exact(&[]);
+                let request = match parsed.result {
+                    Ok(request) => request,
+                    Err(message) => {
+                        let (status, axum::Json(body)): (_, axum::Json<http_error::ErrorResponse>) =
+                            http_error::HttpApiError::dynamodb_protocol_error(
+                                "ValidationException",
+                                message,
+                                400,
+                            )
+                            .into();
+                        assert_expected_response(
+                            &case,
+                            status.as_u16(),
+                            &serde_json::to_value(body).unwrap(),
+                        );
+                        return;
+                    }
+                };
+                run_case(&store, &case, request).await;
+            })
+            .catch_unwind()
+            .await;
+            if checked.is_err() {
+                failed_sources.push(case["source"].as_str().unwrap().to_owned());
+            }
+        }
+        assert!(
+            failed_sources.is_empty(),
+            "failed fixtures: {failed_sources:?}"
+        );
+    })
+    .catch_unwind()
+    .await;
+    store.finish().await;
+    if let Err(panic) = outcome {
+        resume_unwind(panic);
     }
 }
 
@@ -1272,3 +1359,1120 @@ update_item_case!(
     "local/aws-behav/check_update_set_replaces_the_existing_value_without_merging.json#\
      replace_l_to_l_add"
 );
+
+// Source-specific condition families from the pinned AWS behavioral suite.
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_binary_byte_prefix_0,
+    "local/aws-condition/check_update_item_condition_begins_with_binary_byte_prefix/wrong.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_binary_byte_prefix_1,
+    "local/aws-condition/check_update_item_condition_begins_with_binary_byte_prefix/long.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_binary_byte_prefix_2,
+    "local/aws-condition/check_update_item_condition_begins_with_binary_byte_prefix/prefix.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_binary_byte_prefix_3,
+    "local/aws-condition/check_update_item_condition_begins_with_binary_byte_prefix/whole.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_binary_set_whole_member_only_0,
+    "local/aws-condition/check_update_item_condition_contains_binary_set_whole_member_only/prefix.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_binary_set_whole_member_only_1,
+    "local/aws-condition/check_update_item_condition_contains_binary_set_whole_member_only/text.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_binary_set_whole_member_only_2,
+    "local/aws-condition/check_update_item_condition_contains_binary_set_whole_member_only/\
+     not_prefix.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_binary_set_whole_member_only_3,
+    "local/aws-condition/check_update_item_condition_contains_binary_set_whole_member_only/whole.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_binary_set_whole_member_only_4,
+    "local/aws-condition/check_update_item_condition_contains_binary_set_whole_member_only/second.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_number_set_member_by_value_0,
+    "local/aws-condition/check_update_item_condition_contains_number_set_member_by_value/\
+     numeric_spelling.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_number_set_member_by_value_1,
+    "local/aws-condition/check_update_item_condition_contains_number_set_member_by_value/member.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_number_set_member_by_value_2,
+    "local/aws-condition/check_update_item_condition_contains_number_set_member_by_value/missing.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_number_set_member_by_value_3,
+    "local/aws-condition/check_update_item_condition_contains_number_set_member_by_value/string.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_number_set_member_by_value_4,
+    "local/aws-condition/check_update_item_condition_contains_number_set_member_by_value/\
+     new_member.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_binary_attribute_matches_contiguous_bytes_0,
+    "local/aws-condition/check_update_item_condition_contains_on_binary_attribute_matches_contiguous_bytes/inner.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_binary_attribute_matches_contiguous_bytes_1,
+    "local/aws-condition/check_update_item_condition_contains_on_binary_attribute_matches_contiguous_bytes/whole.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_binary_attribute_matches_contiguous_bytes_2,
+    "local/aws-condition/check_update_item_condition_contains_on_binary_attribute_matches_contiguous_bytes/non_adjacent.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_binary_attribute_matches_contiguous_bytes_3,
+    "local/aws-condition/check_update_item_condition_contains_on_binary_attribute_matches_contiguous_bytes/missing.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_bool_attribute_fails_the_condition_0,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_bool_attribute_fails_the_condition/boolean.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_bool_attribute_fails_the_condition_1,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_bool_attribute_fails_the_condition/string.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_bool_attribute_fails_the_condition_2,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_bool_attribute_fails_the_condition/negated.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_bool_attribute_fails_the_condition_3,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_bool_attribute_fails_the_condition/list.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_number_attribute_fails_the_write_0,
+    "local/aws-condition/check_update_item_condition_contains_on_number_attribute_fails_the_write/\
+     digits.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_number_attribute_fails_the_write_1,
+    "local/aws-condition/check_update_item_condition_contains_on_number_attribute_fails_the_write/\
+     equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_number_attribute_fails_the_write_2,
+    "local/aws-condition/check_update_item_condition_contains_on_number_attribute_fails_the_write/\
+     string.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_number_attribute_fails_the_write_3,
+    "local/aws-condition/check_update_item_condition_contains_on_number_attribute_fails_the_write/\
+     missing.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_number_attribute_fails_the_write_4,
+    "local/aws-condition/check_update_item_condition_contains_on_number_attribute_fails_the_write/\
+     set.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_stored_map_attribute_never_matches_0,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_stored_map_attribute_never_matches/list.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_stored_map_attribute_never_matches_1,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_stored_map_attribute_never_matches/key.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_stored_map_attribute_never_matches_2,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_stored_map_attribute_never_matches/value.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_stored_map_attribute_never_matches_3,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_stored_map_attribute_never_matches/whole.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_stored_map_attribute_never_matches_4,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_stored_map_attribute_never_matches/negated.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_stored_map_attribute_never_matches_5,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_stored_map_attribute_never_matches/nested.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_string_set_matches_whole_elements_only_0,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_string_set_matches_whole_elements_only/member.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_string_set_matches_whole_elements_only_1,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_string_set_matches_whole_elements_only/\
+     admin_no_match.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_string_set_matches_whole_elements_only_2,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_string_set_matches_whole_elements_only/\
+     editor_no_match.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_string_set_matches_whole_elements_only_3,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_string_set_matches_whole_elements_only/\
+     editors_no_match.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_on_string_set_matches_whole_elements_only_4,
+    "local/aws-condition/\
+     check_update_item_condition_contains_on_string_set_matches_whole_elements_only/substring.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_string_operand_substring_versus_set_element_0,
+    "local/aws-condition/check_update_item_condition_contains_string_operand_substring_versus_set_element/substring.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_string_operand_substring_versus_set_element_1,
+    "local/aws-condition/check_update_item_condition_contains_string_operand_substring_versus_set_element/member.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_contains_string_operand_substring_versus_set_element_2,
+    "local/aws-condition/check_update_item_condition_contains_string_operand_substring_versus_set_element/partial.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_matches_list_operand_by_ordered_value_0,
+    "local/aws-condition/check_update_item_condition_in_matches_list_operand_by_ordered_value/\
+     near_misses.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_matches_list_operand_by_ordered_value_1,
+    "local/aws-condition/check_update_item_condition_in_matches_list_operand_by_ordered_value/\
+     equal_among_others.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_matches_list_operand_by_ordered_value_2,
+    "local/aws-condition/check_update_item_condition_in_matches_list_operand_by_ordered_value/\
+     numeric_spelling.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_over_bool_values_matches_by_type_0,
+    "local/aws-condition/check_update_item_condition_in_over_bool_values_matches_by_type/both.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_over_bool_values_matches_by_type_1,
+    "local/aws-condition/check_update_item_condition_in_over_bool_values_matches_by_type/false.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_over_bool_values_matches_by_type_2,
+    "local/aws-condition/check_update_item_condition_in_over_bool_values_matches_by_type/\
+     other_types.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_over_bool_values_matches_by_type_3,
+    "local/aws-condition/check_update_item_condition_in_over_bool_values_matches_by_type/number.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_over_bool_values_matches_by_type_4,
+    "local/aws-condition/check_update_item_condition_in_over_bool_values_matches_by_type/string.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_over_bool_values_matches_by_type_5,
+    "local/aws-condition/check_update_item_condition_in_over_bool_values_matches_by_type/null.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_over_bool_values_matches_by_type_6,
+    "local/aws-condition/check_update_item_condition_in_over_bool_values_matches_by_type/negated.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_over_bool_values_matches_by_type_7,
+    "local/aws-condition/check_update_item_condition_in_over_bool_values_matches_by_type/mixed.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_list_matches_map_attribute_by_whole_value_0,
+    "local/aws-condition/check_update_item_condition_in_list_matches_map_attribute_by_whole_value/\
+     reordered.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_list_matches_map_attribute_by_whole_value_1,
+    "local/aws-condition/check_update_item_condition_in_list_matches_map_attribute_by_whole_value/\
+     extra.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_list_matches_map_attribute_by_whole_value_2,
+    "local/aws-condition/check_update_item_condition_in_list_matches_map_attribute_by_whole_value/\
+     subset.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_string_lexicographic_comparison_0,
+    "local/aws-condition/check_update_item_condition_string_lexicographic_comparison/prefix.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_string_lexicographic_comparison_1,
+    "local/aws-condition/check_update_item_condition_string_lexicographic_comparison/equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false_0,
+    "local/aws-condition/\
+     check_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false/number_prefix.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false_1,
+    "local/aws-condition/\
+     check_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false/string_prefix.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false_2,
+    "local/aws-condition/\
+     check_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false/\
+     typed_equality.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false_3,
+    "local/aws-condition/\
+     check_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false/\
+     numeric_equality.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false_4,
+    "local/aws-condition/\
+     check_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false/missing_order.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false_5,
+    "local/aws-condition/\
+     check_update_item_condition_type_mismatch_and_missing_attribute_evaluate_false/\
+     missing_inequality.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_size_of_binary_counts_bytes_0,
+    "local/aws-condition/check_update_item_condition_size_of_binary_counts_bytes/bytes.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_size_of_binary_counts_bytes_1,
+    "local/aws-condition/check_update_item_condition_size_of_binary_counts_bytes/range.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_size_of_binary_counts_bytes_2,
+    "local/aws-condition/check_update_item_condition_size_of_binary_counts_bytes/base64.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_size_of_map_counts_direct_children_0,
+    "local/aws-condition/check_update_item_condition_size_of_map_counts_direct_children/\
+     nested_not_counted.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_size_of_map_counts_direct_children_1,
+    "local/aws-condition/check_update_item_condition_size_of_map_counts_direct_children/direct.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_size_of_map_counts_direct_children_2,
+    "local/aws-condition/check_update_item_condition_size_of_map_counts_direct_children/nested.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_size_of_map_counts_direct_children_3,
+    "local/aws-condition/check_update_item_condition_size_of_map_counts_direct_children/empty.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_size_of_map_counts_direct_children_4,
+    "local/aws-condition/check_update_item_condition_size_of_map_counts_direct_children/stale.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_size_of_map_counts_direct_children_5,
+    "local/aws-condition/check_update_item_condition_size_of_map_counts_direct_children/grown.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_attribute_exists_on_map_and_its_keys_0,
+    "local/aws-condition/check_update_item_condition_attribute_exists_on_map_and_its_keys/map.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_attribute_exists_on_map_and_its_keys_1,
+    "local/aws-condition/check_update_item_condition_attribute_exists_on_map_and_its_keys/empty.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_attribute_exists_on_map_and_its_keys_2,
+    "local/aws-condition/check_update_item_condition_attribute_exists_on_map_and_its_keys/nested.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_attribute_exists_on_map_and_its_keys_3,
+    "local/aws-condition/check_update_item_condition_attribute_exists_on_map_and_its_keys/missing.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_orders_binary_attribute_as_unsigned_bytes_0,
+    "local/aws-condition/check_update_item_condition_orders_binary_attribute_as_unsigned_bytes/\
+     case_0.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_orders_binary_attribute_as_unsigned_bytes_1,
+    "local/aws-condition/check_update_item_condition_orders_binary_attribute_as_unsigned_bytes/\
+     case_1.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_orders_binary_attribute_as_unsigned_bytes_2,
+    "local/aws-condition/check_update_item_condition_orders_binary_attribute_as_unsigned_bytes/\
+     case_2.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_orders_binary_attribute_as_unsigned_bytes_3,
+    "local/aws-condition/check_update_item_condition_orders_binary_attribute_as_unsigned_bytes/\
+     case_3.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_orders_binary_attribute_as_unsigned_bytes_4,
+    "local/aws-condition/check_update_item_condition_orders_binary_attribute_as_unsigned_bytes/\
+     case_4.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_orders_binary_attribute_as_unsigned_bytes_5,
+    "local/aws-condition/check_update_item_condition_orders_binary_attribute_as_unsigned_bytes/\
+     case_5.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_orders_binary_attribute_as_unsigned_bytes_6,
+    "local/aws-condition/check_update_item_condition_orders_binary_attribute_as_unsigned_bytes/\
+     case_6.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_orders_binary_attribute_as_unsigned_bytes_7,
+    "local/aws-condition/check_update_item_condition_orders_binary_attribute_as_unsigned_bytes/\
+     case_7.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_orders_binary_attribute_as_unsigned_bytes_8,
+    "local/aws-condition/check_update_item_condition_orders_binary_attribute_as_unsigned_bytes/\
+     case_8.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_orders_binary_attribute_as_unsigned_bytes_9,
+    "local/aws-condition/check_update_item_condition_orders_binary_attribute_as_unsigned_bytes/\
+     case_9.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_orders_binary_as_unsigned_bytes_0,
+    "local/aws-condition/check_update_item_condition_between_orders_binary_as_unsigned_bytes/\
+     case_0.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_orders_binary_as_unsigned_bytes_1,
+    "local/aws-condition/check_update_item_condition_between_orders_binary_as_unsigned_bytes/\
+     case_1.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_orders_binary_as_unsigned_bytes_2,
+    "local/aws-condition/check_update_item_condition_between_orders_binary_as_unsigned_bytes/\
+     case_2.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_orders_binary_as_unsigned_bytes_3,
+    "local/aws-condition/check_update_item_condition_between_orders_binary_as_unsigned_bytes/\
+     case_3.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_binary_set_operand_rejected_0,
+    "local/aws-condition/check_update_item_condition_begins_with_binary_set_operand_rejected/\
+     invalid.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_binary_set_operand_rejected_1,
+    "local/aws-condition/check_update_item_condition_begins_with_binary_set_operand_rejected/\
+     control.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_list_operand_rejected_0,
+    "local/aws-condition/check_update_item_condition_begins_with_list_operand_rejected/invalid.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_list_operand_rejected_1,
+    "local/aws-condition/check_update_item_condition_begins_with_list_operand_rejected/control.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_map_operand_rejected_0,
+    "local/aws-condition/check_update_item_condition_begins_with_map_operand_rejected/invalid.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_map_operand_rejected_1,
+    "local/aws-condition/check_update_item_condition_begins_with_map_operand_rejected/control.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_null_operand_rejected_0,
+    "local/aws-condition/check_update_item_condition_begins_with_null_operand_rejected/invalid.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_null_operand_rejected_1,
+    "local/aws-condition/check_update_item_condition_begins_with_null_operand_rejected/control.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_null_operand_rejected_2,
+    "local/aws-condition/check_update_item_condition_begins_with_null_operand_rejected/\
+     stored_null.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_string_set_operand_rejected_0,
+    "local/aws-condition/check_update_item_condition_begins_with_string_set_operand_rejected/\
+     invalid.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_begins_with_string_set_operand_rejected_1,
+    "local/aws-condition/check_update_item_condition_begins_with_string_set_operand_rejected/\
+     control.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_binary_matches_b_not_bs_0,
+    "local/aws-condition/check_update_item_attribute_type_binary_matches_b_not_bs/binary.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_binary_matches_b_not_bs_1,
+    "local/aws-condition/check_update_item_attribute_type_binary_matches_b_not_bs/set_type.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_binary_matches_b_not_bs_2,
+    "local/aws-condition/check_update_item_attribute_type_binary_matches_b_not_bs/scalar_type.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_binary_matches_b_not_bs_3,
+    "local/aws-condition/check_update_item_attribute_type_binary_matches_b_not_bs/lowercase.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_binary_set_condition_matches_bs_only_0,
+    "local/aws-condition/check_update_item_attribute_type_binary_set_condition_matches_bs_only/bs.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_binary_set_condition_matches_bs_only_1,
+    "local/aws-condition/check_update_item_attribute_type_binary_set_condition_matches_bs_only/ss.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_binary_set_condition_matches_bs_only_2,
+    "local/aws-condition/check_update_item_attribute_type_binary_set_condition_matches_bs_only/b.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_list_matches_only_l_0,
+    "local/aws-condition/check_update_item_attribute_type_list_matches_only_l/list.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_list_matches_only_l_1,
+    "local/aws-condition/check_update_item_attribute_type_list_matches_only_l/number.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_list_matches_only_l_2,
+    "local/aws-condition/check_update_item_attribute_type_list_matches_only_l/map_type.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_list_matches_only_l_3,
+    "local/aws-condition/check_update_item_attribute_type_list_matches_only_l/map_element.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_list_on_a_map_rejected_0,
+    "local/aws-condition/check_update_item_attribute_type_list_on_a_map_rejected/empty_map.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_list_on_a_map_rejected_1,
+    "local/aws-condition/check_update_item_attribute_type_list_on_a_map_rejected/list_type.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_list_on_a_map_rejected_2,
+    "local/aws-condition/check_update_item_attribute_type_list_on_a_map_rejected/nested_map.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_number_guard_skips_a_number_set_0,
+    "local/aws-condition/check_update_item_attribute_type_number_guard_skips_a_number_set/scalar.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_number_guard_skips_a_number_set_1,
+    "local/aws-condition/check_update_item_attribute_type_number_guard_skips_a_number_set/\
+     wrong_scalar.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_number_guard_skips_a_number_set_2,
+    "local/aws-condition/check_update_item_attribute_type_number_guard_skips_a_number_set/\
+     wrong_set.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_number_guard_skips_a_number_set_3,
+    "local/aws-condition/check_update_item_attribute_type_number_guard_skips_a_number_set/set.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_number_set_condition_guards_add_and_refuses_n_0,
+    "local/aws-condition/\
+     check_update_item_attribute_type_number_set_condition_guards_add_and_refuses_n/grow.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_number_set_condition_guards_add_and_refuses_n_1,
+    "local/aws-condition/\
+     check_update_item_attribute_type_number_set_condition_guards_add_and_refuses_n/refused.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_string_condition_holds_for_empty_and_numeric_text_0,
+    "local/aws-condition/check_update_item_attribute_type_string_condition_holds_for_empty_and_numeric_text/string.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_string_condition_holds_for_empty_and_numeric_text_1,
+    "local/aws-condition/check_update_item_attribute_type_string_condition_holds_for_empty_and_numeric_text/number.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_attribute_type_string_condition_holds_for_empty_and_numeric_text_2,
+    "local/aws-condition/check_update_item_attribute_type_string_condition_holds_for_empty_and_numeric_text/set.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_size_of_number_attribute_is_never_true_0,
+    "local/aws-condition/check_update_condition_size_of_number_attribute_is_never_true/greater.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_size_of_number_attribute_is_never_true_1,
+    "local/aws-condition/check_update_condition_size_of_number_attribute_is_never_true/equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_size_of_number_attribute_is_never_true_2,
+    "local/aws-condition/check_update_condition_size_of_number_attribute_is_never_true/less_equal.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_size_of_number_attribute_is_never_true_3,
+    "local/aws-condition/check_update_condition_size_of_number_attribute_is_never_true/negated.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_size_of_number_attribute_is_never_true_4,
+    "local/aws-condition/check_update_condition_size_of_number_attribute_is_never_true/string.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_matches_binary_set_by_value_0,
+    "local/aws-condition/check_update_item_in_condition_matches_binary_set_by_value/subset.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_matches_binary_set_by_value_1,
+    "local/aws-condition/check_update_item_in_condition_matches_binary_set_by_value/equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_matches_binary_set_by_value_2,
+    "local/aws-condition/check_update_item_in_condition_matches_binary_set_by_value/single_equal.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_matches_stored_null_but_not_absent_attribute_0,
+    "local/aws-condition/\
+     check_update_item_in_condition_matches_stored_null_but_not_absent_attribute/null.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_matches_stored_null_but_not_absent_attribute_1,
+    "local/aws-condition/\
+     check_update_item_in_condition_matches_stored_null_but_not_absent_attribute/no_null.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_matches_stored_null_but_not_absent_attribute_2,
+    "local/aws-condition/\
+     check_update_item_in_condition_matches_stored_null_but_not_absent_attribute/missing.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_matches_string_set_by_set_equality_0,
+    "local/aws-condition/check_update_item_in_condition_matches_string_set_by_set_equality/equal.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_matches_string_set_by_set_equality_1,
+    "local/aws-condition/check_update_item_in_condition_matches_string_set_by_set_equality/\
+     subset_superset.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_matches_string_set_by_set_equality_2,
+    "local/aws-condition/check_update_item_in_condition_matches_string_set_by_set_equality/\
+     single_equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_on_number_set_rejects_subset_superset_and_string_set_0,
+    "local/aws-condition/check_update_item_in_condition_on_number_set_rejects_subset_superset_and_string_set/equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_on_number_set_rejects_subset_superset_and_string_set_1,
+    "local/aws-condition/check_update_item_in_condition_on_number_set_rejects_subset_superset_and_string_set/numeric_spelling.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_on_number_set_rejects_subset_superset_and_string_set_2,
+    "local/aws-condition/check_update_item_in_condition_on_number_set_rejects_subset_superset_and_string_set/subset_superset.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_on_number_set_rejects_subset_superset_and_string_set_3,
+    "local/aws-condition/check_update_item_in_condition_on_number_set_rejects_subset_superset_and_string_set/wrong_types.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_in_condition_on_number_set_rejects_subset_superset_and_string_set_4,
+    "local/aws-condition/check_update_item_in_condition_on_number_set_rejects_subset_superset_and_string_set/single_equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_number_set_condition_exact_at_full_precision_0,
+    "local/aws-condition/check_update_item_number_set_condition_exact_at_full_precision/exact.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_number_set_condition_exact_at_full_precision_1,
+    "local/aws-condition/check_update_item_number_set_condition_exact_at_full_precision/different.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_list_admits_string_member_only_on_exact_match_0,
+    "local/aws-condition/\
+     check_update_item_condition_in_list_admits_string_member_only_on_exact_match/middle.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_list_admits_string_member_only_on_exact_match_1,
+    "local/aws-condition/\
+     check_update_item_condition_in_list_admits_string_member_only_on_exact_match/near_misses.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_in_list_admits_string_member_only_on_exact_match_2,
+    "local/aws-condition/\
+     check_update_item_condition_in_list_admits_string_member_only_on_exact_match/single.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_list_operand_rejected_0,
+    "local/aws-condition/check_update_condition_ordering_comparator_with_list_operand_rejected/\
+     equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_list_operand_rejected_1,
+    "local/aws-condition/check_update_condition_ordering_comparator_with_list_operand_rejected/\
+     invalid_0.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_list_operand_rejected_2,
+    "local/aws-condition/check_update_condition_ordering_comparator_with_list_operand_rejected/\
+     invalid_1.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_list_operand_rejected_3,
+    "local/aws-condition/check_update_condition_ordering_comparator_with_list_operand_rejected/\
+     invalid_2.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_list_operand_rejected_4,
+    "local/aws-condition/check_update_condition_ordering_comparator_with_list_operand_rejected/\
+     invalid_3.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_list_operand_rejected_5,
+    "local/aws-condition/check_update_condition_ordering_comparator_with_list_operand_rejected/\
+     number.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_number_set_operand_rejected_0,
+    "local/aws-condition/\
+     check_update_condition_ordering_comparator_with_number_set_operand_rejected/equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_number_set_operand_rejected_1,
+    "local/aws-condition/\
+     check_update_condition_ordering_comparator_with_number_set_operand_rejected/invalid_0.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_number_set_operand_rejected_2,
+    "local/aws-condition/\
+     check_update_condition_ordering_comparator_with_number_set_operand_rejected/invalid_1.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_number_set_operand_rejected_3,
+    "local/aws-condition/\
+     check_update_condition_ordering_comparator_with_number_set_operand_rejected/invalid_2.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_number_set_operand_rejected_4,
+    "local/aws-condition/\
+     check_update_condition_ordering_comparator_with_number_set_operand_rejected/invalid_3.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_comparator_with_number_set_operand_rejected_5,
+    "local/aws-condition/\
+     check_update_condition_ordering_comparator_with_number_set_operand_rejected/stored_set.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_with_string_set_operand_rejected_0,
+    "local/aws-condition/check_update_condition_ordering_with_string_set_operand_rejected/equal.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_with_string_set_operand_rejected_1,
+    "local/aws-condition/check_update_condition_ordering_with_string_set_operand_rejected/\
+     invalid_0.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_with_string_set_operand_rejected_2,
+    "local/aws-condition/check_update_condition_ordering_with_string_set_operand_rejected/\
+     invalid_1.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_with_string_set_operand_rejected_3,
+    "local/aws-condition/check_update_condition_ordering_with_string_set_operand_rejected/\
+     invalid_2.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_with_string_set_operand_rejected_4,
+    "local/aws-condition/check_update_condition_ordering_with_string_set_operand_rejected/\
+     invalid_3.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_ordering_with_string_set_operand_rejected_5,
+    "local/aws-condition/check_update_condition_ordering_with_string_set_operand_rejected/\
+     stored_set.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_ordering_on_boolean_operand_rejected_0,
+    "local/aws-condition/check_update_item_condition_ordering_on_boolean_operand_rejected/equal.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_ordering_on_boolean_operand_rejected_1,
+    "local/aws-condition/check_update_item_condition_ordering_on_boolean_operand_rejected/\
+     not_equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_ordering_on_boolean_operand_rejected_2,
+    "local/aws-condition/check_update_item_condition_ordering_on_boolean_operand_rejected/\
+     false_equal.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_ordering_on_boolean_operand_rejected_3,
+    "local/aws-condition/check_update_item_condition_ordering_on_boolean_operand_rejected/\
+     invalid_0.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_ordering_on_boolean_operand_rejected_4,
+    "local/aws-condition/check_update_item_condition_ordering_on_boolean_operand_rejected/\
+     invalid_1.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_ordering_on_boolean_operand_rejected_5,
+    "local/aws-condition/check_update_item_condition_ordering_on_boolean_operand_rejected/\
+     invalid_2.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_ordering_on_boolean_operand_rejected_6,
+    "local/aws-condition/check_update_item_condition_ordering_on_boolean_operand_rejected/\
+     invalid_3.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_list_operand_rejected_0,
+    "local/aws-condition/check_update_item_condition_between_list_operand_rejected/both.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_list_operand_rejected_1,
+    "local/aws-condition/check_update_item_condition_between_list_operand_rejected/lower.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_list_operand_rejected_2,
+    "local/aws-condition/check_update_item_condition_between_list_operand_rejected/upper.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_list_operand_rejected_3,
+    "local/aws-condition/check_update_item_condition_between_list_operand_rejected/control.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_list_operand_rejected_4,
+    "local/aws-condition/check_update_item_condition_between_list_operand_rejected/\
+     stored_non_orderable.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_map_bounds_rejected_0,
+    "local/aws-condition/check_update_item_condition_between_map_bounds_rejected/both.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_map_bounds_rejected_1,
+    "local/aws-condition/check_update_item_condition_between_map_bounds_rejected/lower.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_map_bounds_rejected_2,
+    "local/aws-condition/check_update_item_condition_between_map_bounds_rejected/upper.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_map_bounds_rejected_3,
+    "local/aws-condition/check_update_item_condition_between_map_bounds_rejected/control.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_map_bounds_rejected_4,
+    "local/aws-condition/check_update_item_condition_between_map_bounds_rejected/\
+     stored_non_orderable.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_map_bounds_rejected_5,
+    "local/aws-condition/check_update_item_condition_between_map_bounds_rejected/outside.json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_string_set_operands_rejected_0,
+    "local/aws-condition/check_update_item_condition_between_string_set_operands_rejected/both.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_string_set_operands_rejected_1,
+    "local/aws-condition/check_update_item_condition_between_string_set_operands_rejected/lower.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_string_set_operands_rejected_2,
+    "local/aws-condition/check_update_item_condition_between_string_set_operands_rejected/upper.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_string_set_operands_rejected_3,
+    "local/aws-condition/check_update_item_condition_between_string_set_operands_rejected/control.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_update_item_condition_between_string_set_operands_rejected_4,
+    "local/aws-condition/check_update_item_condition_between_string_set_operands_rejected/\
+     stored_non_orderable.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_between_binary_set_bounds_rejected_0,
+    "local/aws-condition/check_update_condition_between_binary_set_bounds_rejected/both.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_between_binary_set_bounds_rejected_1,
+    "local/aws-condition/check_update_condition_between_binary_set_bounds_rejected/lower.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_between_binary_set_bounds_rejected_2,
+    "local/aws-condition/check_update_condition_between_binary_set_bounds_rejected/upper.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_between_binary_set_bounds_rejected_3,
+    "local/aws-condition/check_update_condition_between_binary_set_bounds_rejected/control.json"
+);
+update_item_case!(
+    given_aws_condition_update_condition_between_binary_set_bounds_rejected_4,
+    "local/aws-condition/check_update_condition_between_binary_set_bounds_rejected/\
+     stored_non_orderable.json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_0,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_0.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_1,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_1.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_2,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_2.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_3,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_3.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_4,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_4.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_5,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_5.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_6,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_6.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_7,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_7.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_8,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_8.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_9,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_9.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_10,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_10.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_11,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_11.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_12,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_12.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_13,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_13.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_14,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_14.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_15,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_15.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_16,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_16.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_17,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/path_17.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_document_paths_that_hold_apply_the_write_18,
+    "local/aws-condition/check_condition_nested_document_paths_that_hold_apply_the_write/\
+     near_miss.json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_path_type_mismatch_fails_the_condition_0,
+    "local/aws-condition/check_condition_nested_path_type_mismatch_fails_the_condition/path_0.json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_path_type_mismatch_fails_the_condition_1,
+    "local/aws-condition/check_condition_nested_path_type_mismatch_fails_the_condition/path_1.json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_path_type_mismatch_fails_the_condition_2,
+    "local/aws-condition/check_condition_nested_path_type_mismatch_fails_the_condition/path_2.json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_path_type_mismatch_fails_the_condition_3,
+    "local/aws-condition/check_condition_nested_path_type_mismatch_fails_the_condition/path_3.json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_path_type_mismatch_fails_the_condition_4,
+    "local/aws-condition/check_condition_nested_path_type_mismatch_fails_the_condition/path_4.json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_path_type_mismatch_fails_the_condition_5,
+    "local/aws-condition/check_condition_nested_path_type_mismatch_fails_the_condition/path_5.json"
+);
+update_item_case!(
+    given_aws_condition_condition_nested_path_type_mismatch_fails_the_condition_6,
+    "local/aws-condition/check_condition_nested_path_type_mismatch_fails_the_condition/holding.\
+     json"
+);
+update_item_case!(
+    given_aws_condition_condition_contains_list_matches_element_by_type_and_number_value_0,
+    "local/aws-condition/check_condition_contains_list_matches_element_by_type_and_number_value/\
+     probe_0.json"
+);
+update_item_case!(
+    given_aws_condition_condition_contains_list_matches_element_by_type_and_number_value_1,
+    "local/aws-condition/check_condition_contains_list_matches_element_by_type_and_number_value/\
+     probe_1.json"
+);
+update_item_case!(
+    given_aws_condition_condition_contains_list_matches_element_by_type_and_number_value_2,
+    "local/aws-condition/check_condition_contains_list_matches_element_by_type_and_number_value/\
+     probe_2.json"
+);
+update_item_case!(
+    given_aws_condition_condition_contains_list_matches_element_by_type_and_number_value_3,
+    "local/aws-condition/check_condition_contains_list_matches_element_by_type_and_number_value/\
+     probe_3.json"
+);
+update_item_case!(
+    given_aws_condition_condition_contains_list_matches_element_by_type_and_number_value_4,
+    "local/aws-condition/check_condition_contains_list_matches_element_by_type_and_number_value/\
+     probe_4.json"
+);
+update_item_case!(
+    given_aws_condition_condition_contains_list_matches_element_by_type_and_number_value_5,
+    "local/aws-condition/check_condition_contains_list_matches_element_by_type_and_number_value/\
+     probe_5.json"
+);
+update_item_case!(
+    given_aws_condition_condition_contains_list_matches_element_by_type_and_number_value_6,
+    "local/aws-condition/check_condition_contains_list_matches_element_by_type_and_number_value/\
+     probe_6.json"
+);
+
+// check_update_expression_add_number.py
+update_item_case!(given_source_update_expression_add_number_persisted_when_update_item_runs_then_response_and_item_match, "local/aws-expression-source/check_update_expression_add_number/persisted.json");
+
+// check_update_expression_delete_from_set.py
+update_item_case!(given_source_update_expression_delete_from_set_persisted_when_update_item_runs_then_response_and_item_match, "local/aws-expression-source/check_update_expression_delete_from_set/persisted.json");
+
+// check_update_expression_remove.py
+update_item_case!(given_source_update_expression_remove_persisted_when_update_item_runs_then_response_and_item_match, "local/aws-expression-source/check_update_expression_remove/persisted.json");
+
+// check_update_expression_set.py
+update_item_case!(
+    given_source_update_expression_set_persisted_when_update_item_runs_then_response_and_item_match,
+    "local/aws-expression-source/check_update_expression_set/persisted.json"
+);
+
+// check_update_expression_add_to_set.py
+update_item_case!(given_source_update_expression_add_to_set_persisted_when_update_item_runs_then_response_and_item_match, "local/aws-expression-source/check_update_expression_add_to_set/persisted.json");
+
+// check_update_return_values.py
+update_item_case!(
+    given_source_update_return_values_all_new_when_update_item_runs_then_response_and_item_match,
+    "local/aws-expression-source/check_update_return_values/all_new.json"
+);
+
+// check_update_item_return_values_distinguishes_all_five_arms.py
+update_item_case!(given_source_update_item_return_values_distinguishes_all_five_arms_none_when_update_item_runs_then_response_and_item_match, "local/aws-expression-source/check_update_item_return_values_distinguishes_all_five_arms/none.json");
+
+// check_update_item_return_values_distinguishes_all_five_arms.py
+update_item_case!(given_source_update_item_return_values_distinguishes_all_five_arms_all_old_when_update_item_runs_then_response_and_item_match, "local/aws-expression-source/check_update_item_return_values_distinguishes_all_five_arms/all_old.json");
+
+// check_update_item_return_values_distinguishes_all_five_arms.py
+update_item_case!(given_source_update_item_return_values_distinguishes_all_five_arms_updated_old_when_update_item_runs_then_response_and_item_match, "local/aws-expression-source/check_update_item_return_values_distinguishes_all_five_arms/updated_old.json");
+
+// check_update_item_return_values_distinguishes_all_five_arms.py
+update_item_case!(given_source_update_item_return_values_distinguishes_all_five_arms_all_new_when_update_item_runs_then_response_and_item_match, "local/aws-expression-source/check_update_item_return_values_distinguishes_all_five_arms/all_new.json");
+
+// check_update_item_return_values_distinguishes_all_five_arms.py
+update_item_case!(given_source_update_item_return_values_distinguishes_all_five_arms_updated_new_when_update_item_runs_then_response_and_item_match, "local/aws-expression-source/check_update_item_return_values_distinguishes_all_five_arms/updated_new.json");

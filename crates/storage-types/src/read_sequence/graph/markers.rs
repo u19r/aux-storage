@@ -125,40 +125,34 @@ impl Serialize for ReadSequenceNodeOperation {
 impl<'de> Deserialize<'de> for ReadSequenceNodeOperation {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: serde::Deserializer<'de> {
-        let mut value = JsonValue::deserialize(deserializer)?;
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| serde::de::Error::custom("ReadSequence operation must be an object"))?;
+        let JsonValue::Object(object) = JsonValue::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom(
+                "ReadSequence operation must be an object",
+            ));
+        };
         if object.len() != 1 {
             return Err(serde::de::Error::custom(
                 "ReadSequence operation must specify exactly one of Get, BatchGet, or Query",
             ));
         }
-        let Some((kind, payload)) = object
-            .iter_mut()
-            .next()
-            .map(|(kind, payload)| (kind.clone(), payload))
-        else {
+        let Some((kind, mut payload)) = object.into_iter().next() else {
             return Err(serde::de::Error::custom(
                 "ReadSequence operation must specify exactly one operation",
             ));
         };
-        replace_input_markers(payload).map_err(serde::de::Error::custom)?;
+        replace_input_markers(&mut payload).map_err(serde::de::Error::custom)?;
         match kind.as_str() {
-            "Get" => serde_json::from_value(payload.clone())
-                .map(|request| Self::Get(Box::new(request)))
-                .map_err(serde::de::Error::custom),
-            "BatchGet" => serde_json::from_value(payload.clone())
-                .map(|request| Self::BatchGet(Box::new(request)))
-                .map_err(serde::de::Error::custom),
-            "Query" => serde_json::from_value(payload.clone())
-                .map(|request| Self::Query(Box::new(request)))
-                .map_err(serde::de::Error::custom),
-            _ => Err(serde::de::Error::unknown_field(
-                &kind,
-                &["Get", "BatchGet", "Query"],
-            )),
+            "Get" => serde_json::from_value(payload).map(Self::Get),
+            "BatchGet" => serde_json::from_value(payload).map(Self::BatchGet),
+            "Query" => serde_json::from_value(payload).map(Self::Query),
+            _ => {
+                return Err(serde::de::Error::unknown_field(
+                    &kind,
+                    &["Get", "BatchGet", "Query"],
+                ));
+            }
         }
+        .map_err(serde::de::Error::custom)
     }
 }
 
@@ -265,8 +259,11 @@ pub fn read_sequence_input_marker(name: &str) -> AttributeValue {
     AttributeValue::S(format!("{READ_SEQUENCE_INPUT_MARKER_PREFIX}{name}"))
 }
 
+/// Build the internal typed value for a `StringTemplate` key part such as
+/// `TJV#{key_id}`. Accepting `format_args!` lets a caller splice a key prefix
+/// into the template with one allocation. Graph validation checks the template.
 #[must_use]
-pub fn read_sequence_string_template(template: &str) -> AttributeValue {
+pub fn read_sequence_string_template(template: impl std::fmt::Display) -> AttributeValue {
     AttributeValue::S(format!("{READ_SEQUENCE_STRING_TEMPLATE_PREFIX}{template}"))
 }
 

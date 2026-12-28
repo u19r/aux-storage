@@ -226,13 +226,16 @@ async fn given_batches_and_transactions_when_capacity_is_asked_then_every_unit_i
 
         let transact_write = store
             .operations
-            .transact_write_items(request::<TransactWriteItemsRequest>(with_mode(
-                json!({"TransactItems": [
-                    {"Put": {"TableName": TABLE, "Item": {"pk": {"S": "c"}, "g": {"S": "g"}}}},
-                    {"Put": {"TableName": TABLE, "Item": {"pk": {"S": "d"}, "g": {"S": "g"}}}}
-                ]}),
-                mode,
-            )))
+            .transact_write_items(
+                serde_json::from_value::<TransactWriteItemsRequest>(with_mode(
+                    json!({"TransactItems": [
+                        {"Put": {"TableName": TABLE, "Item": {"pk": {"S": "c"}, "g": {"S": "g"}}}},
+                        {"Put": {"TableName": TABLE, "Item": {"pk": {"S": "d"}, "g": {"S": "g"}}}}
+                    ]}),
+                    mode,
+                ))
+                .unwrap(),
+            )
             .await
             .expect("transact write");
         assert_eq!(

@@ -9,7 +9,6 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use thiserror::Error;
-use utoipa::ToSchema;
 
 use crate::constants::{
     SYSTEM_STREAM_CHECKPOINT_MAX_ENTRIES, SYSTEM_STREAM_CHECKPOINT_MAX_STATE_BYTES,
@@ -105,8 +104,9 @@ pub enum SystemStreamContractError {
 
 macro_rules! bounded_string_type {
     ($name:ident, $max:ident, $error:ident, $description:literal) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, ToSchema)]
-        #[schema(value_type = String, description = $description)]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
+        #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+        #[cfg_attr(feature = "openapi", schema(value_type = String, description = $description))]
         #[serde(try_from = "String")]
         pub struct $name(String);
 
@@ -217,7 +217,8 @@ impl SystemStreamOffset {
 
 /// Logical source authority.  `Version` identifies this wire contract; the
 /// generation fences recreation of the same logical source scope.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase")]
 pub struct SystemStreamScope {
     version: u8,
@@ -291,7 +292,8 @@ impl<'de> Deserialize<'de> for SystemStreamScope {
 /// Providers retain this tuple across retry, redelivery, reclaim, and split
 /// continuation.  `Offset` is ordered only within its `(ShardId, LineageId)`;
 /// positions from different shards have no total ordering relationship.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct SystemStreamPosition {
     shard_id: SystemStreamShardId,
@@ -363,6 +365,9 @@ impl SystemStreamPosition {
 pub struct SystemStreamCheckpoint {
     scope: SystemStreamScope,
     frontier: Vec<SystemStreamPosition>,
+    /// Where a fresh reader starts lineages the frontier does not name yet.
+    /// See `with_retained_starts`.
+    retained_starts: Vec<SystemStreamPosition>,
 }
 
 impl SystemStreamCheckpoint {
@@ -384,7 +389,36 @@ impl SystemStreamCheckpoint {
         {
             return Err(SystemStreamContractError::DuplicateShard);
         }
-        Ok(Self { scope, frontier })
+        Ok(Self {
+            scope,
+            frontier,
+            retained_starts: Vec::new(),
+        })
+    }
+
+    /// Attach the retired floors that a fresh reader's first page observed for
+    /// descendants of its frontier. When the reader drains a parent, each
+    /// child starts at its floor, because that history was already gone when
+    /// the reader began. A checkpoint without a floor for a child still starts
+    /// it at its origin, so history retired later is reported as lost.
+    pub fn with_retained_starts(
+        mut self,
+        mut starts: Vec<SystemStreamPosition>,
+    ) -> Result<Self, SystemStreamContractError> {
+        // A binary split forest with a full frontier of leaves has fewer
+        // lineages than this.
+        if starts.len() > 2 * SYSTEM_STREAM_CHECKPOINT_MAX_ENTRIES {
+            return Err(SystemStreamContractError::FrontierTooLarge);
+        }
+        starts.sort_unstable();
+        if starts
+            .windows(2)
+            .any(|starts| starts[0].lineage_id == starts[1].lineage_id)
+        {
+            return Err(SystemStreamContractError::MalformedCheckpoint);
+        }
+        self.retained_starts = starts;
+        Ok(self)
     }
 
     #[must_use]
@@ -395,6 +429,11 @@ impl SystemStreamCheckpoint {
     #[must_use]
     pub fn frontier(&self) -> &[SystemStreamPosition] {
         &self.frontier
+    }
+
+    #[must_use]
+    pub fn retained_starts(&self) -> &[SystemStreamPosition] {
+        &self.retained_starts
     }
 
     /// Check that a checkpoint can be resumed against the requested logical
@@ -454,21 +493,17 @@ impl SystemStreamCheckpoint {
         Ok(())
     }
 
-    /// Encode the durable checkpoint state in one deterministic, backend-
-    /// neutral format.  This state is stored under the opaque token by a
-    /// backend; it is never sent to callers as the `Checkpoint` field.
+    /// Encode the frontier shared by durable state and public resume tokens.
+    /// A token also contains the initial visibility cutoff.
     pub fn encode_state(&self) -> Result<Vec<u8>, SystemStreamContractError> {
         let mut state = Vec::new();
         state.push(SYSTEM_STREAM_SCOPE_VERSION);
         super::codec::put_string(&mut state, self.scope.scope_id.as_str())?;
         state.extend(self.scope.generation.to_be_bytes());
-        let frontier_len = u16::try_from(self.frontier.len())
-            .map_err(|_| SystemStreamContractError::FrontierTooLarge)?;
-        state.extend(frontier_len.to_be_bytes());
-        for position in &self.frontier {
-            super::codec::put_string(&mut state, position.shard_id.as_str())?;
-            super::codec::put_string(&mut state, position.lineage_id.as_str())?;
-            super::codec::put_string(&mut state, position.offset.as_str())?;
+        put_positions(&mut state, &self.frontier)?;
+        // Present only when nonempty, so each checkpoint has one encoding.
+        if !self.retained_starts.is_empty() {
+            put_positions(&mut state, &self.retained_starts)?;
         }
         if state.len() > SYSTEM_STREAM_CHECKPOINT_MAX_STATE_BYTES {
             return Err(SystemStreamContractError::CheckpointTooLarge);
@@ -494,38 +529,64 @@ impl SystemStreamCheckpoint {
                 .map_err(|_| SystemStreamContractError::InvalidScopeId)?;
         let generation = super::codec::take_u64(state, &mut cursor)?;
         let scope = SystemStreamScope::try_new_versioned(version, scope_id, generation)?;
-        let frontier_len = usize::from(super::codec::take_u16(state, &mut cursor)?);
-        if frontier_len == 0 {
-            return Err(SystemStreamContractError::EmptyFrontier);
-        }
-        if frontier_len > SYSTEM_STREAM_CHECKPOINT_MAX_ENTRIES {
-            return Err(SystemStreamContractError::FrontierTooLarge);
-        }
-        let mut frontier = Vec::with_capacity(frontier_len);
-        for _ in 0..frontier_len {
-            let shard_id =
-                super::codec::take_string(state, &mut cursor, SYSTEM_STREAM_SHARD_ID_MAX_BYTES)
-                    .map_err(|_| SystemStreamContractError::InvalidShardId)?;
-            let lineage_id =
-                super::codec::take_string(state, &mut cursor, SYSTEM_STREAM_LINEAGE_ID_MAX_BYTES)
-                    .map_err(|_| SystemStreamContractError::InvalidLineageId)?;
-            let offset =
-                super::codec::take_string(state, &mut cursor, SYSTEM_STREAM_OFFSET_MAX_BYTES)
-                    .map_err(|_| SystemStreamContractError::InvalidOffset)?;
-            frontier.push(SystemStreamPosition::try_new(shard_id, lineage_id, offset)?);
-        }
+        let frontier = take_positions(state, &mut cursor, SYSTEM_STREAM_CHECKPOINT_MAX_ENTRIES)?;
+        let retained_starts = if cursor < state.len() {
+            take_positions(state, &mut cursor, 2 * SYSTEM_STREAM_CHECKPOINT_MAX_ENTRIES)
+                .map_err(|_| SystemStreamContractError::MalformedCheckpoint)?
+        } else {
+            Vec::new()
+        };
         if cursor != state.len() {
             return Err(SystemStreamContractError::MalformedCheckpoint);
         }
-        let canonical_frontier = frontier
-            .windows(2)
-            .all(|positions| positions[0] <= positions[1]);
-        let checkpoint = Self::try_new(scope, frontier)?;
-        if !canonical_frontier {
+        let is_canonical = frontier.is_sorted() && retained_starts.is_sorted();
+        let checkpoint = Self::try_new(scope, frontier)?.with_retained_starts(retained_starts)?;
+        if !is_canonical {
             return Err(SystemStreamContractError::NonCanonicalCheckpoint);
         }
         Ok(checkpoint)
     }
+}
+
+fn put_positions(
+    state: &mut Vec<u8>,
+    positions: &[SystemStreamPosition],
+) -> Result<(), SystemStreamContractError> {
+    let count =
+        u16::try_from(positions.len()).map_err(|_| SystemStreamContractError::FrontierTooLarge)?;
+    state.extend(count.to_be_bytes());
+    for position in positions {
+        super::codec::put_string(state, position.shard_id.as_str())?;
+        super::codec::put_string(state, position.lineage_id.as_str())?;
+        super::codec::put_string(state, position.offset.as_str())?;
+    }
+    Ok(())
+}
+
+fn take_positions(
+    state: &[u8],
+    cursor: &mut usize,
+    maximum: usize,
+) -> Result<Vec<SystemStreamPosition>, SystemStreamContractError> {
+    let count = usize::from(super::codec::take_u16(state, cursor)?);
+    if count == 0 {
+        return Err(SystemStreamContractError::EmptyFrontier);
+    }
+    if count > maximum {
+        return Err(SystemStreamContractError::FrontierTooLarge);
+    }
+    let mut positions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let shard_id = super::codec::take_string(state, cursor, SYSTEM_STREAM_SHARD_ID_MAX_BYTES)
+            .map_err(|_| SystemStreamContractError::InvalidShardId)?;
+        let lineage_id =
+            super::codec::take_string(state, cursor, SYSTEM_STREAM_LINEAGE_ID_MAX_BYTES)
+                .map_err(|_| SystemStreamContractError::InvalidLineageId)?;
+        let offset = super::codec::take_string(state, cursor, SYSTEM_STREAM_OFFSET_MAX_BYTES)
+            .map_err(|_| SystemStreamContractError::InvalidOffset)?;
+        positions.push(SystemStreamPosition::try_new(shard_id, lineage_id, offset)?);
+    }
+    Ok(positions)
 }
 
 impl serde::Serialize for SystemStreamCheckpoint {

@@ -8,10 +8,7 @@ use tokio_postgres::{
 use crate::{SqlValue, row_view::SqlValueRef};
 
 pub(super) fn decode_row(row: &Row) -> StorageResult<Vec<SqlValueRef<'_>>> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(row.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut values = storage_types::try_vec_with_capacity(row.len())?;
     for (index, column) in row.columns().iter().enumerate() {
         let value = if <&str as FromSql>::accepts(column.type_()) {
             row.try_get::<_, Option<&str>>(index)

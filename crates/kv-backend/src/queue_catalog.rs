@@ -8,7 +8,7 @@ use storage_types::{StorageError, StorageResult, storage_serde};
 use crate::{
     KvAttempt, KvEntry, KvMutation, KvRange, ReadProtection,
     constants::{CATALOG_BYTES, QUEUE_NAME_PREFIX},
-    range::prefix_upper_bound,
+    range::{prefix_upper_bound, scan_catalog_page},
 };
 
 pub(crate) async fn read_queue_by_name<A: KvAttempt>(
@@ -36,14 +36,8 @@ pub(crate) fn decode_named_value(bytes: &[u8], name: &str) -> StorageResult<Queu
 /// a full page from meaning anything here.
 pub(crate) fn queue_name_range(name: &str) -> KvRange {
     let begin = name_key(name);
-    KvRange {
-        entry_bounds: None,
-        end: after_key(begin.clone()),
-        begin,
-        reverse: false,
-        limit: NonZeroU32::MIN.saturating_add(1),
-        max_bytes: CATALOG_BYTES,
-    }
+    let end = after_key(begin.clone());
+    KvRange::forward(begin, end, NonZeroU32::MIN.saturating_add(1), CATALOG_BYTES)
 }
 
 pub(crate) fn decode_named_page(
@@ -111,19 +105,7 @@ pub(crate) async fn read_queue_page<A: KvAttempt>(
     }
     let limit = NonZeroU32::new(request.limit.get() + 1)
         .ok_or_else(|| StorageError::internal("KV queue page limit overflowed"))?;
-    let page = native
-        .scan(
-            KvRange {
-                entry_bounds: None,
-                begin,
-                end,
-                reverse: false,
-                limit,
-                max_bytes: CATALOG_BYTES,
-            },
-            ReadProtection::Snapshot,
-        )
-        .await?;
+    let page = scan_catalog_page(native, begin, end, limit).await?;
     let rows = page
         .entries
         .into_iter()
@@ -178,4 +160,68 @@ pub(crate) fn name_key(name: &str) -> Vec<u8> {
 fn after_key(mut key: Vec<u8>) -> Vec<u8> {
     key.push(0);
     key
+}
+
+pub(crate) async fn read_queue_name_cooldown<A: KvAttempt>(
+    native: &mut A,
+    name: &str,
+) -> StorageResult<Option<queue_provider::QueueNameCooldown>> {
+    native
+        .get(&cooldown_key(name), ReadProtection::Conflict)
+        .await?
+        .map(|bytes| storage_serde::from_bytes(&bytes))
+        .transpose()
+}
+
+pub(crate) async fn read_queue_name_cooldown_page<A: KvAttempt>(
+    native: &mut A,
+    limit: NonZeroU32,
+) -> StorageResult<Vec<queue_provider::QueueNameCooldown>> {
+    let prefix = crate::constants::QUEUE_NAME_COOLDOWN_PREFIX;
+    let range = KvRange {
+        entry_bounds: None,
+        begin: prefix.to_vec(),
+        end: prefix_upper_bound(prefix)
+            .ok_or_else(|| StorageError::internal("queue cooldown prefix has no upper bound"))?,
+        reverse: false,
+        limit,
+        max_bytes: CATALOG_BYTES,
+    };
+    let page = native.scan(range, ReadProtection::Conflict).await?;
+    page.entries
+        .into_iter()
+        .map(|entry| storage_serde::from_bytes(&entry.value))
+        .collect()
+}
+
+pub(crate) async fn write_queue_name_cooldown<A: KvAttempt>(
+    native: &mut A,
+    cooldown: queue_provider::QueueNameCooldown,
+) -> StorageResult<()> {
+    native.stage(vec![KvMutation::Put {
+        key: cooldown_key(&cooldown.queue_name),
+        value: storage_serde::to_bytes(&cooldown)?,
+    }])
+}
+
+pub(crate) async fn delete_queue_name_cooldowns<A: KvAttempt>(
+    native: &mut A,
+    cooldowns: Vec<queue_provider::QueueNameCooldown>,
+) -> StorageResult<()> {
+    native.stage(
+        cooldowns
+            .into_iter()
+            .map(|cooldown| KvMutation::Delete {
+                key: cooldown_key(&cooldown.queue_name),
+            })
+            .collect(),
+    )
+}
+
+fn cooldown_key(name: &str) -> Vec<u8> {
+    [
+        crate::constants::QUEUE_NAME_COOLDOWN_PREFIX,
+        name.as_bytes(),
+    ]
+    .concat()
 }

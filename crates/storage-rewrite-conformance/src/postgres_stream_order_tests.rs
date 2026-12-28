@@ -8,11 +8,11 @@
 use std::{sync::Arc, time::Duration};
 
 use serde_json::{Value, json};
-use storage_types::{GetRecordsRequest, PutItemRequest};
+use storage_types::GetRecordsRequest;
 
 use super::{
     dynamodb_stream_history_tests::{
-        create_stream_table, find_populated_shard, iterator, put_value,
+        create_stream_table, find_populated_shard, iterator, put_value, put_value_request,
     },
     native_census_test_support::NativeCensus,
     test_support::TestStore,
@@ -39,10 +39,7 @@ async fn given_writer_waiting_before_item_lock_when_other_writer_commits_then_st
     // its catalog lock and stamp read have already run.
     let held = census.hold(|wave| wave.sql_contains("hashtextextended"));
     let operations = Arc::clone(&store.operations);
-    let put_x = PutItemRequest::try_from(json!({
-        "TableName": table.as_ref(), "Item": {"pk": {"S": "hot"}, "value": {"S": "x"}}
-    }))
-    .unwrap();
+    let put_x = put_value_request(&table, "hot", "x");
     let writer_x = tokio::spawn(async move { operations.put_item(put_x).await });
     held.reached().await;
 
@@ -110,35 +107,15 @@ async fn given_imported_higher_positions_when_reopened_then_native_writes_follow
         .unwrap();
     store
         .stream_operations
-        .append_item(user.clone(), b"old-user", None)
+        .append_item(user.clone(), b"old-user".to_vec(), None)
         .await
         .unwrap();
-    let (client, connection) =
-        tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let native: i64 = client
-        .query_one("SELECT pg_current_xact_id()::text::bigint", &[])
-        .await
-        .unwrap()
-        .get(0);
+    let client = connect_postgres(&store).await;
+    let native = allocate_transaction_id(&client).await;
     let imported_transaction = native + 1_000_000;
     let system_high = imported_transaction * 65_536 + 65_535;
     // Both address representations use the same imported native position.
-    client
-        .execute(
-            "WITH positions AS (SELECT ctid, $1::bigint - row_number() OVER (ORDER BY \
-             offset_order DESC) + 1 AS position FROM sys_stream_entries) UPDATE \
-             sys_stream_entries AS entry SET offset_order = int8send(positions.position), \
-             offset_text = lpad(positions.position::text, 20, '0') || '-ns' FROM positions WHERE \
-             entry.ctid = positions.ctid",
-            &[&system_high],
-        )
-        .await
-        .unwrap();
+    import_system_positions(&client, system_high).await;
     client
         .execute(
             "UPDATE sys_dynamo_stream_items SET item_id = decode('58494431', 'hex') || \
@@ -150,14 +127,7 @@ async fn given_imported_higher_positions_when_reopened_then_native_writes_follow
     let old_history = snapshot_imported_history(&client).await;
     let old_users = snapshot_imported_users(&client).await;
     let store = store.reopen().await;
-    let offset: i64 = client
-        .query_one(
-            "SELECT transaction_offset FROM sys_system_stream_scope WHERE scope_key = 'system'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
+    let offset = read_transaction_offset(&client).await;
     assert!(
         offset > 0,
         "opening must raise the stored transaction offset"
@@ -167,7 +137,7 @@ async fn given_imported_higher_positions_when_reopened_then_native_writes_follow
 
     let new_user = store
         .stream_operations
-        .append_item(user, b"new-user", None)
+        .append_item(user, b"new-user".to_vec(), None)
         .await
         .unwrap();
     let mut imported_id = b"XID1".to_vec();
@@ -307,19 +277,56 @@ async fn given_imported_higher_positions_when_reopened_then_native_writes_follow
     let preserved_users = snapshot_imported_users(&client).await;
     assert!(old_users.iter().all(|old| preserved_users.contains(old)));
     let store = store.reopen().await;
-    let reopened_offset: i64 = client
+    let reopened_offset = read_transaction_offset(&client).await;
+    assert_eq!(
+        offset, reopened_offset,
+        "ordinary reopen preserves an existing offset"
+    );
+    store.finish().await;
+}
+
+async fn connect_postgres(store: &TestStore) -> tokio_postgres::Client {
+    let (client, connection) =
+        tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls)
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+async fn read_transaction_offset(client: &tokio_postgres::Client) -> i64 {
+    client
         .query_one(
             "SELECT transaction_offset FROM sys_system_stream_scope WHERE scope_key = 'system'",
             &[],
         )
         .await
         .unwrap()
-        .get(0);
-    assert_eq!(
-        offset, reopened_offset,
-        "ordinary reopen preserves an existing offset"
-    );
-    store.finish().await;
+        .get(0)
+}
+
+async fn allocate_transaction_id(client: &tokio_postgres::Client) -> i64 {
+    client
+        .query_one("SELECT pg_current_xact_id()::text::bigint", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+async fn import_system_positions(client: &tokio_postgres::Client, highest: i64) {
+    client
+        .execute(
+            "WITH positions AS (SELECT ctid, $1::bigint - row_number() OVER (ORDER BY \
+             offset_order DESC) + 1 AS position FROM sys_stream_entries) UPDATE \
+             sys_stream_entries AS entry SET offset_order = int8send(positions.position), \
+             offset_text = lpad(positions.position::text, 20, '0') || '-ns' FROM positions WHERE \
+             entry.ctid = positions.ctid",
+            &[&highest],
+        )
+        .await
+        .unwrap();
 }
 
 async fn snapshot_imported_history(client: &tokio_postgres::Client) -> Vec<String> {
@@ -440,18 +447,8 @@ async fn given_imported_sealed_bound_when_open_reply_is_lost_then_reopen_preserv
         .split_system_stream(request.clone())
         .await
         .unwrap();
-    let (client, connection) =
-        tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let native: i64 = client
-        .query_one("SELECT pg_current_xact_id()::text::bigint", &[])
-        .await
-        .unwrap()
-        .get(0);
+    let client = connect_postgres(&store).await;
+    let native = allocate_transaction_id(&client).await;
     let sealed = (native + 1_000_000) * 65_536 + 65_535;
     // Import a coherent parent and receipt whose end exceeds the surviving
     // tail.
@@ -498,27 +495,13 @@ async fn given_imported_sealed_bound_when_open_reply_is_lost_then_reopen_preserv
         "unknown publication is not retried"
     );
     assert_eq!(lost.replies_lost.load(SeqCst), 1);
-    let offset: i64 = client
-        .query_one(
-            "SELECT transaction_offset FROM sys_system_stream_scope WHERE scope_key = 'system'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
+    let offset = read_transaction_offset(&client).await;
     assert!(
         offset > 0,
         "the acknowledged native commit persisted its offset"
     );
     let store = store.reopen().await;
-    let reopened: i64 = client
-        .query_one(
-            "SELECT transaction_offset FROM sys_system_stream_scope WHERE scope_key = 'system'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
+    let reopened = read_transaction_offset(&client).await;
     assert_eq!(reopened, offset);
     assert_eq!(snapshot_imported_history(&client).await, old_history);
     assert_eq!(
@@ -557,38 +540,15 @@ async fn given_writer_holding_scope_lock_when_open_raises_offset_then_open_waits
     put_value(&store, &table, "hot", "seed").await;
     let held = census.hold(|wave| wave.sql_contains("INSERT INTO sys_stream_entries"));
     let operations = Arc::clone(&store.operations);
-    let request = PutItemRequest::try_from(
-        json!({"TableName": table, "Item": {"pk": {"S": "hot"}, "value": {"S": "held"}}}),
-    )
-    .unwrap();
+    let request = put_value_request(&table, "hot", "held");
     let writer = tokio::spawn(async move { operations.put_item(request).await });
     held.reached().await;
-    let (admin, admin_connection) =
-        tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(async move {
-        let _ = admin_connection.await;
-    });
-    let native: i64 = admin
-        .query_one("SELECT pg_current_xact_id()::text::bigint", &[])
-        .await
-        .unwrap()
-        .get(0);
+    let admin = connect_postgres(&store).await;
+    let native = allocate_transaction_id(&admin).await;
     let system_high = (native + 1_000_000) * 65_536 + 65_535;
     // Move the seed entry above the allocation floor so the open must raise the
     // offset.
-    admin
-        .execute(
-            "WITH positions AS (SELECT ctid, $1::bigint - row_number() OVER (ORDER BY \
-             offset_order DESC) + 1 AS position FROM sys_stream_entries) UPDATE \
-             sys_stream_entries AS entry SET offset_order = int8send(positions.position), \
-             offset_text = lpad(positions.position::text, 20, '0') || '-ns' FROM positions WHERE \
-             entry.ctid = positions.ctid",
-            &[&system_high],
-        )
-        .await
-        .unwrap();
+    import_system_positions(&admin, system_high).await;
     let backend = sql_backend::postgres::PostgresBackend::initialize(
         &store.postgres_dsn(),
         4,
@@ -605,16 +565,9 @@ async fn given_writer_holding_scope_lock_when_open_raises_offset_then_open_waits
         )
         .await
     });
-    let (client, connection) =
-        tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
     let waited = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let waiting: bool = client
+            let waiting: bool = admin
                 .query_one(
                     "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = \
                      'sys_system_stream_scope'::regclass AND mode = 'ShareRowExclusiveLock' AND \
@@ -649,7 +602,7 @@ async fn given_writer_holding_scope_lock_when_open_raises_offset_then_open_waits
     drop(opened);
     put_value(&store, &table, "hot", "after").await;
     store.wait_until_changes_are_readable().await;
-    let rows = client
+    let rows = admin
         .query(
             "SELECT split_part(offset_text, '-', 1)::bigint FROM sys_stream_entries ORDER BY \
              offset_order",
@@ -675,10 +628,7 @@ async fn given_unchanged_offset_when_another_store_opens_then_open_does_not_wait
     put_value(&store, &table, "hot", "seed").await;
     let held = census.hold(|wave| wave.sql_contains("INSERT INTO sys_stream_entries"));
     let operations = Arc::clone(&store.operations);
-    let request = PutItemRequest::try_from(
-        json!({"TableName": table, "Item": {"pk": {"S": "hot"}, "value": {"S": "held"}}}),
-    )
-    .unwrap();
+    let request = put_value_request(&table, "hot", "held");
     let writer = tokio::spawn(async move { operations.put_item(request).await });
     held.reached().await;
     let backend = sql_backend::postgres::PostgresBackend::initialize(
@@ -715,18 +665,8 @@ async fn given_imported_retired_bound_above_tail_when_reopened_then_new_position
     let store = TestStore::new_postgres().await;
     let (table, _) = create_stream_table(&store, "KEYS_ONLY").await;
     put_value(&store, &table, "before", "original").await;
-    let (client, connection) =
-        tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let native: i64 = client
-        .query_one("SELECT pg_current_xact_id()::text::bigint", &[])
-        .await
-        .unwrap()
-        .get(0);
+    let client = connect_postgres(&store).await;
+    let native = allocate_transaction_id(&client).await;
     let retired = (native + 1_000_000) * 65_536 + 65_535;
     let old_history = snapshot_imported_history(&client).await;
     client
@@ -744,14 +684,7 @@ async fn given_imported_retired_bound_above_tail_when_reopened_then_new_position
         .await
         .unwrap();
     let store = store.reopen().await;
-    let offset: i64 = client
-        .query_one(
-            "SELECT transaction_offset FROM sys_system_stream_scope WHERE scope_key = 'system'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
+    let offset = read_transaction_offset(&client).await;
     assert!(offset > 17);
     assert_eq!(snapshot_imported_history(&client).await, old_history);
     put_value(&store, &table, "after", "later").await;
@@ -788,21 +721,11 @@ async fn given_older_unrelated_transaction_when_written_parent_splits_then_paren
     let store = TestStore::new_postgres().await;
     let (table, _) = create_stream_table(&store, "NEW_AND_OLD_IMAGES").await;
     let scope = store.stream_operations.system_stream_scope().await.unwrap();
-    let (client, connection) =
-        tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls)
-            .await
-            .unwrap();
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    let client = connect_postgres(&store).await;
     // Initialization must finish first: opening intentionally waits for old
     // transactions.
     client.batch_execute("BEGIN").await.unwrap();
-    let held_xid: i64 = client
-        .query_one("SELECT pg_current_xact_id()::text::bigint", &[])
-        .await
-        .unwrap()
-        .get(0);
+    let held_xid = allocate_transaction_id(&client).await;
     let outcome = AssertUnwindSafe(async {
         put_value(&store, &table, "hot", "parent-one").await;
         put_value(&store, &table, "hot", "parent-two").await;
@@ -829,14 +752,7 @@ async fn given_older_unrelated_transaction_when_written_parent_splits_then_paren
             .await
             .unwrap();
         let tail: i64 = row.get(0);
-        let offset: i64 = client
-            .query_one(
-                "SELECT transaction_offset FROM sys_system_stream_scope WHERE scope_key = 'system'",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
+        let offset = read_transaction_offset(&client).await;
         let xmin: i64 = client
             .query_one(
                 "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint",
@@ -908,6 +824,11 @@ async fn given_older_unrelated_transaction_when_written_parent_splits_then_paren
         .unwrap();
         let child = child_catalog.writer_lineage(route.routing_key()).unwrap();
         assert_eq!(child.parent_lineage_id(), Some(parent.lineage_id()));
+        let live_lineages = child_catalog
+            .entries()
+            .iter()
+            .filter(|lineage| !lineage.sealed())
+            .count();
         let mut checkpoint = None;
         let mut images = Vec::new();
         let mut positions = Vec::new();
@@ -938,35 +859,49 @@ async fn given_older_unrelated_transaction_when_written_parent_splits_then_paren
         // Releasing the old transaction alone must publish the child; no extra
         // writer.
         client.batch_execute("ROLLBACK").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let page = store
-                    .stream_operations
-                    .get_system_stream_page(
-                        SystemStreamPageRequest::try_new(scope.clone(), checkpoint.clone(), 1)
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                for record in page.records() {
-                    assert_eq!(record.keys, key);
-                    images.push(image(record.item.as_ref()));
-                    positions.push(record.system_position.clone().unwrap());
-                }
-                checkpoint = Some(page.issued_checkpoint().token().clone());
-                if images.len() == 3 && page.terminal() {
-                    break;
-                }
-                assert!(images.len() <= 3);
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        // Wait for the cluster-wide read bound, then allow one limit-one page
+        // per live lineage. The other roots and the empty child also advance
+        // with the native transaction clock and can be read before the child.
+        store.wait_until_changes_are_readable().await;
+        for _ in 0..live_lineages {
+            let page = store
+                .stream_operations
+                .get_system_stream_page(
+                    SystemStreamPageRequest::try_new(scope.clone(), checkpoint.clone(), 1).unwrap(),
+                )
+                .await
+                .unwrap();
+            let next = page.issued_checkpoint().token().clone();
+            assert_ne!(checkpoint.as_ref(), Some(&next));
+            checkpoint = Some(next);
+            if let [record] = page.records() {
+                assert_eq!(record.keys, key);
+                images.push(image(record.item.as_ref()));
+                positions.push(record.system_position.clone().unwrap());
+                break;
             }
-        })
-        .await
-        .expect("child becomes visible without another write");
+            assert!(page.records().is_empty() && !page.terminal());
+        }
         assert_eq!(
             images,
             [json!("parent-one"), json!("parent-two"), json!("child")]
         );
+        // Other transactions can advance every live lineage between calls.
+        // Check all of them in one snapshot to prove the empty tail is caught
+        // up.
+        let tail = store
+            .stream_operations
+            .get_system_stream_page(
+                SystemStreamPageRequest::try_new(
+                    scope.clone(),
+                    checkpoint,
+                    u32::try_from(live_lineages).unwrap(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(tail.terminal() && tail.records().is_empty());
         assert_eq!(positions[2].lineage_id(), child.lineage_id());
         assert!(positions[0].offset() < positions[1].offset());
         let count: i64 = client
@@ -1015,5 +950,128 @@ async fn given_older_unrelated_transaction_when_written_parent_splits_then_paren
         .unwrap()
         .get(0);
     assert_eq!(reopened, sealed);
+    store.finish().await;
+}
+
+/// The publication bound is the snapshot's oldest running transaction, which
+/// never moves back. A later writer can hold it, but not below a read record.
+#[tokio::test]
+#[ignore = "requires STORAGE_TEST_BACKEND=postgres and TEST_POSTGRES_DSN"]
+async fn given_a_lagging_bound_when_resuming_after_the_last_sequence_then_new_records_wait_for_it()
+{
+    use storage_types::GetRecordsRequest;
+
+    use super::dynamodb_stream_history_tests::{find_populated_shard, iterator};
+
+    let store = TestStore::new_postgres().await;
+    let (table, arn) = create_stream_table(&store, "NEW_IMAGE").await;
+    put_value(&store, &table, "hot", "one").await;
+    store.wait_until_changes_are_readable().await;
+    let shard = find_populated_shard(&store, &arn).await;
+    let last = super::table_history_retention_tests::read_standard(&store, &arn)
+        .await
+        .unwrap()[0]
+        .dynamodb
+        .sequence_number
+        .clone();
+    let client = connect_postgres(&store).await;
+    client.batch_execute("BEGIN").await.unwrap();
+    allocate_transaction_id(&client).await;
+    let node = store.open_same_database().await;
+    put_value(&store, &table, "hot", "two").await;
+    let after = iterator(&node, &arn, &shard, "AFTER_SEQUENCE_NUMBER", Some(last)).await;
+    let read = GetRecordsRequest {
+        shard_iterator: after,
+        limit: None,
+    };
+    let held = node.operations.get_records(read.clone()).await.unwrap();
+    client.batch_execute("ROLLBACK").await.unwrap();
+    store.wait_until_changes_are_readable().await;
+    let published = node.operations.get_records(read).await.unwrap();
+    drop(node);
+    store.finish().await;
+    assert!(held.records.is_empty());
+    assert_eq!(published.records.len(), 1);
+}
+
+/// Each authority alone names a position far above the restored clock.
+#[tokio::test]
+#[ignore = "requires STORAGE_TEST_BACKEND=postgres and TEST_POSTGRES_DSN"]
+async fn given_a_saved_bound_above_the_restored_clock_when_reopened_then_new_positions_exceed_it() {
+    let store = TestStore::new_postgres().await;
+    let (table, _) = create_stream_table(&store, "KEYS_ONLY").await;
+    put_value(&store, &table, "before", "original").await;
+    let mut store = store;
+    for (index, authority) in ["cursor", "retention", "stream-start"].iter().enumerate() {
+        let client = connect_postgres(&store).await;
+        let transaction = allocate_transaction_id(&client).await
+            + read_transaction_offset(&client).await
+            + 1_000_000;
+        let position = format!("{:020}", transaction * 65_536 + 65_535);
+        match index {
+            0 => {
+                client
+                    .execute(
+                        "INSERT INTO sys_user_stream_cursors (stream_name, cursor_name, position, \
+                         row_blob) VALUES ('\\x01', 'saved', decode('58494431', 'hex') || \
+                         int8send($1), '\\x00')",
+                        &[&transaction],
+                    )
+                    .await
+                    .unwrap();
+            }
+            1 => {
+                let row = client
+                    .query_one(
+                        "SELECT scope_id, state_blob FROM sys_stream_trim_state LIMIT 1",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let mut state: storage_provider::StreamTrimState =
+                    storage_types::storage_serde::from_bytes(&row.get::<_, Vec<u8>>(1)).unwrap();
+                state.frontier.lineages[0].retired_through =
+                    Some(storage_types::SystemStreamOffset::try_new(position).unwrap());
+                client
+                    .execute(
+                        "UPDATE sys_stream_trim_state SET state_blob = $1 WHERE scope_id = $2",
+                        &[
+                            &storage_types::storage_serde::to_bytes(&state).unwrap(),
+                            &row.get::<_, String>(0),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                let row = client
+                    .query_one(
+                        "SELECT resource, bytes FROM sys_infrastructure_records WHERE namespace = \
+                         $1 LIMIT 1",
+                        &[&storage_provider::PUBLIC_STREAM_DESCRIPTORS],
+                    )
+                    .await
+                    .unwrap();
+                let mut stream: serde_json::Value =
+                    serde_json::from_slice(&row.get::<_, Vec<u8>>(1)).unwrap();
+                stream["starts"][0]["Offset"] = position.into();
+                client
+                    .execute(
+                        "UPDATE sys_infrastructure_records SET bytes = $1 WHERE namespace = $2 \
+                         AND resource = $3",
+                        &[
+                            &serde_json::to_vec(&stream).unwrap(),
+                            &storage_provider::PUBLIC_STREAM_DESCRIPTORS,
+                            &row.get::<_, Vec<u8>>(0),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        store = store.reopen().await;
+        let next = allocate_transaction_id(&client).await + read_transaction_offset(&client).await;
+        assert!(next > transaction, "{authority} is not a clock authority");
+    }
     store.finish().await;
 }

@@ -10,32 +10,19 @@ use crate::{
     stream_write::key_layout::item_row_prefix,
 };
 
-pub(super) fn read_range(
-    stream_name: &StreamName,
-    request: &StreamReadRequest,
-) -> StorageResult<Option<(Vec<u8>, KvRange)>> {
-    let prefix = item_row_prefix(stream_name)?;
-    read_range_for_prefix(request, prefix, None, None)
-}
-
 pub(crate) fn read_range_for_prefix(
     request: &StreamReadRequest,
     prefix: Vec<u8>,
-    opened_after_id: Option<StreamItemId>,
-    sealed_after_id: Option<StreamItemId>,
+    through: Option<StreamItemId>,
 ) -> StorageResult<Option<(Vec<u8>, KvRange)>> {
     let mut begin = prefix.clone();
     let mut end = prefix_upper_bound(&prefix)
         .ok_or_else(|| StorageError::internal("KV stream prefix has no upper bound"))?;
-    let lower = match request.direction {
-        ReadDirection::Forward => request.exclusive_start.max(opened_after_id),
-        ReadDirection::Backward => opened_after_id,
-    };
-    if let Some(lower) = lower {
+    if let (ReadDirection::Forward, Some(lower)) = (request.direction, request.exclusive_start) {
         begin.extend_from_slice(lower.as_bytes());
         begin.push(0);
     }
-    let upper = match (request.direction, request.exclusive_start, sealed_after_id) {
+    let upper = match (request.direction, request.exclusive_start, through) {
         (ReadDirection::Backward, Some(start), Some(sealed)) if sealed < start => {
             Some((sealed, true))
         }
@@ -95,14 +82,12 @@ pub(super) fn history_range(read: &SystemStreamHistoryRead) -> StorageResult<KvR
         } else {
             prefix_upper_bound(&prefix).ok_or(StorageEnum::HistoryUnavailable)?
         };
-        return Ok(KvRange {
-            entry_bounds: None,
+        return Ok(KvRange::forward(
             begin,
             end,
-            reverse: false,
-            limit: NonZeroU32::new(read.limit).ok_or(StorageEnum::HistoryUnavailable)?,
-            max_bytes: crate::constants::SYSTEM_STREAM_PAGE_READ_BYTES,
-        });
+            NonZeroU32::new(read.limit).ok_or(StorageEnum::HistoryUnavailable)?,
+            crate::constants::SYSTEM_STREAM_PAGE_READ_BYTES,
+        ));
     }
     let after = read
         .after
@@ -121,12 +106,10 @@ pub(super) fn history_range(read: &SystemStreamHistoryRead) -> StorageResult<KvR
     } else {
         prefix_upper_bound(&prefix).ok_or(StorageEnum::HistoryUnavailable)?
     };
-    Ok(KvRange {
-        entry_bounds: None,
+    Ok(KvRange::forward(
         begin,
         end,
-        reverse: false,
-        limit: NonZeroU32::new(read.limit).ok_or(StorageEnum::HistoryUnavailable)?,
-        max_bytes: crate::constants::SYSTEM_STREAM_PAGE_READ_BYTES,
-    })
+        NonZeroU32::new(read.limit).ok_or(StorageEnum::HistoryUnavailable)?,
+        crate::constants::SYSTEM_STREAM_PAGE_READ_BYTES,
+    ))
 }

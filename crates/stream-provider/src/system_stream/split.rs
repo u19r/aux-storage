@@ -1,12 +1,12 @@
 use std::num::NonZeroU64;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use storage_types::{SystemStreamContractError, SystemStreamPosition, SystemStreamScope};
 
 use crate::system_stream::{SystemStreamLineage, SystemStreamLineageCatalog};
 
 /// Stable identity for one logical split operation.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub struct SystemStreamSplitOperationId(String);
 
 impl SystemStreamSplitOperationId {
@@ -30,7 +30,7 @@ impl SystemStreamSplitOperationId {
 }
 
 /// One child lineage and its initialized, one-based sequence value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SystemStreamSplitChild {
     lineage: SystemStreamLineage,
     initial_sequence: NonZeroU64,
@@ -73,7 +73,7 @@ impl SystemStreamSplitChild {
 }
 
 /// The validated provider input for one logical parent split.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SystemStreamSplitRequest {
     source_scope: SystemStreamScope,
     parent: SystemStreamLineage,
@@ -81,26 +81,13 @@ pub struct SystemStreamSplitRequest {
     operation_id: SystemStreamSplitOperationId,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LineageWire {
     shard_id: String,
     lineage_id: String,
     parent_lineage_id: Option<String>,
     sealed: bool,
-}
-
-impl From<&SystemStreamLineage> for LineageWire {
-    fn from(lineage: &SystemStreamLineage) -> Self {
-        Self {
-            shard_id: lineage.shard_id().as_str().to_string(),
-            lineage_id: lineage.lineage_id().as_str().to_string(),
-            parent_lineage_id: lineage
-                .parent_lineage_id()
-                .map(|parent| parent.as_str().to_string()),
-            sealed: lineage.sealed(),
-        }
-    }
 }
 
 impl TryFrom<LineageWire> for SystemStreamLineage {
@@ -116,14 +103,14 @@ impl TryFrom<LineageWire> for SystemStreamLineage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SplitChildWire {
     lineage: LineageWire,
     initial_sequence: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SplitRequestWire {
     source_scope: SystemStreamScope,
@@ -161,6 +148,12 @@ impl SystemStreamSplitRequest {
         if current_parent != &self.parent || current_parent.sealed() {
             return Err(SystemStreamContractError::BackendContract);
         }
+        // The sealed parent remains in the catalog. Reject before persisting
+        // children that would make the next catalog read fail its size bound.
+        if catalog.len() + self.children.len() > storage_types::SYSTEM_STREAM_CHECKPOINT_MAX_ENTRIES
+        {
+            return Err(SystemStreamContractError::BackendContract);
+        }
         for child in &self.children {
             let child_lineage = child.lineage();
             if catalog.lineage(child_lineage.lineage_id()).is_some()
@@ -173,33 +166,6 @@ impl SystemStreamSplitRequest {
             }
         }
         Ok(())
-    }
-
-    #[must_use]
-    pub fn operation_fingerprint(&self) -> Vec<u8> {
-        let mut fingerprint = Vec::with_capacity(256);
-        push_u8(&mut fingerprint, self.source_scope.version());
-        push_text(&mut fingerprint, self.source_scope.scope_id().as_str());
-        push_u64(&mut fingerprint, self.source_scope.generation());
-        push_lineage(&mut fingerprint, &self.parent);
-        let mut children = [&self.children[0], &self.children[1]];
-        children.sort_unstable_by(|left, right| {
-            left.lineage()
-                .shard_id()
-                .as_str()
-                .cmp(right.lineage().shard_id().as_str())
-                .then_with(|| {
-                    left.lineage()
-                        .lineage_id()
-                        .as_str()
-                        .cmp(right.lineage().lineage_id().as_str())
-                })
-        });
-        for child in children {
-            push_child(&mut fingerprint, child);
-        }
-        push_text(&mut fingerprint, self.operation_id.as_str());
-        fingerprint
     }
 
     #[must_use]
@@ -220,53 +186,6 @@ impl SystemStreamSplitRequest {
     #[must_use]
     pub fn operation_id(&self) -> &SystemStreamSplitOperationId {
         &self.operation_id
-    }
-}
-
-fn push_child(fingerprint: &mut Vec<u8>, child: &SystemStreamSplitChild) {
-    push_lineage(fingerprint, child.lineage());
-    push_u64(fingerprint, child.initial_sequence().get());
-}
-
-fn push_lineage(fingerprint: &mut Vec<u8>, lineage: &SystemStreamLineage) {
-    push_text(fingerprint, lineage.shard_id().as_str());
-    push_text(fingerprint, lineage.lineage_id().as_str());
-    match lineage.parent_lineage_id() {
-        Some(parent) => {
-            push_u8(fingerprint, 1);
-            push_text(fingerprint, parent.as_str());
-        }
-        None => push_u8(fingerprint, 0),
-    }
-    push_u8(fingerprint, u8::from(lineage.sealed()));
-}
-
-fn push_text(fingerprint: &mut Vec<u8>, value: &str) {
-    push_u64(fingerprint, value.len() as u64);
-    fingerprint.extend_from_slice(value.as_bytes());
-}
-
-fn push_u8(fingerprint: &mut Vec<u8>, value: u8) {
-    fingerprint.push(value);
-}
-
-fn push_u64(fingerprint: &mut Vec<u8>, value: u64) {
-    fingerprint.extend_from_slice(&value.to_le_bytes());
-}
-
-impl Serialize for SystemStreamSplitRequest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let children = self.children.each_ref().map(|child| SplitChildWire {
-            lineage: LineageWire::from(child.lineage()),
-            initial_sequence: child.initial_sequence().get(),
-        });
-        SplitRequestWire {
-            source_scope: self.source_scope.clone(),
-            parent: LineageWire::from(&self.parent),
-            children,
-            operation_id: self.operation_id.as_str().to_string(),
-        }
-        .serialize(serializer)
     }
 }
 
@@ -341,7 +260,7 @@ pub enum SystemStreamSplitDisposition {
 /// parent, created both child catalog entries and sequences, and published its
 /// private routing/topology.  The receipt deliberately carries no physical
 /// identifier or unvalidated opaque witness.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SystemStreamSplitResult {
     source_scope: SystemStreamScope,
     operation_id: SystemStreamSplitOperationId,
@@ -423,7 +342,7 @@ impl SystemStreamSplitReceipt {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SplitResultWire {
     source_scope: SystemStreamScope,
@@ -503,23 +422,6 @@ impl SystemStreamSplitResult {
     #[must_use]
     pub const fn disposition(&self) -> SystemStreamSplitDisposition {
         self.disposition
-    }
-}
-
-impl Serialize for SystemStreamSplitResult {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let children = self.children.each_ref().map(|child| SplitChildWire {
-            lineage: LineageWire::from(child.lineage()),
-            initial_sequence: child.initial_sequence().get(),
-        });
-        SplitResultWire {
-            source_scope: self.source_scope.clone(),
-            operation_id: self.operation_id.as_str().to_string(),
-            sealed_parent: LineageWire::from(&self.sealed_parent),
-            children,
-            disposition: self.disposition,
-        }
-        .serialize(serializer)
     }
 }
 

@@ -3,7 +3,7 @@ use crate::{SqlEngine, SqlValue};
 
 fn shape(engine: SqlEngine) -> UpsertShape {
     UpsertShape::try_new(
-        vec!["pk".to_owned(), "sk".to_owned(), "value".to_owned()],
+        vec!["pk".into(), "sk".into(), "value".into()],
         vec![false, engine == SqlEngine::Postgres, false],
         vec!["pk".to_owned(), "sk".to_owned()],
     )
@@ -44,30 +44,43 @@ fn given_two_rows_when_rendered_then_placeholders_and_binds_continue() {
 
 #[test]
 fn given_two_delete_rows_when_rendered_then_placeholders_and_binds_continue() {
-    let shape =
-        DeleteShape::try_new(vec!["pk".to_owned(), "sk".to_owned()], vec![false, false]).unwrap();
-    let (sql, binds) = shape
-        .render(
-            SqlEngine::Sqlite,
-            "relation",
-            vec![
-                vec![
-                    SqlValue::Text("a".to_owned()),
-                    SqlValue::Text("1".to_owned()),
-                ],
-                vec![
-                    SqlValue::Text("b".to_owned()),
-                    SqlValue::Text("2".to_owned()),
-                ],
-            ],
+    for (engine, first, second) in [
+        (SqlEngine::Sqlite, "?1, ?2", "?3, ?4"),
+        (SqlEngine::Turso, "?1, ?2", "?3, ?4"),
+        (
+            SqlEngine::Postgres,
+            "CAST($1 AS BYTEA), CAST($2 AS TEXT)::NUMERIC",
+            "CAST($3 AS BYTEA), CAST($4 AS TEXT)::NUMERIC",
+        ),
+    ] {
+        let shape = DeleteShape::try_new(
+            vec!["pk".to_owned(), "sk".to_owned()],
+            vec![false, engine == SqlEngine::Postgres],
         )
-        .unwrap()
-        .into_parts();
-    assert_eq!(
-        sql,
-        "DELETE FROM \"relation\" WHERE (\"pk\", \"sk\") IN (VALUES (?1, ?2), (?3, ?4))"
-    );
-    assert_eq!(binds.len(), 4);
+        .unwrap();
+        let (sql, binds) = shape
+            .render(
+                engine,
+                "relation",
+                vec![
+                    vec![SqlValue::Blob(vec![1]), SqlValue::Text("2".to_owned())],
+                    vec![SqlValue::Blob(vec![3]), SqlValue::Text("4".to_owned())],
+                ],
+            )
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            sql,
+            format!(
+                "DELETE FROM \"relation\" WHERE (\"pk\", \"sk\") IN (VALUES ({first}), ({second}))"
+            )
+        );
+        assert!(matches!(
+            binds.as_slice(),
+            [SqlValue::Blob(first), SqlValue::Text(second), SqlValue::Blob(third), SqlValue::Text(fourth)]
+                if first == &[1] && second == "2" && third == &[3] && fourth == "4"
+        ));
+    }
 }
 
 #[test]

@@ -8,6 +8,13 @@ struct RecordedMarkerWaves {
 
 #[async_trait::async_trait]
 impl crate::MaintenanceOperations for RecordedMarkerWaves {
+    async fn advance_table_statistics(
+        &self,
+        _: crate::table_statistics::StatisticsCursor,
+    ) -> storage_types::StorageResult<Option<crate::table_statistics::StatisticsCursor>> {
+        unreachable!()
+    }
+
     async fn advance_expiration(
         &self,
         _: crate::maintenance::ExpirationRequest,

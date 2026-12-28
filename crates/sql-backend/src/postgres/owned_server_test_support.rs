@@ -111,6 +111,10 @@ impl OwnedServer {
             .args([
                 "-c",
                 "listen_addresses=",
+                // The fixture DSN always uses this private socket, regardless
+                // of PGPORT.
+                "-p",
+                "5432",
                 "-c",
                 "unix_socket_permissions=0700",
                 "-k",

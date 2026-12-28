@@ -5,13 +5,17 @@ use std::{borrow::Cow, collections::HashMap};
 use serde::Serialize;
 
 pub use crate::constants::{
-    CREATED_AT_ALIAS_ATTR, CREATED_AT_ATTR, ENTITY_TYPE_ATTR, EXPIRES_AT_ALIAS_ATTR,
-    EXPIRES_AT_ATTR, UPDATED_AT_ALIAS_ATTR, UPDATED_AT_ATTR,
+    CREATED_AT_ALIAS_ATTR, CREATED_AT_ATTR, ENTITY_FORMAT_VERSION, ENTITY_FORMAT_VERSION_ATTR,
+    ENTITY_FORMAT_VERSION_NUMBER, ENTITY_TYPE_ATTR, EXPIRES_AT_ALIAS_ATTR, EXPIRES_AT_ATTR,
+    TABLE_STAMP_ATTR, UPDATED_AT_ALIAS_ATTR, UPDATED_AT_ATTR,
 };
 
 /// Keys returned are logical (no tenant id prefix because each tenant has its
-/// own physical table). Implementations should keep pk stable (category token)
-/// and derive sk & optional GSIs at call time.
+/// own physical table). The storage layer, not the entity, binds an item to
+/// its table: in single-table mode `DatabaseManager` stamps every write with
+/// its table and rejects any read item whose stamp names another table (see
+/// [`crate::table_stamp`]). Implementations should keep pk stable (category
+/// token) and derive sk & optional GSIs at call time.
 pub trait SingleTableEntity {
     const STORAGE_ENTITY_TYPE: &'static str;
     const ENTITY_TYPE: &'static str = Self::STORAGE_ENTITY_TYPE;
@@ -285,17 +289,33 @@ use crate::{AttributeValue, TryIntoWireItem, WireItem};
 pub fn to_wire_entity<T: SingleTableEntity + TryIntoWireItem>(
     entity: &T,
 ) -> Result<WireEntity, crate::ConversionError> {
-    let payload = entity
-        .try_into_wire_item()
-        .map_err(|err| crate::ConversionError::Serialization(err.to_string()))?;
+    let metadata = entity_metadata(entity).collect::<EntityMetadata<'_>>();
+    let item = encode_entity_item(entity.try_into_wire_item(), &metadata)?;
+    Ok(WireEntity::new::<T>(item))
+}
+
+/// Inline room for the primary key attributes and two GSI pairs.
+type EntityMetadata<'a> = smallvec::SmallVec<[(&'static str, Cow<'a, str>); 8]>;
+
+/// The entity-independent half of [`to_wire_entity`], kept out of its generic
+/// body so each entity type instantiates only its key accessors.
+fn encode_entity_item(
+    payload: crate::StorageResult<WireItem>,
+    metadata: &[(&'static str, Cow<'_, str>)],
+) -> Result<WireItem, crate::ConversionError> {
+    let serialization =
+        |err: &dyn std::fmt::Display| crate::ConversionError::Serialization(err.to_string());
+    let payload = payload.map_err(|err| serialization(&err))?;
     let payload_data = payload
         .dynamo_json_bytes()
-        .map_err(|err| crate::ConversionError::Serialization(err.to_string()))?;
-    let metadata_data = serde_json::to_vec(&SingleTableMetadata(entity))
-        .map_err(|err| crate::ConversionError::Serialization(err.to_string()))?;
-    let bytes = crate::wire_item::attributes::merge_attribute_bytes(&payload_data, &metadata_data)
-        .map_err(|err| crate::ConversionError::Serialization(err.to_string()))?;
-    Ok(WireEntity::new::<T>(WireItem::dynamo_json(bytes)))
+        .map_err(|err| serialization(&err))?;
+    let bytes = crate::wire_item::attributes::merge_entity_bytes(
+        &payload_data,
+        metadata,
+        (ENTITY_FORMAT_VERSION_ATTR, ENTITY_FORMAT_VERSION_NUMBER),
+    )
+    .map_err(|err| serialization(&err))?;
+    Ok(WireItem::dynamo_json(bytes))
 }
 
 /// Encode an entity as a logical wire item for callers that do not own a
@@ -357,10 +377,22 @@ pub fn to_attribute_map<T: SingleTableEntity + Serialize>(
             crate::attribute_value_from_json_value(value).map(|value| (name, value))
         })
         .collect::<Result<crate::AttributeMap, _>>()?;
+    if let Some(name) = [ENTITY_FORMAT_VERSION_ATTR, TABLE_STAMP_ATTR]
+        .into_iter()
+        .find(|name| attributes.contains_key(name))
+    {
+        return Err(crate::ConversionError::Serialization(format!(
+            "entity field `{name}` uses a storage-owned attribute name"
+        )));
+    }
     normalize_timestamp_aliases(&mut attributes);
     for (name, value) in entity_metadata(entity) {
         attributes.insert(name, AttributeValue::S(value.into_owned()));
     }
+    attributes.insert(
+        ENTITY_FORMAT_VERSION_ATTR,
+        AttributeValue::N(ENTITY_FORMAT_VERSION_NUMBER.to_owned()),
+    );
     attributes.order_single_table_attributes(T::INDEXERS);
     Ok(attributes)
 }
@@ -379,25 +411,6 @@ fn normalize_timestamp_aliases(attributes: &mut crate::AttributeMap) {
     }
 }
 
-struct SingleTableMetadata<'a, T>(&'a T);
-
-#[derive(Serialize)]
-struct MetadataString<'a> {
-    #[serde(rename = "S")]
-    value: &'a str,
-}
-
-impl<T: SingleTableEntity> Serialize for SingleTableMetadata<'_, T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap as _;
-        let mut map = serializer.serialize_map(None)?;
-        for (name, value) in entity_metadata(self.0) {
-            map.serialize_entry(name, &MetadataString { value: &value })?;
-        }
-        map.end()
-    }
-}
-
 fn entity_metadata<T: SingleTableEntity>(
     entity: &T,
 ) -> impl Iterator<Item = (&'static str, Cow<'_, str>)> {
@@ -407,11 +420,11 @@ fn entity_metadata<T: SingleTableEntity>(
         (ENTITY_TYPE_ATTR, Cow::Borrowed(T::ENTITY_TYPE)),
     ];
     let secondary = [
-        ("gsi1pk", "gsi1sk", entity.gsi1()),
-        ("gsi2pk", "gsi2sk", entity.gsi2()),
-        ("gsi3pk", "gsi3sk", entity.gsi3()),
-        ("gsi4pk", "gsi4sk", entity.gsi4()),
-        ("gsi5pk", "gsi5sk", entity.gsi5()),
+        ("g1p", "g1s", entity.gsi1()),
+        ("g2p", "g2s", entity.gsi2()),
+        ("g3p", "g3s", entity.gsi3()),
+        ("g4p", "g4s", entity.gsi4()),
+        ("g5p", "g5s", entity.gsi5()),
     ];
     primary
         .into_iter()
@@ -420,6 +433,17 @@ fn entity_metadata<T: SingleTableEntity>(
                 [(pk, Cow::Owned(partition)), (sk, Cow::Owned(sort))]
             })
         }))
+}
+
+/// Reject a stored entity whose format version is absent or not current.
+/// `raw` is the scalar text of [`ENTITY_FORMAT_VERSION_ATTR`].
+pub fn verify_entity_format_version(raw: Option<&str>) -> crate::StorageResult<()> {
+    if raw == Some(ENTITY_FORMAT_VERSION_NUMBER) {
+        return Ok(());
+    }
+    Err(crate::StorageError::internal(
+        "unsupported stored entity format version",
+    ))
 }
 
 #[must_use]

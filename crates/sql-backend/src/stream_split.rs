@@ -1,5 +1,7 @@
 //! Physical SQL rows for one shared SystemStream split decision.
 
+use std::borrow::Cow;
+
 use storage_provider::SYSTEM_STREAM_SNAPSHOT_BYTES;
 use storage_types::{ReadProtection, StorageEnum, StorageError, StorageResult, storage_serde};
 use stream_provider::{
@@ -8,6 +10,7 @@ use stream_provider::{
 
 use crate::{
     SqlAttempt, SqlEngine, SqlLayout, SqlStatement, SqlValue,
+    sql_template::sql_template,
     stream_history::{decode_history_page, history_statement},
 };
 
@@ -18,11 +21,9 @@ pub(crate) async fn read_split_state<A: SqlAttempt>(
     operation_id: &SystemStreamSplitOperationId,
 ) -> StorageResult<(SystemStreamHistory, Option<SystemStreamSplitReceipt>)> {
     let receipt = SqlStatement::new(
-        format!(
-            "SELECT receipt_blob FROM {relation_sys_system_stream_splits} WHERE scope_key = \
-             'system' AND operation_id = {}",
-            engine.engine().placeholder(1),
-            relation_sys_system_stream_splits = engine.relation_name("sys_system_stream_splits"),
+        sql_template!(engine,
+            "SELECT receipt_blob FROM " ["sys_system_stream_splits"],
+            " WHERE scope_key = 'system' AND operation_id = " {1},
         ),
         vec![SqlValue::Text(operation_id.as_str().to_owned())],
     );
@@ -68,19 +69,17 @@ pub(crate) async fn write_split<A: SqlAttempt>(
     let parent = split.sealed_parent();
     let generation = i64::try_from(scope.generation()).map_err(|_| unavailable())?;
     let sealed_after = i64::try_from(receipt.sealed_after_offset).map_err(|_| unavailable())?;
-    let mut parent_check = String::new();
+    let mut parent_check = Cow::Borrowed("");
     let mut parent_params = vec![
         SqlValue::Integer(sealed_after),
         SqlValue::Text(parent.shard_id().as_str().to_owned()),
         SqlValue::Text(parent.lineage_id().as_str().to_owned()),
     ];
     if engine.engine() != SqlEngine::Postgres {
-        parent_check = format!(
-            " AND EXISTS (SELECT 1 FROM {} WHERE scope_key = 'system' AND shard_id = {} AND \
-             next_offset = {})",
-            engine.relation_name("sys_system_stream_sequences"),
-            engine.engine().placeholder(4),
-            engine.engine().placeholder(5),
+        parent_check = sql_template!(engine,
+            " AND EXISTS (SELECT 1 FROM " ["sys_system_stream_sequences"],
+            " WHERE scope_key = 'system' AND shard_id = " {4}, " AND next_offset = " {5},
+            ")",
         );
         parent_params.extend([
             SqlValue::Text(parent.shard_id().as_str().to_owned()),
@@ -103,16 +102,11 @@ pub(crate) async fn write_split<A: SqlAttempt>(
         let lineage = child.lineage();
         let initial = i64::try_from(child.initial_sequence().get()).map_err(|_| unavailable())?;
         writes.push(SqlStatement::new(
-            format!(
-                "INSERT INTO {relation_sys_system_stream_lineage} (scope_key, shard_id, \
-                 lineage_id, parent_lineage_id, sealed, initial_sequence) VALUES ('system', {}, \
-                 {}, {}, FALSE, {})",
-                engine.engine().placeholder(1),
-                engine.engine().placeholder(2),
-                engine.engine().placeholder(3),
-                engine.engine().placeholder(4),
-                relation_sys_system_stream_lineage =
-                    engine.relation_name("sys_system_stream_lineage"),
+            sql_template!(engine,
+                "INSERT INTO " ["sys_system_stream_lineage"],
+                " (scope_key, shard_id, lineage_id, parent_lineage_id, sealed, \
+                 initial_sequence) VALUES ('system', " {1},
+                ", " {2}, ", " {3}, ", FALSE, " {4}, ")",
             ),
             vec![
                 SqlValue::Text(lineage.shard_id().as_str().to_owned()),
@@ -125,13 +119,9 @@ pub(crate) async fn write_split<A: SqlAttempt>(
             continue;
         }
         writes.push(SqlStatement::new(
-            format!(
-                "INSERT INTO {relation_sys_system_stream_sequences} (scope_key, shard_id, \
-                 next_offset) VALUES ('system', {}, {})",
-                engine.engine().placeholder(1),
-                engine.engine().placeholder(2),
-                relation_sys_system_stream_sequences =
-                    engine.relation_name("sys_system_stream_sequences"),
+            sql_template!(engine,
+                "INSERT INTO " ["sys_system_stream_sequences"],
+                " (scope_key, shard_id, next_offset) VALUES ('system', " {1}, ", " {2}, ")",
             ),
             vec![
                 SqlValue::Text(lineage.shard_id().as_str().to_owned()),
@@ -140,12 +130,10 @@ pub(crate) async fn write_split<A: SqlAttempt>(
         ));
     }
     writes.push(SqlStatement::new(
-        format!(
-            "INSERT INTO {relation_sys_system_stream_splits} (scope_key, operation_id, \
-             receipt_blob) VALUES ('system', {}, {})",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            relation_sys_system_stream_splits = engine.relation_name("sys_system_stream_splits"),
+        sql_template!(engine,
+            "INSERT INTO " ["sys_system_stream_splits"],
+            " (scope_key, operation_id, receipt_blob) VALUES ('system', " {1}, ", " {2},
+            ")",
         ),
         vec![
             SqlValue::Text(split.operation_id().as_str().to_owned()),
@@ -157,12 +145,10 @@ pub(crate) async fn write_split<A: SqlAttempt>(
     // tail read. Later writers observe the new route after acquiring their
     // compatible lock.
     writes.push(SqlStatement::new(
-        format!(
-            "UPDATE {relation_sys_system_stream_scope} SET scope_id = scope_id WHERE scope_key = \
-             'system' AND scope_id = {} AND generation = {}",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            relation_sys_system_stream_scope = engine.relation_name("sys_system_stream_scope"),
+        sql_template!(engine,
+            "UPDATE " ["sys_system_stream_scope"],
+            " SET scope_id = scope_id WHERE scope_key = 'system' AND scope_id = " {1},
+            " AND generation = " {2},
         ),
         vec![
             SqlValue::Text(scope.scope_id().as_str().to_owned()),

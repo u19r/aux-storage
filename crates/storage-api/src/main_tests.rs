@@ -1,39 +1,100 @@
-use std::{sync::Mutex, time::Duration};
-
-use axum::Router;
-use storage_types::{StorageEnum, StorageError, context::WrappedError as _};
+use axum::{Router, routing::get};
+use storage_types::{StorageEnum, context::WrappedError as _};
 use tokio::net::TcpListener;
 
-use crate::service::{
-    poll_server_with_readiness, run_after_listener_ready, runtime_worker_threads,
-    spawn_http_server, stop_http_server,
+use crate::{
+    service::runtime_worker_threads,
+    service_host::{
+        ListenerSpec, ListenerTransport, bind_listeners, poll_server_with_readiness, serve,
+        wait_for_listener,
+    },
 };
 
+fn listener(router: Router) -> ListenerSpec {
+    ListenerSpec {
+        address: "127.0.0.1:0".parse().unwrap(),
+        router,
+        transport: ListenerTransport::Tcp,
+    }
+}
+
 #[tokio::test]
-async fn deferred_startup_runs_after_server_is_actively_polled() {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let (server_task, server_ready, server_shutdown) =
-        spawn_http_server(listener, Router::new(), Duration::from_secs(1));
-    let events = Mutex::new(Vec::from(["constructed"]));
-
-    run_after_listener_ready(server_ready, async {
-        assert!(
-            !server_task.is_finished(),
-            "listener readiness must be observed while server task is serving"
-        );
-        events.lock().expect("event lock").push("ready_check");
-        Ok(())
-    })
+async fn dedicated_listener_serves_only_its_router_and_both_drain() {
+    let listeners = bind_listeners(vec![
+        listener(Router::new().route("/primary", get(|| async { "primary" }))),
+        listener(Router::new().route("/admin", get(|| async { "admin" }))),
+    ])
     .await
-    .expect("deferred startup");
+    .unwrap();
+    let primary = listeners[0].address;
+    let admin = listeners[1].address;
+    let startup = async {
+        let client = reqwest::Client::new();
+        for (address, own, other) in [(primary, "primary", "admin"), (admin, "admin", "primary")] {
+            let response = client
+                .get(format!("http://{address}/{own}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.text().await.unwrap(), own);
+            let response = client
+                .get(format!("http://{address}/{other}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        }
+        Ok(())
+    };
+    serve(listeners, startup, std::time::Duration::ZERO, None)
+        .await
+        .unwrap();
+    for address in [primary, admin] {
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+    }
+}
 
-    assert_eq!(
-        *events.lock().expect("event lock"),
-        ["constructed", "ready_check"]
-    );
-    stop_http_server(server_task, server_shutdown).await;
+#[tokio::test]
+async fn failed_deferred_startup_stops_every_server_before_returning_error() {
+    let listeners = bind_listeners(vec![listener(Router::new()), listener(Router::new())])
+        .await
+        .unwrap();
+    let addresses = [listeners[0].address, listeners[1].address];
+    let startup = async {
+        for address in addresses {
+            tokio::net::TcpStream::connect(address).await.unwrap();
+        }
+        Err(storage_types::StorageError::internal(
+            "readiness check failed",
+        ))
+    };
+    let error = serve(listeners, startup, std::time::Duration::ZERO, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("readiness check failed"));
+    for address in addresses {
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn failed_dedicated_bind_releases_the_primary_socket() {
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = primary.local_addr().unwrap();
+    drop(primary);
+    let specs = vec![
+        ListenerSpec {
+            address,
+            ..listener(Router::new())
+        },
+        ListenerSpec {
+            address: occupied.local_addr().unwrap(),
+            ..listener(Router::new())
+        },
+    ];
+    assert!(bind_listeners(specs).await.is_err());
+    let _rebound = TcpListener::bind(address).await.unwrap();
 }
 
 #[tokio::test]
@@ -49,11 +110,9 @@ async fn failed_server_does_not_signal_listener_readiness() {
         .await
     });
 
-    let error = run_after_listener_ready(ready_rx, async {
-        panic!("startup action must not run after an immediately failed server");
-    })
-    .await
-    .expect_err("failed server must be reported before startup action");
+    let error = wait_for_listener(ready_rx)
+        .await
+        .expect_err("failed server must be reported before startup action");
     let StorageEnum::InternalServerError { message } = error.to_enum() else {
         panic!("unexpected readiness error: {error:?}");
     };
@@ -62,26 +121,6 @@ async fn failed_server_does_not_signal_listener_readiness() {
         "unexpected readiness error: {message}"
     );
     assert!(server_task.await.expect("server task join").is_err());
-}
-
-#[tokio::test]
-async fn failed_deferred_startup_stops_server_before_returning_error() {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let (server_task, server_ready, server_shutdown) =
-        spawn_http_server(listener, Router::new(), Duration::from_secs(1));
-
-    let error = run_after_listener_ready(server_ready, async {
-        Err(StorageError::internal("readiness check failed"))
-    })
-    .await
-    .expect_err("deferred startup failure");
-    assert!(matches!(
-        error.to_enum(),
-        StorageEnum::InternalServerError { .. }
-    ));
-    stop_http_server(server_task, server_shutdown).await;
 }
 
 #[test]

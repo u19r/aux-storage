@@ -127,7 +127,7 @@ fn given_checked_maintenance_key_when_absence_accepted_then_no_request_owner_is_
         AttributeValue::S("tenant".into()),
     )]);
     storage_types::validate_transact_key(&table.info, &key).unwrap();
-    key.normalize_numbers_for_write();
+    key.normalize_for_write();
     let key_buffer = match key.get("pk").unwrap() {
         AttributeValue::S(value) => value.as_ptr(),
         _ => unreachable!(),

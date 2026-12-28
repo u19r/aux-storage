@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+use queue::QueueSlot as _;
+
 use crate::queue_wake_audit::{CallResult, SlotValues, changed_slots, judge};
 
 fn stamp(n: u8) -> Vec<u8> {
@@ -74,6 +76,6 @@ fn given_wake_queue_names_when_chosen_then_four_distinct_slots() {
     let distinct: BTreeSet<u16> = queues.iter().map(|(_, slot)| *slot).collect();
     assert_eq!(distinct.len(), 4);
     for (name, slot) in &queues {
-        assert_eq!(*slot, queue::QueueWakeSlot::of_queue(name).index());
+        assert_eq!(*slot, queue::WakeSlot::of_queue(name).index());
     }
 }

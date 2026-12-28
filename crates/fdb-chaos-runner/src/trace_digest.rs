@@ -6,7 +6,7 @@
 //! run that differs only in observed data also changes the digest.
 //! It leaves out the attributes that `fdbserver` fills from real time or from
 //! its non-deterministic generator (`DateTime`, `RealTime`, `ID`, `RandomId`),
-//! and the memory sample events, which follow the real allocator.
+//! and the memory sample and counter events, which follow the real allocator.
 
 use std::{
     fs,
@@ -16,11 +16,12 @@ use std::{
 use sha2::{Digest as _, Sha256};
 
 /// Trace events that report the real allocator, not the simulated cluster.
-const NON_SIMULATED_EVENT_TYPES: [&str; 4] = [
+const NON_SIMULATED_EVENT_TYPES: [&str; 5] = [
     "GetMagazineSample",
     "HugeArenaSample",
     "MemSample",
     "MemSampleSummary",
+    "SimpleCounters",
 ];
 
 /// Attributes that `fdbserver` fills from the real machine.

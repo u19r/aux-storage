@@ -489,6 +489,343 @@ impl PostgresAttempt {
     /// The observer boundary after a COMMIT answer. A withheld write answer is
     /// unknown; a read commits nothing, so its withheld answer is a known
     /// failure (`observe_commit_boundary` classifies by mode).
+    async fn finish_counted_writes(
+        &mut self,
+        statements: Vec<crate::SqlCountedWrite>,
+        page_bytes: Option<NonZeroUsize>,
+    ) -> StorageResult<Result<Vec<SqlQueryPage>, crate::SqlWriteBatchFailure>> {
+        self.mode
+            .capability()
+            .require_write()
+            .inspect_err(|error| self.settlement.reject_error(error))?;
+        self.require_usable()?;
+        let call = self.settlement.begin_call()?;
+        let admitted = (|| {
+            if page_bytes.is_some_and(|limit| limit.get() < 16) {
+                return Err(storage_types::AttemptFailure::CAPACITY.into());
+            }
+            self.settlement.charge_calls(statements.len())?;
+            let page_count = page_bytes.map_or(0, |_| statements.len());
+            let mut buffers = storage_types::try_vec_with_capacity(page_count)?;
+            let pages = storage_types::try_vec_with_capacity(page_count)?;
+            for counted in &statements {
+                let statement = counted.statement();
+                statement.charge_work(&self.settlement)?;
+                super::input_limits::require_statement_input(statement, ReadProtection::Snapshot)?;
+                if page_bytes.is_some() {
+                    let values = storage_types::try_vec_with_capacity(2)?;
+                    let mut page = SqlQueryPage::new();
+                    page.rows
+                        .try_reserve_exact(1)
+                        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+                    buffers.push((page, values));
+                }
+                // Both entry points admit the same fixed count reply before
+                // DML.
+                self.settlement.charge_data(
+                    16 + 2 * std::mem::size_of::<crate::SqlValue>()
+                        + std::mem::size_of::<crate::SqlRow>(),
+                )?;
+            }
+            Ok((buffers, pages))
+        })();
+        let (buffers, mut pages) = call.complete(admitted)?;
+        let mut input = statements.into_iter();
+        let mut prepared = storage_types::try_vec_with_capacity(input.len())
+            .map_err(StorageError::from)
+            .inspect_err(|error| self.settlement.reject_error(error))?;
+        // All checked binds and result buffers exist before the first mutation.
+        // Preparation remains bounded, including when more than one window is
+        // needed.
+        while !input.as_slice().is_empty() {
+            let call = self.settlement.begin_call()?;
+            let native = self.statements()?;
+            let mut results = join_all(input.by_ref().take(POSTGRES_PIPELINE_STATEMENTS).map(
+                |counted| {
+                    let (statement, assertion_error) = counted.into_parts();
+                    let native = &native;
+                    async move {
+                        native
+                            .prepare_query(statement, ReadProtection::Snapshot)
+                            .await
+                            .map(|statement| (statement, assertion_error))
+                    }
+                },
+            ))
+            .await;
+            if let Some(index) = pipeline_failure_index(&results)
+                && let Err(error) = results.remove(index)
+            {
+                let statement_index = prepared.len() + index;
+                let is_native = error.is_native();
+                let error = error.report(NativeOperation::SqlQuery);
+                drop(call);
+                self.abort_with(&error).await;
+                return if is_native {
+                    Ok(Err(crate::SqlWriteBatchFailure::Other {
+                        statement_index,
+                        error,
+                    }))
+                } else {
+                    Err(error)
+                };
+            }
+            let checked = results.into_iter().filter_map(Result::ok).try_for_each(
+                |(statement, assertion_error)| {
+                    prepared.push(native.check_counted(statement, assertion_error)?);
+                    Ok(())
+                },
+            );
+            call.complete(checked)?;
+        }
+        let mut buffers = buffers.into_iter();
+        let mut offset = 0;
+        let mut needs_begin = matches!(self.state, NativeState::Idle);
+        // Empty accepted writes still settle the native attempt exactly once.
+        loop {
+            let end = (offset + POSTGRES_PIPELINE_STATEMENTS).min(prepared.len());
+            let last = end == prepared.len();
+            let call = self.settlement.begin_call()?;
+            let wave = match census_wave(self.fault_probe.as_deref(), &self.client, || {
+                let mut sql = Vec::with_capacity(end - offset + 2);
+                if needs_begin {
+                    sql.push(crate::SqlWaveStatement::plain(self.mode.begin_sql()));
+                }
+                sql.extend(
+                    prepared[offset..end]
+                        .iter()
+                        .map(|statement| crate::SqlWaveStatement::plain(statement.sql())),
+                );
+                if last {
+                    sql.push(crate::SqlWaveStatement::plain("COMMIT"));
+                }
+                sql
+            })
+            .await
+            {
+                Ok(wave) => wave,
+                Err(error) => return call.complete(Err(error)),
+            };
+            if last
+                && let Some(observer) = self.lifecycle.observer()
+                && let Err(error) = observe_commit_boundary(
+                    observer,
+                    CommitBoundary::BeforeCommit,
+                    self.attempt_mode(),
+                )
+                .await
+            {
+                PostgresWave::end(wave);
+                drop(call);
+                self.abort_with(&error).await;
+                return Err(error);
+            }
+            let lifecycle = Arc::clone(&self.lifecycle);
+            let submitted = needs_begin
+                .then(|| self.begin_statement())
+                .transpose()
+                .and_then(|begin| {
+                    if last {
+                        // The one commit-submission point: this wave carries
+                        // COMMIT.
+                        lifecycle
+                            .submit_commit(&self.deadline)
+                            .map(|ticket| (begin, Some(ticket)))
+                    } else {
+                        Ok((begin, None))
+                    }
+                });
+            let (begin, ticket) = match submitted {
+                Ok(submitted) => submitted,
+                Err(error) => {
+                    PostgresWave::end(wave);
+                    drop(call);
+                    return Err(self.fail_terminal(error));
+                }
+            };
+            self.state = NativeState::InFlight;
+            let native = self.statements()?;
+            let (begun, mut results, commit) = futures::join!(
+                self.send_wave_begin(begin.as_deref()),
+                join_all(
+                    prepared[offset..end]
+                        .iter()
+                        .map(|statement| native.query_counted(statement))
+                ),
+                async {
+                    if last {
+                        let stream = self
+                            .client()
+                            .map_err(NativeCommitError::from)?
+                            .simple_query_raw("COMMIT")
+                            .await
+                            .map_err(|error| commit_error(&error))?;
+                        futures::pin_mut!(stream);
+                        let mut completed = false;
+                        while let Some(message) = stream
+                            .try_next()
+                            .await
+                            .map_err(|error| commit_error(&error))?
+                        {
+                            completed |= matches!(
+                                message,
+                                tokio_postgres::SimpleQueryMessage::CommandComplete(_)
+                            );
+                        }
+                        if completed {
+                            Ok(Some(()))
+                        } else {
+                            Err(NativeCommitError::Unproven {
+                                reason: "Postgres commit returned no completion",
+                                cause: None,
+                            })
+                        }
+                    } else {
+                        Ok::<_, NativeCommitError>(None)
+                    }
+                },
+            );
+            PostgresWave::end(wave);
+            if let Err(error) = begun {
+                drop(call);
+                // A failed BEGIN reply cannot show how a sent COMMIT ended.
+                return Err(self.fail_terminal(missing_answer(&self.lifecycle, error)));
+            }
+            // tokio-postgres hides the COMMIT tag. A server error reply in
+            // this wave aborted the transaction before COMMIT ran, so COMMIT
+            // could only roll back, whether or not its own reply arrived: a
+            // known abort, settled as not committed.
+            let rolled_back = last
+                && !matches!(commit, Ok(None))
+                && results.iter().any(|result| {
+                    result.as_ref().is_err_and(|error| {
+                        error.is_server_error()
+                            || matches!(error, super::error::PostgresCallError::CountAssertion(_))
+                    })
+                });
+            let commit = if rolled_back {
+                Err(NativeCommitError::NotCommitted(NativeCause {
+                    engine: NativeEngine::Postgres,
+                    code: NativeCode::Named("ROLLBACK"),
+                    phase: NativeCallPhase::Commit,
+                }))
+            } else {
+                commit
+            };
+            let commit = match ticket {
+                Some(ticket) => ticket.settle(commit),
+                None => commit.map_err(|error| classify_commit(false, error)),
+            };
+            if let Err(error) = commit
+                && !rolled_back
+            {
+                drop(call);
+                return Err(self.fail_answered_commit(error));
+            }
+            if last
+                && !rolled_back
+                && let Err(error) = qualify_commit(self.client()?)
+            {
+                drop(call);
+                return Err(self.fail_terminal(error));
+            }
+            if last && !rolled_back {
+                if let Some(probe) = self.fault_probe.as_deref() {
+                    probe.observe(crate::SqlNativeEvent::Commit);
+                }
+                if let Err(error) = self.after_commit_boundary().await {
+                    drop(call);
+                    self.settlement.reject_error(&error);
+                    self.state = NativeState::Ended {
+                        cause: Some(error.clone()),
+                        clean: false,
+                    };
+                    return Err(error);
+                }
+            }
+            if let Some(index) = pipeline_failure_index(&results)
+                && let Err(error) = results.swap_remove(index)
+            {
+                let statement_index = offset + index;
+                let is_assertion =
+                    matches!(error, super::error::PostgresCallError::CountAssertion(_));
+                let is_native = error.is_native();
+                let is_server_error = error.is_server_error();
+                let error = error.report(NativeOperation::SqlQuery);
+                drop(call);
+                if last {
+                    // A local statement failure (a client-side decode) with no
+                    // server abort does not undo a COMMIT that completed.
+                    let local_after_commit = !rolled_back && !is_native && !is_assertion;
+                    if (is_native && !is_server_error) || local_after_commit {
+                        // A missing statement reply after COMMIT was sent, or
+                        // a statement failure that cannot show the COMMIT
+                        // rolled back.
+                        let error = StorageError::commit_unknown(if local_after_commit {
+                            "Postgres terminal statement result could not be checked after COMMIT"
+                        } else {
+                            "Postgres terminal statement reply was not acknowledged"
+                        });
+                        self.settlement.reject_error(&error);
+                        self.state = NativeState::Ended {
+                            cause: Some(error.clone()),
+                            clean: false,
+                        };
+                        return Err(error);
+                    }
+                    // The server aborted the transaction and answered COMMIT.
+                    self.settlement.reject_error(&error);
+                    self.state = NativeState::Ended {
+                        cause: (is_server_error || is_assertion).then(|| error.clone()),
+                        clean: true,
+                    };
+                } else {
+                    self.state = NativeState::Open;
+                    self.abort_with(&error).await;
+                }
+                return if is_assertion {
+                    Ok(Err(crate::SqlWriteBatchFailure::CountAssertion {
+                        statement_index,
+                        error,
+                    }))
+                } else if is_native {
+                    Ok(Err(crate::SqlWriteBatchFailure::Other {
+                        statement_index,
+                        error,
+                    }))
+                } else {
+                    Err(error)
+                };
+            }
+            self.state = if last {
+                NativeState::Committed
+            } else {
+                NativeState::Open
+            };
+            call.complete(Ok(()))?;
+            if let Some(max_bytes) = page_bytes {
+                for count in results.into_iter().filter_map(Result::ok) {
+                    let (mut page, mut values) = buffers.next().ok_or_else(|| {
+                        let error = StorageError::internal(
+                            "Postgres counted write result has no reserved buffer",
+                        );
+                        self.settlement.reject_error(&error);
+                        error
+                    })?;
+                    values.extend(count.into_iter().map(crate::SqlValue::Integer));
+                    page.push(crate::SqlRow::new(values), max_bytes)
+                        .inspect_err(|error| self.settlement.reject_error(error))?;
+                    pages.push(page);
+                }
+            }
+            if last {
+                return Ok(Ok(pages));
+            }
+            needs_begin = false;
+            offset = end;
+        }
+    }
+
     async fn after_commit_boundary(&self) -> StorageResult<()> {
         let Some(observer) = self.lifecycle.observer() else {
             return Ok(());
@@ -631,10 +968,8 @@ impl SqlAttempt for PostgresAttempt {
             if self.mode.capability() != storage_types::AttemptMode::ReadOnly {
                 return Err(StorageError::internal("final read requires ReadOnly"));
             }
-            let mut input = Vec::new();
-            input
-                .try_reserve_exact(statements.len().saturating_add(1))
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+            let mut input =
+                storage_types::try_vec_with_capacity(statements.len().saturating_add(1))?;
             input.push((observation, ReadProtection::Snapshot));
             input.extend(statements);
             self.settlement.charge_calls(input.len())?;
@@ -817,355 +1152,18 @@ impl SqlAttempt for PostgresAttempt {
         statements: Vec<crate::SqlCountedWrite>,
         max_bytes: NonZeroUsize,
     ) -> StorageResult<Result<Vec<SqlQueryPage>, crate::SqlWriteBatchFailure>> {
-        self.mode
-            .capability()
-            .require_write()
-            .inspect_err(|error| self.settlement.reject_error(error))?;
-        self.require_usable()?;
-        let call = self.settlement.begin_call()?;
-        let admitted = (|| {
-            if max_bytes.get() < 16 {
-                return Err(storage_types::AttemptFailure::CAPACITY.into());
-            }
-            self.settlement.charge_calls(statements.len())?;
-            let mut input = Vec::new();
-            let mut factories = Vec::new();
-            let mut buffers = Vec::new();
-            let mut pages = Vec::new();
-            factories
-                .try_reserve_exact(statements.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            input
-                .try_reserve_exact(statements.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            buffers
-                .try_reserve_exact(statements.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            pages
-                .try_reserve_exact(statements.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            for counted in statements {
-                let (statement, factory) = counted.into_parts();
-                statement.charge_work(&self.settlement)?;
-                super::input_limits::require_statement_input(&statement, ReadProtection::Snapshot)?;
-                let mut values = Vec::new();
-                values
-                    .try_reserve_exact(2)
-                    .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                let mut page = SqlQueryPage::new();
-                page.rows
-                    .try_reserve_exact(1)
-                    .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                // The only result is two integers and one fixed row. Charge it
-                // before DML, rather than discovering capacity after COMMIT.
-                self.settlement.charge_data(
-                    16 + 2 * std::mem::size_of::<crate::SqlValue>()
-                        + std::mem::size_of::<crate::SqlRow>(),
-                )?;
-                input.push((statement, ReadProtection::Snapshot));
-                factories.push(factory);
-                buffers.push((page, values));
-            }
-            Ok((input, factories, buffers, pages))
-        })();
-        let (input, factories, buffers, mut pages) = call.complete(admitted)?;
-        let mut input = input.into_iter();
-        let mut prepared = Vec::new();
-        prepared
-            .try_reserve_exact(factories.len())
-            .map_err(|_| StorageError::from(storage_types::AttemptFailure::CAPACITY))
-            .inspect_err(|error| self.settlement.reject_error(error))?;
-        // All checked binds and result buffers exist before the first mutation.
-        // Preparation remains bounded, including when more than one window is
-        // needed.
-        loop {
-            let batch = input
-                .by_ref()
-                .take(POSTGRES_PIPELINE_STATEMENTS)
-                .collect::<Vec<_>>();
-            if batch.is_empty() {
-                break;
-            }
-            let call = self.settlement.begin_call()?;
-            let native = self.statements()?;
-            let mut results = native.prepare_window(batch).await;
-            if let Some(index) = pipeline_failure_index(&results)
-                && let Err(error) = results.remove(index)
-            {
-                let statement_index = prepared.len() + index;
-                let is_native = error.is_native();
-                let error = error.report(NativeOperation::SqlQuery);
-                drop(call);
-                self.abort_with(&error).await;
-                return if is_native {
-                    Ok(Err(crate::SqlWriteBatchFailure::Other {
-                        statement_index,
-                        error,
-                    }))
-                } else {
-                    Err(error)
-                };
-            }
-            let checked = results
-                .into_iter()
-                .filter_map(Result::ok)
-                .map(|statement| native.check_counted(statement))
-                .collect::<StorageResult<Vec<_>>>();
-            prepared.extend(call.complete(checked)?);
-        }
-        let mut buffers = buffers.into_iter();
-        let mut offset = 0;
-        let mut needs_begin = matches!(self.state, NativeState::Idle);
-        // Empty accepted writes still settle the native attempt exactly once.
-        loop {
-            let end = (offset + POSTGRES_PIPELINE_STATEMENTS).min(prepared.len());
-            let last = end == prepared.len();
-            let call = self.settlement.begin_call()?;
-            let wave = match census_wave(self.fault_probe.as_deref(), &self.client, || {
-                let mut sql = Vec::with_capacity(end - offset + 2);
-                if needs_begin {
-                    sql.push(crate::SqlWaveStatement::plain(self.mode.begin_sql()));
-                }
-                sql.extend(
-                    prepared[offset..end]
-                        .iter()
-                        .map(|statement| crate::SqlWaveStatement::plain(statement.sql())),
-                );
-                if last {
-                    sql.push(crate::SqlWaveStatement::plain("COMMIT"));
-                }
-                sql
-            })
+        self.finish_counted_writes(statements, Some(max_bytes))
             .await
-            {
-                Ok(wave) => wave,
-                Err(error) => return call.complete(Err(error)),
-            };
-            if last
-                && let Some(observer) = self.lifecycle.observer()
-                && let Err(error) = observe_commit_boundary(
-                    observer,
-                    CommitBoundary::BeforeCommit,
-                    self.attempt_mode(),
-                )
-                .await
-            {
-                PostgresWave::end(wave);
-                drop(call);
-                self.abort_with(&error).await;
-                return Err(error);
-            }
-            let lifecycle = Arc::clone(&self.lifecycle);
-            let submitted = needs_begin
-                .then(|| self.begin_statement())
-                .transpose()
-                .and_then(|begin| {
-                    if last {
-                        // The one commit-submission point: this wave carries
-                        // COMMIT.
-                        lifecycle
-                            .submit_commit(&self.deadline)
-                            .map(|ticket| (begin, Some(ticket)))
-                    } else {
-                        Ok((begin, None))
-                    }
-                });
-            let (begin, ticket) = match submitted {
-                Ok(submitted) => submitted,
-                Err(error) => {
-                    PostgresWave::end(wave);
-                    drop(call);
-                    return Err(self.fail_terminal(error));
-                }
-            };
-            self.state = NativeState::InFlight;
-            let native = self.statements()?;
-            let (begun, mut results, commit) = futures::join!(
-                self.send_wave_begin(begin.as_deref()),
-                join_all(
-                    prepared[offset..end]
-                        .iter()
-                        .zip(&factories[offset..end])
-                        .map(|(statement, factory)| native.query_counted(statement, *factory))
-                ),
-                async {
-                    if last {
-                        let stream = self
-                            .client()
-                            .map_err(NativeCommitError::from)?
-                            .simple_query_raw("COMMIT")
-                            .await
-                            .map_err(|error| commit_error(&error))?;
-                        futures::pin_mut!(stream);
-                        let mut completed = false;
-                        while let Some(message) = stream
-                            .try_next()
-                            .await
-                            .map_err(|error| commit_error(&error))?
-                        {
-                            completed |= matches!(
-                                message,
-                                tokio_postgres::SimpleQueryMessage::CommandComplete(_)
-                            );
-                        }
-                        if completed {
-                            Ok(Some(()))
-                        } else {
-                            Err(NativeCommitError::Unproven {
-                                reason: "Postgres commit returned no completion",
-                                cause: None,
-                            })
-                        }
-                    } else {
-                        Ok::<_, NativeCommitError>(None)
-                    }
-                },
-            );
-            PostgresWave::end(wave);
-            if let Err(error) = begun {
-                drop(call);
-                // A failed BEGIN reply cannot show how a sent COMMIT ended.
-                return Err(self.fail_terminal(missing_answer(&self.lifecycle, error)));
-            }
-            // tokio-postgres hides the COMMIT tag. A server error reply in
-            // this wave aborted the transaction before COMMIT ran, so COMMIT
-            // could only roll back, whether or not its own reply arrived: a
-            // known abort, settled as not committed.
-            let rolled_back = last
-                && !matches!(commit, Ok(None))
-                && results.iter().any(|result| {
-                    result.as_ref().is_err_and(|error| {
-                        error.is_server_error()
-                            || matches!(error, super::error::PostgresCallError::CountAssertion(_))
-                    })
-                });
-            let commit = if rolled_back {
-                Err(NativeCommitError::NotCommitted(NativeCause {
-                    engine: NativeEngine::Postgres,
-                    code: NativeCode::Named("ROLLBACK"),
-                    phase: NativeCallPhase::Commit,
-                }))
-            } else {
-                commit
-            };
-            let commit = match ticket {
-                Some(ticket) => ticket.settle(commit),
-                None => commit.map_err(|error| classify_commit(false, error)),
-            };
-            if let Err(error) = commit
-                && !rolled_back
-            {
-                drop(call);
-                return Err(self.fail_answered_commit(error));
-            }
-            if last
-                && !rolled_back
-                && let Err(error) = qualify_commit(self.client()?)
-            {
-                drop(call);
-                return Err(self.fail_terminal(error));
-            }
-            if last && !rolled_back {
-                if let Some(probe) = self.fault_probe.as_deref() {
-                    probe.observe(crate::SqlNativeEvent::Commit);
-                }
-                if let Err(error) = self.after_commit_boundary().await {
-                    drop(call);
-                    self.settlement.reject_error(&error);
-                    self.state = NativeState::Ended {
-                        cause: Some(error.clone()),
-                        clean: false,
-                    };
-                    return Err(error);
-                }
-            }
-            let failure = pipeline_failure_index(&results).and_then(|index| {
-                let error = std::mem::replace(&mut results[index], Ok([0, 1])).err()?;
-                let is_assertion =
-                    matches!(error, super::error::PostgresCallError::CountAssertion(_));
-                let is_native = error.is_native();
-                let is_server_error = error.is_server_error();
-                Some((
-                    offset + index,
-                    is_assertion,
-                    is_native,
-                    is_server_error,
-                    error.report(NativeOperation::SqlQuery),
-                ))
-            });
-            if let Some((statement_index, is_assertion, is_native, is_server_error, error)) =
-                failure
-            {
-                drop(call);
-                if last {
-                    // A local statement failure (a client-side decode) with no
-                    // server abort does not undo a COMMIT that completed.
-                    let local_after_commit = !rolled_back && !is_native && !is_assertion;
-                    if (is_native && !is_server_error) || local_after_commit {
-                        // A missing statement reply after COMMIT was sent, or
-                        // a statement failure that cannot show the COMMIT
-                        // rolled back.
-                        let error = StorageError::commit_unknown(if local_after_commit {
-                            "Postgres terminal statement result could not be checked after COMMIT"
-                        } else {
-                            "Postgres terminal statement reply was not acknowledged"
-                        });
-                        self.settlement.reject_error(&error);
-                        self.state = NativeState::Ended {
-                            cause: Some(error.clone()),
-                            clean: false,
-                        };
-                        return Err(error);
-                    }
-                    // The server aborted the transaction and answered COMMIT.
-                    self.settlement.reject_error(&error);
-                    self.state = NativeState::Ended {
-                        cause: (is_server_error || is_assertion).then(|| error.clone()),
-                        clean: true,
-                    };
-                } else {
-                    self.state = NativeState::Open;
-                    self.abort_with(&error).await;
-                }
-                return if is_assertion {
-                    Ok(Err(crate::SqlWriteBatchFailure::CountAssertion {
-                        statement_index,
-                        error,
-                    }))
-                } else if is_native {
-                    Ok(Err(crate::SqlWriteBatchFailure::Other {
-                        statement_index,
-                        error,
-                    }))
-                } else {
-                    Err(error)
-                };
-            }
-            self.state = if last {
-                NativeState::Committed
-            } else {
-                NativeState::Open
-            };
-            call.complete(Ok(()))?;
-            for count in results.into_iter().filter_map(Result::ok) {
-                let (mut page, mut values) = buffers.next().ok_or_else(|| {
-                    let error = StorageError::internal(
-                        "Postgres counted write result has no reserved buffer",
-                    );
-                    self.settlement.reject_error(&error);
-                    error
-                })?;
-                values.extend(count.into_iter().map(crate::SqlValue::Integer));
-                page.push(crate::SqlRow::new(values), max_bytes)
-                    .inspect_err(|error| self.settlement.reject_error(error))?;
-                pages.push(page);
-            }
-            if last {
-                return Ok(Ok(pages));
-            }
-            needs_begin = false;
-            offset = end;
-        }
+    }
+
+    async fn commit_counted_writes(
+        &mut self,
+        statements: Vec<crate::SqlCountedWrite>,
+    ) -> StorageResult<()> {
+        self.finish_counted_writes(statements, None)
+            .await?
+            .map(drop)
+            .map_err(crate::SqlWriteBatchFailure::into_error)
     }
 
     async fn query_batch_open(
@@ -1189,11 +1187,7 @@ impl SqlAttempt for PostgresAttempt {
                 protection.validate(self.mode.capability())?;
                 super::input_limits::require_statement_input(statement, *protection)?;
             }
-            let mut pages = Vec::new();
-            pages
-                .try_reserve_exact(statements.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            Ok(pages)
+            storage_types::try_vec_with_capacity(statements.len()).map_err(StorageError::from)
         })();
         let mut pages = call.complete(admitted)?;
         let mut input = statements.into_iter();
@@ -1219,7 +1213,8 @@ impl SqlAttempt for PostgresAttempt {
                     sql.extend(batch.iter().map(|(statement, protection)| {
                         crate::SqlWaveStatement {
                             sql: statement.sql(),
-                            lock_suffix: super::statements::query_protection_suffix(*protection),
+                            lock_suffix: crate::SqlEngine::Postgres
+                                .query_protection_suffix(*protection),
                         }
                     }));
                     sql
@@ -1311,7 +1306,7 @@ impl SqlAttempt for PostgresAttempt {
         let wave = match census_wave(self.fault_probe.as_deref(), &self.client, || {
             self.wave_statements([crate::SqlWaveStatement {
                 sql: statement.sql(),
-                lock_suffix: super::statements::query_protection_suffix(protection),
+                lock_suffix: crate::SqlEngine::Postgres.query_protection_suffix(protection),
             }])
         })
         .await
@@ -1363,19 +1358,15 @@ impl SqlAttempt for PostgresAttempt {
         self.require_usable()?;
         let call = self.settlement.begin_call()?;
         let admitted = (|| {
-            self.settlement.charge_calls(statements.len())?;
-            for (statement, _) in &statements {
-                statement.charge_work(&self.settlement)?;
-            }
+            SqlStatement::charge_batch_work(
+                &self.settlement,
+                statements.iter().map(|(statement, _)| statement),
+            )?;
             for (statement, protection) in &statements {
                 protection.validate(self.mode.capability())?;
                 super::input_limits::require_statement_input(statement, *protection)?;
             }
-            let mut pages = Vec::new();
-            pages
-                .try_reserve_exact(statements.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            Ok(pages)
+            storage_types::try_vec_with_capacity(statements.len()).map_err(StorageError::from)
         })();
         let mut pages: Vec<SqlQueryPage> = match admitted {
             Ok(pages) => pages,
@@ -1398,7 +1389,8 @@ impl SqlAttempt for PostgresAttempt {
                 self.wave_statements(batch.iter().map(|(statement, protection)| {
                     crate::SqlWaveStatement {
                         sql: statement.sql(),
-                        lock_suffix: super::statements::query_protection_suffix(*protection),
+                        lock_suffix: crate::SqlEngine::Postgres
+                            .query_protection_suffix(*protection),
                     }
                 }))
             })
@@ -1431,9 +1423,7 @@ impl SqlAttempt for PostgresAttempt {
                 Err(error) => return call.complete(Err(error)),
             }
         }
-        let charged = pages
-            .iter()
-            .try_for_each(|page| page.charge_work(&self.settlement));
+        let charged = SqlQueryPage::charge_batch_work(&pages, &self.settlement);
         call.complete(charged.map(|()| pages))
     }
 
@@ -1492,19 +1482,12 @@ impl SqlAttempt for PostgresAttempt {
         self.require_usable()?;
         let call = self.settlement.begin_call()?;
         let admitted = (|| {
-            self.settlement.charge_calls(statements.len())?;
-            for statement in &statements {
-                statement.charge_work(&self.settlement)?;
-            }
+            SqlStatement::charge_batch_work(&self.settlement, statements.iter())?;
             self.mode.capability().require_write()?;
             for statement in &statements {
                 super::input_limits::require_statement_input(statement, ReadProtection::Snapshot)?;
             }
-            let mut changed = Vec::new();
-            changed
-                .try_reserve_exact(statements.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            Ok(changed)
+            storage_types::try_vec_with_capacity(statements.len()).map_err(StorageError::from)
         })();
         let mut changed: Vec<u64> = match admitted {
             Ok(changed) => changed,
@@ -1565,11 +1548,7 @@ impl SqlAttempt for PostgresAttempt {
                 Err(error) => return call.complete(Err(error)),
             }
         }
-        let charged = changed
-            .len()
-            .checked_mul(std::mem::size_of::<u64>())
-            .ok_or_else(|| StorageError::from(storage_types::AttemptFailure::CAPACITY))
-            .and_then(|bytes| self.settlement.charge_data(bytes));
+        let charged = SqlStatement::charge_write_counts(&self.settlement, changed.len());
         call.complete(charged.map(|()| changed))
     }
 }

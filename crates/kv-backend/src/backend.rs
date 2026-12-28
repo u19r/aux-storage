@@ -6,9 +6,9 @@ pub use storage_types::{AttemptMode, ReadProtection};
 use storage_types::{AttemptRequest, StorageError, StorageResult};
 
 use crate::{
-    KvMutation, KvRange, KvRangePage, KvVersionstampedMutation,
+    KvMutation, KvRange, KvRangePage, KvVersionstampedMutation, KvWriteConflicts,
     mutation_preparation::{expand_mutations, expand_versionstamped_puts},
-    value_hydration::resolve_values_with_layouts,
+    value_hydration::{resolve_point_values, resolve_values},
     value_layout::{load_value_heads, resolve_pages},
 };
 
@@ -24,6 +24,13 @@ pub enum KvTopology {
 /// Default methods apply one value layout to point reads, ranges, streams,
 /// jobs, and writes on both KV providers.
 pub trait KvAttempt: Send + Sync {
+    fn native_map_query_get(
+        &mut self,
+        _plan: Option<storage_provider::MappedQueryGet>,
+    ) -> StorageResult<()> {
+        Ok(())
+    }
+
     fn settlement(&self) -> &storage_types::NativeAttemptSettlement;
 
     fn reject_settlement(&mut self) {
@@ -72,10 +79,15 @@ pub trait KvAttempt: Send + Sync {
         None
     }
 
-    /// Protect catalog keys whose values the caller trusts from a cache
-    /// validated at this attempt's catalog version, without reading them: a
-    /// later commit to any of them aborts this attempt. Engines whose catalog
-    /// version read already conflicts (or that serialize writers) need none.
+    /// Whether this attempt needs explicit protection for validated
+    /// observations.
+    fn requires_conflict_protection(&self) -> bool {
+        true
+    }
+
+    /// Protect keys observed through a validated catalog or a covering
+    /// index without re-reading them. A later commit to any of them aborts
+    /// this attempt. Engines that serialize writers need no extra work.
     /// No I/O.
     fn native_protect_reads(&mut self, keys: &[Vec<u8>], ranges: &[KvRange]) -> StorageResult<()> {
         let _ = (keys, ranges);
@@ -144,8 +156,7 @@ pub trait KvAttempt: Send + Sync {
         allowance: crate::KvValueAllowance,
     ) -> impl Future<Output = StorageResult<Option<Vec<u8>>>> + Send {
         async move {
-            let call = self.settlement().begin_call()?;
-            let result = async {
+            storage_types::with_native_call!(self.settlement(), async {
                 let keys = [copy_native_key(key)?];
                 let mut values = self.native_get_batch(&keys, protection, allowance).await?;
                 if values.len() != 1 {
@@ -154,9 +165,7 @@ pub trait KvAttempt: Send + Sync {
                     ));
                 }
                 Ok(values.pop().flatten())
-            }
-            .await;
-            call.complete(result)
+            })
         }
     }
 
@@ -170,10 +179,19 @@ pub trait KvAttempt: Send + Sync {
         &self,
         begin: &[u8],
         end: &[u8],
+        reverse: bool,
         protection: ReadProtection,
     ) -> impl Future<Output = StorageResult<Option<Vec<u8>>>> + Send;
 
-    fn native_stage(&mut self, changes: Vec<KvMutation>) -> StorageResult<()>;
+    fn native_stage(&mut self, changes: Vec<KvMutation>) -> StorageResult<()> {
+        self.native_stage_with_conflicts(changes, KvWriteConflicts::All)
+    }
+
+    fn native_stage_with_conflicts(
+        &mut self,
+        changes: Vec<KvMutation>,
+        conflicts: KvWriteConflicts,
+    ) -> StorageResult<()>;
 
     fn native_stage_versionstamped(
         &mut self,
@@ -238,6 +256,13 @@ pub trait KvAttempt: Send + Sync {
         }
     }
 
+    /// One ordered inventory of physical point and range reads on this
+    /// transaction.
+    fn native_read_wave(
+        &mut self,
+        requests: &[crate::NativeRead],
+    ) -> impl Future<Output = StorageResult<Vec<crate::NativeReadResult>>> + Send;
+
     fn native_scan_batch(
         &self,
         ranges: Vec<KvRange>,
@@ -265,22 +290,17 @@ pub trait KvAttempt: Send + Sync {
     ) -> impl Future<Output = StorageResult<Option<Vec<u8>>>> + Send {
         async move {
             let call = self.settlement().begin_call()?;
-            let result = (async move {
-                let mut copied = Vec::new();
-                copied
-                    .try_reserve_exact(key.len())
-                    .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+            let result = async move {
+                let mut copied = storage_types::try_vec_with_capacity(key.len())?;
                 copied.extend_from_slice(key);
-                let mut keys = Vec::new();
-                keys.try_reserve_exact(1)
-                    .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+                let mut keys = storage_types::try_vec_with_capacity(1)?;
                 keys.push(copied);
                 let values = self.get_batch_admitted(keys, protection, allowance).await?;
                 let [value] = values
                     .try_into()
                     .map_err(|_| StorageError::internal("one KV value was not returned"))?;
                 Ok(value)
-            })
+            }
             .await;
             call.complete(result)
         }
@@ -413,10 +433,7 @@ pub trait KvAttempt: Send + Sync {
                         .map(|(_, key, value)| (key, value))
                         .collect();
                     let allowance = crate::KvValueAllowance::for_unqualified_values(indexes.len());
-                    let resolved = crate::value_hydration::resolve_values_with_layouts(
-                        self, inputs, protection, allowance, None,
-                    )
-                    .await?;
+                    let resolved = resolve_values(self, inputs, protection, allowance).await?;
                     for (index, (_, value)) in indexes.into_iter().zip(resolved) {
                         output[index] = value;
                     }
@@ -440,10 +457,7 @@ pub trait KvAttempt: Send + Sync {
         async move {
             let call = self.settlement().begin_call()?;
             let result = async {
-                let mut output = Vec::new();
-                output
-                    .try_reserve_exact(keys.len())
-                    .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+                let mut output = storage_types::try_vec_with_capacity(keys.len())?;
                 let allowance = crate::KvValueAllowance::for_unqualified_values(keys.len())
                     .for_head_reads(keys.len())?;
                 for row in load_value_heads(self, &keys, protection, allowance).await? {
@@ -489,11 +503,10 @@ pub trait KvAttempt: Send + Sync {
                     allowance,
                 },
             )
-            .await
-            .inspect_err(|error| {
+            .await;
+            call.complete(result.inspect_err(|error| {
                 trace_native_failure(self.backend_engine(), NativeOperation::KvGetBatch, error)
-            });
-            call.complete(result)
+            }))
         }
     }
 
@@ -542,7 +555,7 @@ pub trait KvAttempt: Send + Sync {
 
     fn get_batch_admitted_with_layouts(
         &self,
-        keys: Vec<Vec<u8>>,
+        mut keys: Vec<Vec<u8>>,
         protection: ReadProtection,
         allowance: crate::KvValueAllowance,
         layouts: Option<&mut Vec<(Vec<u8>, bool)>>,
@@ -551,23 +564,10 @@ pub trait KvAttempt: Send + Sync {
             let call = self.settlement().begin_call()?;
             let result = async {
                 let heads = allowance.for_head_reads(keys.len())?;
-                let mut inputs = Vec::new();
-                let mut output = Vec::new();
-                inputs
-                    .try_reserve_exact(keys.len())
-                    .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                output
-                    .try_reserve_exact(keys.len())
-                    .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                let raw = load_value_heads(self, &keys, protection, heads).await?;
-                inputs.extend(keys.into_iter().zip(raw));
-                for (_, value) in
-                    resolve_values_with_layouts(self, inputs, protection, allowance, layouts)
-                        .await?
-                {
-                    output.push(value);
-                }
-                Ok(output)
+                let mut values = load_value_heads(self, &keys, protection, heads).await?;
+                resolve_point_values(self, &mut keys, &mut values, protection, allowance, layouts)
+                    .await?;
+                Ok(values)
             }
             .await;
             call.complete(result.inspect_err(|error| {
@@ -583,7 +583,7 @@ pub trait KvAttempt: Send + Sync {
         protection: ReadProtection,
     ) -> impl Future<Output = StorageResult<bool>> + Send {
         async move {
-            self.first_key_in_range(begin, end, protection)
+            self.first_key_in_range(begin, end, false, protection)
                 .await
                 .map(|key| key.is_some())
         }
@@ -593,6 +593,7 @@ pub trait KvAttempt: Send + Sync {
         &self,
         begin: &[u8],
         end: &[u8],
+        reverse: bool,
         protection: ReadProtection,
     ) -> impl Future<Output = StorageResult<Option<Vec<u8>>>> + Send {
         async move {
@@ -606,7 +607,8 @@ pub trait KvAttempt: Send + Sync {
                 }) {
                     return Err(error);
                 }
-                self.native_first_key_in_range(begin, end, protection).await
+                self.native_first_key_in_range(begin, end, reverse, protection)
+                    .await
             }
             .await;
             call.complete(result.inspect_err(|error| {
@@ -622,12 +624,12 @@ pub trait KvAttempt: Send + Sync {
     ) -> impl Future<Output = StorageResult<KvRangePage>> + Send {
         async move {
             let call = self.settlement().begin_call()?;
-            let result = (crate::value_layout::load_page(
+            let result = crate::value_layout::load_page(
                 self,
                 range,
                 protection,
                 crate::value_layout::PageValueLayout::Chunkable,
-            ))
+            )
             .await;
             call.complete(result)
         }
@@ -643,12 +645,12 @@ pub trait KvAttempt: Send + Sync {
     ) -> impl Future<Output = StorageResult<KvRangePage>> + Send {
         async move {
             let call = self.settlement().begin_call()?;
-            let result = (crate::value_layout::load_page(
+            let result = crate::value_layout::load_page(
                 self,
                 range,
                 protection,
                 crate::value_layout::PageValueLayout::Unchunked(maximum_value_bytes),
-            ))
+            )
             .await;
             call.complete(result)
         }
@@ -686,6 +688,15 @@ pub trait KvAttempt: Send + Sync {
         changes: Vec<KvMutation>,
         layouts: &mut [(Vec<u8>, bool)],
     ) -> StorageResult<()> {
+        self.stage_mutations(changes, layouts, KvWriteConflicts::All)
+    }
+
+    fn stage_mutations(
+        &mut self,
+        changes: Vec<KvMutation>,
+        layouts: &mut [(Vec<u8>, bool)],
+        conflicts: KvWriteConflicts,
+    ) -> StorageResult<()> {
         let backend = self.backend_engine();
         let result = (|| {
             self.settlement().require_open()?;
@@ -699,7 +710,7 @@ pub trait KvAttempt: Send + Sync {
             }) {
                 return Err(error);
             }
-            self.native_stage(physical)
+            self.native_stage_with_conflicts(physical, conflicts)
         })();
         if let Err(error) = &result {
             self.settlement().reject_error(error);
@@ -819,7 +830,10 @@ pub trait KvBackend: Send + Sync {
     fn topology(&self) -> KvTopology;
 
     /// The process board of a store shared by processes (FoundationDB, N1b).
-    fn queue_wake_board(&self) -> Option<std::sync::Arc<queue_provider::QueueWakeBoard>> {
+    fn wake_board(
+        &self,
+        _family: storage_types::WakeFamily,
+    ) -> Option<std::sync::Arc<storage_common::wake::WakeBoard>> {
         None
     }
 
@@ -836,14 +850,12 @@ pub trait KvBackend: Send + Sync {
             + Send
             + 'static;
 
-    /// Return the committed 10-byte versionstamp after the lent attempt
-    /// settles, or None when the native commit acknowledges no writes. Only
-    /// a backend with native versionstamped keys implements it.
-    fn with_versionstamped_attempt<R, F>(
+    /// Return the native versions available after this attempt settles.
+    fn with_committed_attempt<R, F>(
         &self,
         request: AttemptRequest,
         operation: F,
-    ) -> impl Future<Output = StorageResult<(R, Option<[u8; 10]>)>> + Send
+    ) -> impl Future<Output = StorageResult<(R, storage_types::NativeCommit)>> + Send
     where
         R: Send + 'static,
         F: for<'a> FnOnce(&'a mut Self::Attempt) -> BoxFuture<'a, StorageResult<R>>
@@ -853,20 +865,14 @@ pub trait KvBackend: Send + Sync {
 
 /// Reserve complete channel-owned addresses before native dispatch.
 pub(crate) fn copy_native_key(key: &[u8]) -> StorageResult<Vec<u8>> {
-    let mut owned = Vec::new();
-    owned
-        .try_reserve_exact(key.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut owned = storage_types::try_vec_with_capacity(key.len())?;
     owned.extend_from_slice(key);
     Ok(owned)
 }
 
 #[cfg(feature = "rocksdb")]
 pub(crate) fn copy_native_keys(keys: &[Vec<u8>]) -> StorageResult<Vec<Vec<u8>>> {
-    let mut owned = Vec::new();
-    owned
-        .try_reserve_exact(keys.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut owned = storage_types::try_vec_with_capacity(keys.len())?;
     for key in keys {
         owned.push(copy_native_key(key)?);
     }

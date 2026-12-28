@@ -15,10 +15,7 @@ pub(super) fn encode_record(record: &DurableRecord) -> StorageResult<Vec<u8>> {
     let size = INFRASTRUCTURE_RECORD_HEADER_BYTES
         .checked_add(record.bytes.len())
         .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut bytes = storage_types::try_vec_with_capacity(size)?;
     bytes.extend_from_slice(&u64::from(record.revision).to_be_bytes());
     bytes.extend_from_slice(&record.bytes);
     Ok(bytes)
@@ -61,10 +58,7 @@ pub(super) fn decode_records<'a>(
     }
     limits.check_batch(count, 0)?;
     let mut used_bytes = 0usize;
-    let mut records = Vec::new();
-    records
-        .try_reserve_exact(count)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut records = storage_types::try_vec_with_capacity(count)?;
     for (key, bytes) in keys.zip(values) {
         let record = bytes
             .map(|bytes| decode_record(DurableRecordKey::try_from(key)?, bytes))
@@ -90,10 +84,7 @@ pub(super) fn decode_revisions(
     limits: InfrastructureLimits,
 ) -> StorageResult<Vec<Option<storage_types::Revision>>> {
     limits.check_batch(values.len(), 0)?;
-    let mut revisions = Vec::new();
-    revisions
-        .try_reserve_exact(values.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut revisions = storage_types::try_vec_with_capacity(values.len())?;
     for value in values {
         revisions.push(
             value

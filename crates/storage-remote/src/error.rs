@@ -93,10 +93,13 @@ pub fn classify_error_response(
             .map(decode_cancellation_reason)
             .collect::<Option<Vec<_>>>()
         {
-            Some(reasons) => (
-                StorageError::from(StorageEnum::TransactionCanceled { reasons }),
-                false,
-            ),
+            Some(reasons) => {
+                let error = StorageError::from(StorageEnum::TransactionCanceled { reasons });
+                // A cancellation made only of conflicts is a known abort that
+                // may succeed when repeated, like TransactionConflictException.
+                let retryable = error.is_transaction_conflict_cancellation();
+                (error, retryable)
+            }
             None => (
                 StorageError::from(StorageEnum::AwsService {
                     code: Some("TransactionCanceledException".to_string()),
@@ -112,6 +115,7 @@ pub fn classify_error_response(
         Some("IdempotentParameterMismatchException") => {
             (StorageError::idempotent_parameter_mismatch(), false)
         }
+        Some("ExpiredIteratorException") => (StorageEnum::ExpiredIterator.into(), false),
         Some("TrimmedDataAccessException") => (StorageEnum::TrimmedDataAccess.into(), false),
         Some("NotLeaderException") => (
             StorageError::from(StorageEnum::AwsService {
@@ -133,12 +137,31 @@ pub fn classify_error_response(
                 )
             }
         }
-        Some("ResourceInUseException") => (
-            StorageError::from(StorageEnum::TableAlreadyExists {
-                name: table_name.clone(),
-            }),
-            false,
-        ),
+        Some("ResourceInUseException")
+            if message == storage_types::DYNAMODB_TABLE_INDEX_BUSY_MESSAGE =>
+        {
+            (StorageEnum::TableIndexInProgress.into(), false)
+        }
+        Some("ResourceInUseException") => {
+            let error = if let Some(name) = message.strip_prefix(
+                "Attempt to change a resource which is still in use: Table is being created: ",
+            ) {
+                StorageEnum::TableBeingCreated {
+                    name: name.to_owned(),
+                }
+            } else if let Some(name) = message.strip_prefix(
+                "Attempt to change a resource which is still in use: Table is being deleted: ",
+            ) {
+                StorageEnum::TableBeingDeleted {
+                    name: name.to_owned(),
+                }
+            } else {
+                StorageEnum::TableAlreadyExists {
+                    name: table_name.clone(),
+                }
+            };
+            (error.into(), false)
+        }
         Some("TableNotFoundException") => {
             if let Some(table_name) = parse_dynamodb_table_not_found_message(&message) {
                 (StorageError::table_not_found(&table_name), false)

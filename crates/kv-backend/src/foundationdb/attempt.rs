@@ -15,6 +15,7 @@ use super::{
     error::{commit_error, map_operation_error},
     input_limits::NativeInputLimits,
     input_preparation::PreparedRange,
+    mapped,
 };
 use crate::{
     AttemptMode, KvAttempt, KvMutation, KvRange, KvRangePage, KvVersionstampedMutation,
@@ -47,14 +48,15 @@ impl NativeDeadline {
 /// One scoped native transaction. All physical keys carry the configured
 /// prefix, which is removed again before the KV family sees a range result.
 pub struct FoundationDbAttempt {
-    settlement: storage_types::NativeAttemptSettlement,
-    transaction: Transaction,
-    input_limits: NativeInputLimits,
+    pub(super) settlement: storage_types::NativeAttemptSettlement,
+    pub(super) transaction: Transaction,
+    mapping: Option<Box<mapped::Mapping>>,
+    pub(super) input_limits: NativeInputLimits,
     read_slots: tokio::sync::Semaphore,
-    mode: AttemptMode,
+    pub(super) mode: AttemptMode,
     catalog: crate::native_catalog::NativeCatalogState,
-    catalog_pipeline: super::catalog_pipeline::CatalogVersionPipeline,
-    fault_probe: Option<Arc<dyn crate::KvFaultProbe>>,
+    pub(super) catalog_pipeline: super::catalog_pipeline::CatalogVersionPipeline,
+    pub(super) fault_probe: Option<Arc<dyn crate::KvFaultProbe>>,
     /// The first read fetches the read version: one more wave.
     read_version_observed: std::sync::atomic::AtomicBool,
     requested_cached_read_version: bool,
@@ -76,13 +78,17 @@ impl FoundationDbAttempt {
         Self {
             settlement: storage_types::NativeAttemptSettlement::new(limits),
             transaction,
+            mapping: None,
             input_limits: NativeInputLimits::new(prefix),
             read_slots: tokio::sync::Semaphore::new(FOUNDATIONDB_PIPELINE_REQUESTS),
             mode,
             catalog: Default::default(),
             catalog_pipeline: Default::default(),
             fault_probe,
-            read_version_observed: std::sync::atomic::AtomicBool::new(false),
+            read_version_observed: std::sync::atomic::AtomicBool::new(matches!(
+                read_version,
+                storage_types::ReadVersionPolicy::Pinned(_)
+            )),
             requested_cached_read_version: read_version == storage_types::ReadVersionPolicy::Cached,
         }
     }
@@ -193,11 +199,20 @@ impl FoundationDbAttempt {
             .map_err(committed_version_unavailable)
     }
 
+    pub(super) async fn read_version(&self) -> StorageResult<storage_types::ReadVersion> {
+        let version = self
+            .transaction
+            .get_read_version()
+            .await
+            .map_err(map_operation_error)?;
+        storage_types::ReadVersion::try_new(version)
+    }
+
     pub(super) async fn commit_versionstamped(
         self,
         deadline: &NativeDeadline,
         lifecycle: &AttemptLifecycle,
-    ) -> StorageResult<Option<[u8; 10]>> {
+    ) -> StorageResult<(i64, Option<[u8; 10]>)> {
         let stamp = self.transaction.get_versionstamp();
         let (settled, _) = self.submit_commit(deadline, lifecycle).await?;
         let version = settled.committed_version().map_err(|_| {
@@ -206,7 +221,7 @@ impl FoundationDbAttempt {
             )
         })?;
         if version == -1 {
-            return Ok(None);
+            return Ok((version, None));
         }
         let committed =
             match settle_or_drop(deadline.clock.as_ref(), deadline.deadline, stamp).await {
@@ -217,15 +232,20 @@ impl FoundationDbAttempt {
                     ));
                 }
             };
-        committed.as_ref().try_into().map(Some).map_err(|_| {
-            StorageError::commit_unknown("FoundationDB committed with an invalid versionstamp")
-        })
+        committed
+            .as_ref()
+            .try_into()
+            .map(|stamp| (version, Some(stamp)))
+            .map_err(|_| {
+                StorageError::commit_unknown("FoundationDB committed with an invalid versionstamp")
+            })
     }
 
     async fn load_first_key(
         &self,
         begin: &[u8],
         end: &[u8],
+        reverse: bool,
         protection: ReadProtection,
     ) -> StorageResult<Option<Vec<u8>>> {
         let snapshot = self.snapshot(protection)?;
@@ -239,7 +259,11 @@ impl FoundationDbAttempt {
         if begin >= end {
             return Ok(None);
         }
-        let selector = foundationdb::KeySelector::first_greater_or_equal(begin.as_slice());
+        let selector = if reverse {
+            foundationdb::KeySelector::last_less_than(end.as_slice())
+        } else {
+            foundationdb::KeySelector::first_greater_or_equal(begin.as_slice())
+        };
         let wave =
             KvWaveScope::start(self.fault_probe.as_deref(), crate::KvWaveKind::FirstKey, 1).await?;
         let _read = self.acquire_read().await?;
@@ -258,7 +282,9 @@ impl FoundationDbAttempt {
 
     /// The `\xff/metadataVersion` read with its accounting, without a wave of
     /// its own: the caller holds a read permit inside its wave.
-    async fn read_metadata_version(&self) -> StorageResult<Option<storage_types::CatalogVersion>> {
+    pub(super) async fn read_metadata_version(
+        &self,
+    ) -> StorageResult<Option<storage_types::CatalogVersion>> {
         let key = crate::constants::FOUNDATIONDB_METADATA_VERSION_KEY;
         self.transaction
             .set_option(foundationdb::options::TransactionOption::ReadSystemKeys)
@@ -303,7 +329,7 @@ impl FoundationDbAttempt {
             .transpose()
     }
 
-    async fn acquire_read(&self) -> StorageResult<tokio::sync::SemaphorePermit<'_>> {
+    pub(super) async fn acquire_read(&self) -> StorageResult<tokio::sync::SemaphorePermit<'_>> {
         let permit = self
             .read_slots
             .acquire()
@@ -335,6 +361,13 @@ impl FoundationDbAttempt {
         let call = self.settlement.begin_call()?;
         let result = async {
             crate::work_admission::NativeReadWork::from(&self.settlement).charge_keys(keys)?;
+            if let Some(mapping) = &self.mapping
+                && let Some(values) = mapping.take_children(keys, &mut allowance)?
+            {
+                crate::work_admission::NativeReadWork::from(&self.settlement)
+                    .charge_values(&values)?;
+                return Ok(values);
+            }
             if let Some(probe) = self.fault_probe.as_deref() {
                 for conflict in [true, false] {
                     observe_reads(
@@ -348,18 +381,16 @@ impl FoundationDbAttempt {
                     );
                 }
             }
+            let count = keys.len();
             let keys = self.input_limits.prepare_points(keys)?;
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(keys.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+            let mut values = storage_types::try_vec_with_capacity(count)?;
             // Every point read of the call is submitted in the first poll; one
             // permit covers the whole call, so the batch is one native wave.
             let carry_catalog = self.catalog_pipeline.take_request();
             let wave = KvWaveScope::start(
                 self.fault_probe.as_deref(),
                 crate::KvWaveKind::GetBatch,
-                keys.len() + usize::from(carry_catalog),
+                count + usize::from(carry_catalog),
             )
             .await?;
             let (results, catalog) = {
@@ -393,19 +424,9 @@ impl FoundationDbAttempt {
             if let Some(observation) = catalog {
                 self.catalog_pipeline.record(observation);
             }
-            let probe = self.fault_probe.as_deref();
-            for result in results {
+            for (key, result) in keys.iter().zip(results) {
                 let value = result?;
-                if let Some(probe) = probe {
-                    probe.observe(crate::KvNativeEvent::ReturnedData {
-                        rows: usize::from(value.is_some()),
-                        bytes: value.as_ref().map_or(0, |bytes| bytes.len()),
-                    });
-                }
-                if let Some(bytes) = &value {
-                    NativeInputLimits::observed_value(bytes.as_ref())?;
-                }
-                values.push(allowance.copy_value(value.as_ref().map(|bytes| bytes.as_ref()))?);
+                values.push(self.copy_point(key, value.as_deref(), &mut allowance)?);
             }
             crate::work_admission::NativeReadWork::from(&self.settlement).charge_values(&values)?;
             observe_keys_read(self.fault_probe.as_deref(), &values);
@@ -413,6 +434,28 @@ impl FoundationDbAttempt {
         }
         .await;
         call.complete(result)
+    }
+
+    pub(super) fn copy_point(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        allowance: &mut crate::KvValueAllowance,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        if let Some(probe) = self.fault_probe.as_deref() {
+            probe.observe(crate::KvNativeEvent::ReturnedData {
+                rows: usize::from(value.is_some()),
+                bytes: value.map_or(0, <[u8]>::len),
+            });
+        }
+        if let Some(bytes) = value {
+            NativeInputLimits::observed_value(bytes)?;
+        }
+        let logical = self.input_limits.logical_key(key)?;
+        let head = value
+            .map(|bytes| super::value_tuple::decode_head(logical, bytes))
+            .transpose()?;
+        allowance.own_value(head)
     }
 
     fn snapshot(&self, protection: ReadProtection) -> StorageResult<bool> {
@@ -438,7 +481,7 @@ impl FoundationDbAttempt {
         call.complete(result)
     }
 
-    async fn scan_prepared_range(
+    pub(super) async fn scan_prepared_range(
         &self,
         range: PreparedRange,
         snapshot: bool,
@@ -463,36 +506,48 @@ impl FoundationDbAttempt {
             option.mode = StreamingMode::Exact;
             option.reverse = range.reverse;
             self.settlement.require_open()?;
-            let rows = self
-                .transaction
-                .get_range(&option, 1, snapshot)
-                .await
-                .map_err(map_operation_error)?;
-            if let Some(probe) = self.fault_probe.as_deref() {
-                probe.observe(crate::KvNativeEvent::ReturnedData {
-                    rows: rows.len(),
-                    bytes: rows
-                        .iter()
-                        .map(|row| row.key().len() + row.value().len())
-                        .sum(),
-                });
-            }
-            let native_more = rows.more();
-            let byte_limited =
-                !self.append_range_rows(&rows, &range, (&range.begin, &range.end), &mut buffer)?;
+            let (native_more, byte_limited, last_key) = if snapshot
+                && !range.reverse
+                && let Some(mapping) = &self.mapping
+                && mapping.matches(self.input_limits.logical_key(&range.begin)?)
+            {
+                self.mapped_page(mapping, &option, &range, &mut buffer)
+                    .await?
+            } else {
+                let rows = self
+                    .transaction
+                    .get_range(&option, 1, snapshot)
+                    .await
+                    .map_err(map_operation_error)?;
+                if let Some(probe) = self.fault_probe.as_deref() {
+                    probe.observe(crate::KvNativeEvent::ReturnedData {
+                        rows: rows.len(),
+                        bytes: rows
+                            .iter()
+                            .map(|row| row.key().len() + row.value().len())
+                            .sum(),
+                    });
+                }
+                let limited = !self.append_range_rows(
+                    &rows,
+                    &range,
+                    (&range.begin, &range.end),
+                    &mut buffer,
+                )?;
+                (
+                    rows.more(),
+                    limited,
+                    rows.last()
+                        .filter(|_| rows.more())
+                        .map(|row| row.key().to_vec()),
+                )
+            };
             let more = native_more || byte_limited;
             if !more || buffer.is_full(&range) || byte_limited {
                 return Ok((buffer.into_page(more), pages));
             }
-            let last_key = rows
-                .last()
-                .ok_or_else(|| StorageError::internal("FoundationDB range page cannot advance"))?
-                .key();
-            let mut next_key = Vec::new();
-            next_key
-                .try_reserve_exact(last_key.len() + 1)
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            next_key.extend_from_slice(last_key);
+            let next_key = last_key
+                .ok_or_else(|| StorageError::internal("FoundationDB range page cannot advance"))?;
             if range.reverse {
                 range.end = next_key;
             } else {
@@ -512,7 +567,8 @@ impl FoundationDbAttempt {
         for row in rows {
             NativeInputLimits::row(row.key(), row.value(), bounds.0, bounds.1)?;
             let key = self.input_limits.logical_key(row.key())?;
-            if !buffer.append(range, key, row.value())? {
+            let head = super::value_tuple::decode_head(key, row.value())?;
+            if !buffer.append(range, key, head)? {
                 return Ok(false);
             }
         }
@@ -521,6 +577,19 @@ impl FoundationDbAttempt {
 }
 
 impl KvAttempt for FoundationDbAttempt {
+    fn native_map_query_get(
+        &mut self,
+        plan: Option<storage_provider::MappedQueryGet>,
+    ) -> StorageResult<()> {
+        self.mapping = match plan {
+            Some(plan) if self.mode == AttemptMode::ReadOnly => {
+                mapped::Mapping::new(&self.input_limits.prefix, plan)?.map(Box::new)
+            }
+            _ => None,
+        };
+        Ok(())
+    }
+
     fn settlement(&self) -> &storage_types::NativeAttemptSettlement {
         &self.settlement
     }
@@ -578,16 +647,17 @@ impl KvAttempt for FoundationDbAttempt {
         &mut self,
     ) -> StorageResult<Option<storage_types::CatalogVersion>> {
         let call = self.settlement.begin_call()?;
+        if self.catalog.changed {
+            return call.complete(Ok(None));
+        }
+        if let Some(observation) = self.catalog.observation {
+            return call.complete(Ok(observation));
+        }
+        if let Some(observation) = self.catalog_pipeline.take_observed() {
+            self.catalog.observation = Some(observation);
+            return call.complete(Ok(observation));
+        }
         let result = async {
-            if self.catalog.changed {
-                return Ok(None);
-            }
-            if let Some(observation) = self.catalog.observation {
-                return Ok(observation);
-            }
-            if let Some(observation) = self.catalog_pipeline.take_observed() {
-                return Ok(observation);
-            }
             // Read it now; a pending pipelined request is no longer needed.
             self.catalog_pipeline.take_request();
             let wave =
@@ -601,17 +671,19 @@ impl KvAttempt for FoundationDbAttempt {
             Ok(observation)
         }
         .await;
-        if let Ok(observation) = result
-            && !self.catalog.changed
-        {
+        if let Ok(observation) = result {
             self.catalog.observation = Some(observation);
         }
         call.complete(result)
     }
 
+    fn requires_conflict_protection(&self) -> bool {
+        self.mode.read_protection() != ReadProtection::Snapshot
+    }
+
     fn native_protect_reads(&mut self, keys: &[Vec<u8>], ranges: &[KvRange]) -> StorageResult<()> {
         self.settlement.require_open()?;
-        if self.mode.read_protection() == ReadProtection::Snapshot {
+        if !self.requires_conflict_protection() {
             return Ok(());
         }
         observe_reads(
@@ -626,14 +698,26 @@ impl KvAttempt for FoundationDbAttempt {
             ranges.iter().map(|range| range.begin.as_slice()),
             true,
         );
-        for key in self.input_limits.prepare_points(keys)? {
-            let mut end = Vec::new();
-            end.try_reserve_exact(key.len() + 1)
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            end.extend_from_slice(&key);
+        // Each point conflict ends at its physical key plus a zero. Validate
+        // all point keys before submitting them, then reuse one buffer.
+        let mut max_end = 0;
+        for key in keys {
+            self.input_limits.point(key)?;
+            max_end = max_end.max(self.input_limits.prefix.len() + key.len() + 1);
+        }
+        let mut end = storage_types::try_vec_with_capacity(max_end)?;
+        for key in keys {
+            end.clear();
+            end.extend_from_slice(&self.input_limits.prefix);
+            end.extend_from_slice(key);
+            let start_len = end.len();
             end.push(0);
             self.transaction
-                .add_conflict_range(&key, &end, foundationdb::options::ConflictRangeType::Read)
+                .add_conflict_range(
+                    &end[..start_len],
+                    &end,
+                    foundationdb::options::ConflictRangeType::Read,
+                )
                 .map_err(map_operation_error)?;
         }
         for range in ranges {
@@ -646,15 +730,15 @@ impl KvAttempt for FoundationDbAttempt {
     }
 
     async fn native_record_catalog_change(&mut self) -> StorageResult<()> {
-        let call = self.settlement.begin_call()?;
-        let result = (|| {
+        storage_types::with_native_call!(self.settlement, sync {
             self.mode.require_write()?;
             self.catalog.record_change();
             self.catalog_pipeline.clear();
             if self.catalog.publication_staged {
                 return Ok(());
             }
-            // The SDK stages ten stamp bytes plus its four-byte offset trailer.
+            // The SDK stages ten stamp bytes plus its four-byte offset
+            // trailer.
             self.settlement
                 .charge_data(crate::constants::FOUNDATIONDB_METADATA_VERSION_KEY.len() + 14)?;
             self.transaction
@@ -666,34 +750,32 @@ impl KvAttempt for FoundationDbAttempt {
                 probe.observe_access(crate::KvAccess {
                     kind: crate::KvAccessKind::Write,
                     key: crate::constants::FOUNDATIONDB_METADATA_VERSION_KEY,
-                    native_bytes: crate::constants::FOUNDATIONDB_METADATA_VERSION_KEY.len() + 14,
+                    native_bytes: crate::constants::FOUNDATIONDB_METADATA_VERSION_KEY.len()
+                        + 14,
                     conflict: true,
                 });
             }
             self.catalog.publication_staged = true;
             Ok(())
-        })();
-        call.complete(result)
+        })
     }
 
     async fn native_first_key_in_range(
         &self,
         begin: &[u8],
         end: &[u8],
+        reverse: bool,
         protection: ReadProtection,
     ) -> StorageResult<Option<Vec<u8>>> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
+        storage_types::with_native_call!(self.settlement, async {
             self.settlement.charge_data(
                 begin
                     .len()
                     .checked_add(end.len())
                     .ok_or(storage_types::AttemptFailure::CAPACITY)?,
             )?;
-            self.load_first_key(begin, end, protection).await
-        }
-        .await;
-        call.complete(result)
+            self.load_first_key(begin, end, reverse, protection).await
+        })
     }
 
     fn backend_engine(&self) -> storage_common::diagnostics::NativeEngine {
@@ -730,11 +812,10 @@ impl KvAttempt for FoundationDbAttempt {
                 "KV mixed batch protections differ in count",
             ));
         }
-        let snapshots = protections
-            .iter()
-            .map(|protection| self.snapshot(*protection))
-            .collect::<StorageResult<Vec<bool>>>()?;
-        self.read_points(keys, PointSnapshots::Each(&snapshots), allowance)
+        for protection in protections {
+            protection.validate(self.mode)?;
+        }
+        self.read_points(keys, PointSnapshots::Each(protections), allowance)
             .await
     }
 
@@ -743,8 +824,7 @@ impl KvAttempt for FoundationDbAttempt {
         range: KvRange,
         protection: ReadProtection,
     ) -> StorageResult<KvRangePage> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
+        storage_types::with_native_call!(self.settlement, async {
             range.charge_work(&self.settlement)?;
             let snapshot = self.snapshot(protection)?;
             observe_reads(
@@ -769,15 +849,16 @@ impl KvAttempt for FoundationDbAttempt {
                 .await
             };
             let catalog = catalog.transpose()?;
-            // Record the version before any data check: a stale binding must be
-            // confirmed by stamps even when the data read then fails.
+            // Record the version before any data check: a stale binding
+            // must be confirmed by stamps even when the data read then
+            // fails.
             if let Some(observation) = catalog {
                 self.catalog_pipeline.record(observation);
             }
             let scanned = scanned?;
             if let Some(probe) = self.fault_probe.as_deref() {
-                // An empty range sends no native page; a carried catalog read
-                // still makes the wave.
+                // An empty range sends no native page; a carried catalog
+                // read still makes the wave.
                 if let Some(extra) = scanned.1.max(usize::from(carry_catalog)).checked_sub(1) {
                     KvWaveScope::finish(wave, extra);
                 }
@@ -786,8 +867,15 @@ impl KvAttempt for FoundationDbAttempt {
                 }
             }
             Ok(scanned.0)
-        }
-        .await;
+        })
+    }
+
+    async fn native_read_wave(
+        &mut self,
+        requests: &[crate::NativeRead],
+    ) -> StorageResult<Vec<crate::NativeReadResult>> {
+        let call = self.settlement.begin_call()?;
+        let result = self.read_wave(requests).await;
         call.complete(result)
     }
 
@@ -809,10 +897,7 @@ impl KvAttempt for FoundationDbAttempt {
                 !snapshot,
             );
             let ranges = self.input_limits.prepare_ranges(ranges)?;
-            let mut pages = Vec::new();
-            pages
-                .try_reserve_exact(ranges.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+            let mut pages = storage_types::try_vec_with_capacity(ranges.len())?;
             // Every range of the call starts in the first poll; the longest
             // range sets the sequential round trips.
             let carry_catalog = self.catalog_pipeline.take_request();
@@ -869,9 +954,12 @@ impl KvAttempt for FoundationDbAttempt {
         call.complete(result)
     }
 
-    fn native_stage(&mut self, changes: Vec<KvMutation>) -> StorageResult<()> {
-        let call = self.settlement.begin_call()?;
-        let result = (|| {
+    fn native_stage_with_conflicts(
+        &mut self,
+        changes: Vec<KvMutation>,
+        conflicts: crate::KvWriteConflicts,
+    ) -> StorageResult<()> {
+        storage_types::with_native_call!(self.settlement, sync {
             self.settlement.charge_calls(changes.len())?;
             for change in &changes {
                 change.charge_work(&self.settlement)?;
@@ -881,18 +969,32 @@ impl KvAttempt for FoundationDbAttempt {
             for change in &changes {
                 self.catalog.observe_write(change);
             }
-            self.input_limits.prepare_mutations(changes)?.stage(
+            let mutations = self.input_limits.prepare_mutations(changes)?;
+            let automatic = matches!(conflicts, crate::KvWriteConflicts::All);
+            if let crate::KvWriteConflicts::Range { begin, end } = conflicts {
+                let (first, after) = self.input_limits.prepare_bounds(&begin, &end)?;
+                self.transaction
+                    .add_conflict_range(&first, &after, foundationdb::options::ConflictRangeType::Write)
+                    .map_err(map_operation_error)?;
+                if let Some(probe) = self.fault_probe.as_deref() {
+                    probe.observe_access(crate::KvAccess {
+                        kind: crate::KvAccessKind::WriteRange,
+                        key: &begin,
+                        conflict: true,
+                        native_bytes: 0,
+                    });
+                }
+            }
+            mutations.stage(
                 &self.transaction,
                 (self.fault_probe.as_deref(), self.input_limits.prefix.len()),
-            );
-            Ok(())
-        })();
-        call.complete(result)
+                automatic,
+            )
+        })
     }
 
     async fn native_read_version(&self) -> StorageResult<Option<u64>> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
+        storage_types::with_native_call!(self.settlement, async {
             let _read = self.acquire_read().await?;
             let version = self
                 .transaction
@@ -902,14 +1004,11 @@ impl KvAttempt for FoundationDbAttempt {
             u64::try_from(version)
                 .map(Some)
                 .map_err(|_| StorageError::internal("Invalid native read version"))
-        }
-        .await;
-        call.complete(result)
+        })
     }
 
     fn native_stage_byte_max(&mut self, key: Vec<u8>, value: Vec<u8>) -> StorageResult<()> {
-        let call = self.settlement.begin_call()?;
-        let result = (|| {
+        storage_types::with_native_call!(self.settlement, sync {
             self.settlement.charge_data(
                 key.len()
                     .checked_add(value.len())
@@ -932,8 +1031,7 @@ impl KvAttempt for FoundationDbAttempt {
             self.transaction
                 .atomic_op(&key, &value, MutationType::ByteMax);
             Ok(())
-        })();
-        call.complete(result)
+        })
     }
 
     fn native_stage_versionstamped_value(
@@ -942,8 +1040,7 @@ impl KvAttempt for FoundationDbAttempt {
         value: Vec<u8>,
         stamp_offset: u32,
     ) -> StorageResult<()> {
-        let call = self.settlement.begin_call()?;
-        let result = (|| {
+        storage_types::with_native_call!(self.settlement, sync {
             self.settlement.charge_data(
                 key.len()
                     .checked_add(value.len())
@@ -951,9 +1048,9 @@ impl KvAttempt for FoundationDbAttempt {
             )?;
             self.mode.require_write()?;
             self.catalog.observe_write_key(&key);
-            let (key, value) = self
-                .input_limits
-                .prepare_stamped_value(key, value, stamp_offset)?;
+            let (key, value) =
+                self.input_limits
+                    .prepare_stamped_value(key, value, stamp_offset)?;
             if let Some(probe) = self.fault_probe.as_deref() {
                 observe_puts(probe, 1);
                 observe_native_write(
@@ -966,16 +1063,14 @@ impl KvAttempt for FoundationDbAttempt {
             self.transaction
                 .atomic_op(&key, &value, MutationType::SetVersionstampedValue);
             Ok(())
-        })();
-        call.complete(result)
+        })
     }
 
     fn native_stage_versionstamped(
         &mut self,
         changes: Vec<KvVersionstampedMutation>,
     ) -> StorageResult<()> {
-        let call = self.settlement.begin_call()?;
-        let result = (|| {
+        storage_types::with_native_call!(self.settlement, sync {
             self.settlement.charge_calls(changes.len())?;
             for change in &changes {
                 change.charge_work(&self.settlement)?;
@@ -991,8 +1086,7 @@ impl KvAttempt for FoundationDbAttempt {
                     (self.fault_probe.as_deref(), self.input_limits.prefix.len()),
                 )?;
             Ok(())
-        })();
-        call.complete(result)
+        })
     }
 }
 
@@ -1053,14 +1147,14 @@ fn committed_version_unavailable(_: impl std::fmt::Display) -> StorageError {
 #[derive(Clone, Copy)]
 enum PointSnapshots<'a> {
     Uniform(bool),
-    Each(&'a [bool]),
+    Each(&'a [ReadProtection]),
 }
 
 impl PointSnapshots<'_> {
     fn at(self, index: usize) -> bool {
         match self {
             Self::Uniform(snapshot) => snapshot,
-            Self::Each(snapshots) => snapshots[index],
+            Self::Each(protections) => protections[index] == ReadProtection::Snapshot,
         }
     }
 }

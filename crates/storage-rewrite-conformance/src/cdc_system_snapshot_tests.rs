@@ -38,6 +38,58 @@ async fn put_snapshot(store: &TestStore, table: &TableName, key: &str, value: &s
         .unwrap();
 }
 
+#[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
+#[tokio::test]
+async fn given_retained_entry_when_catalog_state_is_missing_then_no_checkpoint_skips_it() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use sql_backend::{SqlFaultCall, SqlFaultProbe, SqlQueryPage};
+
+    struct OmitFirstState(AtomicBool);
+
+    impl SqlFaultProbe for OmitFirstState {
+        fn fail(&self, _: SqlFaultCall<'_>) -> Option<storage_types::StorageError> {
+            None
+        }
+
+        fn alter_query_page(&self, call: SqlFaultCall<'_>, mut page: SqlQueryPage) -> SqlQueryPage {
+            if call.sql.starts_with("SELECT id, 0, table_name FROM ")
+                && !page.rows.is_empty()
+                && !self.0.swap(true, Ordering::Relaxed)
+            {
+                page.rows.clear();
+            }
+            page
+        }
+    }
+
+    let probe = Arc::new(OmitFirstState(AtomicBool::new(false)));
+    let store = TestStore::new_sql_with_fault_probe(probe.clone()).await;
+    let table = create_stream_table(&store).await;
+    put_snapshot(&store, &table, "retained", "value").await;
+    store.wait_until_changes_are_readable().await;
+    let scope = store.stream_operations.system_stream_scope().await.unwrap();
+    // Read every initial lineage. A one-record page may visit an empty
+    // Postgres lineage without looking up the retained record's catalog.
+    let read = || {
+        store.stream_operations.get_system_stream_page(
+            SystemStreamPageRequest::try_new(scope.clone(), None, 100).unwrap(),
+        )
+    };
+    let missing = read().await;
+    let recovered = read().await;
+    store.finish().await;
+    assert!(probe.0.load(Ordering::Relaxed));
+    assert!(matches!(
+        missing.unwrap_err().into_storage_error().as_ref(),
+        storage_types::StorageEnum::HistoryUnavailable
+    ));
+    assert_eq!(recovered.unwrap().records().len(), 1);
+}
+
 #[tokio::test]
 async fn given_untrimmed_expired_snapshot_when_read_then_fresh_reader_skips_it_and_old_checkpoint_reports_gap()
  {
@@ -142,46 +194,47 @@ async fn given_large_snapshots_when_response_byte_limit_is_reached_then_checkpoi
             .await;
         }
         store.wait_until_changes_are_readable().await;
-        let first = store
-            .stream_operations
-            .get_system_stream_page(
-                SystemStreamPageRequest::try_new(scope.clone(), None, item_count as u32).unwrap(),
+        // Native page limits can also stop a lineage before the response
+        // fills. Continue from every issued checkpoint, including short pages.
+        let mut keys = Vec::new();
+        let mut checkpoint = None;
+        loop {
+            let request = SystemStreamPageRequest::try_new(
+                scope.clone(),
+                checkpoint.clone(),
+                item_count as u32,
             )
-            .await
             .unwrap();
-        assert!(!first.records().is_empty() && first.records().len() < item_count);
-        assert!(!first.terminal());
-        assert!(
-            serde_json::to_vec(&first.clone().into_response().unwrap())
-                .unwrap()
-                .len()
-                <= storage_types::STREAM_RECORDS_MAX_ENCODED_BYTES as usize
-        );
-        let second = store
-            .stream_operations
-            .get_system_stream_page(
-                SystemStreamPageRequest::try_new(
-                    scope.clone(),
-                    Some(first.issued_checkpoint().token().clone()),
-                    item_count as u32,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(second.records().len(), item_count - first.records().len());
-        assert!(second.terminal());
-        let mut keys = first
-            .records()
-            .iter()
-            .chain(second.records())
-            .map(|record| {
+            let page = store
+                .stream_operations
+                .get_system_stream_page(request)
+                .await
+                .unwrap();
+            if checkpoint.is_none() {
+                assert!(!page.terminal());
+            }
+            let next = page.issued_checkpoint().token().clone();
+            if !page.terminal() {
+                assert_ne!(checkpoint.as_ref(), Some(&next));
+                assert!(!page.records().is_empty());
+            }
+            checkpoint = Some(next);
+            keys.extend(page.records().iter().map(|record| {
                 serde_json::to_value(&record.keys).unwrap()["pk"]["S"]
                     .as_str()
                     .unwrap()
-                    .to_string()
-            })
-            .collect::<Vec<_>>();
+                    .to_owned()
+            }));
+            assert!(keys.len() <= item_count);
+            let terminal = page.terminal();
+            let bytes =
+                storage_types::storage_serde::json_encoded_len(&page.into_response().unwrap())
+                    .unwrap();
+            assert!(bytes <= u64::from(storage_types::STREAM_RECORDS_MAX_ENCODED_BYTES));
+            if terminal {
+                break;
+            }
+        }
         keys.sort();
         assert_eq!(
             keys,
@@ -192,16 +245,11 @@ async fn given_large_snapshots_when_response_byte_limit_is_reached_then_checkpoi
         let tail = store
             .stream_operations
             .get_system_stream_page(
-                SystemStreamPageRequest::try_new(
-                    scope,
-                    Some(second.issued_checkpoint().token().clone()),
-                    item_count as u32,
-                )
-                .unwrap(),
+                SystemStreamPageRequest::try_new(scope, checkpoint, item_count as u32).unwrap(),
             )
             .await
             .unwrap();
-        assert!(tail.records().is_empty());
+        assert!(tail.terminal() && tail.records().is_empty());
     })
     .catch_unwind()
     .await;

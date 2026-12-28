@@ -184,7 +184,7 @@ impl sql_backend::SqlFaultProbe for RaceProbe {
         if self.trigger == Trigger::SqlJobInsert
             && statements
                 .iter()
-                .any(|statement| statement.sql.contains("INSERT INTO sys_scheduled_jobs_v2"))
+                .any(|statement| statement.sql.contains("INSERT INTO sys_scheduled_jobs_v1"))
         {
             self.match_access();
         }

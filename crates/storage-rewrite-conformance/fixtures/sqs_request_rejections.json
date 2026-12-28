@@ -1,0 +1,34 @@
+{
+  "missing_queue": [
+    {"action": "SendMessage", "request": {"MessageBody": "x"}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "ReceiveMessage", "request": {}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "TagQueue", "request": {"Tags": {"a": "b"}}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "UntagQueue", "request": {"TagKeys": ["a"]}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "ListQueueTags", "request": {}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "SendMessageBatch", "request": {"Entries": [{"Id": "a", "MessageBody": "one"}, {"Id": "b", "MessageBody": "one"}]}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "DeleteMessageBatch", "request": {"Entries": [{"Id": "a", "ReceiptHandle": "AQEB-a"}, {"Id": "b", "ReceiptHandle": "AQEB-a"}]}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "ChangeMessageVisibilityBatch", "request": {"Entries": [{"Id": "a", "ReceiptHandle": "AQEB-a", "VisibilityTimeout": 5}, {"Id": "b", "ReceiptHandle": "AQEB-a", "VisibilityTimeout": 5}]}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "DeleteQueue", "request": {}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."}
+  ],
+  "deleted_queue": [
+    {"action": "SendMessage", "request": {"MessageBody": "x"}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "ReceiveMessage", "request": {}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "GetQueueAttributes", "request": {"AttributeNames": ["All"]}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "ListQueueTags", "request": {}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "TagQueue", "request": {"Tags": {"late": "x"}}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "UntagQueue", "request": {"TagKeys": ["late"]}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "DeleteQueue", "request": {}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "SendMessageBatch", "request": {"Entries": [{"Id": "a", "MessageBody": "one"}, {"Id": "b", "MessageBody": "one"}]}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "DeleteMessageBatch", "request": {"Entries": [{"Id": "a", "ReceiptHandle": "AQEB-a"}, {"Id": "b", "ReceiptHandle": "AQEB-a"}]}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."},
+    {"action": "ChangeMessageVisibilityBatch", "request": {"Entries": [{"Id": "a", "ReceiptHandle": "AQEB-a", "VisibilityTimeout": 5}, {"Id": "b", "ReceiptHandle": "AQEB-a", "VisibilityTimeout": 5}]}, "code": "AWS.SimpleQueueService.NonExistentQueue", "message": "The specified queue does not exist."}
+  ],
+  "empty_collections": [
+    {"action": "SetQueueAttributes", "request": {"Attributes": {}}, "code": "MissingParameter", "message": "The request must contain the parameter Attribute.Name."},
+    {"action": "TagQueue", "request": {"Tags": {}}, "code": "MissingParameter", "message": "The request must contain the parameter Tags."},
+    {"action": "UntagQueue", "request": {"TagKeys": []}, "code": "MissingParameter", "message": "The request must contain the parameter TagKeys."}
+  ],
+  "receive_bounds": [
+    {"action": "ReceiveMessage", "request": {"MaxNumberOfMessages": 11}, "code": "InvalidParameterValue", "message": "Value 11 for parameter MaxNumberOfMessages is invalid. Reason: Must be between 1 and 10, if provided."},
+    {"action": "ReceiveMessage", "request": {"WaitTimeSeconds": 21}, "code": "InvalidParameterValue", "message": "Value 21 for parameter WaitTimeSeconds is invalid. Reason: Must be >= 0 and <= 20, if provided."}
+  ]
+}

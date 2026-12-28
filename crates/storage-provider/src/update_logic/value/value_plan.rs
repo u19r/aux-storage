@@ -4,7 +4,7 @@ use storage_types::{
     AttributeMap, AttributeValue, StorageError, StorageResult, condition::AttributePath,
 };
 
-use crate::update_logic::path::{get_attribute_value, resolve_document_path};
+use crate::update_logic::path::resolve_document_path;
 
 #[derive(Clone)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
@@ -27,58 +27,120 @@ pub(crate) enum UpdateValuePlan {
     },
 }
 
-#[derive(Clone)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub(crate) enum SetFunctionPlan {
-    IfNotExists {
-        path: Arc<AttributePath>,
-        operand: Box<UpdateValuePlan>,
-    },
-    ListAppend {
-        operand1: Box<UpdateValuePlan>,
-        operand2: Box<UpdateValuePlan>,
-    },
+// Owned and request-borrowed operands retain distinct public enums. Only leaf
+// conversion differs; recursive binding and evaluation have one definition.
+macro_rules! define_update_operand {
+    ($name:ident $(<$lifetime:lifetime>)?, $value:ty, $bind:ident, $evaluate:ident,
+     $placeholder:expr, $literal:expr, $copy:expr) => {
+        #[derive(Clone)]
+        #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+        pub enum $name $(<$lifetime>)? {
+            Value($value),
+            Path(Arc<AttributePath>),
+            IfNotExists {
+                path: Arc<AttributePath>,
+                operand: Box<$name $(<$lifetime>)?>,
+            },
+            ListAppend {
+                operand1: Box<$name $(<$lifetime>)?>,
+                operand2: Box<$name $(<$lifetime>)?>,
+            },
+            Arithmetic {
+                lhs: Box<$name $(<$lifetime>)?>,
+                operator: ArithmeticOperator,
+                rhs: Box<$name $(<$lifetime>)?>,
+            },
+        }
+
+        pub(crate) fn $bind $(<$lifetime>)?(
+            plan: &UpdateValuePlan,
+            expression_attribute_values: Option<& $($lifetime)? storage_types::AttributeMap>,
+        ) -> StorageResult<$name $(<$lifetime>)?> {
+            match plan {
+                UpdateValuePlan::Placeholder(name) => Ok($name::Value(
+                    ($placeholder)(resolve_planned_attribute_value_ref(name, expression_attribute_values)?),
+                )),
+                UpdateValuePlan::Literal(value) => Ok($name::Value(($literal)(value))),
+                UpdateValuePlan::Path(path) => Ok($name::Path(Arc::clone(path))),
+                UpdateValuePlan::IfNotExists { path, operand } => {
+                    let operand = $bind(operand, expression_attribute_values)?;
+                    Ok($name::IfNotExists {
+                        path: Arc::clone(path),
+                        operand: Box::new(operand),
+                    })
+                }
+                UpdateValuePlan::ListAppend { operand1, operand2 } => {
+                    let operand1 = $bind(operand1, expression_attribute_values)?;
+                    let operand2 = $bind(operand2, expression_attribute_values)?;
+                    Ok($name::ListAppend {
+                        operand1: Box::new(operand1),
+                        operand2: Box::new(operand2),
+                    })
+                }
+                UpdateValuePlan::Arithmetic { lhs, operator, rhs } => {
+                    let lhs = $bind(lhs, expression_attribute_values)?;
+                    let rhs = $bind(rhs, expression_attribute_values)?;
+                    Ok($name::Arithmetic {
+                        lhs: Box::new(lhs),
+                        operator: *operator,
+                        rhs: Box::new(rhs),
+                    })
+                }
+            }
+        }
+
+        pub(crate) fn $evaluate $(<$lifetime>)?(
+            item: &AttributeMap,
+            operand: &$name $(<$lifetime>)?,
+        ) -> StorageResult<AttributeValue> {
+            match operand {
+                $name::Value(value) => Ok(($copy)(value)),
+                $name::Path(path) => path.lookup(item).cloned().ok_or_else(|| {
+                    StorageError::validation(
+                        "The provided expression refers to an attribute that does not exist in the item",
+                    )
+                }),
+                $name::IfNotExists { path, operand } => {
+                    if let Some(value) = path.lookup(item) {
+                        Ok(value.clone())
+                    } else {
+                        $evaluate(item, operand)
+                    }
+                }
+                $name::ListAppend { operand1, operand2 } => {
+                    let operand1 = $evaluate(item, operand1)?;
+                    let operand2 = $evaluate(item, operand2)?;
+                    list_append_owned_values(operand1, operand2)
+                }
+                $name::Arithmetic { lhs, operator, rhs } => {
+                    let lhs = $evaluate(item, lhs)?;
+                    let rhs = $evaluate(item, rhs)?;
+                    apply_set_arithmetic(&lhs, *operator, &rhs)
+                }
+            }
+        }
+
+    };
 }
 
-#[derive(Clone)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub enum UpdateOperand {
-    Value(AttributeValue),
-    Path(Arc<AttributePath>),
-    IfNotExists {
-        path: Arc<AttributePath>,
-        operand: Box<UpdateOperand>,
-    },
-    ListAppend {
-        operand1: Box<UpdateOperand>,
-        operand2: Box<UpdateOperand>,
-    },
-    Arithmetic {
-        lhs: Box<UpdateOperand>,
-        operator: ArithmeticOperator,
-        rhs: Box<UpdateOperand>,
-    },
-}
-
-#[derive(Clone)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub enum BoundUpdateOperand<'a> {
-    Value(Cow<'a, AttributeValue>),
-    Path(Arc<AttributePath>),
-    IfNotExists {
-        path: Arc<AttributePath>,
-        operand: Box<BoundUpdateOperand<'a>>,
-    },
-    ListAppend {
-        operand1: Box<BoundUpdateOperand<'a>>,
-        operand2: Box<BoundUpdateOperand<'a>>,
-    },
-    Arithmetic {
-        lhs: Box<BoundUpdateOperand<'a>>,
-        operator: ArithmeticOperator,
-        rhs: Box<BoundUpdateOperand<'a>>,
-    },
-}
+define_update_operand!(
+    UpdateOperand,
+    AttributeValue,
+    bind_update_value_plan,
+    evaluate_update_operand,
+    AttributeValue::clone,
+    AttributeValue::clone,
+    AttributeValue::clone
+);
+define_update_operand!(
+    BoundUpdateOperand<'a>,
+    Cow<'a, AttributeValue>,
+    bind_borrowed_update_value_plan,
+    evaluate_bound_update_operand,
+    Cow::Borrowed,
+    |value: &AttributeValue| Cow::Owned(value.clone()),
+    |value: &Cow<'_, AttributeValue>| value.clone().into_owned()
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArithmeticOperator {
@@ -89,28 +151,28 @@ pub enum ArithmeticOperator {
 pub(crate) fn resolve_attribute_value_plan(
     value_expr: &str,
     expression_attribute_names: Option<&storage_types::VecMap<String, String>>,
-) -> StorageResult<Result<UpdateValuePlan, SetFunctionPlan>> {
+) -> StorageResult<UpdateValuePlan> {
+    // Request validation rejects quoted literals; values are placeholders.
+    if value_expr.contains('"') {
+        return Err(StorageError::validation(format!(
+            "Invalid value expression: {value_expr}"
+        )));
+    }
     if let Some(inner) = strip_enclosing_parentheses(value_expr) {
         return resolve_attribute_value_plan(inner, expression_attribute_names);
     }
     if let Some((lhs, operator, rhs)) = split_top_level_arithmetic(value_expr) {
-        let lhs = into_ok_plan(resolve_attribute_value_plan(
-            lhs,
-            expression_attribute_names,
-        )?);
-        let rhs = into_ok_plan(resolve_attribute_value_plan(
-            rhs,
-            expression_attribute_names,
-        )?);
-        return Ok(Ok(UpdateValuePlan::Arithmetic {
-            lhs: Box::new(lhs?),
+        let lhs = resolve_attribute_value_plan(lhs, expression_attribute_names)?;
+        let rhs = resolve_attribute_value_plan(rhs, expression_attribute_names)?;
+        return Ok(UpdateValuePlan::Arithmetic {
+            lhs: Box::new(lhs),
             operator,
-            rhs: Box::new(rhs?),
-        }));
+            rhs: Box::new(rhs),
+        });
     }
 
     if value_expr.starts_with(':') {
-        return Ok(Ok(UpdateValuePlan::Placeholder(Arc::from(value_expr))));
+        return Ok(UpdateValuePlan::Placeholder(Arc::from(value_expr)));
     }
 
     if let Some(inner) = value_expr
@@ -127,15 +189,13 @@ pub(crate) fn resolve_attribute_value_plan(
             path_part.trim(),
             expression_attribute_names,
         )?);
-        let operand = into_ok_plan(resolve_attribute_value_plan(
-            operand_part.trim(),
-            expression_attribute_names,
-        )?)?;
+        let operand =
+            resolve_attribute_value_plan(operand_part.trim(), expression_attribute_names)?;
 
-        return Ok(Err(SetFunctionPlan::IfNotExists {
+        return Ok(UpdateValuePlan::IfNotExists {
             path,
             operand: Box::new(operand),
-        }));
+        });
     }
 
     if let Some(inner) = value_expr
@@ -148,19 +208,13 @@ pub(crate) fn resolve_attribute_value_plan(
             ))
         })?;
 
-        let operand1 = into_ok_plan(resolve_attribute_value_plan(
-            op1_part.trim(),
-            expression_attribute_names,
-        )?)?;
-        let operand2 = into_ok_plan(resolve_attribute_value_plan(
-            op2_part.trim(),
-            expression_attribute_names,
-        )?)?;
+        let operand1 = resolve_attribute_value_plan(op1_part.trim(), expression_attribute_names)?;
+        let operand2 = resolve_attribute_value_plan(op2_part.trim(), expression_attribute_names)?;
 
-        return Ok(Err(SetFunctionPlan::ListAppend {
+        return Ok(UpdateValuePlan::ListAppend {
             operand1: Box::new(operand1),
             operand2: Box::new(operand2),
-        }));
+        });
     }
 
     if is_document_path_expression(value_expr) {
@@ -168,13 +222,12 @@ pub(crate) fn resolve_attribute_value_plan(
             value_expr.trim(),
             expression_attribute_names,
         )?);
-        return Ok(Ok(UpdateValuePlan::Path(path)));
+        return Ok(UpdateValuePlan::Path(path));
     }
 
     match serde_json::from_str::<serde_json::Value>(value_expr) {
         Ok(json_value) => {
             let value = match json_value {
-                serde_json::Value::String(s) => AttributeValue::S(s),
                 serde_json::Value::Number(n) => {
                     if let Some(i) = n.as_i64() {
                         AttributeValue::N(i.to_string())
@@ -191,10 +244,10 @@ pub(crate) fn resolve_attribute_value_plan(
                     )));
                 }
             };
-            Ok(Ok(UpdateValuePlan::Literal(value)))
+            Ok(UpdateValuePlan::Literal(value))
         }
         Err(_) => {
-            if value_expr.starts_with(['{', '[', '"']) {
+            if value_expr.starts_with(['{', '[']) {
                 return Err(StorageError::validation(format!(
                     "Invalid value expression: {value_expr}"
                 )));
@@ -203,7 +256,7 @@ pub(crate) fn resolve_attribute_value_plan(
                 value_expr.trim(),
                 expression_attribute_names,
             )?);
-            Ok(Ok(UpdateValuePlan::Path(path)))
+            Ok(UpdateValuePlan::Path(path))
         }
     }
 }
@@ -238,161 +291,48 @@ fn strip_enclosing_parentheses(value_expr: &str) -> Option<&str> {
 }
 
 fn split_top_level_arithmetic(value_expr: &str) -> Option<(&str, ArithmeticOperator, &str)> {
-    let mut paren_depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (idx, ch) in value_expr.char_indices() {
-        if in_string {
-            escaped = ch == '\\' && !escaped;
-            if ch == '"' && !escaped {
-                in_string = false;
-            }
-            if ch != '\\' {
-                escaped = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '+' | '-' if paren_depth == 0 && idx > 0 => {
-                let lhs = value_expr.get(..idx)?.trim();
-                let rhs = value_expr.get(idx + ch.len_utf8()..)?.trim();
-                if lhs.is_empty() || rhs.is_empty() {
-                    return None;
-                }
-                let operator = if ch == '+' {
-                    ArithmeticOperator::Add
-                } else {
-                    ArithmeticOperator::Subtract
-                };
-                return Some((lhs, operator, rhs));
-            }
-            _ => {}
-        }
+    let (index, separator) = top_level_separators(value_expr, |index, character| {
+        index > 0 && matches!(character, '+' | '-')
+    })
+    .next()?;
+    let lhs = value_expr.get(..index)?.trim();
+    let rhs = value_expr.get(index + 1..)?.trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return None;
     }
-    None
+    let operator = if separator == '+' {
+        ArithmeticOperator::Add
+    } else {
+        ArithmeticOperator::Subtract
+    };
+    Some((lhs, operator, rhs))
 }
 
 fn split_top_level_comma_pair(value: &str) -> Option<(&str, &str)> {
+    let mut commas = top_level_separators(value, |_, character| character == ',');
+    let (index, _) = commas.next()?;
+    if commas.next().is_some() {
+        return None;
+    }
+    Some((value.get(..index)?, value.get(index + 1..)?))
+}
+
+fn top_level_separators(
+    source: &str,
+    mut is_separator: impl FnMut(usize, char) -> bool,
+) -> impl Iterator<Item = (usize, char)> {
     let mut paren_depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut comma = None;
-    for (idx, ch) in value.char_indices() {
-        if in_string {
-            escaped = ch == '\\' && !escaped;
-            if ch == '"' && !escaped {
-                in_string = false;
-            }
-            if ch != '\\' {
-                escaped = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
+    source.char_indices().filter_map(move |(index, character)| {
+        match character {
             '(' => paren_depth += 1,
             ')' => paren_depth = paren_depth.saturating_sub(1),
-            ',' if paren_depth == 0 => {
-                if comma.is_some() {
-                    return None;
-                }
-                comma = Some(idx);
+            _ if paren_depth == 0 && is_separator(index, character) => {
+                return Some((index, character));
             }
             _ => {}
         }
-    }
-    let idx = comma?;
-    Some((value.get(..idx)?, value.get(idx + 1..)?))
-}
-
-/// A set-function plan in an operand position becomes an ordinary value plan.
-fn into_ok_plan(plan: Result<UpdateValuePlan, SetFunctionPlan>) -> StorageResult<UpdateValuePlan> {
-    match plan {
-        Ok(value) => Ok(value),
-        Err(SetFunctionPlan::IfNotExists { path, operand }) => {
-            Ok(UpdateValuePlan::IfNotExists { path, operand })
-        }
-        Err(SetFunctionPlan::ListAppend { operand1, operand2 }) => {
-            Ok(UpdateValuePlan::ListAppend { operand1, operand2 })
-        }
-    }
-}
-
-pub(crate) fn bind_update_value_plan(
-    plan: &UpdateValuePlan,
-    expression_attribute_values: Option<&storage_types::AttributeMap>,
-) -> StorageResult<UpdateOperand> {
-    match plan {
-        UpdateValuePlan::Placeholder(name) => Ok(UpdateOperand::Value(
-            resolve_planned_attribute_value(name, expression_attribute_values)?,
-        )),
-        UpdateValuePlan::Literal(value) => Ok(UpdateOperand::Value(value.clone())),
-        UpdateValuePlan::Path(path) => Ok(UpdateOperand::Path(Arc::clone(path))),
-        UpdateValuePlan::IfNotExists { path, operand } => {
-            let operand = bind_update_value_plan(operand, expression_attribute_values)?;
-            Ok(UpdateOperand::IfNotExists {
-                path: Arc::clone(path),
-                operand: Box::new(operand),
-            })
-        }
-        UpdateValuePlan::ListAppend { operand1, operand2 } => {
-            let operand1 = bind_update_value_plan(operand1, expression_attribute_values)?;
-            let operand2 = bind_update_value_plan(operand2, expression_attribute_values)?;
-            Ok(UpdateOperand::ListAppend {
-                operand1: Box::new(operand1),
-                operand2: Box::new(operand2),
-            })
-        }
-        UpdateValuePlan::Arithmetic { lhs, operator, rhs } => {
-            let lhs = bind_update_value_plan(lhs, expression_attribute_values)?;
-            let rhs = bind_update_value_plan(rhs, expression_attribute_values)?;
-            Ok(UpdateOperand::Arithmetic {
-                lhs: Box::new(lhs),
-                operator: *operator,
-                rhs: Box::new(rhs),
-            })
-        }
-    }
-}
-
-pub(crate) fn bind_borrowed_update_value_plan<'a>(
-    plan: &UpdateValuePlan,
-    expression_attribute_values: Option<&'a storage_types::AttributeMap>,
-) -> StorageResult<BoundUpdateOperand<'a>> {
-    match plan {
-        UpdateValuePlan::Placeholder(name) => Ok(BoundUpdateOperand::Value(Cow::Borrowed(
-            resolve_planned_attribute_value_ref(name, expression_attribute_values)?,
-        ))),
-        UpdateValuePlan::Literal(value) => Ok(BoundUpdateOperand::Value(Cow::Owned(value.clone()))),
-        UpdateValuePlan::Path(path) => Ok(BoundUpdateOperand::Path(Arc::clone(path))),
-        UpdateValuePlan::IfNotExists { path, operand } => {
-            let operand = bind_borrowed_update_value_plan(operand, expression_attribute_values)?;
-            Ok(BoundUpdateOperand::IfNotExists {
-                path: Arc::clone(path),
-                operand: Box::new(operand),
-            })
-        }
-        UpdateValuePlan::ListAppend { operand1, operand2 } => {
-            let operand1 = bind_borrowed_update_value_plan(operand1, expression_attribute_values)?;
-            let operand2 = bind_borrowed_update_value_plan(operand2, expression_attribute_values)?;
-            Ok(BoundUpdateOperand::ListAppend {
-                operand1: Box::new(operand1),
-                operand2: Box::new(operand2),
-            })
-        }
-        UpdateValuePlan::Arithmetic { lhs, operator, rhs } => {
-            let lhs = bind_borrowed_update_value_plan(lhs, expression_attribute_values)?;
-            let rhs = bind_borrowed_update_value_plan(rhs, expression_attribute_values)?;
-            Ok(BoundUpdateOperand::Arithmetic {
-                lhs: Box::new(lhs),
-                operator: *operator,
-                rhs: Box::new(rhs),
-            })
-        }
-    }
+        None
+    })
 }
 
 pub(crate) fn bind_scalar_update_value_plan(
@@ -419,22 +359,6 @@ pub(crate) fn bind_borrowed_scalar_update_value_plan<'a>(
     }
 }
 
-fn resolve_planned_attribute_value(
-    name: &str,
-    expression_attribute_values: Option<&storage_types::AttributeMap>,
-) -> StorageResult<AttributeValue> {
-    let Some(values) = expression_attribute_values else {
-        return Err(StorageError::validation(format!(
-            "Attribute value {name} requires ExpressionAttributeValues"
-        )));
-    };
-    values.get(name).cloned().ok_or_else(|| {
-        StorageError::validation(format!(
-            "Attribute value {name} not found in ExpressionAttributeValues"
-        ))
-    })
-}
-
 fn resolve_planned_attribute_value_ref<'a>(
     name: &str,
     expression_attribute_values: Option<&'a storage_types::AttributeMap>,
@@ -449,71 +373,6 @@ fn resolve_planned_attribute_value_ref<'a>(
             "Attribute value {name} not found in ExpressionAttributeValues"
         ))
     })
-}
-
-pub(crate) fn evaluate_update_operand(
-    item: &AttributeMap,
-    operand: &UpdateOperand,
-) -> StorageResult<AttributeValue> {
-    match operand {
-        UpdateOperand::Value(value) => Ok(value.clone()),
-        UpdateOperand::Path(path) => get_attribute_value(item, path).cloned().ok_or_else(|| {
-            StorageError::validation(
-                "The provided expression refers to an attribute that does not exist in the item",
-            )
-        }),
-        UpdateOperand::IfNotExists { path, operand } => {
-            if let Some(value) = get_attribute_value(item, path) {
-                Ok(value.clone())
-            } else {
-                evaluate_update_operand(item, operand)
-            }
-        }
-        UpdateOperand::ListAppend { operand1, operand2 } => {
-            let operand1 = evaluate_update_operand(item, operand1)?;
-            let operand2 = evaluate_update_operand(item, operand2)?;
-            list_append_owned_values(operand1, operand2)
-        }
-        UpdateOperand::Arithmetic { lhs, operator, rhs } => {
-            let lhs = evaluate_update_operand(item, lhs)?;
-            let rhs = evaluate_update_operand(item, rhs)?;
-            apply_set_arithmetic(&lhs, *operator, &rhs)
-        }
-    }
-}
-
-pub(crate) fn evaluate_bound_update_operand(
-    item: &AttributeMap,
-    operand: &BoundUpdateOperand<'_>,
-) -> StorageResult<AttributeValue> {
-    match operand {
-        BoundUpdateOperand::Value(value) => Ok(value.clone().into_owned()),
-        BoundUpdateOperand::Path(path) => {
-            get_attribute_value(item, path).cloned().ok_or_else(|| {
-                StorageError::validation(
-                    "The provided expression refers to an attribute that does not exist in the \
-                     item",
-                )
-            })
-        }
-        BoundUpdateOperand::IfNotExists { path, operand } => {
-            if let Some(value) = get_attribute_value(item, path) {
-                Ok(value.clone())
-            } else {
-                evaluate_bound_update_operand(item, operand)
-            }
-        }
-        BoundUpdateOperand::ListAppend { operand1, operand2 } => {
-            let operand1 = evaluate_bound_update_operand(item, operand1)?;
-            let operand2 = evaluate_bound_update_operand(item, operand2)?;
-            list_append_owned_values(operand1, operand2)
-        }
-        BoundUpdateOperand::Arithmetic { lhs, operator, rhs } => {
-            let lhs = evaluate_bound_update_operand(item, lhs)?;
-            let rhs = evaluate_bound_update_operand(item, rhs)?;
-            apply_set_arithmetic(&lhs, *operator, &rhs)
-        }
-    }
 }
 
 pub(crate) fn evaluate_bound_set_arithmetic(
@@ -719,7 +578,7 @@ impl DynamoDecimal {
             return Ok(());
         }
         let adjusted_exponent = self.digits.len() as i32 - self.scale - 1;
-        if adjusted_exponent > 125 {
+        if self.digits.len() > 38 || adjusted_exponent > 125 {
             return Err(StorageError::validation(
                 "Number overflow. Attempting to store a number with magnitude larger than \
                  supported range",

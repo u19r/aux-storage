@@ -8,7 +8,7 @@ impl TableAtomicityWorkload {
     ) -> storage_types::StorageResult<Option<storage_types::AttributeMap>> {
         let mut request = GetItemRequest::new(self.table_name(), self.key_attributes(key));
         request.consistent_read = Some(true);
-        let response = provider.get_item(request).await?;
+        let response = crate::common::retry_read(|| provider.get_item(request.clone())).await?;
         response
             .item
             .as_ref()
@@ -32,8 +32,7 @@ impl TableAtomicityWorkload {
             request.index_name = index;
             let mut items = std::collections::BTreeMap::new();
             loop {
-                let page = provider
-                    .scan(request.clone())
+                let page = crate::common::retry_read(|| provider.scan(request.clone()))
                     .await
                     .map_err(|error| storage_error_detail(&error))?;
                 for item in page.items.unwrap_or_default() {
@@ -191,10 +190,10 @@ impl TableAtomicityWorkload {
             );
             // The provider retries a known-aborted read with a fresh snapshot;
             // an unknown outcome stays an error.
-            let response = provider
-                .get_stream_records(request)
-                .await
-                .map_err(|err| storage_error_detail(&err))?;
+            let response =
+                crate::common::retry_read(|| provider.get_stream_records(request.clone()))
+                    .await
+                    .map_err(|err| storage_error_detail(&err))?;
             // Active streams keep a qualified tail checkpoint on empty pages.
             // Emptiness completes this finite replay; token presence does not.
             if response.records().is_empty() {

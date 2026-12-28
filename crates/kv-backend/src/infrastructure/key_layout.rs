@@ -26,10 +26,7 @@ pub(super) fn encode_key(key: &DurableRecordKey) -> StorageResult<Vec<u8>> {
         .and_then(|bytes| bytes.checked_add(address.suffix.len()))
         .and_then(|bytes| bytes.checked_add(16))
         .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(encoded_key_length_bound(logical)?)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut bytes = storage_types::try_vec_with_capacity(encoded_key_length_bound(logical)?)?;
     bytes.extend_from_slice(INFRASTRUCTURE_RECORD_PREFIX);
     append_segment(&mut bytes, address.namespace.as_bytes());
     append_segment(&mut bytes, &address.resource);
@@ -44,10 +41,7 @@ pub(super) fn encode_namespace_prefix(namespace: &str) -> StorageResult<Vec<u8>>
         .checked_mul(2)
         .and_then(|bytes| bytes.checked_add(INFRASTRUCTURE_RECORD_PREFIX.len() + 2))
         .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut bytes = storage_types::try_vec_with_capacity(size)?;
     bytes.extend_from_slice(INFRASTRUCTURE_RECORD_PREFIX);
     append_segment(&mut bytes, namespace.as_bytes());
     Ok(bytes)

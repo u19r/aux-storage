@@ -27,12 +27,16 @@ pub(crate) struct Connection {
     /// Built when database jobs run; taken and seeded by manager
     /// initialization.
     pub(crate) maintenance: Option<MaintenanceRuntime>,
+    /// Native public table transitions run even when optional jobs are
+    /// disabled.
+    pub(crate) table_lifecycle: Option<MaintenanceRuntime>,
     /// Present only when this connection has a regional file and jobs run.
     pub(crate) regional: Option<RegionalAttachment>,
 }
 
 /// Capabilities that only a native store has.
 pub(crate) struct NativeCapabilities {
+    pub(crate) execution: Arc<dyn execution_provider::execution_store::ExecutionOperations>,
     pub(crate) stream: Arc<dyn StorageStreamOperations>,
     pub(crate) regional: Arc<dyn RegionalOperations>,
     /// Caller-lane maintenance commands (TTL sweep commands, system trim

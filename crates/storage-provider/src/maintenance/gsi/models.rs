@@ -5,7 +5,7 @@ use storage_backfill::{GsiBuild, GsiPageLimit, GsiProjectionWriteBatch, GsiState
 use storage_common::TtlConfigActivation;
 use storage_types::{
     Revision, TimestampMillis,
-    maintenance::{StepResult, TaskAuthority, TaskProgress},
+    maintenance::{StepResult, TaskProgress},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -17,18 +17,9 @@ pub struct GsiBuildRequest {
     pub captured_at: TimestampMillis,
 }
 
-pub(super) enum GsiBuildStart {
-    Evaluate(GsiBuildEvaluation),
-    Superseded,
-    BindingMismatch,
-}
-
-pub(super) struct GsiBuildEvaluation {
-    pub after: Option<storage_backfill::GsiBuildTarget>,
-    pub authority: TaskAuthority,
+pub struct GsiBuildProgress {
     pub expected_revision: Option<Revision>,
-    pub page_limit: GsiPageLimit,
-    pub captured_at: TimestampMillis,
+    pub next_progress: TaskProgress<Option<storage_backfill::GsiBuildTarget>>,
 }
 
 pub struct GsiBuildAdvance {

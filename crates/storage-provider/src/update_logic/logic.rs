@@ -1,5 +1,5 @@
 use std::{
-    borrow::Cow,
+    borrow::{Borrow, Cow},
     collections::HashMap,
     sync::{Arc, OnceLock, RwLock},
 };
@@ -15,11 +15,11 @@ use crate::{
     constants::UPDATE_SECTION_KEYWORDS,
     update_logic::{
         path::{
-            get_attribute_value, remove_attribute_value, require_update_parent,
-            resolve_document_path, set_attribute_value,
+            remove_attribute_value, require_update_parent, resolve_document_path,
+            set_attribute_value,
         },
         value::{
-            BoundUpdateOperand, SetFunctionPlan, UpdateValuePlan, add_add_expression_with_rhs,
+            BoundUpdateOperand, UpdateValuePlan, add_add_expression_with_rhs,
             bind_borrowed_scalar_update_value_plan, bind_borrowed_update_value_plan,
             bind_scalar_update_value_plan, bind_update_value_plan, evaluate_bound_set_arithmetic,
             evaluate_bound_update_operand, evaluate_update_operand, list_append_values,
@@ -28,124 +28,242 @@ use crate::{
     },
 };
 
-/// Represents an update operation parsed from an update expression
-#[derive(Clone)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub enum UpdateOperation {
-    Set {
-        field: Arc<AttributePath>,
-        value: AttributeValue,
-    },
-    SetExpression {
-        field: Arc<AttributePath>,
-        value: UpdateOperand,
-    },
-    SetIfNotExists {
-        field: Arc<AttributePath>,
-        path: Arc<AttributePath>,
-        operand: AttributeValue,
-    },
-    SetListAppend {
-        field: Arc<AttributePath>,
-        operand1: AttributeValue,
-        operand2: AttributeValue,
-    },
-    Add {
-        field: Arc<AttributePath>,
-        value: AttributeValue,
-    },
-    Remove {
-        field: Arc<AttributePath>,
-    },
-    Delete {
-        field: Arc<AttributePath>,
-        value: AttributeValue,
-    },
-}
-
-impl UpdateOperation {
-    #[must_use]
-    pub fn field_path(&self) -> &AttributePath {
-        match self {
-            UpdateOperation::Add { field, .. }
-            | UpdateOperation::Delete { field, .. }
-            | UpdateOperation::Set { field, .. }
-            | UpdateOperation::SetExpression { field, .. }
-            | UpdateOperation::SetIfNotExists { field, .. }
-            | UpdateOperation::SetListAppend { field, .. }
-            | UpdateOperation::Remove { field } => field,
+// Retain the public variants for callers that build operations directly. The
+// borrowed form can also hold a top-level arithmetic expression without boxing
+// its operands.
+macro_rules! define_update_operation {
+    (
+        $name:ident $(<$lifetime:lifetime>)?,
+        $value:ty,
+        $operand:ident,
+        $bind:ident,
+        $bind_value:ident,
+        $bind_scalar:ident,
+        $apply:ident,
+        $evaluate:ident
+        $(, $arithmetic:ident($arithmetic_operand:ty) => $evaluate_arithmetic:ident)?
+    ) => {
+        /// One bound action in a DynamoDB update expression.
+        #[derive(Clone)]
+        #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+        pub enum $name $(<$lifetime>)? {
+            Set {
+                field: Arc<AttributePath>,
+                value: $value,
+            },
+            SetExpression {
+                field: Arc<AttributePath>,
+                value: $operand $(<$lifetime>)?,
+            },
+            $(
+                $arithmetic {
+                    field: Arc<AttributePath>,
+                    lhs: $arithmetic_operand,
+                    rhs: $arithmetic_operand,
+                    operator: ArithmeticOperator,
+                },
+            )?
+            SetIfNotExists {
+                field: Arc<AttributePath>,
+                path: Arc<AttributePath>,
+                operand: $value,
+            },
+            SetListAppend {
+                field: Arc<AttributePath>,
+                operand1: $value,
+                operand2: $value,
+            },
+            Add {
+                field: Arc<AttributePath>,
+                value: $value,
+            },
+            Remove {
+                field: Arc<AttributePath>,
+            },
+            Delete {
+                field: Arc<AttributePath>,
+                value: $value,
+            },
         }
-    }
+
+        impl $(<$lifetime>)? $name $(<$lifetime>)? {
+            #[must_use]
+            pub fn field_path(&self) -> &AttributePath {
+                self.path_arc()
+            }
+
+            fn path_arc(&self) -> &Arc<AttributePath> {
+                match self {
+                    Self::Set { field, .. }
+                    | Self::SetExpression { field, .. }
+                    $(| Self::$arithmetic { field, .. })?
+                    | Self::SetIfNotExists { field, .. }
+                    | Self::SetListAppend { field, .. }
+                    | Self::Add { field, .. }
+                    | Self::Remove { field }
+                    | Self::Delete { field, .. } => field,
+                }
+            }
+        }
+
+        fn $bind $(<$lifetime>)?(
+            plan: &[UpdateOperationPlan],
+            values: Option<& $($lifetime)? AttributeMap>,
+        ) -> StorageResult<Vec<$name $(<$lifetime>)?>> {
+            let mut operations = Vec::with_capacity(plan.len());
+            for operation in plan {
+                let operation = match operation {
+                    UpdateOperationPlan::Set { field, value } => match value {
+                        $(
+                            UpdateValuePlan::Arithmetic { lhs, operator, rhs } => {
+                                let lhs = $bind_value(lhs, values)?;
+                                let rhs = $bind_value(rhs, values)?;
+                                $name::$arithmetic {
+                                    field: Arc::clone(field),
+                                    lhs,
+                                    rhs,
+                                    operator: *operator,
+                                }
+                            }
+                        )?
+                        UpdateValuePlan::IfNotExists { path, operand } if is_scalar_plan(operand) => {
+                            $name::SetIfNotExists {
+                                field: Arc::clone(field),
+                                path: Arc::clone(path),
+                                operand: $bind_scalar(operand, values)?,
+                            }
+                        }
+                        UpdateValuePlan::ListAppend { operand1, operand2 }
+                            if is_scalar_plan(operand1) && is_scalar_plan(operand2) =>
+                        {
+                            $name::SetListAppend {
+                                field: Arc::clone(field),
+                                operand1: $bind_scalar(operand1, values)?,
+                                operand2: $bind_scalar(operand2, values)?,
+                            }
+                        }
+                        _ => match $bind_value(value, values)? {
+                            $operand::Value(value) => $name::Set {
+                                field: Arc::clone(field),
+                                value,
+                            },
+                            value => $name::SetExpression {
+                                field: Arc::clone(field),
+                                value,
+                            },
+                        },
+                    },
+                    UpdateOperationPlan::Add { field, value } => $name::Add {
+                        field: Arc::clone(field),
+                        value: $bind_scalar(value, values)?,
+                    },
+                    UpdateOperationPlan::Remove { field } => $name::Remove {
+                        field: Arc::clone(field),
+                    },
+                    UpdateOperationPlan::Delete { field, value } => $name::Delete {
+                        field: Arc::clone(field),
+                        value: $bind_scalar(value, values)?,
+                    },
+                };
+                operations.push(operation);
+            }
+            Ok(operations)
+        }
+
+        /// Apply update operations in DynamoDB action order.
+        pub fn $apply $(<$lifetime>)?(
+            mut item: AttributeMap,
+            operations: &[$name $(<$lifetime>)?],
+        ) -> StorageResult<AttributeMap> {
+            // Every SET right-hand side reads the item as it was before the update.
+            let mut staged = Vec::with_capacity(operations.len());
+            for operation in operations {
+                let (field, value) = match operation {
+                    $name::Set { field, value } => {
+                        (field, Borrow::<AttributeValue>::borrow(value).clone())
+                    }
+                    $name::SetExpression { field, value } => (field, $evaluate(&item, value)?),
+                    $(
+                        $name::$arithmetic { field, lhs, rhs, operator } => {
+                            (field, $evaluate_arithmetic(&item, lhs, *operator, rhs)?)
+                        }
+                    )?
+                    $name::SetIfNotExists { field, path, operand } => {
+                        let value = path.lookup(&item)
+                            .unwrap_or_else(|| Borrow::<AttributeValue>::borrow(operand))
+                            .clone();
+                        (field, value)
+                    }
+                    $name::SetListAppend { field, operand1, operand2 } => {
+                        (field, list_append_values(operand1.borrow(), operand2.borrow())?)
+                    }
+                    _ => continue,
+                };
+                staged.push((field, value));
+            }
+            staged.sort_unstable_by(|(left, _), (right, _)| compare_document_paths(left, right));
+            for (field, value) in staged {
+                set_attribute_value(&mut item, field, value)?;
+            }
+
+            remove_in_resolution_order(
+                &mut item,
+                operations.iter().filter_map(|operation| match operation {
+                    $name::Remove { field } => Some(&**field),
+                    _ => None,
+                }),
+            )?;
+
+            for operation in operations {
+                if let $name::Add { field, value } = operation {
+                    apply_add_operation(&mut item, field, value.borrow())?;
+                }
+            }
+            for operation in operations {
+                if let $name::Delete { field, value } = operation {
+                    apply_delete_operation(&mut item, field, value.borrow())?;
+                }
+            }
+
+            Ok(item)
+        }
+    };
 }
 
-#[derive(Clone)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub enum BoundUpdateOperation<'a> {
-    Set {
-        field: Arc<AttributePath>,
-        value: Cow<'a, AttributeValue>,
-    },
-    SetExpression {
-        field: Arc<AttributePath>,
-        value: BoundUpdateOperand<'a>,
-    },
-    SetArithmetic {
-        field: Arc<AttributePath>,
-        lhs: BoundUpdateOperand<'a>,
-        rhs: BoundUpdateOperand<'a>,
-        operator: ArithmeticOperator,
-    },
-    SetIfNotExists {
-        field: Arc<AttributePath>,
-        path: Arc<AttributePath>,
-        operand: Cow<'a, AttributeValue>,
-    },
-    SetListAppend {
-        field: Arc<AttributePath>,
-        operand1: Cow<'a, AttributeValue>,
-        operand2: Cow<'a, AttributeValue>,
-    },
-    Add {
-        field: Arc<AttributePath>,
-        value: Cow<'a, AttributeValue>,
-    },
-    Remove {
-        field: Arc<AttributePath>,
-    },
-    Delete {
-        field: Arc<AttributePath>,
-        value: Cow<'a, AttributeValue>,
-    },
-}
+define_update_operation!(
+    UpdateOperation,
+    AttributeValue,
+    UpdateOperand,
+    bind_update_expression_plan,
+    bind_update_value_plan,
+    bind_scalar_update_value_plan,
+    apply_update_operations,
+    evaluate_update_operand
+);
+define_update_operation!(
+    BoundUpdateOperation<'a>,
+    Cow<'a, AttributeValue>,
+    BoundUpdateOperand,
+    bind_borrowed_update_expression_plan,
+    bind_borrowed_update_value_plan,
+    bind_borrowed_scalar_update_value_plan,
+    apply_bound_update_operations,
+    evaluate_bound_update_operand,
+    SetArithmetic(BoundUpdateOperand<'a>) => evaluate_bound_set_arithmetic
+);
 
 impl BoundUpdateOperation<'_> {
     #[must_use]
-    pub fn field_path(&self) -> &AttributePath {
-        match self {
-            BoundUpdateOperation::Add { field, .. }
-            | BoundUpdateOperation::Delete { field, .. }
-            | BoundUpdateOperation::Set { field, .. }
-            | BoundUpdateOperation::SetArithmetic { field, .. }
-            | BoundUpdateOperation::SetExpression { field, .. }
-            | BoundUpdateOperation::SetIfNotExists { field, .. }
-            | BoundUpdateOperation::SetListAppend { field, .. }
-            | BoundUpdateOperation::Remove { field } => field,
-        }
-    }
-
-    #[must_use]
     pub fn field_path_arc(&self) -> Arc<AttributePath> {
-        match self {
-            BoundUpdateOperation::Add { field, .. }
-            | BoundUpdateOperation::Delete { field, .. }
-            | BoundUpdateOperation::Set { field, .. }
-            | BoundUpdateOperation::SetArithmetic { field, .. }
-            | BoundUpdateOperation::SetExpression { field, .. }
-            | BoundUpdateOperation::SetIfNotExists { field, .. }
-            | BoundUpdateOperation::SetListAppend { field, .. }
-            | BoundUpdateOperation::Remove { field } => Arc::clone(field),
-        }
+        Arc::clone(self.path_arc())
     }
+}
+
+fn is_scalar_plan(plan: &UpdateValuePlan) -> bool {
+    matches!(
+        plan,
+        UpdateValuePlan::Placeholder(_) | UpdateValuePlan::Literal(_)
+    )
 }
 
 fn split_operation_parts_preserving_functions(expression: &str) -> Vec<&str> {
@@ -241,6 +359,10 @@ enum UpdateOperationPlan {
     },
 }
 
+const MAX_CACHED_UPDATE_EXPRESSIONS: usize = 1024;
+/// Variants of one expression text are searched in order.
+const MAX_CACHED_NAME_VARIANTS: usize = 8;
+
 fn cached_update_expression_plan(
     update_expression: &str,
     expression_attribute_names: Option<&storage_types::VecMap<String, String>>,
@@ -264,11 +386,19 @@ fn cached_update_expression_plan(
         expression_attribute_names,
     )?);
     if let Ok(mut guard) = cache.write() {
+        // Names and literals that vary per request would otherwise add plans
+        // for ever; a program's fixed expressions stay far below the bounds.
+        if guard.len() >= MAX_CACHED_UPDATE_EXPRESSIONS && !guard.contains_key(update_expression) {
+            guard.clear();
+        }
         let plans = guard.entry(update_expression.to_string()).or_default();
         if let Some(cached) = plans.iter().find(|cached| {
             attribute_names_match(expression_attribute_names, &cached.attribute_names)
         }) {
             return Ok(Arc::clone(&cached.plan));
+        }
+        if plans.len() >= MAX_CACHED_NAME_VARIANTS {
+            plans.clear();
         }
         plans.push(CachedUpdateExpressionPlan {
             attribute_names: sorted_attribute_names(expression_attribute_names),
@@ -300,366 +430,95 @@ fn parse_update_expression_plan(
     let mut operations = Vec::with_capacity(parts.len());
 
     for part in parts {
-        // Parse SET operations
         if part == "SET" {
             return Err(StorageError::validation(
                 "Invalid UpdateExpression: Syntax error; token: \"<EOF>\", near: \"SET\"",
             ));
-        } else if let Some(set_part) = part.strip_prefix("SET ") {
-            let assignment = set_part.trim();
-            if let Some((field, value_expr)) = split_assignment(assignment) {
-                push_set_operation_plan(
-                    &mut operations,
-                    field,
-                    value_expr,
-                    expression_attribute_names,
-                )?;
-            } else {
-                return Err(StorageError::validation(format!(
-                    "Invalid SET operation: {assignment}"
-                )));
+        }
+        let operation = match part.split_once(' ') {
+            Some(("SET", assignment)) => {
+                parse_set_plan(assignment.trim(), expression_attribute_names)?
             }
-        }
-        // Parse ADD operations
-        else if let Some(add_part) = part.strip_prefix("ADD ") {
-            let assignment = add_part.trim();
-            if let Some((field, value_expr)) = assignment.split_once(' ') {
-                let field = Arc::new(resolve_attribute_name(
-                    field.trim(),
-                    expression_attribute_names,
-                )?);
-                match resolve_attribute_value_plan(value_expr.trim(), expression_attribute_names)? {
-                    Ok(value) => {
-                        operations.push(UpdateOperationPlan::Add { field, value });
-                    }
-                    Err(_) => {
-                        return Err(StorageError::validation(format!(
-                            "ADD operation does not support function calls: {assignment}"
-                        )));
-                    }
-                }
-            } else {
-                return Err(StorageError::validation(format!(
-                    "Invalid ADD operation: {assignment}"
-                )));
+            Some(("ADD", assignment)) => {
+                AddDeleteAction::Add.parse(assignment.trim(), expression_attribute_names)?
             }
-        }
-        // Parse REMOVE operations
-        else if let Some(remove_part) = part.strip_prefix("REMOVE ") {
-            let field = Arc::new(resolve_attribute_name(
-                remove_part.trim(),
-                expression_attribute_names,
-            )?);
-            operations.push(UpdateOperationPlan::Remove { field });
-        }
-        // Parse DELETE operations
-        else if let Some(delete_part) = part.strip_prefix("DELETE ") {
-            let assignment = delete_part.trim();
-            if let Some((field, value_expr)) = assignment.split_once(' ') {
-                let field = Arc::new(resolve_attribute_name(
-                    field.trim(),
-                    expression_attribute_names,
-                )?);
-                match resolve_attribute_value_plan(value_expr.trim(), expression_attribute_names)? {
-                    Ok(value) => {
-                        operations.push(UpdateOperationPlan::Delete { field, value });
-                    }
-                    Err(_) => {
-                        return Err(StorageError::validation(format!(
-                            "DELETE operation does not support function calls: {assignment}"
-                        )));
-                    }
-                }
-            } else {
-                return Err(StorageError::validation(format!(
-                    "Invalid DELETE operation: {assignment}"
-                )));
+            Some(("DELETE", assignment)) => {
+                AddDeleteAction::Delete.parse(assignment.trim(), expression_attribute_names)?
             }
-        }
-        // Check if this looks like a valid operation continuation or an unknown operation
-        else {
-            // If it doesn't start with a known operation keyword, check if it
-            // could be a continuation
-            let could_be_continuation = (part.contains('=') && split_assignment(part).is_some()) || // SET-like
-                                           (part.contains(' ') && !part.contains('=') && part.split_once(' ').is_some()) || // ADD-like
-                                           (!part.contains(' ') && !part.contains('=')); // REMOVE-like
-
-            if could_be_continuation && operations.is_empty() {
-                // If we have no previous operations, this is likely an unknown
-                // operation
-                return Err(StorageError::validation(format!(
-                    "Unknown update operation: {part}"
-                )));
-            } else if could_be_continuation {
-                // This could be a continuation of a previous operation
-                if part.contains('=') {
-                    if let Some((field, value_expr)) = split_assignment(part) {
-                        push_set_operation_plan(
-                            &mut operations,
-                            field,
-                            value_expr,
-                            expression_attribute_names,
-                        )?;
-                    } else {
-                        return Err(StorageError::validation(format!(
-                            "Invalid SET operation continuation: {part}"
-                        )));
-                    }
-                }
-                // Try ADD operation continuation if it contains " " but not "="
-                else if part.contains(' ') && !part.contains('=') {
-                    if let Some((field, value_expr)) = part.split_once(' ') {
-                        let field = Arc::new(resolve_attribute_name(
-                            field.trim(),
-                            expression_attribute_names,
-                        )?);
-                        match resolve_attribute_value_plan(
-                            value_expr.trim(),
-                            expression_attribute_names,
-                        )? {
-                            Ok(value) => {
-                                operations.push(UpdateOperationPlan::Add { field, value });
-                            }
-                            Err(_) => {
-                                return Err(StorageError::validation(format!(
-                                    "ADD operation continuation does not support function calls: \
-                                     {part}"
-                                )));
-                            }
-                        }
-                    } else {
-                        return Err(StorageError::validation(format!(
-                            "Invalid ADD operation continuation: {part}"
-                        )));
-                    }
-                }
-                // Otherwise, assume it's a REMOVE operation continuation
-                else {
-                    let field = Arc::new(resolve_attribute_name(
-                        part.trim(),
-                        expression_attribute_names,
-                    )?);
-                    operations.push(UpdateOperationPlan::Remove { field });
-                }
-            } else {
+            Some(("REMOVE", field)) => parse_remove_plan(field.trim(), expression_attribute_names)?,
+            _ if operations.is_empty() => {
                 return Err(StorageError::validation(format!(
                     "Unknown update operation: {part}"
                 )));
             }
-        }
-    }
-
-    Ok(operations)
-}
-
-fn bind_update_expression_plan(
-    plan: &[UpdateOperationPlan],
-    expression_attribute_values: Option<&storage_types::AttributeMap>,
-) -> StorageResult<Vec<UpdateOperation>> {
-    let mut operations = Vec::with_capacity(plan.len());
-    for operation in plan {
-        let operation = match operation {
-            UpdateOperationPlan::Set { field, value } => {
-                match bind_update_value_plan(value, expression_attribute_values)? {
-                    UpdateOperand::Value(value) => UpdateOperation::Set {
-                        field: Arc::clone(field),
-                        value,
-                    },
-                    UpdateOperand::IfNotExists { path, operand } => {
-                        if let UpdateOperand::Value(operand) = *operand {
-                            UpdateOperation::SetIfNotExists {
-                                field: Arc::clone(field),
-                                path,
-                                operand,
-                            }
-                        } else {
-                            UpdateOperation::SetExpression {
-                                field: Arc::clone(field),
-                                value: UpdateOperand::IfNotExists { path, operand },
-                            }
-                        }
-                    }
-                    UpdateOperand::ListAppend { operand1, operand2 } => {
-                        match (*operand1, *operand2) {
-                            (UpdateOperand::Value(operand1), UpdateOperand::Value(operand2)) => {
-                                UpdateOperation::SetListAppend {
-                                    field: Arc::clone(field),
-                                    operand1,
-                                    operand2,
-                                }
-                            }
-                            (operand1, operand2) => UpdateOperation::SetExpression {
-                                field: Arc::clone(field),
-                                value: UpdateOperand::ListAppend {
-                                    operand1: Box::new(operand1),
-                                    operand2: Box::new(operand2),
-                                },
-                            },
-                        }
-                    }
-                    value => UpdateOperation::SetExpression {
-                        field: Arc::clone(field),
-                        value,
-                    },
-                }
-            }
-            UpdateOperationPlan::Add { field, value } => UpdateOperation::Add {
-                field: Arc::clone(field),
-                value: bind_scalar_update_value_plan(value, expression_attribute_values)?,
-            },
-            UpdateOperationPlan::Remove { field } => UpdateOperation::Remove {
-                field: Arc::clone(field),
-            },
-            UpdateOperationPlan::Delete { field, value } => UpdateOperation::Delete {
-                field: Arc::clone(field),
-                value: bind_scalar_update_value_plan(value, expression_attribute_values)?,
-            },
+            _ if part.contains('=') => parse_set_plan(part, expression_attribute_names)?,
+            Some(_) => AddDeleteAction::ContinueAdd.parse(part, expression_attribute_names)?,
+            None => parse_remove_plan(part, expression_attribute_names)?,
         };
         operations.push(operation);
     }
     Ok(operations)
 }
 
-fn bind_borrowed_update_expression_plan<'a>(
-    plan: &[UpdateOperationPlan],
-    expression_attribute_values: Option<&'a storage_types::AttributeMap>,
-) -> StorageResult<Vec<BoundUpdateOperation<'a>>> {
-    let mut operations = Vec::with_capacity(plan.len());
-    for operation in plan {
-        let operation = match operation {
-            UpdateOperationPlan::Set { field, value } => match value {
-                UpdateValuePlan::Arithmetic { lhs, operator, rhs } => {
-                    let lhs = bind_borrowed_update_value_plan(lhs, expression_attribute_values)?;
-                    let rhs = bind_borrowed_update_value_plan(rhs, expression_attribute_values)?;
-                    BoundUpdateOperation::SetArithmetic {
-                        field: Arc::clone(field),
-                        lhs,
-                        rhs,
-                        operator: *operator,
-                    }
-                }
-                UpdateValuePlan::IfNotExists { path, operand }
-                    if matches!(
-                        operand.as_ref(),
-                        UpdateValuePlan::Placeholder(_) | UpdateValuePlan::Literal(_)
-                    ) =>
-                {
-                    BoundUpdateOperation::SetIfNotExists {
-                        field: Arc::clone(field),
-                        path: Arc::clone(path),
-                        operand: bind_borrowed_scalar_update_value_plan(
-                            operand,
-                            expression_attribute_values,
-                        )?,
-                    }
-                }
-                UpdateValuePlan::ListAppend { operand1, operand2 }
-                    if matches!(
-                        operand1.as_ref(),
-                        UpdateValuePlan::Placeholder(_) | UpdateValuePlan::Literal(_)
-                    ) && matches!(
-                        operand2.as_ref(),
-                        UpdateValuePlan::Placeholder(_) | UpdateValuePlan::Literal(_)
-                    ) =>
-                {
-                    BoundUpdateOperation::SetListAppend {
-                        field: Arc::clone(field),
-                        operand1: bind_borrowed_scalar_update_value_plan(
-                            operand1,
-                            expression_attribute_values,
-                        )?,
-                        operand2: bind_borrowed_scalar_update_value_plan(
-                            operand2,
-                            expression_attribute_values,
-                        )?,
-                    }
-                }
-                _ => match bind_borrowed_update_value_plan(value, expression_attribute_values)? {
-                    BoundUpdateOperand::Value(value) => BoundUpdateOperation::Set {
-                        field: Arc::clone(field),
-                        value,
-                    },
-                    BoundUpdateOperand::IfNotExists { path, operand } => {
-                        if let BoundUpdateOperand::Value(operand) = *operand {
-                            BoundUpdateOperation::SetIfNotExists {
-                                field: Arc::clone(field),
-                                path,
-                                operand,
-                            }
-                        } else {
-                            BoundUpdateOperation::SetExpression {
-                                field: Arc::clone(field),
-                                value: BoundUpdateOperand::IfNotExists { path, operand },
-                            }
-                        }
-                    }
-                    BoundUpdateOperand::ListAppend { operand1, operand2 } => {
-                        match (*operand1, *operand2) {
-                            (
-                                BoundUpdateOperand::Value(operand1),
-                                BoundUpdateOperand::Value(operand2),
-                            ) => BoundUpdateOperation::SetListAppend {
-                                field: Arc::clone(field),
-                                operand1,
-                                operand2,
-                            },
-                            (operand1, operand2) => BoundUpdateOperation::SetExpression {
-                                field: Arc::clone(field),
-                                value: BoundUpdateOperand::ListAppend {
-                                    operand1: Box::new(operand1),
-                                    operand2: Box::new(operand2),
-                                },
-                            },
-                        }
-                    }
-                    value => BoundUpdateOperation::SetExpression {
-                        field: Arc::clone(field),
-                        value,
-                    },
-                },
-            },
-            UpdateOperationPlan::Add { field, value } => BoundUpdateOperation::Add {
-                field: Arc::clone(field),
-                value: bind_borrowed_scalar_update_value_plan(value, expression_attribute_values)?,
-            },
-            UpdateOperationPlan::Remove { field } => BoundUpdateOperation::Remove {
-                field: Arc::clone(field),
-            },
-            UpdateOperationPlan::Delete { field, value } => BoundUpdateOperation::Delete {
-                field: Arc::clone(field),
-                value: bind_borrowed_scalar_update_value_plan(value, expression_attribute_values)?,
-            },
-        };
-        operations.push(operation);
-    }
-    Ok(operations)
+fn parse_set_plan(
+    assignment: &str,
+    names: Option<&storage_types::VecMap<String, String>>,
+) -> StorageResult<UpdateOperationPlan> {
+    let (field, value) = split_assignment(assignment)
+        .ok_or_else(|| StorageError::validation(format!("Invalid SET operation: {assignment}")))?;
+    let field = Arc::new(resolve_document_path(field, names)?);
+    let value = resolve_attribute_value_plan(value, names)?;
+    Ok(UpdateOperationPlan::Set { field, value })
 }
 
-fn push_set_operation_plan(
-    operations: &mut Vec<UpdateOperationPlan>,
-    field: &str,
-    value_expr: &str,
-    expression_attribute_names: Option<&storage_types::VecMap<String, String>>,
-) -> StorageResult<()> {
-    let field = Arc::new(resolve_attribute_name(field, expression_attribute_names)?);
-    match resolve_attribute_value_plan(value_expr, expression_attribute_names)? {
-        Ok(value) => {
-            operations.push(UpdateOperationPlan::Set { field, value });
+fn parse_remove_plan(
+    name: &str,
+    names: Option<&storage_types::VecMap<String, String>>,
+) -> StorageResult<UpdateOperationPlan> {
+    Ok(UpdateOperationPlan::Remove {
+        field: Arc::new(resolve_document_path(name, names)?),
+    })
+}
+
+enum AddDeleteAction {
+    Add,
+    Delete,
+    ContinueAdd,
+}
+
+impl AddDeleteAction {
+    fn parse(
+        self,
+        assignment: &str,
+        names: Option<&storage_types::VecMap<String, String>>,
+    ) -> StorageResult<UpdateOperationPlan> {
+        let (field, value) = assignment.split_once(' ').ok_or_else(|| {
+            StorageError::validation(format!("Invalid {}: {assignment}", self.label()))
+        })?;
+        let field = Arc::new(resolve_document_path(field.trim(), names)?);
+        let value = resolve_attribute_value_plan(value.trim(), names)?;
+        if matches!(
+            value,
+            UpdateValuePlan::IfNotExists { .. } | UpdateValuePlan::ListAppend { .. }
+        ) {
+            return Err(StorageError::validation(format!(
+                "{} does not support function calls: {assignment}",
+                self.label()
+            )));
         }
-        Err(SetFunctionPlan::IfNotExists { path, operand }) => {
-            operations.push(UpdateOperationPlan::Set {
-                field,
-                value: UpdateValuePlan::IfNotExists { path, operand },
-            });
-        }
-        Err(SetFunctionPlan::ListAppend { operand1, operand2 }) => {
-            operations.push(UpdateOperationPlan::Set {
-                field,
-                value: UpdateValuePlan::ListAppend { operand1, operand2 },
-            });
+        Ok(match self {
+            Self::Add | Self::ContinueAdd => UpdateOperationPlan::Add { field, value },
+            Self::Delete => UpdateOperationPlan::Delete { field, value },
+        })
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Add => "ADD operation",
+            Self::Delete => "DELETE operation",
+            Self::ContinueAdd => "ADD operation continuation",
         }
     }
-    Ok(())
 }
 
 fn split_assignment(assignment: &str) -> Option<(&str, &str)> {
@@ -768,149 +627,6 @@ fn sorted_attribute_names(
     names
 }
 
-/// Resolve attribute name from expression attribute names
-fn resolve_attribute_name(
-    name: &str,
-    expression_attribute_names: Option<&storage_types::VecMap<String, String>>,
-) -> StorageResult<AttributePath> {
-    resolve_document_path(name, expression_attribute_names)
-}
-
-/// Apply update operations to an item
-pub fn apply_update_operations(
-    mut item: AttributeMap,
-    operations: &[UpdateOperation],
-) -> StorageResult<AttributeMap> {
-    // Every SET right-hand side reads the item as it was before the update.
-    let mut staged: Vec<(&Arc<AttributePath>, AttributeValue)> =
-        Vec::with_capacity(operations.len());
-    for operation in operations {
-        match operation {
-            UpdateOperation::Set { field, value } => staged.push((field, value.clone())),
-            UpdateOperation::SetExpression { field, value } => {
-                staged.push((field, evaluate_update_operand(&item, value)?));
-            }
-            UpdateOperation::SetIfNotExists {
-                field,
-                path,
-                operand,
-            } => {
-                let value = get_attribute_value(&item, path)
-                    .cloned()
-                    .unwrap_or_else(|| operand.clone());
-                staged.push((field, value));
-            }
-            UpdateOperation::SetListAppend {
-                field,
-                operand1,
-                operand2,
-            } => staged.push((field, list_append_values(operand1, operand2)?)),
-            _ => {}
-        }
-    }
-    for (field, value) in staged {
-        set_attribute_value(&mut item, field, value)?;
-    }
-
-    remove_in_resolution_order(
-        &mut item,
-        operations.iter().filter_map(|operation| match operation {
-            UpdateOperation::Remove { field } => Some(&**field),
-            _ => None,
-        }),
-    )?;
-
-    for operation in operations {
-        if let UpdateOperation::Add { field, value } = operation {
-            apply_add_operation(&mut item, field, value)?;
-        }
-    }
-
-    for operation in operations {
-        if let UpdateOperation::Delete { field, value } = operation {
-            apply_delete_operation(&mut item, field, value)?;
-        }
-    }
-
-    Ok(item)
-}
-
-/// Apply bound update operations that may borrow request attribute values.
-pub fn apply_bound_update_operations(
-    item: AttributeMap,
-    operations: &[BoundUpdateOperation<'_>],
-) -> StorageResult<AttributeMap> {
-    let mut item = item;
-    // Every SET right-hand side reads the item as it was before the update.
-    let mut staged: Vec<(&Arc<AttributePath>, AttributeValue)> =
-        Vec::with_capacity(operations.len());
-    for operation in operations {
-        match operation {
-            BoundUpdateOperation::Set { field, value } => {
-                staged.push((field, value.clone().into_owned()));
-            }
-            BoundUpdateOperation::SetExpression { field, value } => {
-                staged.push((field, evaluate_bound_update_operand(&item, value)?));
-            }
-            BoundUpdateOperation::SetArithmetic {
-                field,
-                lhs,
-                rhs,
-                operator,
-            } => {
-                let value = evaluate_bound_set_arithmetic(&item, lhs, *operator, rhs)?;
-                staged.push((field, value));
-            }
-            BoundUpdateOperation::SetIfNotExists {
-                field,
-                path,
-                operand,
-            } => {
-                let value = get_attribute_value(&item, path)
-                    .cloned()
-                    .unwrap_or_else(|| operand.clone().into_owned());
-                staged.push((field, value));
-            }
-            BoundUpdateOperation::SetListAppend {
-                field,
-                operand1,
-                operand2,
-            } => {
-                staged.push((
-                    field,
-                    list_append_values(operand1.as_ref(), operand2.as_ref())?,
-                ));
-            }
-            _ => {}
-        }
-    }
-    for (field, value) in staged {
-        set_attribute_value(&mut item, field, value)?;
-    }
-
-    remove_in_resolution_order(
-        &mut item,
-        operations.iter().filter_map(|operation| match operation {
-            BoundUpdateOperation::Remove { field } => Some(&**field),
-            _ => None,
-        }),
-    )?;
-
-    for operation in operations {
-        if let BoundUpdateOperation::Add { field, value } = operation {
-            apply_add_operation(&mut item, field, value.as_ref())?;
-        }
-    }
-
-    for operation in operations {
-        if let BoundUpdateOperation::Delete { field, value } = operation {
-            apply_delete_operation(&mut item, field, value.as_ref())?;
-        }
-    }
-
-    Ok(item)
-}
-
 /// REMOVE paths resolve against the original item: list indices are removed
 /// from the highest down and a child path before its parent.
 fn remove_in_resolution_order<'a>(
@@ -919,7 +635,7 @@ fn remove_in_resolution_order<'a>(
 ) -> StorageResult<()> {
     let mut paths = paths.collect::<Vec<_>>();
     if paths.len() > 1 {
-        paths.sort_by(|left, right| compare_removal_paths(left, right));
+        paths.sort_by(|left, right| compare_document_paths(right, left));
     }
     for path in paths {
         remove_attribute_value(item, path)?;
@@ -927,7 +643,7 @@ fn remove_in_resolution_order<'a>(
     Ok(())
 }
 
-fn compare_removal_paths(left: &AttributePath, right: &AttributePath) -> std::cmp::Ordering {
+fn compare_document_paths(left: &AttributePath, right: &AttributePath) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
     use storage_types::condition::PathElement;
@@ -935,7 +651,7 @@ fn compare_removal_paths(left: &AttributePath, right: &AttributePath) -> std::cm
     for (left, right) in left.elements().iter().zip(right.elements()) {
         let ordering = match (left, right) {
             (PathElement::Name(left), PathElement::Name(right)) => left.cmp(right),
-            (PathElement::Index(left), PathElement::Index(right)) => right.cmp(left),
+            (PathElement::Index(left), PathElement::Index(right)) => left.cmp(right),
             (PathElement::Name(_), PathElement::Index(_)) => Ordering::Less,
             (PathElement::Index(_), PathElement::Name(_)) => Ordering::Greater,
         };
@@ -943,7 +659,7 @@ fn compare_removal_paths(left: &AttributePath, right: &AttributePath) -> std::cm
             return ordering;
         }
     }
-    right.elements().len().cmp(&left.elements().len())
+    left.elements().len().cmp(&right.elements().len())
 }
 
 /// A top-level DELETE target is taken out of the item and put back only when
@@ -954,7 +670,7 @@ fn apply_delete_operation(
     value: &AttributeValue,
 ) -> StorageResult<()> {
     let Some(name) = field.top_level() else {
-        let Some(existing_value) = get_attribute_value(item, field) else {
+        let Some(existing_value) = field.lookup(item) else {
             return require_update_parent(item, field);
         };
         let mut existing_value = existing_value.clone();
@@ -986,36 +702,45 @@ fn apply_add_operation(
         validate_add_operand(field, value)?;
     }
 
-    let Some(existing_value) = get_attribute_value(item, field) else {
+    // A failed update drops its working item, so a top-level value is edited
+    // in place; a nested one is read, edited and written at its path.
+    if let Some(name) = field.top_level() {
+        return match item.get_mut(name) {
+            Some(existing_value) => add_to_value(existing_value, field, value),
+            None => set_attribute_value(item, field, value.clone()),
+        };
+    }
+    let Some(existing_value) = field.lookup(item) else {
         return set_attribute_value(item, field, value.clone());
     };
     let mut updated_value = existing_value.clone();
+    add_to_value(&mut updated_value, field, value)?;
+    set_attribute_value(item, field, updated_value)
+}
 
-    match (&mut updated_value, value) {
+fn add_to_value(
+    existing_value: &mut AttributeValue,
+    field: &AttributePath,
+    value: &AttributeValue,
+) -> StorageResult<()> {
+    match (existing_value, value) {
         (AttributeValue::N(existing_num), AttributeValue::N(add_num)) => {
             let parsed = parse_add_number(field, add_num)?;
             *existing_num = add_add_expression_with_rhs(field, existing_num, &parsed)?;
         }
-        (AttributeValue::SS(existing_set), AttributeValue::SS(add_set))
-        | (AttributeValue::BS(existing_set), AttributeValue::BS(add_set)) => {
-            append_unique_values(existing_set, add_set)
+        (AttributeValue::SS(existing_set), AttributeValue::SS(add_set)) => {
+            append_unique_values(existing_set, add_set, string_set_members_equal);
+        }
+        (AttributeValue::BS(existing_set), AttributeValue::BS(add_set)) => {
+            append_unique_values(existing_set, add_set, binary_set_members_equal);
         }
         (AttributeValue::NS(existing_set), AttributeValue::NS(add_set)) => {
-            for value in add_set {
-                if !existing_set
-                    .iter()
-                    .any(|existing| numeric_set_members_equal(existing, value))
-                {
-                    existing_set.push(value.clone());
-                }
-            }
+            append_unique_values(existing_set, add_set, numeric_set_members_equal);
         }
         _ => {
             return Err(update_operand_type_error());
         }
     }
-
-    set_attribute_value(item, field, updated_value)?;
     Ok(())
 }
 
@@ -1040,9 +765,13 @@ fn validate_add_operand(field: &AttributePath, value: &AttributeValue) -> Storag
     }
 }
 
-fn append_unique_values(existing: &mut Vec<String>, values_to_add: &[String]) {
+fn append_unique_values(
+    existing: &mut Vec<String>,
+    values_to_add: &[String],
+    is_same: fn(&str, &str) -> bool,
+) {
     for value in values_to_add {
-        if !existing.contains(value) {
+        if !existing.iter().any(|member| is_same(member, value)) {
             existing.push(value.clone());
         }
     }
@@ -1053,17 +782,16 @@ fn apply_delete_set_operation(
     delete_value: &AttributeValue,
 ) -> StorageResult<bool> {
     match (existing_value, delete_value) {
-        (AttributeValue::SS(existing_set), AttributeValue::SS(delete_set))
-        | (AttributeValue::BS(existing_set), AttributeValue::BS(delete_set)) => {
-            remove_set_members(existing_set, delete_set);
+        (AttributeValue::SS(existing_set), AttributeValue::SS(delete_set)) => {
+            remove_set_members(existing_set, delete_set, string_set_members_equal);
+            Ok(existing_set.is_empty())
+        }
+        (AttributeValue::BS(existing_set), AttributeValue::BS(delete_set)) => {
+            remove_set_members(existing_set, delete_set, binary_set_members_equal);
             Ok(existing_set.is_empty())
         }
         (AttributeValue::NS(existing_set), AttributeValue::NS(delete_set)) => {
-            existing_set.retain(|existing| {
-                !delete_set
-                    .iter()
-                    .any(|value| numeric_set_members_equal(existing, value))
-            });
+            remove_set_members(existing_set, delete_set, numeric_set_members_equal);
             Ok(existing_set.is_empty())
         }
         _ => Err(update_operand_type_error()),
@@ -1074,12 +802,23 @@ fn update_operand_type_error() -> StorageError {
     StorageError::validation("An operand in the update expression has an incorrect data type")
 }
 
-pub(super) fn remove_set_members(existing_set: &mut Vec<String>, delete_set: &[String]) {
-    existing_set.retain(|item| {
-        !delete_set
-            .iter()
-            .any(|item_to_delete| item == item_to_delete)
-    });
+pub(super) fn remove_set_members(
+    existing_set: &mut Vec<String>,
+    delete_set: &[String],
+    is_same: fn(&str, &str) -> bool,
+) {
+    existing_set.retain(|member| !delete_set.iter().any(|value| is_same(member, value)));
+}
+
+pub(super) fn string_set_members_equal(left: &str, right: &str) -> bool {
+    left == right
+}
+
+/// A request may leave out Base64 padding, so two spellings can name the same
+/// bytes.
+fn binary_set_members_equal(left: &str, right: &str) -> bool {
+    use storage_types::dynamodb_binary::canonical_binary_text;
+    canonical_binary_text(left) == canonical_binary_text(right)
 }
 
 fn attribute_value_type_name(value: &AttributeValue) -> &'static str {

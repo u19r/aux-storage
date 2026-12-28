@@ -134,6 +134,7 @@ fn given_lineages_when_read_statement_built_then_one_values_row_each() {
     .unwrap()
     .into_parts();
     assert!(postgres.contains("CAST($4 AS TEXT)"), "{postgres}");
+    assert!(postgres.ends_with(" FOR UPDATE OF progress"), "{postgres}");
 }
 
 #[test]

@@ -67,6 +67,7 @@ impl ConnectionPlan {
         registry: StorageConnectionRegistry,
         options: DatabaseManagerRuntimeOptions,
     ) -> StorageResult<Self> {
+        validate_reserved_route_id(&registry)?;
         validate_maintenance_support(&registry, &options)?;
         if let Some(unknown) = options
             .regional_connections
@@ -80,7 +81,17 @@ impl ConnectionPlan {
         let destination_namespaces = if options.enable_database_jobs {
             destination_namespaces(&registry)?
         } else {
-            HashMap::new()
+            registry
+                .connections
+                .iter()
+                .filter(|(_, connection)| {
+                    !matches!(connection.backend_type, StorageBackend::Remote)
+                })
+                .map(|(id, connection)| {
+                    physical_destination_namespace(connection)
+                        .map(|namespace| (id.clone(), namespace))
+                })
+                .collect::<StorageResult<HashMap<_, _>>>()?
         };
         Ok(Self {
             registry,
@@ -123,20 +134,10 @@ impl ConnectionPlan {
             let store = stores
                 .remove(connection_id)
                 .ok_or_else(|| StorageError::internal("initialized storage store is missing"))?;
-            let destination_namespace = if self.options.enable_database_jobs {
-                Some(
-                    self.destination_namespaces
-                        .get(connection_id)
-                        .map(String::as_str)
-                        .ok_or_else(|| {
-                            StorageError::internal(
-                                "maintenance destination namespace was not selected",
-                            )
-                        })?,
-                )
-            } else {
-                None
-            };
+            let destination_namespace = self
+                .destination_namespaces
+                .get(connection_id)
+                .map(String::as_str);
             let connection =
                 Connection::open(connection_id, store, &self.options, destination_namespace)
                     .await?;
@@ -160,6 +161,24 @@ impl ConnectionPlan {
     }
 }
 
+/// The synthetic route id `default` always names the configured default
+/// connection, so no other connection may be registered under it.
+pub(crate) fn validate_reserved_route_id(
+    registry: &StorageConnectionRegistry,
+) -> StorageResult<()> {
+    if registry.default_connection_id != ROUTED_DEFAULT_CONNECTION_ID
+        && registry
+            .connections
+            .contains_key(ROUTED_DEFAULT_CONNECTION_ID)
+    {
+        return Err(StorageError::validation(format!(
+            "storage connection id '{ROUTED_DEFAULT_CONNECTION_ID}' is reserved for the default \
+             route; only the default connection may use it"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn single_connection_registry(config: StorageConfig) -> StorageConnectionRegistry {
     StorageConnectionRegistry {
         default_connection_id: ROUTED_DEFAULT_CONNECTION_ID.to_owned(),
@@ -170,9 +189,7 @@ pub(super) fn single_connection_registry(config: StorageConfig) -> StorageConnec
 fn physical_destination_namespace(connection: &StorageConfig) -> StorageResult<String> {
     let identity = match &connection.backend_type {
         StorageBackend::SQLite => {
-            let path = connection
-                .local_path()
-                .ok_or_else(|| StorageError::validation("SQLite destination path is missing"))?;
+            let path = crate::provider_bundle::resolve_sqlite_destination_path(connection);
             if is_ephemeral_sqlite_destination(path) {
                 static NEXT_EPHEMERAL_DESTINATION: AtomicU64 = AtomicU64::new(1);
                 format!(
@@ -184,10 +201,8 @@ fn physical_destination_namespace(connection: &StorageConfig) -> StorageResult<S
             }
         }
         StorageBackend::RocksDB => {
-            let path = connection
-                .local_path()
-                .ok_or_else(|| StorageError::validation("RocksDB destination path is missing"))?;
-            format!("rocksdb:{}", canonical_local_destination(path)?)
+            let path = crate::provider_bundle::resolve_rocksdb_destination_path(connection);
+            format!("rocksdb:{}", canonical_local_destination(&path)?)
         }
         StorageBackend::Postgres => canonical_postgres_destination(
             connection
@@ -197,10 +212,7 @@ fn physical_destination_namespace(connection: &StorageConfig) -> StorageResult<S
                 .ok_or_else(|| StorageError::validation("Postgres destination DSN is missing"))?,
         )?,
         StorageBackend::Turso => canonical_turso_destination(
-            connection
-                .connection_string
-                .as_deref()
-                .ok_or_else(|| StorageError::validation("Turso destination URL is missing"))?,
+            crate::provider_bundle::resolve_turso_destination_path(connection),
         )?,
         StorageBackend::FoundationDb => {
             let settings = connection.foundationdb.as_ref().ok_or_else(|| {
@@ -238,11 +250,27 @@ fn physical_destination_namespace(connection: &StorageConfig) -> StorageResult<S
     Ok(format!("{:x}", md5::compute(identity.as_bytes())))
 }
 
-fn canonical_local_destination(path: &str) -> StorageResult<String> {
-    let path = std::fs::canonicalize(path)
-        .or_else(|_| std::path::absolute(path))
-        .map_err(|_| StorageError::validation("storage destination path is invalid"))?;
-    Ok(path.to_string_lossy().into_owned())
+/// One identity whether or not the store exists yet: the deepest existing
+/// ancestor of the parent resolves symlinks (`/var` → `/private/var`), and the
+/// rest, the store's own name included, is appended as written. Resolving the
+/// store itself once it exists would move every job of a fresh database to a
+/// new namespace on its first restart.
+pub(crate) fn canonical_local_destination(path: &str) -> StorageResult<String> {
+    let invalid = || StorageError::validation("storage destination path is invalid");
+    let absolute = std::path::absolute(path).map_err(|_| invalid())?;
+    let mut ancestor = absolute.parent().ok_or_else(invalid)?;
+    let mut rest = vec![absolute.file_name().ok_or_else(invalid)?];
+    let mut resolved = loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(resolved) => break resolved,
+            Err(_) => {
+                rest.push(ancestor.file_name().ok_or_else(invalid)?);
+                ancestor = ancestor.parent().ok_or_else(invalid)?;
+            }
+        }
+    };
+    resolved.extend(rest.into_iter().rev());
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 fn is_ephemeral_sqlite_destination(path: &str) -> bool {
@@ -333,6 +361,8 @@ impl DatabaseManager {
                 ),
             ),
             single_table_mode,
+            #[cfg(feature = "fault-injection")]
+            fault_plan: std::sync::OnceLock::new(),
         }
     }
 
@@ -401,7 +431,14 @@ impl DatabaseManager {
             .context("create sys analytics table during database manager construction")?;
         let runtimes = std::iter::once(&mut self.default_connection)
             .chain(self.named_connections.values_mut())
-            .filter_map(|connection| connection.maintenance.take())
+            .flat_map(|connection| {
+                [
+                    connection.table_lifecycle.take(),
+                    connection.maintenance.take(),
+                ]
+                .into_iter()
+                .flatten()
+            })
             .collect::<Vec<_>>();
         let seeded = futures::future::try_join_all(
             runtimes

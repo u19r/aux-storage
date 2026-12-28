@@ -13,7 +13,7 @@ use storage_types::{
 
 use crate::{
     KvAttempt, KvMutation,
-    catalog::{KvCatalogAttempt, KvIndexKind, KvTableIdentity},
+    catalog::{KvCatalogAttempt, KvTableIdentity},
     gsi::{delete_gsi_builds, gsi_name_lock_key, register_gsi_builds},
     retention::{load_table_retention, write_stream_retention},
     stream_history::capture_high,
@@ -21,17 +21,14 @@ use crate::{
 
 impl<A: KvAttempt> TableUpdateTransaction for KvCatalogAttempt<'_, A> {
     async fn load_stream_source(&mut self) -> StorageResult<stream_provider::SystemStreamHistory> {
-        stream_provider::StreamAttempt::read_system_page_start_snapshot(self).await
+        stream_provider::StreamAttempt::read_system_page_start(self).await
     }
 
     async fn observe_table_update(
         &mut self,
         name: &TableName,
     ) -> StorageResult<Option<BoundTableInfo>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let Some(stamp) = catalog.read_catalog_stamp(name).await? else {
                 return Ok(None);
             };
@@ -42,29 +39,22 @@ impl<A: KvAttempt> TableUpdateTransaction for KvCatalogAttempt<'_, A> {
                     .as_ref()
                     .clone(),
             ))
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn observe_table_retention(
         &mut self,
         table: &BoundTableInfo,
     ) -> StorageResult<TableUpdateRetention> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let identity = catalog.load_table_identity(table).await?;
             let scope = StreamTrimScope::table(
-                table_retention_scope_id(identity.table_id.into()),
+                table_retention_scope_id(identity.history_id()),
                 table.info.table_name.clone(),
             );
             let state = load_table_retention(catalog.attempt, &identity, &scope).await?;
             Ok(TableUpdateRetention { scope, state })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn load_index_name_lock(
@@ -72,10 +62,7 @@ impl<A: KvAttempt> TableUpdateTransaction for KvCatalogAttempt<'_, A> {
         table: &BoundTableInfo,
         name: &IndexName,
     ) -> StorageResult<Option<TimestampMillis>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let identity = catalog.identity_for(&table.info.table_name)?;
             let lock = catalog
                 .attempt
@@ -91,9 +78,7 @@ impl<A: KvAttempt> TableUpdateTransaction for KvCatalogAttempt<'_, A> {
                 Ok(TimestampMillis::from_timestamp(i64::from_be_bytes(raw)))
             })
             .transpose()
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn persist_table_update(
@@ -101,10 +86,7 @@ impl<A: KvAttempt> TableUpdateTransaction for KvCatalogAttempt<'_, A> {
         current: BoundTableInfo,
         change: TableUpdateChange,
     ) -> StorageResult<BoundTableInfo> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let (plan, retention, name_locked_until) = change.into_parts();
             let old_identity = catalog.load_table_identity(&current).await?;
             let next_identity = old_identity.reconcile_user_indexes(&plan.next_table)?;
@@ -124,12 +106,11 @@ impl<A: KvAttempt> TableUpdateTransaction for KvCatalogAttempt<'_, A> {
                 Some(GsiLifecycleAction::Delete(delete)) => {
                     // KV keeps no native index; reclaim deletes key ranges
                     // only.
-                    let retirement = storage_provider::deleted_index_retirement(
-                        &current,
-                        &plan,
-                        <Self as storage_provider::maintenance::GsiPort>::NATIVE_INDEX,
-                    )?
-                    .ok_or_else(|| StorageError::internal("KV deleted index has no retirement"))?;
+                    let retirement =
+                        storage_provider::deleted_index_retirement(&current, &plan, false)?
+                            .ok_or_else(|| {
+                                StorageError::internal("KV deleted index has no retirement")
+                            })?;
                     storage_provider::register_index_retirement(
                         catalog,
                         current.history_id,
@@ -153,9 +134,7 @@ impl<A: KvAttempt> TableUpdateTransaction for KvCatalogAttempt<'_, A> {
             catalog
                 .replace_table_layout(&current, next_identity, plan.next_table, binding)
                 .await
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }
 
@@ -167,20 +146,24 @@ async fn register_created_index<A: KvAttempt>(
     let index = identity
         .indexes
         .iter()
-        .find(|index| index.index_name == *name && index.index_kind == KvIndexKind::UserGsi)
+        .find(|index| index.index_name == *name && index.index_kind.is_user_gsi())
         .ok_or_else(|| StorageError::internal("KV created GSI has no index identity"))?;
     let frontier = capture_high(attempt).await?;
     let incarnation = crate::gsi::index_incarnation(identity.table_id, index.index_id);
     let build = GsiBuild::<()>::new(
         GsiBuildTarget {
-            history_id: identity.table_id.into(),
+            history_id: identity.history_id(),
             table_name: identity.table_name.clone(),
             index_name: name.clone(),
             incarnation: TargetIncarnation::from(incarnation),
         },
         frontier,
     );
-    let phase = storage_backfill::GsiBuildPhase::from(&build.state).into();
+    let phase = if name.is_ttl_index() {
+        storage_backfill::GsiBuildPhase::from(&build.state).into()
+    } else {
+        storage_types::GsiPhase::Allocating
+    };
     register_gsi_builds(attempt, identity, vec![build]).await?;
     Ok(phase)
 }

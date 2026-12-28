@@ -1,39 +1,175 @@
-use std::{collections::HashMap, fmt};
+use std::collections::HashMap;
 
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    de::{MapAccess, Visitor},
-    ser::SerializeMap,
-};
-use utoipa::ToSchema;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     AttributeValue, AttributeValueLookup, KeyAttributes, StorageResult,
     normalize_key_attribute_value_for_write, verify_key_attributes,
 };
 
-#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct AttributeMapEntry {
     pub name: String,
     pub value: AttributeValue,
 }
 
-#[derive(Clone, Default, ToSchema)]
+#[derive(Clone, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-#[schema(value_type = HashMap<String, AttributeValue>)]
+#[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, AttributeValue>))]
 /// Equality treats attributes as a map; iteration and serialization retain
 /// insertion order.
 pub struct AttributeMap(Vec<AttributeMapEntry>);
 
-impl PartialEq for AttributeMap {
-    fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len()
-            && self
-                .iter()
-                .all(|(name, value)| other.get(name) == Some(value))
-    }
+macro_rules! impl_attribute_map_storage {
+    (
+        $map:ident,
+        $entry:ident,
+        $storage:ident,
+        $capacity:literal,
+        $expected:literal,
+        $duplicate:literal
+    ) => {
+        impl PartialEq for $map {
+            fn eq(&self, other: &Self) -> bool {
+                self.len() == other.len()
+                    && self
+                        .iter()
+                        .all(|(name, value)| other.get(name) == Some(value))
+            }
+        }
+
+        impl $map {
+            #[must_use]
+            pub fn new() -> Self {
+                Self(Default::default())
+            }
+
+            #[must_use]
+            pub fn with_capacity(capacity: usize) -> Self {
+                Self($storage::with_capacity(capacity))
+            }
+
+            pub fn insert(&mut self, name: impl Into<String>, value: $crate::AttributeValue) {
+                let name = name.into();
+                if let Some(attribute) = self.0.iter_mut().find(|attribute| attribute.name == name)
+                {
+                    attribute.value = value;
+                    return;
+                }
+                self.0.push($entry { name, value });
+            }
+
+            #[must_use]
+            pub fn get(&self, name: &str) -> Option<&$crate::AttributeValue> {
+                self.0
+                    .iter()
+                    .find(|attribute| attribute.name == name)
+                    .map(|attribute| &attribute.value)
+            }
+
+            pub fn get_mut(&mut self, name: &str) -> Option<&mut $crate::AttributeValue> {
+                self.0
+                    .iter_mut()
+                    .find(|attribute| attribute.name == name)
+                    .map(|attribute| &mut attribute.value)
+            }
+
+            #[must_use]
+            pub fn contains_key(&self, name: &str) -> bool {
+                self.get(name).is_some()
+            }
+
+            #[must_use]
+            pub fn is_empty(&self) -> bool {
+                self.0.is_empty()
+            }
+
+            #[must_use]
+            pub fn len(&self) -> usize {
+                self.0.len()
+            }
+
+            pub fn iter(&self) -> impl Iterator<Item = (&str, &$crate::AttributeValue)> {
+                self.0
+                    .iter()
+                    .map(|attribute| (attribute.name.as_str(), &attribute.value))
+            }
+        }
+
+        // TODO: benchmark output-buffer capacity and string escaping in complete
+        // response serialization.
+        impl serde::Serialize for $map {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where S: serde::Serializer {
+                use serde::ser::SerializeMap as _;
+                let mut map = serializer.serialize_map(Some(self.len()))?;
+                for attribute in &self.0 {
+                    map.serialize_entry(&attribute.name, &attribute.value)?;
+                }
+                map.end()
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $map {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where D: serde::Deserializer<'de> {
+                struct AttributeVisitor;
+                impl<'de> serde::de::Visitor<'de> for AttributeVisitor {
+                    type Value = $map;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut std::fmt::Formatter<'_>,
+                    ) -> std::fmt::Result {
+                        formatter.write_str($expected)
+                    }
+
+                    fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+                    where M: serde::de::MapAccess<'de> {
+                        let mut attributes =
+                            $map::with_capacity(access.size_hint().unwrap_or($capacity));
+                        while let Some(name) = access.next_key::<String>()? {
+                            if attributes.get(&name).is_some() {
+                                return Err(serde::de::Error::custom($duplicate));
+                            }
+                            let value = access.next_value::<$crate::AttributeValue>()?;
+                            attributes.0.push($entry { name, value });
+                        }
+                        Ok(attributes)
+                    }
+                }
+                deserializer.deserialize_map(AttributeVisitor)
+            }
+        }
+
+        impl FromIterator<(String, $crate::AttributeValue)> for $map {
+            fn from_iter<T: IntoIterator<Item = (String, $crate::AttributeValue)>>(
+                iter: T,
+            ) -> Self {
+                let iterator = iter.into_iter();
+                let mut attributes = Self::with_capacity(iterator.size_hint().0);
+                for (name, value) in iterator {
+                    attributes.insert(name, value);
+                }
+                attributes
+            }
+        }
+    };
 }
+
+pub(crate) use impl_attribute_map_storage;
+
+impl_attribute_map_storage!(
+    AttributeMap,
+    AttributeMapEntry,
+    Vec,
+    8,
+    "a DynamoDB attribute map",
+    "duplicate DynamoDB attribute name"
+);
 
 impl Eq for AttributeMap {}
 
@@ -47,25 +183,6 @@ impl AttributeMap {
                 error.column()
             ))
         })
-    }
-
-    #[must_use]
-    pub fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self(Vec::with_capacity(capacity))
-    }
-
-    pub fn insert(&mut self, name: impl Into<String>, value: AttributeValue) {
-        let name = name.into();
-        if let Some(attribute) = self.0.iter_mut().find(|attribute| attribute.name == name) {
-            attribute.value = value;
-            return;
-        }
-        self.0.push(AttributeMapEntry { name, value });
     }
 
     pub fn remove(&mut self, name: &str) -> Option<AttributeValue> {
@@ -83,13 +200,6 @@ impl AttributeMap {
                 .map(|(name, value)| AttributeMapEntry { name, value })
                 .collect(),
         )
-    }
-
-    pub fn get_mut(&mut self, name: &str) -> Option<&mut AttributeValue> {
-        self.0
-            .iter_mut()
-            .find(|attribute| attribute.name == name)
-            .map(|attribute| &mut attribute.value)
     }
 
     pub fn get_or_insert_with(
@@ -110,12 +220,11 @@ impl AttributeMap {
         &mut self.0[index].value
     }
 
-    pub fn normalize_numbers_for_write(&mut self) -> bool {
+    pub fn normalize_for_write(&mut self) -> bool {
         let mut changed = false;
         for attribute in &mut self.0 {
-            changed |= crate::dynamodb_limits::normalize_attribute_value_numbers_for_write(
-                &mut attribute.value,
-            );
+            changed |=
+                crate::dynamodb_limits::normalize_attribute_value_for_write(&mut attribute.value);
         }
         changed
     }
@@ -132,35 +241,6 @@ impl AttributeMap {
             }
         }
         Ok(self)
-    }
-
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<&AttributeValue> {
-        self.0
-            .iter()
-            .find(|attribute| attribute.name == name)
-            .map(|attribute| &attribute.value)
-    }
-
-    #[must_use]
-    pub fn contains_key(&self, name: &str) -> bool {
-        self.get(name).is_some()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &AttributeValue)> {
-        self.0
-            .iter()
-            .map(|attribute| (attribute.name.as_str(), &attribute.value))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &str> {
@@ -211,62 +291,6 @@ impl AttributeMap {
                 .cmp(&priority(&right.name))
                 .then_with(|| left.name.cmp(&right.name))
         });
-    }
-}
-
-// TODO: benchmark output-buffer capacity and string escaping in complete
-// response serialization.
-impl Serialize for AttributeMap {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        let mut map = serializer.serialize_map(Some(self.len()))?;
-        for attribute in &self.0 {
-            map.serialize_entry(&attribute.name, &attribute.value)?;
-        }
-        map.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for AttributeMap {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        deserializer.deserialize_map(AttributeMapVisitor)
-    }
-}
-
-struct AttributeMapVisitor;
-
-impl<'de> Visitor<'de> for AttributeMapVisitor {
-    type Value = AttributeMap;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a DynamoDB attribute map")
-    }
-
-    fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
-    where M: MapAccess<'de> {
-        let mut attributes = AttributeMap::with_capacity(access.size_hint().unwrap_or(8));
-        while let Some(name) = access.next_key::<String>()? {
-            if attributes.get(&name).is_some() {
-                return Err(serde::de::Error::custom(
-                    "duplicate DynamoDB attribute name",
-                ));
-            }
-            let value = access.next_value::<AttributeValue>()?;
-            attributes.0.push(AttributeMapEntry { name, value });
-        }
-        Ok(attributes)
-    }
-}
-
-impl FromIterator<(String, AttributeValue)> for AttributeMap {
-    fn from_iter<T: IntoIterator<Item = (String, AttributeValue)>>(iter: T) -> Self {
-        let iterator = iter.into_iter();
-        let mut attributes = Self::with_capacity(iterator.size_hint().0);
-        for (name, value) in iterator {
-            attributes.insert(name, value);
-        }
-        attributes
     }
 }
 

@@ -65,6 +65,9 @@ mod owned_server_tests;
 mod deadline_tests;
 
 #[cfg(all(test, feature = "fault-injection"))]
+mod queue_policy_tests;
+
+#[cfg(all(test, feature = "fault-injection"))]
 mod reply_loss_tests;
 
 #[cfg(all(test, feature = "fault-injection"))]
@@ -80,3 +83,6 @@ pub use reply_loss_test_support as reply_loss;
 
 #[cfg(test)]
 mod owned_server_test_support;
+
+#[cfg(test)]
+mod ordered_index_tests;

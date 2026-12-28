@@ -12,7 +12,7 @@ use storage_types::{BoundTableInfo, StorageError, StorageResult};
 use crate::{
     KvAttempt, KvMutation,
     catalog::{KvCatalogAttempt, table_id_from_history},
-    expiration::key_layout::encode_index_key,
+    expiration::key_layout::{TtlIndexScope, encode_index_key},
     item_read::{decode_primary_items, primary_item_key},
     write_preparation::KvPreparedWrites,
 };
@@ -23,41 +23,34 @@ impl<A: KvAttempt> ItemWriteAttempt for KvCatalogAttempt<'_, A> {
         _table: &BoundTableInfo,
         prerequisites: storage_provider::ItemWritePrerequisites,
     ) -> StorageResult<()> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             if prerequisites.needs_history
                 && catalog.attempt.root_attempt().writer_routes().is_none()
             {
                 return Err(StorageError::internal("KV writer routes were not prepared"));
             }
             Ok(())
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 
     async fn observe_for_writes(
         &mut self,
         reads: &[ItemWriteObservationRead<'_>],
     ) -> StorageResult<storage_types::Exact<(ItemWriteObservation, GsiProjectionLifecycle)>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        let result = infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let lifecycle_tables = lifecycle_tables_for_writes(reads)?;
             // Paired write targets read their marker in the same native call
             // (no new wave).
-            let mut marker_reads = Vec::new();
-            for (index, read) in reads.iter().enumerate() {
-                if read.reads_marker() {
-                    marker_reads.push(index);
-                }
-            }
-            let mut keys = Vec::new();
-            keys.try_reserve_exact(reads.len() + marker_reads.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+            let marker_reads: Vec<_> = reads
+                .iter()
+                .enumerate()
+                .filter_map(|(index, read)| read.reads_marker().then_some(index))
+                .collect();
+            // A TransactWriteItems receipt joins the first item wave.
+            let receipt_key = catalog.receipt_read.take_key();
+            let mut keys = storage_types::try_vec_with_capacity(
+                reads.len() + marker_reads.len() + usize::from(receipt_key.is_some()),
+            )?;
             for read in reads {
                 let (table, key) = read.target();
                 keys.push(primary_item_key(
@@ -74,6 +67,8 @@ impl<A: KvAttempt> ItemWriteAttempt for KvCatalogAttempt<'_, A> {
                     key,
                 )?);
             }
+            let reads_receipt = receipt_key.is_some();
+            keys.extend(receipt_key);
             let expected = keys.len();
             let mut values = catalog
                 .attempt
@@ -84,6 +79,11 @@ impl<A: KvAttempt> ItemWriteAttempt for KvCatalogAttempt<'_, A> {
                     "KV write observation returned the wrong count",
                 ));
             }
+            // The receipt answers before the tables are confirmed, so it
+            // outlives a moved version that discards the items.
+            if reads_receipt {
+                catalog.receipt_read.install(values.pop().flatten())?;
+            }
             if catalog
                 .attempt
                 .root_attempt()
@@ -91,31 +91,23 @@ impl<A: KvAttempt> ItemWriteAttempt for KvCatalogAttempt<'_, A> {
             {
                 return Ok(None);
             }
-            let markers = values.split_off(reads.len());
-            let mut requests = Vec::new();
-            requests
-                .try_reserve_exact(reads.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            requests.extend(
+            let (images, markers) = values.split_at(reads.len());
+            let hydrated = decode_primary_items(
                 reads
                     .iter()
-                    .enumerate()
-                    .map(|(index, read)| (read.target().0, values[index].as_deref())),
-            );
-            let hydrated = decode_primary_items(
-                requests,
+                    .zip(images)
+                    .map(|(read, value)| (read.target().0, value.as_deref())),
                 reads
                     .len()
                     .checked_mul(storage_types::MaterializedItemRecord::encoded_length_bound())
                     .ok_or_else(|| StorageError::internal("Primary observation bound overflow"))?,
             )?;
             for (read, item) in reads.iter().zip(&hydrated) {
-                if let Some(item) = item
-                    && !item.stored.item.has_verified_keys(read.target().1)?
-                {
-                    return Err(StorageError::internal(
+                if let Some(item) = item {
+                    item.stored.item.require_physical_keys(
+                        read.target().1,
                         "KV observation content differs from physical key",
-                    ));
+                    )?;
                 }
             }
             let mut items: Vec<ItemWriteObservation> = hydrated
@@ -134,9 +126,9 @@ impl<A: KvAttempt> ItemWriteAttempt for KvCatalogAttempt<'_, A> {
                     .as_deref()
                     .map(storage_types::RegionalMarker::decode)
                     .transpose()?;
-                let observed = std::mem::replace(&mut items[index], ItemWriteObservation::Absent);
-                items[index] = observed.with_marker(marker)?;
+                items[index].attach_marker(marker)?;
             }
+            drop(values);
             // GSI phases come from the confirmed catalog binding.
             let lifecycles = lifecycle_tables
                 .into_iter()
@@ -153,9 +145,8 @@ impl<A: KvAttempt> ItemWriteAttempt for KvCatalogAttempt<'_, A> {
                 lifecycles,
             )
             .map(Some)
-        }
-        .await;
-        match operation.complete(result)? {
+        });
+        match result? {
             Some(observations) => Ok(observations),
             None => Err(crate::catalog::pipelined_version_moved()),
         }
@@ -167,33 +158,26 @@ impl<A: KvAttempt> ItemWriteAttempt for KvCatalogAttempt<'_, A> {
         effects: &LiveItemMetadata<'_>,
         writes: TtlIndexWriteBatch,
     ) -> StorageResult<()> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
-            let mut prepared =
-                std::mem::replace(&mut catalog.prepared_writes, Ok(Default::default()))?;
-            let image = match prepared
-                .primary
-                .iter()
-                .position(|write| write.matches(item))
-            {
-                Some(position) => prepared.primary.swap_remove(position),
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            let mut prepared = std::mem::replace(
+                &mut catalog.pending_items().prepared,
+                Ok(Default::default()),
+            )?;
+            let image = match prepared.primary.take(item) {
+                Some(image) => image,
                 None => crate::write_preparation::PreparedPrimaryWrite::try_new(item.into())?,
             };
-            catalog.prepared_writes = Ok(prepared);
+            catalog.pending_items().prepared = Ok(prepared);
             let table_id = table_id_from_history(item.table.history_id)?;
             let mut changes = image.prepare(table_id, effects)?;
-            let ttl = ttl_index_mutations(table_id, writes)?;
+            let ttl = ttl_index_mutations(TtlIndexScope::for_table(&item.table)?, writes)?;
             changes
                 .try_reserve(ttl.len())
                 .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
             changes.extend(ttl);
             catalog.append_dynamo_mutations(changes)?;
             Ok(())
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 
     fn stage_primary_delete(
@@ -201,12 +185,9 @@ impl<A: KvAttempt> ItemWriteAttempt for KvCatalogAttempt<'_, A> {
         item: &AcceptedDeleteItem,
         writes: TtlIndexWriteBatch,
     ) -> StorageResult<()> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = (|| {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, sync {
             let table_id = table_id_from_history(item.table.history_id)?;
-            let ttl = ttl_index_mutations(table_id, writes)?;
+            let ttl = ttl_index_mutations(TtlIndexScope::for_table(&item.table)?, writes)?;
             let mut changes = Vec::new();
             changes
                 .try_reserve(ttl.len() + 1)
@@ -217,8 +198,7 @@ impl<A: KvAttempt> ItemWriteAttempt for KvCatalogAttempt<'_, A> {
             changes.extend(ttl);
             catalog.append_dynamo_mutations(changes)?;
             Ok(())
-        })();
-        operation.complete(result)
+        })
     }
 
     type PreparedWrites = KvPreparedWrites;
@@ -226,31 +206,31 @@ impl<A: KvAttempt> ItemWriteAttempt for KvCatalogAttempt<'_, A> {
         if let Err(error) = &writes {
             self.attempt.root_attempt().settlement().reject_error(error);
         }
-        self.prepared_writes = writes;
+        self.pending_items().prepared = writes;
     }
 
     fn prepare_put_items(&mut self, items: &[&BoundPutItem]) -> StorageResult<()> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        catalog.prepared_writes = Ok(Default::default());
-        let result = KvPreparedWrites::try_new(items).map(|writes| {
-            catalog.prepared_writes = Ok(writes);
-        });
-        operation.complete(result)
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, sync {
+            catalog.pending_items().prepared = Ok(Default::default());
+            KvPreparedWrites::try_new(items).map(|writes| {
+                catalog.pending_items().prepared = Ok(writes);
+            })
+        })
     }
 }
 
 pub(crate) async fn apply_ttl_index_writes<A: KvAttempt>(
     attempt: &mut A,
-    table_id: u32,
+    scope: Option<TtlIndexScope>,
     writes: impl IntoIterator<Item = TtlIndexWrite>,
 ) -> StorageResult<()> {
-    attempt.stage(ttl_index_mutations(table_id, writes)?)
+    attempt.stage(ttl_index_mutations(scope, writes)?)
 }
 
+/// `scope` is absent only for a table without a TTL policy, which has no
+/// index write.
 pub(crate) fn ttl_index_mutations(
-    table_id: u32,
+    scope: Option<TtlIndexScope>,
     writes: impl IntoIterator<Item = TtlIndexWrite>,
 ) -> StorageResult<Vec<KvMutation>> {
     let mut mutations = Vec::new();
@@ -259,7 +239,9 @@ pub(crate) fn ttl_index_mutations(
             TtlIndexWrite::Delete(key) => (false, key),
             TtlIndexWrite::Upsert(key) => (true, key),
         };
-        let key = encode_index_key(table_id, &key)?;
+        let scope =
+            scope.ok_or_else(|| StorageError::internal("KV TTL write has no bound TTL index"))?;
+        let key = encode_index_key(scope, &key)?;
         mutations
             .try_reserve(1)
             .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;

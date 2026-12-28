@@ -13,6 +13,7 @@ use crate::constants::{
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct Backends {
     /// Initial roots for an absent provider scope; existing topology is
@@ -55,6 +56,7 @@ impl Default for Backends {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct StorageConnectionsConfig {
     pub default_connection: String,
@@ -62,6 +64,7 @@ pub struct StorageConnectionsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct SqliteBackendConfig {
     #[serde(default = "default_sqlite_db_path")]
@@ -82,6 +85,7 @@ fn default_sqlite_db_path() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct TursoBackendConfig {
     #[serde(default = "default_turso_db_path")]
@@ -103,6 +107,7 @@ fn default_turso_db_path() -> String {
 
 /// `Debug` redacts the DSN, which can carry a password.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PostgresBackendConfig {
     pub dsn: String,
@@ -142,6 +147,7 @@ fn default_postgres_max_pool_size() -> usize {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RocksdbBackendConfig {
     #[serde(default = "default_rocksdb_path")]
@@ -170,6 +176,7 @@ fn default_rocksdb_path() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FoundationdbBackendConfig {
     /// Enforced on every native attempt; absent preserves database defaults.
@@ -220,6 +227,7 @@ fn default_foundationdb_reply_byte_limit() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RemoteBackendConfig {
     #[serde(default)]
@@ -248,6 +256,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RemoteCredentialsConfig {
     #[serde(default)]
@@ -257,6 +266,7 @@ pub struct RemoteCredentialsConfig {
 
 /// `Debug` redacts every field: all three are credentials.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RemoteStaticCredentialsConfig {
     pub access_key: String,
@@ -278,6 +288,7 @@ impl fmt::Debug for RemoteStaticCredentialsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct RemoteTimeoutOverrides {
     /// Connect timeout. Default: a quarter of `request_timeout_ms`, at most

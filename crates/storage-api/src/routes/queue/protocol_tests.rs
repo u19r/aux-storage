@@ -1,113 +1,263 @@
 //! SQS wire protocol scenarios (W14-P) through the assembled `/queue` route.
 
 use axum::http::StatusCode;
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::test_support::QueueRoute;
 
+/// RFC 9110 section 8.3.1: media types are case-insensitive and parameters
+/// do not change the type. A longer subtype is a different media type.
 #[tokio::test]
-async fn given_json_protocol_errors_when_posted_then_error_codes_match() {
+async fn given_content_type_variants_when_posted_then_only_complete_supported_media_types_dispatch()
+{
+    let route = QueueRoute::start().await;
+    for content_type in [
+        "application/x-amz-json-1.0-extra",
+        "application/x-www-form-urlencoded-extra",
+    ] {
+        let body = if content_type.contains("json") {
+            json!({"QueueName": "wrong-media-type"}).to_string()
+        } else {
+            "Action=CreateQueue&QueueName=wrong-media-type".to_owned()
+        };
+        let response = route
+            .post("/queue", content_type, Some("AmazonSQS.CreateQueue"), body)
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::NOT_FOUND,
+            "{content_type}: {}",
+            response.body
+        );
+        assert_eq!(response.body, "<UnknownOperationException/>\n");
+    }
+    route
+        .post_json("GetQueueUrl", &json!({"QueueName": "wrong-media-type"}))
+        .await
+        .assert_json_error("com.amazonaws.sqs#QueueDoesNotExist");
+
+    for content_type in [
+        "Application/X-Amz-Json-1.0",
+        "application/x-amz-json-1.0 ; charset=utf-8",
+    ] {
+        let response = route
+            .post(
+                "/queue",
+                content_type,
+                Some("AmazonSQS.CreateQueue"),
+                json!({"QueueName": "json-media-type"}).to_string(),
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{content_type}: {}",
+            response.body
+        );
+        assert!(response.json()["QueueUrl"].as_str().is_some());
+    }
+    for content_type in [
+        "Application/X-Www-Form-Urlencoded",
+        "application/x-www-form-urlencoded ; charset=utf-8",
+    ] {
+        // Query's Action selects the operation even when an unrelated JSON
+        // target is present. Its error must stay XML with the Query wording.
+        let response = route
+            .post(
+                "/queue",
+                content_type,
+                Some("AmazonSQS.CreateQueue"),
+                "Action=GetQueueUrl&QueueName=missing-media-type".to_owned(),
+            )
+            .await;
+        response.assert_query_error(
+            "AWS.SimpleQueueService.NonExistentQueue",
+            "The specified queue does not exist for this wsdl version.",
+        );
+    }
+}
+
+#[derive(Deserialize)]
+struct ProtocolRejections {
+    json: Vec<JsonRejection>,
+    query: Vec<QueryRejection>,
+}
+
+#[derive(Deserialize)]
+struct JsonRejection {
+    name: String,
+    action: String,
+    request: Value,
+    code: String,
+    response: Value,
+}
+
+#[derive(Deserialize)]
+struct QueryRejection {
+    name: String,
+    fields: Vec<(String, String)>,
+    code: String,
+    message: String,
+}
+
+/// Required and null members, malformed Query members, and AWS behavioural
+/// check_receive_message_attribute_names_wrong_json_type_rejected.py and
+/// check_custom_type_message_attribute_value_errors_use_different_type_names.
+/// py, check_query_protocol_refusals_are_xml_error_responses_rejected.py.
+#[tokio::test]
+async fn given_invalid_protocol_members_when_posted_then_exact_errors_leave_the_message_unclaimed()
+{
+    let route = QueueRoute::start().await;
+    let url = route.create_queue("protocol-rejections", json!({})).await;
+    let cases: ProtocolRejections = serde_json::from_str(
+        &include_str!("../../../fixtures/sqs-protocol-rejections.json").replace("$queue", &url),
+    )
+    .unwrap();
+    let attributes = json!({
+        "Color": {"DataType": "String", "StringValue": "blue"},
+        "N": {"DataType": "String.custom", "StringValue": "ok-value"}
+    });
+    let sent = route
+        .post_json_ok(
+            "SendMessage",
+            &json!({
+                "QueueUrl": url, "MessageBody": "accepted", "MessageAttributes": attributes
+            }),
+        )
+        .await;
+
+    for case in cases.json {
+        let response = route.post_json(&case.action, &case.request).await;
+        assert_eq!(
+            response.status,
+            StatusCode::BAD_REQUEST,
+            "{}: {}",
+            case.name,
+            response.body
+        );
+        assert_eq!(response.json(), case.response, "{}", case.name);
+        assert_eq!(
+            response.header("x-amzn-query-error"),
+            Some(format!("{};Sender", case.code).as_str()),
+            "{}",
+            case.name
+        );
+    }
+    for case in cases.query {
+        let fields = case
+            .fields
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        let response = route.post_form("/queue", &fields).await;
+        assert_eq!(
+            response.status,
+            StatusCode::BAD_REQUEST,
+            "{}: {}",
+            case.name,
+            response.body
+        );
+        response.assert_query_error(&case.code, &case.message);
+    }
+
+    let received = route
+        .post_json_ok(
+            "ReceiveMessage",
+            &json!({
+                "QueueUrl": url, "MaxNumberOfMessages": 10, "MessageAttributeNames": ["All"]
+            }),
+        )
+        .await;
+    let messages = received["Messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["MessageId"], sent["MessageId"]);
+    assert_eq!(messages[0]["Body"], "accepted");
+    assert_eq!(messages[0]["MessageAttributes"], attributes);
+    let read = route
+        .post_json_ok(
+            "GetQueueAttributes",
+            &json!({
+                "QueueUrl": url, "AttributeNames": [
+                    "DelaySeconds", "ApproximateNumberOfMessages",
+                    "ApproximateNumberOfMessagesDelayed", "ApproximateNumberOfMessagesNotVisible"
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(
+        read["Attributes"],
+        json!({
+            "DelaySeconds": "0", "ApproximateNumberOfMessages": "0",
+            "ApproximateNumberOfMessagesDelayed": "0", "ApproximateNumberOfMessagesNotVisible": "1"
+        })
+    );
+    let listed = route.post_json_ok("ListQueues", &json!({})).await;
+    assert_eq!(listed["QueueUrls"], json!([url]));
+}
+
+#[tokio::test]
+async fn given_malformed_json_when_posted_then_it_is_rejected_without_creating_a_queue() {
     let route = QueueRoute::start().await;
 
-    let unsupported = route.post_json("Unsupported", &json!({})).await;
-    assert_eq!(unsupported.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        unsupported.json()["__type"],
-        "com.amazonaws.sqs#InvalidAction"
-    );
-    assert_eq!(
-        unsupported.header("x-amzn-query-error"),
-        Some("InvalidAction;Sender")
-    );
-
-    let malformed = route
-        .post(
-            "/queue",
-            "application/x-amz-json-1.0",
-            Some("AmazonSQS.CreateQueue"),
-            "{".to_owned(),
-        )
-        .await;
-    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        malformed.json()["__type"],
-        "com.amazon.coral.service#InvalidParameterValueException"
-    );
-
-    let wrong_content_type = route
-        .post(
-            "/queue",
-            "application/json",
-            Some("AmazonSQS.CreateQueue"),
-            r#"{"QueueName":"wrong-content-type"}"#.to_owned(),
-        )
-        .await;
-    assert_eq!(wrong_content_type.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        wrong_content_type.json()["__type"],
-        "com.amazon.coral.service#InvalidParameterValueException"
-    );
-    assert_eq!(
-        wrong_content_type.json()["message"],
-        "The content type application/json is not supported."
-    );
+    for body in [
+        "{",
+        r#"{"QueueName":"bad-tail"}garbage"#,
+        r#"{"QueueName":"bad-tail","Attributes":null}{}"#,
+    ] {
+        route
+            .post(
+                "/queue",
+                "application/x-amz-json-1.0",
+                Some("AmazonSQS.CreateQueue"),
+                body.to_owned(),
+            )
+            .await
+            .assert_json_error("com.amazon.coral.service#InvalidParameterValueException");
+    }
+    route
+        .post_json("GetQueueUrl", &json!({"QueueName":"bad-tail"}))
+        .await
+        .assert_json_error("com.amazonaws.sqs#QueueDoesNotExist");
 }
 
 #[tokio::test]
 async fn given_unknown_action_when_posted_in_either_protocol_then_invalid_action() {
     let route = QueueRoute::start().await;
 
-    let query = route.post_form("/queue", &[("Action", "Bogus")]).await;
-    assert_eq!(query.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        query.xml("ErrorResponse/Error/Code").as_deref(),
-        Some("InvalidAction")
-    );
-    assert_eq!(
-        query.xml("ErrorResponse/Error/Type").as_deref(),
-        Some("Sender")
-    );
-    let missing = route
-        .post_form("/queue", &[("Version", "2012-11-05")])
-        .await;
-    assert_eq!(
-        missing.xml("ErrorResponse/Error/Code").as_deref(),
-        Some("InvalidAction")
-    );
-    let publish = route
-        .post_form("/queue", &[("Action", "PublishMessage")])
-        .await;
-    assert_eq!(
-        publish.xml("ErrorResponse/Error/Code").as_deref(),
-        Some("InvalidAction")
-    );
+    for (fields, message) in [
+        (
+            vec![("Action", "Bogus")],
+            "The action Bogus is not valid for this endpoint.",
+        ),
+        (
+            vec![("Version", "2012-11-05")],
+            "The request must contain an action.",
+        ),
+        (
+            vec![("Action", "PublishMessage")],
+            "The action PublishMessage is not valid for this endpoint.",
+        ),
+    ] {
+        route
+            .post_form("/queue", &fields)
+            .await
+            .assert_query_error("InvalidAction", message);
+    }
     let json = route.post_json("Bogus", &json!({})).await;
-    assert_eq!(json.status, StatusCode::BAD_REQUEST);
-    assert_eq!(json.json()["__type"], "com.amazonaws.sqs#InvalidAction");
-    let no_target = route
-        .post(
-            "/queue",
-            "application/x-amz-json-1.0",
-            None,
-            "{}".to_owned(),
-        )
-        .await;
+    json.assert_json_error("com.amazonaws.sqs#InvalidAction");
     assert_eq!(
-        no_target.json()["__type"],
-        "com.amazonaws.sqs#InvalidAction"
+        json.header("x-amzn-query-error"),
+        Some("InvalidAction;Sender")
     );
 }
 
 #[tokio::test]
 async fn given_queue_with_other_attributes_when_created_again_then_name_clash_codes_match() {
     let route = QueueRoute::start().await;
-    let created = route
-        .post_json(
-            "CreateQueue",
-            &json!({"QueueName": "orders", "Attributes": {"VisibilityTimeout": "30"}}),
-        )
+    route
+        .create_queue("orders", json!({"VisibilityTimeout": "30"}))
         .await;
-    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
 
     let query = route
         .post_form(
@@ -138,34 +288,24 @@ async fn given_queue_with_other_attributes_when_created_again_then_name_clash_co
     assert_eq!(json.json()["__type"], "com.amazonaws.sqs#QueueNameExists");
 }
 
-async fn create_queue(route: &QueueRoute, name: &str) -> String {
-    let created = route
-        .post_json("CreateQueue", &json!({"QueueName": name}))
-        .await;
-    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
-    created.json()["QueueUrl"].as_str().unwrap().to_owned()
-}
-
 /// D3 and probe 12: an unknown top-level JSON member is ignored.
 #[tokio::test]
 async fn given_unknown_json_member_when_queue_is_created_then_it_is_ignored() {
     let route = QueueRoute::start().await;
 
-    let created = route
-        .post_json(
+    route
+        .post_json_ok(
             "CreateQueue",
             &json!({"QueueName": "x", "Tags": {"env": "dev"}, "WaitTimeSecond": 5}),
         )
         .await;
-
-    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
 }
 
 /// W14-Q1: entry message attributes survive the Query protocol (C12).
 #[tokio::test]
 async fn given_query_batch_entry_attributes_when_sent_then_receive_returns_them() {
     let route = QueueRoute::start().await;
-    let queue_url = create_queue(&route, "orders").await;
+    let queue_url = route.create_queue("orders", json!({})).await;
 
     let sent = route
         .post_form(
@@ -193,13 +333,13 @@ async fn given_query_batch_entry_attributes_when_sent_then_receive_returns_them(
     assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
 
     let received = route
-        .post_json(
+        .post_json_ok(
             "ReceiveMessage",
             &json!({"QueueUrl": queue_url, "MessageAttributeNames": ["All"]}),
         )
         .await;
     assert_eq!(
-        received.json()["Messages"][0]["MessageAttributes"]["trace"]["StringValue"],
+        received["Messages"][0]["MessageAttributes"]["trace"]["StringValue"],
         "abc"
     );
 }
@@ -207,7 +347,7 @@ async fn given_query_batch_entry_attributes_when_sent_then_receive_returns_them(
 #[tokio::test]
 async fn given_indexed_query_members_when_decoded_then_lists_maps_and_entries_follow_the_index() {
     let route = QueueRoute::start().await;
-    let queue_url = create_queue(&route, "ordered").await;
+    let queue_url = route.create_queue("ordered", json!({})).await;
 
     let sent = route
         .post_form(
@@ -241,78 +381,20 @@ async fn given_indexed_query_members_when_decoded_then_lists_maps_and_entries_fo
         .await;
     assert_eq!(set.status, StatusCode::OK, "{}", set.body);
     let attributes = route
-        .post_json(
+        .post_json_ok(
             "GetQueueAttributes",
             &json!({"QueueUrl": queue_url, "AttributeNames": ["DelaySeconds", "VisibilityTimeout"]}),
         )
         .await;
-    assert_eq!(attributes.json()["Attributes"]["DelaySeconds"], "5");
-    assert_eq!(attributes.json()["Attributes"]["VisibilityTimeout"], "40");
-}
-
-#[tokio::test]
-async fn given_malformed_query_members_when_decoded_then_missing_or_invalid_parameter() {
-    let route = QueueRoute::start().await;
-    let queue_url = create_queue(&route, "malformed").await;
-
-    let missing_value = route
-        .post_form(
-            "/queue",
-            &[
-                ("Action", "SetQueueAttributes"),
-                ("QueueUrl", &queue_url),
-                ("Attribute.1.Name", "DelaySeconds"),
-            ],
-        )
-        .await;
-    assert_eq!(missing_value.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        missing_value.xml("ErrorResponse/Error/Code").as_deref(),
-        Some("MissingParameter")
-    );
-
-    let not_integer = route
-        .post_form(
-            "/queue",
-            &[
-                ("Action", "SendMessage"),
-                ("QueueUrl", &queue_url),
-                ("MessageBody", "x"),
-                ("DelaySeconds", "soon"),
-            ],
-        )
-        .await;
-    assert_eq!(not_integer.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        not_integer.xml("ErrorResponse/Error/Message").as_deref(),
-        Some("Value soon for parameter DelaySeconds is invalid.")
-    );
-
-    let negative = route
-        .post_form(
-            "/queue",
-            &[
-                ("Action", "SendMessage"),
-                ("QueueUrl", &queue_url),
-                ("MessageBody", "x"),
-                ("DelaySeconds", "-1"),
-            ],
-        )
-        .await;
-    assert_eq!(
-        negative.xml("ErrorResponse/Error/Message").as_deref(),
-        Some(
-            "Value -1 for parameter DelaySeconds is invalid. Reason: DelaySeconds must be >= 0 \
-             and <= 900."
-        )
-    );
+    assert_eq!(attributes["Attributes"]["DelaySeconds"], "5");
+    assert_eq!(attributes["Attributes"]["VisibilityTimeout"], "40");
 }
 
 /// W14-P1 and probe 1: a Query response is structured XML.
 #[tokio::test]
 async fn given_queue_when_query_gets_its_url_then_response_is_structured_xml() {
     let route = QueueRoute::start().await;
-    let queue_url = create_queue(&route, "orders").await;
+    let queue_url = route.create_queue("orders", json!({})).await;
 
     let response = route
         .post_form(
@@ -358,12 +440,12 @@ async fn given_queue_when_query_gets_its_url_then_response_is_structured_xml() {
 async fn given_messages_when_query_batches_and_receives_then_elements_use_aws_names() {
     let route = QueueRoute::start().await;
     let created = route
-        .post_json(
+        .post_json_ok(
             "CreateQueue",
             &json!({"QueueName": "orders", "Attributes": {"MaximumMessageSize": "1024"}}),
         )
         .await;
-    let queue_url = created.json()["QueueUrl"].as_str().unwrap().to_owned();
+    let queue_url = created["QueueUrl"].as_str().unwrap().to_owned();
     let too_long = "x".repeat(2_000);
 
     let batch = route
@@ -423,22 +505,17 @@ async fn given_messages_when_query_batches_and_receives_then_elements_use_aws_na
         .await;
     assert_eq!(received.status, StatusCode::OK, "{}", received.body);
     let message = "ReceiveMessageResponse/ReceiveMessageResult/Message";
-    assert_eq!(
-        received.xml(&format!("{message}/Body")).as_deref(),
-        Some("hello")
-    );
-    assert_eq!(
-        received
-            .xml(&format!("{message}/MessageAttribute/Name"))
-            .as_deref(),
-        Some("trace")
-    );
-    assert_eq!(
-        received
-            .xml(&format!("{message}/MessageAttribute/Value/StringValue"))
-            .as_deref(),
-        Some("abc")
-    );
+    for (field, expected) in [
+        ("Body", "hello"),
+        ("MessageAttribute/Name", "trace"),
+        ("MessageAttribute/Value/StringValue", "abc"),
+    ] {
+        assert_eq!(
+            received.xml(&format!("{message}/{field}")).as_deref(),
+            Some(expected),
+            "{field}"
+        );
+    }
     assert!(
         received
             .xml_all(&format!("{message}/Attribute/Name"))
@@ -462,22 +539,9 @@ async fn given_missing_queue_when_query_deletes_it_then_error_keeps_aws_prefix()
         )
         .await;
 
-    assert_eq!(response.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        response.xml("ErrorResponse/Error/Code").as_deref(),
-        Some("AWS.SimpleQueueService.NonExistentQueue")
-    );
-    assert_eq!(
-        response.xml("ErrorResponse/Error/Message").as_deref(),
-        Some("The specified queue does not exist for this wsdl version.")
-    );
-    assert_eq!(
-        response.xml("ErrorResponse/Error/Type").as_deref(),
-        Some("Sender")
-    );
-    assert_eq!(
-        response.header("x-amzn-query-error"),
-        Some("AWS.SimpleQueueService.NonExistentQueue;Sender")
+    response.assert_query_error(
+        "AWS.SimpleQueueService.NonExistentQueue",
+        "The specified queue does not exist for this wsdl version.",
     );
 }
 
@@ -485,7 +549,7 @@ async fn given_missing_queue_when_query_deletes_it_then_error_keeps_aws_prefix()
 #[tokio::test]
 async fn given_queue_when_sent_through_each_url_form_then_only_the_configured_account_works() {
     let route = QueueRoute::start_with_base("http://aux:3000/queue").await;
-    create_queue(&route, "orders").await;
+    route.create_queue("orders", json!({})).await;
 
     let by_path = route
         .post_form(
@@ -494,24 +558,19 @@ async fn given_queue_when_sent_through_each_url_form_then_only_the_configured_ac
         )
         .await;
     assert_eq!(by_path.status, StatusCode::OK, "{}", by_path.body);
-    let other_host = route
-        .post_json(
+    route
+        .post_json_ok(
             "SendMessage",
             &json!({"QueueUrl": "http://localhost:4566/000000000000/orders", "MessageBody": "two"}),
         )
         .await;
-    assert_eq!(other_host.status, StatusCode::OK, "{}", other_host.body);
     let other_account = route
         .post_json(
             "SendMessage",
             &json!({"QueueUrl": "http://aux:3000/queue/111111111111/orders", "MessageBody": "three"}),
         )
         .await;
-    assert_eq!(other_account.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        other_account.json()["__type"],
-        "com.amazonaws.sqs#QueueDoesNotExist"
-    );
+    other_account.assert_json_error("com.amazonaws.sqs#QueueDoesNotExist");
     let path_other_account = route
         .post_form(
             "/queue/111111111111/orders",
@@ -526,7 +585,7 @@ async fn given_queue_when_sent_through_each_url_form_then_only_the_configured_ac
     );
 
     let attributes = route
-        .post_json(
+        .post_json_ok(
             "GetQueueAttributes",
             &json!({
                 "QueueUrl": "http://aux:3000/queue/000000000000/orders",
@@ -534,10 +593,7 @@ async fn given_queue_when_sent_through_each_url_form_then_only_the_configured_ac
             }),
         )
         .await;
-    assert_eq!(
-        attributes.json()["Attributes"]["ApproximateNumberOfMessages"],
-        "2"
-    );
+    assert_eq!(attributes["Attributes"]["ApproximateNumberOfMessages"], "2");
 }
 
 /// W14-L3 Query shape and probe 7: `ListQueuesResult` holds `QueueUrl`
@@ -545,8 +601,8 @@ async fn given_queue_when_sent_through_each_url_form_then_only_the_configured_ac
 #[tokio::test]
 async fn given_queues_when_query_lists_one_page_then_result_has_urls_and_token() {
     let route = QueueRoute::start().await;
-    let first = create_queue(&route, "p-a").await;
-    create_queue(&route, "p-b").await;
+    let first = route.create_queue("p-a", json!({})).await;
+    route.create_queue("p-b", json!({})).await;
 
     let page = route
         .post_form(
@@ -615,71 +671,6 @@ async fn given_query_tags_and_trace_header_when_sent_then_results_use_aws_elemen
     );
 }
 
-/// A member that AWS marks required and the request omits is 400
-/// `MissingParameter` with the AWS text.
-#[tokio::test]
-async fn given_required_member_missing_when_decoded_then_missing_parameter() {
-    let route = QueueRoute::start().await;
-    let queue_url = create_queue(&route, "required").await;
-
-    for (action, body, member) in [
-        ("CreateQueue", json!({}), "QueueName"),
-        ("GetQueueUrl", json!({}), "QueueName"),
-        (
-            "SetQueueAttributes",
-            json!({"QueueUrl": queue_url}),
-            "Attributes",
-        ),
-        ("SendMessage", json!({"QueueUrl": queue_url}), "MessageBody"),
-        (
-            "SendMessageBatch",
-            json!({"QueueUrl": queue_url}),
-            "Entries",
-        ),
-        (
-            "DeleteMessage",
-            json!({"QueueUrl": queue_url}),
-            "ReceiptHandle",
-        ),
-        (
-            "DeleteMessageBatch",
-            json!({"QueueUrl": queue_url}),
-            "Entries",
-        ),
-        (
-            "ChangeMessageVisibility",
-            json!({"QueueUrl": queue_url, "ReceiptHandle": "h"}),
-            "VisibilityTimeout",
-        ),
-        (
-            "ChangeMessageVisibilityBatch",
-            json!({"QueueUrl": queue_url}),
-            "Entries",
-        ),
-        ("TagQueue", json!({"QueueUrl": queue_url}), "Tags"),
-        ("UntagQueue", json!({"QueueUrl": queue_url}), "TagKeys"),
-        (
-            "SendMessageBatch",
-            json!({"QueueUrl": queue_url, "Entries": [{"MessageBody": "x"}]}),
-            "SendMessageBatchRequestEntry.1.Id",
-        ),
-    ] {
-        let response = route.post_json(action, &body).await;
-        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{action}");
-        assert_eq!(
-            response.header("x-amzn-query-error"),
-            Some("MissingParameter;Sender"),
-            "{action}: {}",
-            response.body
-        );
-        assert_eq!(
-            response.json()["message"],
-            format!("The request must contain the parameter {member}."),
-            "{action}"
-        );
-    }
-}
-
 /// Review R1: a deep Query parameter name is rejected before any recursion.
 #[tokio::test]
 async fn given_query_name_with_100_kb_of_segments_when_posted_then_invalid_parameter_value() {
@@ -702,7 +693,7 @@ async fn given_query_name_with_100_kb_of_segments_when_posted_then_invalid_param
 #[tokio::test]
 async fn given_review_cases_when_posted_then_aws_shapes_are_kept() {
     let route = QueueRoute::start().await;
-    let queue_url = create_queue(&route, "review").await;
+    let queue_url = route.create_queue("review", json!({})).await;
 
     let sent = route
         .post_json(
@@ -770,26 +761,13 @@ async fn given_review_cases_when_posted_then_aws_shapes_are_kept() {
         empty.header("x-amzn-query-error"),
         Some("AWS.SimpleQueueService.EmptyBatchRequest;Sender")
     );
-    let entries = (0..11)
-        .map(|index| json!({"Id": format!("e{index}"), "MessageBody": "x"}))
-        .collect::<Vec<_>>();
-    let many = route
-        .post_json(
-            "SendMessageBatch",
-            &json!({"QueueUrl": queue_url, "Entries": entries}),
-        )
-        .await;
-    assert_eq!(
-        many.json()["message"],
-        "Maximum number of entries per request are 10. You have sent 11."
-    );
 }
 
 /// Review R5 and R6: size bounds (not probed) and the probe 9 redrive texts.
 #[tokio::test]
 async fn given_large_values_or_bad_redrive_policies_when_set_then_aws_errors() {
     let route = QueueRoute::start().await;
-    let queue_url = create_queue(&route, "limits").await;
+    let queue_url = route.create_queue("limits", json!({})).await;
     let set =
         |name: &str, value: String| json!({"QueueUrl": queue_url, "Attributes": {name: value}});
 
@@ -856,7 +834,7 @@ async fn given_large_values_or_bad_redrive_policies_when_set_then_aws_errors() {
 #[tokio::test]
 async fn given_queue_url_path_with_trailing_slash_when_posted_then_it_is_routed() {
     let route = QueueRoute::start().await;
-    create_queue(&route, "slash").await;
+    route.create_queue("slash", json!({})).await;
     let response = route
         .post_form(
             "/queue/000000000000/slash/",
@@ -885,42 +863,48 @@ async fn given_refused_slot_or_large_body_when_posted_then_the_error_has_the_sqs
         .post_json("ListQueues", &serde_json::json!({}))
         .await;
     assert_eq!(json.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json.header("retry-after"), Some("1"));
     assert_eq!(
         json.json()["__type"],
         "com.amazon.coral.service#ServiceUnavailableException"
     );
 
     let route = QueueRoute::start().await;
-    let large = format!("Action=ListQueues&Pad={}", "x".repeat(5 * 1024 * 1024));
-    let response = route
-        .post("/queue", "application/x-www-form-urlencoded", None, large)
-        .await;
-    assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(
-        response.xml("ErrorResponse/Error/Code").as_deref(),
-        Some("InvalidParameterValue")
-    );
+    for (content_type, target, body) in [
+        (
+            "application/x-www-form-urlencoded",
+            None,
+            format!("Action=ListQueues&Pad={}", "x".repeat(5 * 1024 * 1024)),
+        ),
+        (
+            "application/x-amz-json-1.0",
+            Some("AmazonSQS.ListQueues"),
+            json!({"Pad": "x".repeat(5 * 1024 * 1024)}).to_string(),
+        ),
+    ] {
+        let response = route.post("/queue", content_type, target, body).await;
+        assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+        if target.is_some() {
+            assert_eq!(
+                response.json()["__type"],
+                "com.amazon.coral.service#InvalidParameterValueException"
+            );
+        } else {
+            assert_eq!(
+                response.xml("ErrorResponse/Error/Code").as_deref(),
+                Some("InvalidParameterValue")
+            );
+        }
+    }
 }
 
-/// Review L1, L2, L4, L5: a required member sent as `null` is missing; a
-/// batch entry member is named with its entry; another action's entry
+/// Review L2, L4, L5: batch errors name the entry; another action's entry
 /// prefix is ignored; no internal code reaches the client.
 #[tokio::test]
-async fn given_null_member_or_bad_entry_when_decoded_then_the_error_names_the_parameter() {
+async fn given_query_entry_members_when_decoded_then_missing_ids_are_named_and_foreign_prefixes_are_ignored()
+ {
     let route = QueueRoute::start().await;
-    let queue_url = create_queue(&route, "members").await;
-    let null = route
-        .post_json(
-            "SendMessage",
-            &serde_json::json!({"QueueUrl": queue_url, "MessageBody": null}),
-        )
-        .await;
-    assert_eq!(null.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        null.json()["message"],
-        "The request must contain the parameter MessageBody."
-    );
-
+    let queue_url = route.create_queue("members", json!({})).await;
     let entry = route
         .post_form(
             "/queue",
@@ -957,25 +941,22 @@ async fn given_null_member_or_bad_entry_when_decoded_then_the_error_names_the_pa
     assert!(!content_type.body.contains("unsupported_content_type"));
 }
 
-/// OWN-A-a: the SQS `MessageId` is a hyphenated UUIDv7; the old 24-hex form is
-/// refused on `PublishMessage`.
+/// SQS returns a hyphenated UUID. PublishMessage rejects the old 24-hex form.
 #[tokio::test]
 async fn given_send_message_when_answered_then_message_id_is_a_hyphenated_uuid() {
     let route = QueueRoute::start().await;
-    let queue_url = create_queue(&route, "uuid-id").await;
+    let queue_url = route.create_queue("uuid-id", json!({})).await;
 
     let sent = route
-        .post_json(
+        .post_json_ok(
             "SendMessage",
             &json!({"QueueUrl": queue_url, "MessageBody": "x"}),
         )
         .await;
-    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
-    let response = sent.json();
-    let message_id = response["MessageId"].as_str().expect("MessageId string");
+    let message_id = sent["MessageId"].as_str().expect("MessageId string");
     assert_eq!(message_id.len(), 36, "{message_id}");
     let uuid = uuid::Uuid::try_parse(message_id).expect("MessageId should be a UUID");
-    assert_eq!(uuid.get_version_num(), 7);
+    assert_eq!(uuid.hyphenated().to_string(), message_id);
 
     let published = route
         .post(
@@ -992,4 +973,48 @@ async fn given_send_message_when_answered_then_message_id_is_a_hyphenated_uuid()
         "{}",
         published.body
     );
+}
+
+/// SendMessage permits tab, line feed and carriage return, but rejects other
+/// XML control characters: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessage.html
+#[tokio::test]
+async fn given_disallowed_body_characters_when_sent_by_either_protocol_then_no_message_is_written()
+{
+    let route = QueueRoute::start().await;
+    let queue_url = route.create_queue("body-characters", json!({})).await;
+    for body in ["before\0after", "before\u{1}after", "before\u{fffe}after"] {
+        let json = route
+            .post_json(
+                "SendMessage",
+                &json!({
+                    "QueueUrl": queue_url, "MessageBody": body
+                }),
+            )
+            .await;
+        json.assert_json_error("com.amazonaws.sqs#InvalidMessageContents");
+        let query = route
+            .post_form(
+                "/queue",
+                &[
+                    ("Action", "SendMessage"),
+                    ("QueueUrl", &queue_url),
+                    ("MessageBody", body),
+                ],
+            )
+            .await;
+        assert_eq!(query.status, StatusCode::BAD_REQUEST, "{}", query.body);
+        assert_eq!(
+            query.xml("ErrorResponse/Error/Code").as_deref(),
+            Some("InvalidMessageContents")
+        );
+    }
+    let received = route
+        .post_json_ok(
+            "ReceiveMessage",
+            &json!({
+                "QueueUrl": queue_url, "WaitTimeSeconds": 0
+            }),
+        )
+        .await;
+    assert_eq!(received, json!({}));
 }

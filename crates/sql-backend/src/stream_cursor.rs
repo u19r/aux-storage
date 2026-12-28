@@ -7,7 +7,9 @@ use storage_types::{
 };
 use stream_provider::{CursorName, StreamCursor};
 
-use crate::{ReadProtection, SqlAttempt, SqlLayout, SqlStatement, SqlValue};
+use crate::{
+    ReadProtection, SqlAttempt, SqlLayout, SqlStatement, SqlValue, sql_template::sql_template,
+};
 
 const CURSOR_BYTES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1024 * 1024 - 1);
 
@@ -37,12 +39,9 @@ pub(crate) async fn read_cursor<A: SqlAttempt>(
     stream_name: &StreamName,
     cursor_name: &CursorName,
 ) -> StorageResult<Option<StreamCursor>> {
-    let sql = format!(
-        "SELECT position, row_blob FROM {relation_sys_user_stream_cursors} WHERE stream_name = {} \
-         AND cursor_name = {}",
-        engine.engine().placeholder(1),
-        engine.engine().placeholder(2),
-        relation_sys_user_stream_cursors = engine.relation_name("sys_user_stream_cursors"),
+    let sql = sql_template!(engine,
+        "SELECT position, row_blob FROM " ["sys_user_stream_cursors"],
+        " WHERE stream_name = " {1}, " AND cursor_name = " {2},
     );
     let page = native
         .query(
@@ -57,19 +56,11 @@ pub(crate) async fn read_cursor<A: SqlAttempt>(
             CURSOR_BYTES,
         )
         .await?;
-    if page.more || page.rows.len() > 1 {
-        return Err(StorageError::internal(
-            "SQL stream cursor read is not unique",
-        ));
-    }
-    page.rows
-        .into_iter()
-        .next()
+    page.optional_row("SQL stream cursor read is not unique")?
         .map(|row| {
-            let [position, bytes] = row
-                .into_values()
-                .try_into()
-                .map_err(|_| StorageError::internal("SQL stream cursor row has invalid width"))?;
+            let [position, bytes] = row.into_columns(|| {
+                StorageError::internal("SQL stream cursor row has invalid width")
+            })?;
             let (SqlValue::Blob(position), SqlValue::Blob(bytes)) = (position, bytes) else {
                 return Err(StorageError::internal(
                     "SQL stream cursor row has invalid types",
@@ -103,22 +94,16 @@ pub(crate) async fn write_cursor<A: SqlAttempt>(
     ];
     let sql = if let Some(expected) = expected_position {
         binds.push(SqlValue::Blob(expected.as_bytes().to_vec()));
-        format!(
-            "UPDATE {relation_sys_user_stream_cursors} SET position = {}, row_blob = {} WHERE \
-             stream_name = {} AND cursor_name = {} AND position = {}",
-            engine.engine().placeholder(3),
-            engine.engine().placeholder(4),
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            engine.engine().placeholder(5),
-            relation_sys_user_stream_cursors = engine.relation_name("sys_user_stream_cursors"),
+        sql_template!(engine,
+            "UPDATE " ["sys_user_stream_cursors"],
+            " SET position = " {3}, ", row_blob = " {4},
+            " WHERE stream_name = " {1}, " AND cursor_name = " {2}, " AND position = " {5},
         )
     } else {
-        format!(
-            "INSERT INTO {relation_sys_user_stream_cursors} (stream_name, cursor_name, position, \
-             row_blob) VALUES ({}) ON CONFLICT DO NOTHING",
-            engine.engine().placeholders(4),
-            relation_sys_user_stream_cursors = engine.relation_name("sys_user_stream_cursors"),
+        sql_template!(engine,
+            "INSERT INTO " ["sys_user_stream_cursors"],
+            " (stream_name, cursor_name, position, row_blob) VALUES (" {1}, ", " {2}, ", " {3}, ", " {4},
+            ") ON CONFLICT DO NOTHING",
         )
     };
     let changed = native.execute(SqlStatement::new(sql, binds)).await?;
@@ -137,12 +122,9 @@ pub(crate) async fn delete_cursor<A: SqlAttempt>(
     stream_name: &StreamName,
     cursor_name: &CursorName,
 ) -> StorageResult<()> {
-    let sql = format!(
-        "DELETE FROM {relation_sys_user_stream_cursors} WHERE stream_name = {} AND cursor_name = \
-         {}",
-        engine.engine().placeholder(1),
-        engine.engine().placeholder(2),
-        relation_sys_user_stream_cursors = engine.relation_name("sys_user_stream_cursors"),
+    let sql = sql_template!(engine,
+        "DELETE FROM " ["sys_user_stream_cursors"],
+        " WHERE stream_name = " {1}, " AND cursor_name = " {2},
     );
     let changed = native
         .execute(SqlStatement::new(

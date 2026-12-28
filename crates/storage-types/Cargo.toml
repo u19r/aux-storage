@@ -9,6 +9,7 @@ version = "0.1.0"
 doctest = false
 
 [features]
+openapi = ["dep:utoipa"]
 default = []
 sqlite = []
 postgres = []
@@ -19,11 +20,13 @@ test-support = []
 
 [dependencies]
 base64 = { workspace = true }
+compact_str = { workspace = true }
 hex = { workspace = true }
 inventory = { workspace = true }
 jiff = { workspace = true }
 lru-ttl-cache = { workspace = true }
 lz4_flex = { workspace = true }
+memchr = { workspace = true }
 sha2 = { workspace = true }
 
 rand = { workspace = true }
@@ -36,7 +39,7 @@ smallvec = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 typed-builder = { workspace = true }
-utoipa = { workspace = true }
+utoipa = { workspace = true, optional = true }
 uuid = { workspace = true }
 xxhash-rust = { workspace = true }
 

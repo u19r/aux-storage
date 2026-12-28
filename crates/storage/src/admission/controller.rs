@@ -115,10 +115,10 @@ impl AdmissionController {
         config: AdmissionConfig,
         window: Duration,
     ) -> Result<Self, AdmissionConfigError> {
-        Self::validate_config(config)?;
+        let bootstrap = Self::validate_config(config)?;
         let now = Instant::now();
         let bootstrap = if config.enabled {
-            config.bootstrap_limit()?
+            bootstrap
         } else {
             config.effective_maximum()
         };
@@ -177,13 +177,13 @@ impl AdmissionController {
         Ok(controller)
     }
 
-    pub(super) fn validate_config(config: AdmissionConfig) -> Result<(), AdmissionConfigError> {
+    pub(super) fn validate_config(config: AdmissionConfig) -> Result<usize, AdmissionConfigError> {
         if config.control_reserve_concurrency > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(AdmissionConfigError(
                 "control reserve exceeds native semaphore capacity",
             ));
         }
-        AdmissionConfig::try_new(config).map(|_| ())
+        config.check_bootstrap_limit()
     }
 
     #[must_use]

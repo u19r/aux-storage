@@ -1,11 +1,11 @@
 //! One SQL queue message layout for SQLite, Turso, and Postgres.
 
-use std::{borrow::Cow, num::NonZeroU32};
+use std::borrow::Cow;
 
 use queue_provider::{
-    MessageId, QueueCleanupPage, QueueCleanupRequest, QueueCountFacts, QueueDueBatch, QueueDueMark,
-    QueueDueRequest, QueueIncarnation, QueueMessageBody, QueueMessageCounts, QueueMessageRecord,
-    QueueMessageState, ReceiptHandle,
+    MessageGroupId, MessageId, QUEUE_LEASE_SAMPLE, QueueCleanupPage, QueueCleanupRequest,
+    QueueDueBatch, QueueDueMark, QueueDueRequest, QueueIncarnation, QueueMessageBody,
+    QueueMessageRecord, QueueMessageState,
 };
 use storage_types::{
     Exact, ReadProtection, StorageError, StorageResult, TimestampMillis, storage_serde,
@@ -20,89 +20,106 @@ use crate::{
     queue_catalog::{self, expect_one},
 };
 
+macro_rules! queue_lease_sql {
+    ($engine:expr, $binds:ident, $receipt:expr, $index:literal; $($prefix:tt)+) => {
+        match $receipt {
+            Some(handle) => {
+                $binds.push(SqlValue::Blob(handle.id.as_bytes().to_vec()));
+                crate::sql_template::sql_template!(
+                    $engine, $($prefix)+ " AND lease_id = " {$index},
+                )
+            }
+            None => crate::sql_template::sql_template!(
+                $engine, $($prefix)+ " AND lease_id IS NULL",
+            ),
+        }
+    };
+}
+
 pub(crate) async fn initialize_queue_messages<A: SqlAttempt>(
     attempt: &mut A,
     engine: impl SqlLayout,
 ) -> StorageResult<()> {
     let sql = format!(
         "CREATE TABLE IF NOT EXISTS {relation_sys_queue_messages} (incarnation {} NOT NULL, \
-         message_id {} NOT NULL, due_at {} NOT NULL, expires_at {} NOT NULL, receipt_handle {}, \
-         state_blob {} NOT NULL, body_blob {} NOT NULL, PRIMARY KEY (incarnation, message_id)){}",
+         message_id {} NOT NULL, due_at {} NOT NULL, lease_id {}, state_blob {} NOT NULL, \
+         body_blob {} NOT NULL, created_at {} NOT NULL, retention_version {} NOT NULL, \
+         message_group_id {}, current_received_at {}, PRIMARY KEY (incarnation, message_id)){}",
+        engine.engine().blob_type(),
+        engine.engine().blob_type(),
+        engine.engine().integer_type(),
+        engine.engine().blob_type(),
         engine.engine().blob_type(),
         engine.engine().blob_type(),
         engine.engine().integer_type(),
         engine.engine().integer_type(),
         engine.engine().text_type(),
-        engine.engine().blob_type(),
-        engine.engine().blob_type(),
+        engine.engine().integer_type(),
         engine.engine().table_suffix(),
         relation_sys_queue_messages = engine.relation_name("sys_queue_messages"),
     );
     attempt.execute(SqlStatement::new(sql, vec![])).await?;
-    attempt
-        .execute(SqlStatement::new(
-            crate::sql_template::sql_template!(
-                engine,
-                "CREATE INDEX IF NOT EXISTS "["sys_queue_due"],
-                " ON "["sys_queue_messages"],
-                " (incarnation, due_at, message_id)"
-            )
-            .to_owned(),
-            vec![],
-        ))
-        .await?;
-    attempt
-        .execute(SqlStatement::new(
-            crate::sql_template::sql_template!(
-                engine,
-                "CREATE UNIQUE INDEX IF NOT EXISTS "["sys_queue_receipt"],
-                " ON "["sys_queue_messages"],
-                " (incarnation, receipt_handle)"
-            )
-            .to_owned(),
-            vec![],
-        ))
-        .await?;
     Ok(())
 }
 
-/// One wave of three statements (four with a dead-letter target, whose
-/// catalog row is read by name with `Snapshot`): the claim of the head with
-/// `Claim` protection (`FOR UPDATE SKIP LOCKED` on Postgres, which re-checks
-/// the `WHERE` clause on the latest row version), an unlocked count of at most
-/// `limit + 1` due rows, and the unlocked marks of the rows that are not due
-/// (after `captured_at`, or leased inside the clock-skew margin). The
-/// unlocked statements do not lock, so concurrent claims do not skip the rows
-/// that they observe.
+pub(crate) async fn initialize_message_indexes<A: SqlAttempt>(
+    native: &mut A,
+    engine: impl SqlLayout,
+) -> StorageResult<()> {
+    let messages = engine.relation_name("sys_queue_messages");
+    for (name, columns, condition) in [
+        (
+            "sys_queue_unleased_due",
+            "incarnation, due_at, message_id",
+            "lease_id IS NULL",
+        ),
+        (
+            "sys_queue_leased_due",
+            "incarnation, due_at, message_id, message_group_id, current_received_at",
+            "lease_id IS NOT NULL",
+        ),
+        ("sys_queue_due", "incarnation, due_at, message_id", ""),
+    ] {
+        let predicate = if condition.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {condition}")
+        };
+        native
+            .execute(SqlStatement::new(
+                format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {messages} ({columns}){predicate}",
+                    engine.relation_name(name),
+                ),
+                vec![],
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Ordinary polls read the claim, count and next deadlines in one batch.
+/// Grouped polls first sample current leases, then use the shared preference
+/// without changing eligibility or protecting the sampled rows.
 pub(crate) async fn read_due_messages<A: SqlAttempt>(
     native: &mut A,
     engine: impl SqlLayout,
-    request: &QueueDueRequest,
+    request: &QueueDueRequest<'_>,
 ) -> StorageResult<QueueDueBatch> {
-    let claim = crate::sql_template::sql_template!(engine,
-        "SELECT incarnation, message_id, due_at, expires_at, receipt_handle, state_blob, body_blob FROM "
-            ["sys_queue_messages"],
-        " WHERE incarnation = " {1},
-        " AND due_at <= " {2},
-        " AND (receipt_handle IS NULL OR due_at <= " {3},
-        ") ORDER BY due_at, message_id LIMIT " {4},
-    );
+    let noisy_groups = if request.has_message_groups {
+        let leases = read_active_leases(native, engine, request).await?;
+        request.noisy_groups(leases)
+    } else {
+        Vec::new()
+    };
+    let (claim, claim_protection) = claim_statement(engine, request, noisy_groups)?;
     let count = crate::sql_template::sql_template!(engine,
         "SELECT COUNT(*) FROM (SELECT 1 FROM " ["sys_queue_messages"],
         " WHERE incarnation = " {1},
         " AND due_at <= " {2},
-        " AND (receipt_handle IS NULL OR due_at <= " {3},
+        " AND (lease_id IS NULL OR due_at <= " {3},
         ") LIMIT " {4},
         ") AS due_rows",
-    );
-    // Every row that is not due for this claim: later rows, and leased rows
-    // inside the clock-skew margin (`leased_due_by < due_at <= captured_at`).
-    let after = crate::sql_template::sql_template!(engine,
-        "SELECT due_at, receipt_handle FROM " ["sys_queue_messages"],
-        " WHERE incarnation = " {1},
-        " AND due_at > " {3},
-        " AND (due_at > " {2},
-        " OR receipt_handle IS NOT NULL) ORDER BY due_at, message_id LIMIT " {4},
     );
     let incarnation = || SqlValue::Blob(request.incarnation.as_bytes().to_vec());
     let captured_at = || SqlValue::Integer(request.captured_at.timestamp_millis());
@@ -115,23 +132,24 @@ pub(crate) async fn read_due_messages<A: SqlAttempt>(
         ]
     };
     let mut statements = vec![
-        (
-            SqlStatement::new(claim, binds(request.limit.get())),
-            ReadProtection::Claim,
-        ),
+        (claim, claim_protection),
         (
             SqlStatement::new(count, binds(request.limit.get().saturating_add(1))),
             ReadProtection::Snapshot,
         ),
         (
-            SqlStatement::new(after, binds(request.head.get())),
+            due_head_statement(
+                engine,
+                request.incarnation,
+                Some((request.captured_at, request.leased_due_by())),
+            ),
             ReadProtection::Snapshot,
         ),
     ];
     if let Some(name) = &request.dead_letter_target {
         statements.push((
             queue_catalog::queue_by_name_statement(engine, name),
-            ReadProtection::Snapshot,
+            ReadProtection::Shared,
         ));
     }
     let pages = native
@@ -147,55 +165,183 @@ pub(crate) async fn read_due_messages<A: SqlAttempt>(
         }
         None => (pages.into_array::<3>()?, None),
     };
-    let records = claimed
-        .rows
-        .into_iter()
-        .map(decode_record_row)
-        .collect::<StorageResult<Vec<_>>>()?;
+    let claimed_count = claimed.rows.len();
+    let mut records = Vec::with_capacity(claimed_count);
+    let mut expired = Vec::new();
+    for row in claimed.rows {
+        let values: [SqlValue; 7] = row
+            .into_values()
+            .try_into()
+            .map_err(|_| StorageError::internal("SQL due row width differs"))?;
+        let [incarnation, id, due, receipt, state, body, cutoff] = values;
+        let state = decode_state([incarnation, id, due, receipt, state])?;
+        let cutoff = match cutoff {
+            SqlValue::Null => None,
+            SqlValue::Integer(value) => Some(TimestampMillis::from_timestamp(value)),
+            _ => {
+                return Err(StorageError::internal(
+                    "SQL due retention cutoff type differs",
+                ));
+            }
+        };
+        if request
+            .retention
+            .is_expired(state.delivery.created_at, cutoff)
+        {
+            expired.push(state);
+        } else {
+            let SqlValue::Blob(bytes) = body else {
+                return Err(StorageError::internal("SQL live due row has no body"));
+            };
+            records.push(QueueMessageRecord {
+                state,
+                body: storage_serde::from_bytes(&bytes)?,
+            });
+        }
+    }
     let [row] = counted
         .rows
         .try_into()
         .map_err(|_| StorageError::internal("SQL queue due count row is missing"))?;
-    let [due_count] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("SQL queue due count row has invalid width"))?;
+    let [due_count] =
+        row.into_columns(|| StorageError::internal("SQL queue due count row has invalid width"))?;
     let after = after
         .rows
         .into_iter()
         .map(decode_mark)
         .collect::<StorageResult<Vec<_>>>()?;
-    let (drained, next_due) = request.head_outcome(records.len(), count_value(due_count)?, &after);
+    let (drained, next_due) = request.head_outcome(claimed_count, count_value(due_count)?, &after);
     Ok(QueueDueBatch {
         records,
+        expired,
         drained,
         next_due,
         dead_letter_target,
     })
 }
 
-pub(crate) async fn read_due_head<A: SqlAttempt>(
+/// The partial lease index bounds both the number and width of sampled rows.
+/// Expired receipts never contribute, even if cleanup has not touched the row.
+async fn read_active_leases<A: SqlAttempt>(
     native: &mut A,
     engine: impl SqlLayout,
-    incarnation: QueueIncarnation,
-    limit: NonZeroU32,
-) -> StorageResult<Vec<QueueDueMark>> {
+    request: &QueueDueRequest<'_>,
+) -> StorageResult<Vec<(Option<MessageGroupId>, TimestampMillis)>> {
+    let source = index_relation(engine, "sys_queue_leased_due");
     let sql = format!(
-        "SELECT due_at, receipt_handle FROM {relation_sys_queue_messages} WHERE incarnation = {} \
-         ORDER BY due_at, message_id LIMIT {}",
+        "SELECT message_group_id, current_received_at FROM {source} WHERE incarnation = {} AND \
+         lease_id IS NOT NULL AND due_at > {} ORDER BY due_at, message_id LIMIT \
+         {QUEUE_LEASE_SAMPLE}",
         engine.engine().placeholder(1),
         engine.engine().placeholder(2),
-        relation_sys_queue_messages = engine.relation_name("sys_queue_messages"),
     );
     let page = native
         .query(
             SqlStatement::new(
                 sql,
                 vec![
-                    SqlValue::Blob(incarnation.as_bytes().to_vec()),
-                    SqlValue::Integer(i64::from(limit.get())),
+                    SqlValue::Blob(request.incarnation.as_bytes().to_vec()),
+                    SqlValue::Integer(request.captured_at.timestamp_millis()),
                 ],
             ),
+            ReadProtection::Snapshot,
+            MESSAGE_READ_BYTES,
+        )
+        .await?;
+    page.rows
+        .into_iter()
+        .map(|row| {
+            let [group, received] = row
+                .into_columns(|| StorageError::internal("SQL queue lease row has invalid width"))?;
+            let group = match group {
+                SqlValue::Null => None,
+                SqlValue::Text(group) => Some(
+                    MessageGroupId::try_from(group)
+                        .map_err(|_| StorageError::internal("SQL queue lease group is invalid"))?,
+                ),
+                _ => return Err(StorageError::internal("SQL queue lease group type differs")),
+            };
+            let SqlValue::Integer(received) = received else {
+                return Err(StorageError::internal(
+                    "SQL active queue lease has no receive time",
+                ));
+            };
+            Ok((group, TimestampMillis::from_timestamp(received)))
+        })
+        .collect()
+}
+
+pub(crate) fn claim_statement(
+    engine: impl SqlLayout,
+    request: &QueueDueRequest<'_>,
+    noisy_groups: Vec<MessageGroupId>,
+) -> StorageResult<(SqlStatement, ReadProtection)> {
+    let mut binds = vec![
+        SqlValue::Blob(request.incarnation.as_bytes().to_vec()),
+        SqlValue::Integer(request.captured_at.timestamp_millis()),
+        SqlValue::Integer(request.leased_due_by().timestamp_millis()),
+        SqlValue::Integer(i64::from(request.limit.get())),
+        SqlValue::Integer(request.retention.expired_through.timestamp_millis()),
+        SqlValue::Integer(
+            i64::try_from(request.retention.version)
+                .map_err(|_| StorageError::internal("queue retention version is out of range"))?,
+        ),
+    ];
+    let preference = if noisy_groups.is_empty() {
+        String::new()
+    } else {
+        let slots = noisy_groups
+            .into_iter()
+            .map(|group| {
+                binds.push(SqlValue::Text(group.into()));
+                engine.engine().placeholder(binds.len())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("CASE WHEN message_group_id IN ({slots}) THEN 1 ELSE 0 END, ")
+    };
+    let [identity, now, leased, limit, expired, version] =
+        [1, 2, 3, 4, 5, 6].map(|slot| engine.engine().placeholder(slot));
+    let messages = engine.relation_name("sys_queue_messages");
+    let retention = engine.relation_name("sys_queue_retention");
+    let (locking, hydration_lock, protection) = match engine.engine() {
+        crate::SqlEngine::Postgres => (
+            " FOR UPDATE SKIP LOCKED",
+            " FOR UPDATE OF m",
+            ReadProtection::Snapshot,
+        ),
+        crate::SqlEngine::Sqlite | crate::SqlEngine::Turso => ("", "", ReadProtection::Claim),
+    };
+    // Sort only identities, then hydrate at most the requested rows. Postgres
+    // locks inside that bounded selection so locked rows do not consume LIMIT.
+    // Use membership rather than a derived-table join: Turso 0.8.4 returns only
+    // one candidate for the joined form of this query, even with a larger
+    // LIMIT. READ COMMITTED can lock a newer row in the ID selection while m
+    // still sees its earlier state. Lock m too so a committed checkpoint is
+    // refreshed before the claim copies it into the new lease.
+    let sql = format!(
+        "SELECT incarnation, message_id, due_at, lease_id, state_blob, CASE WHEN created_at > \
+         {expired} AND (retention_cutoff IS NULL OR created_at > retention_cutoff) THEN body_blob \
+         ELSE NULL END, retention_cutoff FROM (SELECT m.*, CASE WHEN retention_version < \
+         {version} THEN (SELECT expired_through FROM {retention} AS r WHERE r.incarnation = \
+         m.incarnation AND r.version > m.retention_version ORDER BY r.version LIMIT 1) ELSE NULL \
+         END AS retention_cutoff FROM {messages} AS m WHERE m.incarnation = {identity} AND \
+         m.message_id IN (SELECT message_id FROM {messages} WHERE incarnation = {identity} AND \
+         due_at <= {now} AND (lease_id IS NULL OR due_at <= {leased}) ORDER BY \
+         {preference}due_at, message_id LIMIT {limit}{locking}){hydration_lock}) AS candidates \
+         ORDER BY {preference}due_at, message_id"
+    );
+    Ok((SqlStatement::new(sql, binds), protection))
+}
+
+pub(crate) async fn read_due_head<A: SqlAttempt>(
+    native: &mut A,
+    engine: impl SqlLayout,
+    incarnation: QueueIncarnation,
+) -> StorageResult<Vec<QueueDueMark>> {
+    let page = native
+        .query(
+            due_head_statement(engine, incarnation, None),
             ReadProtection::Snapshot,
             MESSAGE_READ_BYTES,
         )
@@ -203,22 +349,20 @@ pub(crate) async fn read_due_head<A: SqlAttempt>(
     page.rows.into_iter().map(decode_mark).collect()
 }
 
-fn decode_mark(row: SqlRow) -> StorageResult<QueueDueMark> {
-    let [due, receipt] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("SQL queue due mark has invalid width"))?;
+pub(crate) fn decode_mark(row: SqlRow) -> StorageResult<QueueDueMark> {
+    let [due, receipt] =
+        row.into_columns(|| StorageError::internal("SQL queue due mark has invalid width"))?;
     let SqlValue::Integer(due) = due else {
         return Err(StorageError::internal(
             "SQL queue due time has invalid type",
         ));
     };
     let leased = match receipt {
-        SqlValue::Null => false,
-        SqlValue::Text(_) => true,
+        SqlValue::Integer(0) => false,
+        SqlValue::Integer(1) => true,
         _ => {
             return Err(StorageError::internal(
-                "SQL queue message receipt has invalid type",
+                "SQL queue lease flag has invalid type",
             ));
         }
     };
@@ -228,18 +372,9 @@ fn decode_mark(row: SqlRow) -> StorageResult<QueueDueMark> {
     })
 }
 
-fn state_by_receipt_sql(engine: impl SqlLayout) -> Cow<'static, str> {
-    crate::sql_template::sql_template!(engine,
-        "SELECT incarnation, message_id, due_at, expires_at, receipt_handle, state_blob FROM "
-            ["sys_queue_messages"],
-        " WHERE incarnation = " {1},
-        " AND receipt_handle = " {2},
-    )
-}
-
 fn state_by_id_sql(engine: impl SqlLayout) -> Cow<'static, str> {
     crate::sql_template::sql_template!(engine,
-        "SELECT incarnation, message_id, due_at, expires_at, receipt_handle, state_blob FROM "
+        "SELECT incarnation, message_id, due_at, lease_id, state_blob FROM "
             ["sys_queue_messages"],
         " WHERE incarnation = " {1},
         " AND message_id = " {2},
@@ -248,68 +383,11 @@ fn state_by_id_sql(engine: impl SqlLayout) -> Cow<'static, str> {
 
 fn record_by_id_sql(engine: impl SqlLayout) -> Cow<'static, str> {
     crate::sql_template::sql_template!(engine,
-        "SELECT incarnation, message_id, due_at, expires_at, receipt_handle, state_blob, body_blob FROM "
+        "SELECT incarnation, message_id, due_at, lease_id, state_blob, body_blob FROM "
             ["sys_queue_messages"],
         " WHERE incarnation = " {1},
         " AND message_id = " {2},
     )
-}
-
-pub(crate) async fn read_messages_by_receipt<A: SqlAttempt>(
-    native: &mut A,
-    engine: impl SqlLayout,
-    incarnation: QueueIncarnation,
-    receipts: Vec<ReceiptHandle>,
-) -> StorageResult<storage_types::Exact<Option<QueueMessageState>>> {
-    if receipts.is_empty() {
-        return Ok(Exact::empty());
-    }
-    let sql = state_by_receipt_sql(engine);
-    // Lock in receipt order so that two batches with the same receipts in
-    // another order cannot deadlock on Postgres.
-    let mut order = (0..receipts.len()).collect::<Vec<_>>();
-    order.sort_by(|left, right| receipts[*left].0.cmp(&receipts[*right].0));
-    let statements = order
-        .iter()
-        .map(|index| {
-            SqlStatement::new(
-                sql.clone(),
-                vec![
-                    SqlValue::Blob(incarnation.as_bytes().to_vec()),
-                    SqlValue::Text(receipts[*index].0.clone()),
-                ],
-            )
-        })
-        .collect();
-    let sorted = native
-        .query_batch_exact(statements, ReadProtection::Conflict, MESSAGE_READ_BYTES)
-        .await?;
-    sorted
-        .restore_order(order)
-        .try_zip_map(receipts, |receipt, page| {
-            if page.more || page.rows.len() > 1 {
-                return Err(StorageError::internal(
-                    "SQL queue receipt lookup is not unique",
-                ));
-            }
-            let state = page
-                .rows
-                .into_iter()
-                .next()
-                .map(decode_state_row)
-                .transpose()?;
-            if state.as_ref().is_some_and(|state| {
-                state
-                    .receipt_handle
-                    .as_ref()
-                    .is_none_or(|handle| handle.0 != receipt.0)
-            }) {
-                return Err(StorageError::internal(
-                    "SQL queue receipt differs from message",
-                ));
-            }
-            Ok(state)
-        })
 }
 
 pub(crate) async fn read_messages_by_id<A: SqlAttempt>(
@@ -321,10 +399,10 @@ pub(crate) async fn read_messages_by_id<A: SqlAttempt>(
     read_rows_by_id(
         native,
         record_by_id_sql(engine),
-        incarnation,
-        ids,
+        ids.iter().map(|id| (incarnation, *id)),
+        ReadProtection::Conflict,
         decode_record_row,
-        |record: &QueueMessageRecord| (record.incarnation, record.message.message_id),
+        QueueMessageRecord::identity,
     )
     .await
 }
@@ -338,10 +416,29 @@ pub(crate) async fn read_message_states_by_id<A: SqlAttempt>(
     read_rows_by_id(
         native,
         state_by_id_sql(engine),
-        incarnation,
-        ids,
+        ids.iter().map(|id| (incarnation, *id)),
+        ReadProtection::Conflict,
         decode_state_row,
         |state: &QueueMessageState| (state.incarnation, state.message_id),
+    )
+    .await
+}
+
+pub(crate) async fn read_cleanup_states<A: SqlAttempt>(
+    native: &mut A,
+    engine: impl SqlLayout,
+    addresses: Vec<queue_provider::QueueCleanupCursor>,
+    protection: ReadProtection,
+) -> StorageResult<Exact<Option<QueueMessageState>>> {
+    read_rows_by_id(
+        native,
+        state_by_id_sql(engine),
+        addresses
+            .iter()
+            .map(|address| (address.incarnation, address.message_id)),
+        protection,
+        decode_state_row,
+        QueueMessageState::identity,
     )
     .await
 }
@@ -350,17 +447,17 @@ pub(crate) async fn read_message_states_by_id<A: SqlAttempt>(
 async fn read_rows_by_id<A: SqlAttempt, T>(
     native: &mut A,
     sql: Cow<'static, str>,
-    incarnation: QueueIncarnation,
-    ids: Vec<MessageId>,
+    addresses: impl ExactSizeIterator<Item = (QueueIncarnation, MessageId)> + Clone + Send,
+    protection: ReadProtection,
     decode: fn(SqlRow) -> StorageResult<T>,
     identity: fn(&T) -> (QueueIncarnation, MessageId),
 ) -> StorageResult<storage_types::Exact<Option<T>>> {
-    if ids.is_empty() {
+    if addresses.len() == 0 {
         return Ok(Exact::empty());
     }
-    let statements = ids
-        .iter()
-        .map(|id| {
+    let statements = addresses
+        .clone()
+        .map(|(incarnation, id)| {
             SqlStatement::new(
                 sql.clone(),
                 vec![
@@ -371,19 +468,14 @@ async fn read_rows_by_id<A: SqlAttempt, T>(
         })
         .collect();
     let pages = native
-        .query_batch_exact(statements, ReadProtection::Conflict, MESSAGE_READ_BYTES)
+        .query_batch_exact(statements, protection, MESSAGE_READ_BYTES)
         .await?;
-    pages.try_zip_map(ids, |id, page| {
-        if page.more || page.rows.len() > 1 {
-            return Err(StorageError::internal(
-                "SQL queue message lookup is not unique",
-            ));
-        }
-        let row = page.rows.into_iter().next().map(decode).transpose()?;
-        if row
-            .as_ref()
-            .is_some_and(|row| identity(row) != (incarnation, id))
-        {
+    pages.try_zip_map(addresses, |address, page| {
+        let row = page
+            .optional_row("SQL queue message lookup is not unique")?
+            .map(decode)
+            .transpose()?;
+        if row.as_ref().is_some_and(|row| identity(row) != address) {
             return Err(StorageError::internal(
                 "SQL queue message lookup identity differs",
             ));
@@ -399,7 +491,7 @@ pub(crate) fn insert_statements(
 ) -> StorageResult<Vec<SqlStatement>> {
     let sql = crate::sql_template::sql_template!(engine,
         "INSERT INTO " ["sys_queue_messages"],
-        " (incarnation, message_id, due_at, expires_at, receipt_handle, state_blob, body_blob) VALUES ("
+        " (incarnation, message_id, due_at, lease_id, state_blob, body_blob, created_at, retention_version, message_group_id, current_received_at) VALUES ("
             {1},
         ", " {2},
         ", " {3},
@@ -407,22 +499,30 @@ pub(crate) fn insert_statements(
         ", " {5},
         ", " {6},
         ", " {7},
+        ", " {8},
+        ", " {9},
+        ", " {10},
         ") ON CONFLICT DO NOTHING",
     );
     records
         .into_iter()
         .map(|record| {
-            let (state, body) = record.into_parts();
+            let QueueMessageRecord { state, body } = record;
             Ok(SqlStatement::new(
                 sql.clone(),
                 vec![
                     SqlValue::Blob(state.incarnation.as_bytes().to_vec()),
                     SqlValue::Blob(state.message_id.as_bytes().to_vec()),
-                    SqlValue::Integer(state.visible_at().timestamp_millis()),
-                    SqlValue::Integer(state.expires_at.timestamp_millis()),
-                    receipt_value(&state),
-                    SqlValue::Blob(storage_serde::to_bytes(&state)?),
+                    SqlValue::Integer(state.delivery.visible_at.timestamp_millis()),
+                    lease_value(&state),
+                    SqlValue::Blob(storage_serde::to_bytes(&state.delivery)?),
                     SqlValue::Blob(storage_serde::to_bytes(&body)?),
+                    SqlValue::Integer(state.delivery.created_at.timestamp_millis()),
+                    SqlValue::Integer(i64::try_from(state.delivery.retention_version).map_err(
+                        |_| StorageError::internal("queue retention version is out of range"),
+                    )?),
+                    message_group_value(&state),
+                    current_received_value(&state),
                 ],
             ))
         })
@@ -454,38 +554,24 @@ pub(crate) fn state_write_statements(
         .into_iter()
         .map(|(state, previous)| {
             let mut binds = vec![
-                SqlValue::Integer(state.visible_at().timestamp_millis()),
-                receipt_value(&state),
-                SqlValue::Blob(storage_serde::to_bytes(&state)?),
+                SqlValue::Integer(state.delivery.visible_at.timestamp_millis()),
+                lease_value(&state),
+                SqlValue::Blob(storage_serde::to_bytes(&state.delivery)?),
                 SqlValue::Blob(state.incarnation.as_bytes().to_vec()),
                 SqlValue::Blob(state.message_id.as_bytes().to_vec()),
-                SqlValue::Integer(previous.visible_at().timestamp_millis()),
+                SqlValue::Integer(previous.delivery.visible_at.timestamp_millis()),
+                current_received_value(&state),
             ];
-            let sql = match previous.receipt_handle {
-                Some(handle) => {
-                    binds.push(SqlValue::Text(handle.0));
-                    crate::sql_template::sql_template!(engine,
-                        "UPDATE " ["sys_queue_messages"],
-                        " SET due_at = " {1},
-                        ", receipt_handle = " {2},
-                        ", state_blob = " {3},
-                        " WHERE incarnation = " {4},
-                        " AND message_id = " {5},
-                        " AND due_at = " {6},
-                        " AND receipt_handle = " {7},
-                    )
-                }
-                None => crate::sql_template::sql_template!(engine,
-                    "UPDATE " ["sys_queue_messages"],
-                    " SET due_at = " {1},
-                    ", receipt_handle = " {2},
-                    ", state_blob = " {3},
-                    " WHERE incarnation = " {4},
-                    " AND message_id = " {5},
-                    " AND due_at = " {6},
-                    " AND receipt_handle IS NULL",
-                ),
-            };
+            let sql = queue_lease_sql!(engine, binds, previous.delivery.lease, 8;
+                "UPDATE " ["sys_queue_messages"],
+                " SET due_at = " {1},
+                ", lease_id = " {2},
+                ", state_blob = " {3},
+                ", current_received_at = " {7},
+                " WHERE incarnation = " {4},
+                " AND message_id = " {5},
+                " AND due_at = " {6},
+            );
             Ok(SqlStatement::new(sql, binds))
         })
         .collect()
@@ -518,23 +604,11 @@ pub(crate) fn delete_statements(
                 SqlValue::Blob(state.incarnation.as_bytes().to_vec()),
                 SqlValue::Blob(state.message_id.as_bytes().to_vec()),
             ];
-            let sql = match state.receipt_handle {
-                Some(handle) => {
-                    binds.push(SqlValue::Text(handle.0));
-                    crate::sql_template::sql_template!(engine,
-                        "DELETE FROM " ["sys_queue_messages"],
-                        " WHERE incarnation = " {1},
-                        " AND message_id = " {2},
-                        " AND receipt_handle = " {3},
-                    )
-                }
-                None => crate::sql_template::sql_template!(engine,
-                    "DELETE FROM " ["sys_queue_messages"],
-                    " WHERE incarnation = " {1},
-                    " AND message_id = " {2},
-                    " AND receipt_handle IS NULL",
-                ),
-            };
+            let sql = queue_lease_sql!(engine, binds, state.delivery.lease, 3;
+                "DELETE FROM " ["sys_queue_messages"],
+                " WHERE incarnation = " {1},
+                " AND message_id = " {2},
+            );
             SqlStatement::new(sql, binds)
         })
         .collect()
@@ -565,78 +639,68 @@ fn expect_each(changed: Exact<u64>, message: &'static str) -> StorageResult<()> 
 /// Two bounded regions in one statement (decision D6): each stops after
 /// `scan_limit` index entries. The statement groups the rows by their
 /// physical facts; the provider's bucket rule gives the facts their meaning.
-pub(crate) async fn count_queue_messages<A: SqlAttempt>(
+pub(crate) async fn read_queue_count_records<A: SqlAttempt>(
     native: &mut A,
     engine: impl SqlLayout,
     incarnation: QueueIncarnation,
     captured_at: TimestampMillis,
-    scan_limit: NonZeroU32,
-) -> StorageResult<QueueMessageCounts> {
-    let relation = engine.relation_name("sys_queue_messages");
-    let incarnation_value = engine.engine().placeholder(1);
-    let now = engine.engine().placeholder(2);
-    let limit = engine.engine().placeholder(3);
-    let facts = format!(
-        "CASE WHEN expires_at > {now} THEN 1 ELSE 0 END AS live, CASE WHEN receipt_handle IS NULL \
-         THEN 0 ELSE 1 END AS leased"
-    );
-    let region = |due: u8, bound: &str| {
-        format!(
-            "SELECT {due} AS due, {facts} FROM (SELECT expires_at, receipt_handle FROM {relation} \
-             WHERE incarnation = {incarnation_value} AND due_at {bound} {now} ORDER BY due_at, \
-             message_id LIMIT {limit}) AS region_{due}"
-        )
-    };
-    let sql = format!(
-        "SELECT due, leased, live, COUNT(*) FROM ({} UNION ALL {}) AS facts GROUP BY due, leased, \
-         live",
-        region(1, "<="),
-        region(0, ">"),
-    );
+    scan_limit: queue_provider::QueueCountLimits,
+) -> StorageResult<Vec<queue_provider::QueueMessageCountRecord>> {
+    // Four fixed-width integers per selected row; receipt strings and bodies
+    // are excluded. The explicit entry bound also bounds returned bytes.
+    let max_bytes = std::num::NonZeroUsize::new(
+        (scan_limit.due.get() as usize)
+            .saturating_add(scan_limit.later.get() as usize)
+            .saturating_mul(32),
+    )
+    .ok_or_else(|| StorageError::internal("queue count byte bound is zero"))?;
     let page = native
         .query(
-            SqlStatement::new(
-                sql,
-                vec![
-                    SqlValue::Blob(incarnation.as_bytes().to_vec()),
-                    SqlValue::Integer(captured_at.timestamp_millis()),
-                    SqlValue::Integer(i64::from(scan_limit.get())),
-                ],
-            ),
+            count_records_statement(engine, incarnation, captured_at, scan_limit),
             ReadProtection::Snapshot,
-            MESSAGE_READ_BYTES,
+            max_bytes,
         )
         .await?;
-    let mut counts = QueueMessageCounts::default();
-    for row in page.rows {
-        let [due, leased, live, rows] = row
-            .into_values()
-            .try_into()
-            .map_err(|_| StorageError::internal("SQL queue counts row has invalid width"))?;
-        let facts = QueueCountFacts {
-            due: count_value(due)? == 1,
-            leased: count_value(leased)? == 1,
-            live: count_value(live)? == 1,
-        };
-        counts.add(facts, count_value(rows)?);
-    }
-    Ok(counts)
+    page.rows
+        .into_iter()
+        .map(|row| {
+            let values: [SqlValue; 4] = row
+                .into_values()
+                .try_into()
+                .map_err(|_| StorageError::internal("SQL queue count row width differs"))?;
+            let [
+                SqlValue::Integer(due),
+                SqlValue::Integer(leased),
+                SqlValue::Integer(created_at),
+                SqlValue::Integer(version),
+            ] = values
+            else {
+                return Err(StorageError::internal("SQL queue count row types differ"));
+            };
+            Ok(queue_provider::QueueMessageCountRecord {
+                due: due <= captured_at.timestamp_millis(),
+                leased: leased == 1,
+                created_at: TimestampMillis::from_timestamp(created_at),
+                retention_version: u64::try_from(version)
+                    .map_err(|_| StorageError::internal("SQL queue count version is negative"))?,
+            })
+        })
+        .collect()
 }
 
 pub(crate) async fn read_message_cleanup_page<A: SqlAttempt>(
     native: &mut A,
     engine: impl SqlLayout,
     request: &QueueCleanupRequest,
+    protection: ReadProtection,
 ) -> StorageResult<QueueCleanupPage> {
     let limit = SqlValue::Integer(i64::from(request.limit.get()) + 1);
     let (sql, binds) = match request.exclusive_start {
         Some(cursor) => (
             crate::sql_template::sql_template!(engine,
-                "SELECT incarnation, message_id, due_at, expires_at, receipt_handle, state_blob FROM "
+                "SELECT incarnation, message_id, due_at, lease_id, state_blob FROM "
                     ["sys_queue_messages"],
-                " WHERE incarnation > " {1},
-                " OR (incarnation = " {1},
-                " AND message_id > " {2},
+                " WHERE (incarnation, message_id) > (" {1}, ", " {2},
                 ") ORDER BY incarnation, message_id LIMIT " {3},
             ),
             vec![
@@ -647,7 +711,7 @@ pub(crate) async fn read_message_cleanup_page<A: SqlAttempt>(
         ),
         None => (
             crate::sql_template::sql_template!(engine,
-                "SELECT incarnation, message_id, due_at, expires_at, receipt_handle, state_blob FROM "
+                "SELECT incarnation, message_id, due_at, lease_id, state_blob FROM "
                     ["sys_queue_messages"],
                 " ORDER BY incarnation, message_id LIMIT " {1},
             ),
@@ -657,7 +721,7 @@ pub(crate) async fn read_message_cleanup_page<A: SqlAttempt>(
     let page = native
         .query(
             SqlStatement::new(sql, binds),
-            ReadProtection::Conflict,
+            protection,
             CLEANUP_READ_BYTES,
         )
         .await?;
@@ -671,44 +735,34 @@ pub(crate) async fn read_message_cleanup_page<A: SqlAttempt>(
     })
 }
 
-fn decode_record_row(row: SqlRow) -> StorageResult<QueueMessageRecord> {
-    let [incarnation, id, due, expires, receipt, state, body] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("SQL queue message row has invalid width"))?;
-    let state = decode_state(incarnation, id, due, expires, receipt, state)?;
+pub(crate) fn decode_record_row(row: SqlRow) -> StorageResult<QueueMessageRecord> {
+    let [incarnation, id, due, receipt, state, body] =
+        row.into_columns(|| StorageError::internal("SQL queue message row has invalid width"))?;
+    let state = decode_state([incarnation, id, due, receipt, state])?;
     let SqlValue::Blob(body) = body else {
         return Err(StorageError::internal(
             "SQL queue message body has invalid type",
         ));
     };
     let body: QueueMessageBody = storage_serde::from_bytes(&body)?;
-    Ok(QueueMessageRecord::from_parts(state, body))
+    Ok(QueueMessageRecord { state, body })
 }
 
-fn decode_state_row(row: SqlRow) -> StorageResult<QueueMessageState> {
-    let [incarnation, id, due, expires, receipt, state] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("SQL queue state row has invalid width"))?;
-    decode_state(incarnation, id, due, expires, receipt, state)
+pub(crate) fn decode_state_row(row: SqlRow) -> StorageResult<QueueMessageState> {
+    let fields =
+        row.into_columns(|| StorageError::internal("SQL queue state row has invalid width"))?;
+    decode_state(fields)
 }
 
 fn decode_state(
-    incarnation: SqlValue,
-    id: SqlValue,
-    due: SqlValue,
-    expires: SqlValue,
-    receipt: SqlValue,
-    bytes: SqlValue,
+    [incarnation, id, due, receipt, bytes]: [SqlValue; 5],
 ) -> StorageResult<QueueMessageState> {
     let (
         SqlValue::Blob(incarnation),
         SqlValue::Blob(id),
         SqlValue::Integer(due),
-        SqlValue::Integer(expires),
         SqlValue::Blob(bytes),
-    ) = (incarnation, id, due, expires, bytes)
+    ) = (incarnation, id, due, bytes)
     else {
         return Err(StorageError::internal(
             "SQL queue message row has invalid types",
@@ -717,24 +771,26 @@ fn decode_state(
     let id = id
         .try_into()
         .map_err(|_| StorageError::internal("SQL queue message ID has invalid length"))?;
-    let state: QueueMessageState = storage_serde::from_bytes(&bytes)?;
+    let state = QueueMessageState::decode(
+        QueueIncarnation::try_from(incarnation.as_slice())?,
+        MessageId::from_bytes(id),
+        &bytes,
+    )?;
     let receipt = match receipt {
         SqlValue::Null => None,
-        SqlValue::Text(value) => Some(value),
+        SqlValue::Blob(value) => Some(value),
         _ => {
             return Err(StorageError::internal(
                 "SQL queue message receipt has invalid type",
             ));
         }
     };
-    if state.incarnation != QueueIncarnation::try_from(incarnation.as_slice())?
-        || state.message_id != MessageId::from_bytes(id)
-        || state.visible_at().timestamp_millis() != due
-        || state.expires_at.timestamp_millis() != expires
+    if state.delivery.visible_at.timestamp_millis() != due
         || state
-            .receipt_handle
+            .delivery
+            .lease
             .as_ref()
-            .map(|handle| handle.0.as_str())
+            .map(|lease| lease.id.as_bytes().as_slice())
             != receipt.as_deref()
     {
         return Err(StorageError::internal("SQL queue message identity differs"));
@@ -742,11 +798,10 @@ fn decode_state(
     Ok(state)
 }
 
-fn receipt_value(state: &QueueMessageState) -> SqlValue {
-    state
-        .receipt_handle
-        .as_ref()
-        .map_or(SqlValue::Null, |handle| SqlValue::Text(handle.0.clone()))
+fn lease_value(state: &QueueMessageState) -> SqlValue {
+    state.delivery.lease.map_or(SqlValue::Null, |lease| {
+        SqlValue::Blob(lease.id.as_bytes().to_vec())
+    })
 }
 
 fn count_value(value: SqlValue) -> StorageResult<u64> {
@@ -754,4 +809,104 @@ fn count_value(value: SqlValue) -> StorageResult<u64> {
         return Err(StorageError::internal("SQL queue count has invalid type"));
     };
     u64::try_from(value).map_err(|_| StorageError::internal("SQL queue count is negative"))
+}
+
+fn message_group_value(state: &QueueMessageState) -> SqlValue {
+    state
+        .delivery
+        .message_group_id
+        .as_ref()
+        .map_or(SqlValue::Null, |group| SqlValue::Text(group.to_string()))
+}
+
+fn current_received_value(state: &QueueMessageState) -> SqlValue {
+    state.delivery.lease.map_or(SqlValue::Null, |lease| {
+        SqlValue::Integer(lease.received_at.timestamp_millis())
+    })
+}
+
+fn index_relation(engine: impl SqlLayout, index: &str) -> String {
+    let relation = engine.relation_name("sys_queue_messages");
+    if engine.engine() == crate::SqlEngine::Postgres {
+        relation.into_owned()
+    } else {
+        format!("{relation} INDEXED BY {}", engine.relation_name(index))
+    }
+}
+
+// Each partial index contains exactly one lease class, even during group
+// activation.
+fn due_ranges(engine: impl SqlLayout) -> [(String, &'static str); 2] {
+    ["sys_queue_unleased_due", "sys_queue_leased_due"].map(|index| {
+        let relation = index_relation(engine, index);
+        let predicate = if index == "sys_queue_unleased_due" {
+            "lease_id IS NULL"
+        } else {
+            "lease_id IS NOT NULL"
+        };
+        (relation, predicate)
+    })
+}
+
+pub(crate) fn due_head_statement(
+    engine: impl SqlLayout,
+    incarnation: QueueIncarnation,
+    after: Option<(TimestampMillis, TimestampMillis)>,
+) -> SqlStatement {
+    let identity = engine.engine().placeholder(1);
+    let mut binds = vec![SqlValue::Blob(incarnation.as_bytes().to_vec())];
+    let mut ranges = Vec::new();
+    for (leased, (source, predicate)) in due_ranges(engine).into_iter().enumerate() {
+        let cutoff = if let Some((fresh, held)) = after {
+            let at = if leased == 0 { fresh } else { held };
+            binds.push(SqlValue::Integer(at.timestamp_millis()));
+            format!(" AND due_at > {}", engine.engine().placeholder(binds.len()))
+        } else {
+            String::new()
+        };
+        ranges.push(format!(
+            "SELECT due_at, {leased} FROM (SELECT due_at FROM {source} WHERE incarnation =              {identity} AND {predicate}{cutoff} ORDER BY due_at, message_id LIMIT 1) AS head_{leased}"
+        ));
+    }
+    SqlStatement::new(ranges.join(" UNION ALL "), binds)
+}
+
+pub(crate) fn count_records_statement(
+    engine: impl SqlLayout,
+    incarnation: QueueIncarnation,
+    captured_at: TimestampMillis,
+    scan_limit: queue_provider::QueueCountLimits,
+) -> SqlStatement {
+    let identity = engine.engine().placeholder(1);
+    let now = engine.engine().placeholder(2);
+    let ranges = due_ranges(engine);
+    let region = |bound: &str, slot| {
+        let limit = engine.engine().placeholder(slot);
+        let rows = ranges
+            .iter()
+            .enumerate()
+            .map(|(leased, (source, predicate))| {
+                format!(
+                    "SELECT due_at, {leased} AS leased, created_at, retention_version FROM \
+                     {source}              WHERE incarnation = {identity} AND {predicate} AND \
+                     due_at {bound} {now}"
+                )
+            })
+            .collect::<Vec<_>>();
+        format!("{} LIMIT {limit}", rows.join(" UNION ALL "))
+    };
+    let sql = format!(
+        "SELECT * FROM ({}) AS due_region UNION ALL SELECT * FROM ({}) AS later_region",
+        region("<=", 3),
+        region(">", 4)
+    );
+    SqlStatement::new(
+        sql,
+        vec![
+            SqlValue::Blob(incarnation.as_bytes().to_vec()),
+            SqlValue::Integer(captured_at.timestamp_millis()),
+            SqlValue::Integer(i64::from(scan_limit.due.get())),
+            SqlValue::Integer(i64::from(scan_limit.later.get())),
+        ],
+    )
 }

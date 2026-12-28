@@ -1,36 +1,44 @@
-use std::borrow::Cow;
-
 use crate::AttributeValue;
 
-// Helper to extract a scalar string representation from an AttributeValue
-pub(crate) fn attribute_value_scalar_to_string(value: &AttributeValue) -> String {
-    attribute_value_scalar(value).into_owned()
-}
-
-fn attribute_value_scalar(value: &AttributeValue) -> Cow<'_, str> {
-    match value {
-        AttributeValue::S(s) | AttributeValue::N(s) | AttributeValue::B(s) => Cow::Borrowed(s),
-        AttributeValue::BOOL(b) => Cow::Owned(b.to_string()),
-        AttributeValue::NULL(_) => Cow::Borrowed("null"),
-        AttributeValue::SS(v) | AttributeValue::NS(v) | AttributeValue::BS(v) => {
-            Cow::Owned(v.first().cloned().unwrap_or_default())
+/// The rules for two literal `BETWEEN` bounds; `None` is a path operand. A
+/// single literal bound is not checked: a mismatch with the stored value is
+/// false.
+pub(crate) fn validate_between_bounds(
+    lower: Option<&AttributeValue>,
+    upper: Option<&AttributeValue>,
+    kind: impl std::fmt::Display,
+) -> Result<(), String> {
+    let (Some(lower), Some(upper)) = (lower, upper) else {
+        return Ok(());
+    };
+    for operand in [lower, upper] {
+        if !matches!(
+            operand,
+            AttributeValue::S(_) | AttributeValue::N(_) | AttributeValue::B(_)
+        ) {
+            return Err(format!(
+                "Invalid {kind}: Incorrect operand type for operator or function; operator or \
+                 function: BETWEEN, operand type: {}",
+                operand.variant_name()
+            ));
         }
-        AttributeValue::L(v) => Cow::Owned(serde_json::to_string(v).unwrap_or_default()),
-        AttributeValue::M(v) => Cow::Owned(serde_json::to_string(v).unwrap_or_default()),
     }
+    let rule = if std::mem::discriminant(lower) != std::mem::discriminant(upper) {
+        "same data type for lower and upper bounds"
+    } else if between_upper_is_less_than_lower(lower, upper) {
+        "upper bound to be greater than or equal to lower bound"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "Invalid {kind}: The BETWEEN operator requires {rule}; lower bound operand: {}, upper \
+         bound operand: {}",
+        dynamodb_attribute_value_display(lower),
+        dynamodb_attribute_value_display(upper)
+    ))
 }
 
-pub(crate) fn attribute_value_scalar_to_string_owned(value: AttributeValue) -> String {
-    match value {
-        AttributeValue::S(value) | AttributeValue::N(value) | AttributeValue::B(value) => value,
-        value => attribute_value_scalar(&value).into_owned(),
-    }
-}
-
-pub(crate) fn between_upper_is_less_than_lower(
-    lower: &AttributeValue,
-    upper: &AttributeValue,
-) -> bool {
+fn between_upper_is_less_than_lower(lower: &AttributeValue, upper: &AttributeValue) -> bool {
     match (lower, upper) {
         (AttributeValue::N(lower), AttributeValue::N(upper)) => {
             crate::compare_dynamodb_numbers(upper, lower).is_ok_and(std::cmp::Ordering::is_lt)

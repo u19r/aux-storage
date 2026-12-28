@@ -14,11 +14,24 @@ use super::test_support::{ConformanceFixtures, TestStore};
 
 static FIXTURES: ConformanceFixtures = ConformanceFixtures::new();
 
+const CAPTURED_BATCH_LIMIT: &str =
+    "field-request_items/400/docs_limit_26_write_requests_rejected.json";
+
 fn fixture(source: &str) -> Value {
-    FIXTURES.case(
+    let mut case = FIXTURES.case(
         include_str!("../fixtures/batch_write_item_cases.jsonl"),
         source,
-    )
+    );
+    if source == CAPTURED_BATCH_LIMIT {
+        let request_tables = case["request"]["RequestItems"].as_object().unwrap();
+        let table = request_tables.keys().next().unwrap();
+        let message = case["expected"]["body"]["message"]
+            .as_str()
+            .unwrap()
+            .replace("<<table:basic_pk_sk>>", table);
+        case["expected"]["body"]["message"] = Value::String(message);
+    }
+    case
 }
 
 fn assert_expected_response(case: &Value, status: u16, body: &Value) {
@@ -29,7 +42,9 @@ fn assert_expected_response(case: &Value, status: u16, body: &Value) {
     );
     let mut actual_body = body.clone();
     let mut expected_body = case["expected"]["body"].clone();
-    if let Some(ignores) = case["ignores"].as_array() {
+    if let Some(ignores) = case["ignores"].as_array()
+        && case["source"] != CAPTURED_BATCH_LIMIT
+    {
         assert_eq!(ignores, &["message"], "unsupported authoritative ignore");
         assert!(!actual_body["message"].as_str().unwrap().is_empty());
         actual_body.as_object_mut().unwrap().remove("message");
@@ -118,7 +133,7 @@ async fn assert_batch_write_case(
             if let Some(expected_item) = expected_item {
                 let mut expected_item: AttributeMap =
                     serde_json::from_value(expected_item.clone()).unwrap();
-                expected_item.normalize_numbers_for_write();
+                expected_item.normalize_for_write();
                 assert_eq!(actual_item, serde_json::to_value(expected_item).unwrap());
             } else {
                 assert_eq!(actual_item, Value::Null, "deleted key must remain absent");

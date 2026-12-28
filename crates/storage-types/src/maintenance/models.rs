@@ -63,7 +63,6 @@ impl<'de> Deserialize<'de> for TargetIncarnation {
 #[serde(rename_all = "kebab-case")]
 pub enum MaintenanceKind {
     GsiBackfill,
-    PartitionReconciliation,
     StreamTrim,
     TtlSweep,
     QueueCleanup,
@@ -77,7 +76,6 @@ impl MaintenanceKind {
     pub const fn storage_tag(self) -> u8 {
         match self {
             Self::GsiBackfill => 1,
-            Self::PartitionReconciliation => 6,
             Self::StreamTrim => 4,
             Self::TtlSweep => 5,
             Self::QueueCleanup => 7,
@@ -180,7 +178,7 @@ where D: Deserializer<'de> {
 }
 
 /// Durable domain state and the only semantic progress checkpoint.
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskProgress<P> {
     pub authority: TaskAuthority,
     pub revision: Revision,

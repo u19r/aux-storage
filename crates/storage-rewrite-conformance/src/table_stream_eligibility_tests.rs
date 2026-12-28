@@ -250,7 +250,7 @@ async fn given_disabled_stream_when_mutating_through_each_public_verb_then_prima
                 {"DeleteRequest": {"Key": {"pk": {"S": "one"}}}}
             ]}
         })).map_err(anyhow::Error::msg)?).await?;
-        store.operations.transact_write_items(storage_types::TransactWriteItemsRequest::try_from(json!({
+        store.operations.transact_write_items(serde_json::from_value::<storage_types::TransactWriteItemsRequest>(json!({
             "TransactItems": [
                 {"Put": {"TableName": table, "Item": {"pk": {"S": "three"}}}},
                 {"Delete": {"TableName": table, "Key": {"pk": {"S": "two"}}}}
@@ -315,6 +315,7 @@ async fn given_disabled_stream_when_ttl_build_and_expiration_run_then_expiry_nee
         anyhow::ensure!(route_reads.0.load(std::sync::atomic::Ordering::Relaxed) == 0,
             "empty direct expiration read scope or lineages");
         set_stream(&store, &table, false).await?;
+        store.advance_time(std::time::Duration::from_secs(3600));
         store.operations.update_time_to_live(serde_json::from_value(json!({"TableName": table, "TimeToLiveSpecification": {"AttributeName": "ttl", "Enabled": false}}))?).await?;
         anyhow::ensure!(!store.operations.get_table_info(table).await?.requires_stream_entry());
         Ok(())

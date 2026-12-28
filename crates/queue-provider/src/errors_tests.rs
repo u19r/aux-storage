@@ -10,6 +10,25 @@ use crate::{
 };
 
 #[test]
+fn query_error_escapes_text_and_encodes_carriage_returns() {
+    use crate::wire::{QueueProtocol, encode_error};
+
+    let error = HttpApiError::aws_query_error("InternalError", "<&>\"'\r", 500);
+    let response = encode_error(QueueProtocol::Query, "request&", &error);
+
+    assert_eq!(
+        response.body.as_slice(),
+        concat!(
+            "<?xml version=\"1.0\"?><ErrorResponse xmlns=\"http://queue.amazonaws.com/doc/2012-11-05/\">",
+            "<Error><Type>Receiver</Type><Code>InternalError</Code>",
+            "<Message>&lt;&amp;&gt;&quot;&apos;&#xD;</Message><Detail/></Error>",
+            "<RequestId>request&amp;</RequestId></ErrorResponse>",
+        )
+        .as_bytes(),
+    );
+}
+
+#[test]
 fn queue_validation_kinds_map_to_expected_aws_query_errors() {
     let cases = [
         (

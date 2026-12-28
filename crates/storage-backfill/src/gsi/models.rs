@@ -150,7 +150,7 @@ pub struct GsiProjectionKey {
 pub struct GsiProjectedRow {
     pub key: GsiProjectionKey,
     /// Complete source value used to derive backend-native secondary indexes.
-    pub source_item: WireItem,
+    pub source_item: std::sync::Arc<WireItem>,
     /// Field selection captured with the source version, never current
     /// metadata.
     pub projection: storage_types::FrozenImageProjection,

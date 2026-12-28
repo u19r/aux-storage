@@ -143,7 +143,7 @@ async fn assert_batch_get_case(store: &TestStore, case: &Value) {
             .expect("read seeded item after BatchGetItem");
         let mut expected_item: AttributeMap =
             serde_json::from_value(item.clone()).expect("parse seeded item");
-        expected_item.normalize_numbers_for_write();
+        expected_item.normalize_for_write();
         assert_eq!(
             serde_json::to_value(read).expect("serialize seeded item")["Item"],
             serde_json::to_value(expected_item).expect("serialize expected item"),
@@ -451,7 +451,7 @@ fn given_keys_over_public_limit_when_validated_then_rejected() {
         .validate_for_dynamodb()
         .expect_err("101 keys across tables must be rejected");
     assert!(
-        error.contains("Maximum allowed: 100"),
+        error == "Too many items requested for the BatchGetItem call",
         "unexpected total limit message: {error}"
     );
 
@@ -637,3 +637,170 @@ batch_get_case!(given_check_batch_request_shape_defects_rejected_keys_number_has
 batch_get_case!(given_check_batch_request_shape_defects_rejected_keys_missing_sort_key_when_batch_get_item_runs_then_aws_behavioural_response_matches, "local/aws-behav/check_batch_request_shape_defects_rejected--keys-missing-sort-key.json");
 batch_get_case!(given_check_batch_request_shape_defects_rejected_keys_extra_attribute_when_batch_get_item_runs_then_aws_behavioural_response_matches, "local/aws-behav/check_batch_request_shape_defects_rejected--keys-extra-attribute.json");
 batch_get_case!(given_check_legacy_attributes_to_get_empty_item_and_whole_nested_values_batch_get_empty_entry_when_batch_get_item_runs_then_aws_behavioural_response_matches, "local/aws-behav/check_legacy_attributes_to_get_empty_item_and_whole_nested_values--batch-get-empty-entry.json");
+
+#[tokio::test]
+async fn given_large_items_in_two_hash_partitions_when_batch_read_then_retry_preserves_each_partition_and_projection()
+ {
+    let store = TestStore::new().await;
+    let table = super::test_support::unique_table_name();
+    store.operations.create_table(storage_types::CreateTableRequest::try_from(json!({
+        "TableName":table.as_ref(),"BillingMode":"PAY_PER_REQUEST",
+        "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"N"},{"AttributeName":"sk","AttributeType":"S"}],
+        "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}]
+    })).unwrap()).await.unwrap();
+    let mut keys = vec![];
+    for partition in ["1", "2"] {
+        for n in 0..4 {
+            let mut key = json!({"pk":{"N":partition}, "sk":{"S":n.to_string()}});
+            let mut item = key.clone();
+            item["body"] = json!({"S":"x".repeat(300 * 1024)});
+            store
+                .operations
+                .put_item(
+                    PutItemRequest::try_from(json!({"TableName":table.as_ref(),"Item":item}))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if n % 2 == 1 {
+                key["pk"]["N"] = json!(format!("{partition}.0"));
+            }
+            keys.push(key);
+        }
+    }
+    let request = |items| BatchGetItemRequest::try_from(json!({"RequestItems":items})).unwrap();
+    let first = store
+        .operations
+        .batch_get_item(request(
+            json!({table.as_ref():{"Keys":keys,"ConsistentRead":true,"ProjectionExpression":"sk"}}),
+        ))
+        .await
+        .unwrap();
+    let first = serde_json::to_value(first).unwrap();
+    assert_eq!(
+        first["Responses"][table.as_ref()].as_array().unwrap().len(),
+        6
+    );
+    let retry = first["UnprocessedKeys"].clone();
+    assert_eq!(retry[table.as_ref()]["ConsistentRead"], true);
+    assert_eq!(retry[table.as_ref()]["ProjectionExpression"], "sk");
+    assert_eq!(retry[table.as_ref()]["Keys"], json!([keys[3], keys[7]]));
+    let second = serde_json::to_value(
+        store
+            .operations
+            .batch_get_item(request(retry))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        second["Responses"][table.as_ref()]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(second["UnprocessedKeys"], json!({}));
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_present_and_missing_batch_keys_when_read_then_only_present_items_return_and_residual_keys_are_empty()
+ {
+    use super::aws_behavioral_item_a_tests::{assert_ok, call, pk_table, put};
+    let store = TestStore::new().await;
+    let table = pk_table(&store).await;
+    for (prefix, count) in [("a", 1), ("exists-", 1), ("bg-", 5), ("hundred-", 100)] {
+        let mut items = Vec::new();
+        for i in 0..count {
+            let key = match prefix {
+                "a" => "a".to_owned(),
+                "exists-" => "exists-1".to_owned(),
+                _ => format!("{prefix}{i}"),
+            };
+            let item = json!({"pk":{"S":key},"val":{"N":i.to_string()}});
+            assert_ok(put(&store, &table, item.clone()).await);
+            items.push(item);
+        }
+        let mut keys: Vec<_> = items.iter().map(|row| json!({"pk":row["pk"]})).collect();
+        if prefix == "exists-" {
+            keys.push(json!({"pk":{"S":"absent-2"}}));
+        }
+        for _ in 0..if prefix == "a" { 2 } else { 1 } {
+            let result = assert_ok(
+                call(
+                    &store,
+                    "BatchGetItem",
+                    json!({"RequestItems":{&table:{"Keys":keys,"ConsistentRead":true}}}),
+                )
+                .await,
+            );
+            assert_eq!(result["UnprocessedKeys"], json!({}));
+            let mut actual = result["Responses"][&table].as_array().unwrap().clone();
+            let key = |item: &Value| item["pk"]["S"].as_str().unwrap().to_owned();
+            actual.sort_by_key(key);
+            items.sort_by_key(key);
+            assert_eq!(actual, items);
+        }
+    }
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_one_hundred_or_more_keys_or_tables_when_batch_get_runs_then_limits_precede_lookup_and_stored_canaries_survive()
+ {
+    let store = TestStore::new().await;
+    use super::aws_behavioral_item_a_tests::{
+        assert_error, assert_ok, assert_validation, call, get, pk_table, put,
+    };
+    let table_a = pk_table(&store).await;
+    let table_b = pk_table(&store).await;
+    let key = |s: &str| json!({"pk":{"S":s}});
+    let a = json!({"pk":{"S":"a0"},"val":{"S":"canary-a"}});
+    let b = json!({"pk":{"S":"b0"},"val":{"S":"canary-b"}});
+    assert_ok(put(&store, &table_a, a.clone()).await);
+    assert_ok(put(&store, &table_b, b.clone()).await);
+    let keys = |prefix: char, count: usize| {
+        (0..count)
+            .map(|i| key(&format!("{prefix}{i}")))
+            .collect::<Vec<_>>()
+    };
+    let get_batch = |request| call(&store, "BatchGetItem", json!({"RequestItems":request}));
+    let exact = json!({&table_a:{"Keys":keys('a',60)},&table_b:{"Keys":keys('b',40)}});
+    let mut over = exact.clone();
+    over[&table_b]["Keys"] = json!(keys('b', 41));
+    assert_validation(
+        &get_batch(over).await,
+        "Too many items requested for the BatchGetItem call",
+    );
+    let read = assert_ok(get_batch(exact).await);
+    assert_eq!(read["Responses"], json!({&table_a:[a],&table_b:[b]}));
+    assert_eq!(read["UnprocessedKeys"], json!({}));
+    let one = json!({&table_a:{"Keys":[key("a0")]}});
+    let before = assert_ok(get_batch(one.clone()).await);
+    assert_eq!(before["Responses"], json!({&table_a:[a]}));
+    assert_eq!(before["UnprocessedKeys"], json!({}));
+    let mut many = one.clone();
+    for i in 0..99 {
+        many[format!("Unknown{i:03}")] = json!({"Keys":[key("a0")]});
+    }
+    let missing = get_batch(many.clone()).await;
+    assert_error(
+        &missing,
+        "ResourceNotFoundException",
+        "Requested resource not found",
+    );
+    many["Unknown099"] = json!({"Keys":[key("a0")]});
+    assert_validation(
+        &get_batch(many).await,
+        "1 validation error detected: Value at 'RequestItems' failed to satisfy constraint: \
+         Member must have length less than or equal to 100",
+    );
+    assert_validation(
+        &get_batch(json!({})).await,
+        "The requestItems parameter is required for BatchGetItem",
+    );
+    assert_eq!(assert_ok(get_batch(one).await), before);
+    assert_eq!(get(&store, &table_a, key("a0")).await, Some(a));
+    store.finish().await;
+}

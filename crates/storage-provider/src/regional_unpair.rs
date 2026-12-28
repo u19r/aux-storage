@@ -37,7 +37,7 @@ pub(crate) async fn force_unpair_in_attempt<A: RegionalPairingAttempt>(
     pair: Option<PairId>,
 ) -> StorageResult<bool> {
     // Before the first read: the cleanup must see every marker and progress
-    // row committed before the lock (`PAIR_END_CHANGE`).
+    // row committed before the lock (`CATALOG_CHANGE_AFTER_WRITERS`).
     attempt.lock_catalog_for_change(name).await?;
     let Some(table) = attempt.observe_table_update(name).await? else {
         return Ok(false);
@@ -90,7 +90,7 @@ pub(crate) async fn finish_pair_in_attempt<A: RegionalPairingAttempt>(
     request: &FinishPair,
 ) -> StorageResult<RegionalResponse> {
     // Before the first read: the progress check and the cleanup must see every
-    // row committed before the lock (`PAIR_END_CHANGE`).
+    // row committed before the lock (`CATALOG_CHANGE_AFTER_WRITERS`).
     attempt.lock_catalog_for_change(&request.table).await?;
     let Some(table) = load_paired_table(attempt, &request.table, request.pair).await? else {
         return Ok(RegionalResponse::Rejected(RegionalRejection::UnknownPair));
@@ -125,6 +125,9 @@ pub(crate) async fn finish_pair_in_attempt<A: RegionalPairingAttempt>(
 pub trait RegionalUnpairOperations: Send + Sync {
     /// The table's binding, whatever its pair (read-only).
     async fn current_binding(&self, table: &TableName) -> StorageResult<Option<RegionalBinding>>;
+    /// True while a delete marker is waiting to be acknowledged by the peer.
+    #[cfg(feature = "test-support")]
+    async fn has_markers_for_test(&self, table: &TableName) -> StorageResult<bool>;
     /// Leaving region: Active → Leaving (`Some(Leaving)` also when already
     /// Leaving).
     async fn begin_leave(&self, target: &PairTable) -> StorageResult<Option<PairState>>;
@@ -149,11 +152,38 @@ where for<'native> P::Attempt<'native>: RegionalPairingAttempt
             Arc::new(name),
             |attempt, name, _| {
                 Box::pin(async move {
-                    let Some(stamp) = attempt.read_catalog_stamp(name).await? else {
+                    let physical = name.catalog_name();
+                    let Some(stamp) = attempt.read_catalog_stamp(&physical).await? else {
                         return Ok(None);
                     };
-                    let table = attempt.read_table_at_stamp(name, stamp).await?;
+                    let table = attempt.read_table_at_stamp(&physical, stamp).await?;
+                    if !table.info.matches_table_name(name) {
+                        return Err(storage_types::StorageError::table_not_found(name));
+                    }
                     Ok(table.binding.regional.as_deref().cloned())
+                })
+            },
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn has_markers_for_test(&self, table: &TableName) -> StorageResult<bool> {
+        use crate::regional_progress::RegionalMarkerAttempt as _;
+        DynamoPort::run(
+            self,
+            crate::constants::POINT_READ,
+            Arc::new(table.clone()),
+            |attempt, name, _| {
+                Box::pin(async move {
+                    let Some(stamp) = attempt.read_catalog_stamp(name).await? else {
+                        return Ok(false);
+                    };
+                    let table = attempt.read_table_at_stamp(name, stamp).await?;
+                    let page = attempt
+                        .list_regional_markers(&table, None, std::num::NonZeroU32::MIN)
+                        .await?;
+                    Ok(!page.markers.is_empty())
                 })
             },
         )
@@ -215,7 +245,7 @@ where for<'native> P::Attempt<'native>: RegionalPairingAttempt
         let response = storage_common::retry::retry_tries(
             self,
             self.attempt_deadlines(),
-            crate::constants::PAIR_END_CHANGE,
+            crate::constants::CATALOG_CHANGE_AFTER_WRITERS,
             |attempt_request, _| {
                 let request = std::sync::Arc::clone(&request);
                 async move {
@@ -239,7 +269,7 @@ where for<'native> P::Attempt<'native>: RegionalPairingAttempt
         let changed = storage_common::retry::retry_tries(
             self,
             self.attempt_deadlines(),
-            crate::constants::PAIR_END_CHANGE,
+            crate::constants::CATALOG_CHANGE_AFTER_WRITERS,
             |attempt_request, _| {
                 let name = name.clone();
                 async move {

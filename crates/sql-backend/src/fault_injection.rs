@@ -181,6 +181,36 @@ pub(crate) fn observe_statement(
     }
 }
 
+#[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
+pub(crate) fn check_statement(
+    probe: Option<&dyn SqlFaultProbe>,
+    operation: SqlFaultOperation,
+    sql: &str,
+) -> StorageResult<()> {
+    match probe.and_then(|probe| probe.fail(SqlFaultCall { operation, sql })) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
+pub(crate) fn observe_query(
+    probe: Option<&dyn SqlFaultProbe>,
+    sql: &str,
+    page: SqlQueryPage,
+) -> SqlQueryPage {
+    let Some(probe) = probe else {
+        return page;
+    };
+    let operation = SqlFaultOperation::Query;
+    observe_statement(
+        Some(probe),
+        operation,
+        u64::try_from(page.rows.len()).unwrap_or(u64::MAX),
+    );
+    probe.alter_query_page(SqlFaultCall { operation, sql }, page)
+}
+
 pub trait SqlFaultProbe: Send + Sync {
     /// Runs synchronously before the actual PostgreSQL connection future and
     /// socket are dropped.

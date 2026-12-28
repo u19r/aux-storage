@@ -19,6 +19,9 @@ pub(super) struct TableCleanupLane {
     pub lane: TableHistoryLane,
     pub through: SystemStreamPosition,
     pub candidates: Vec<stream_provider::TableHistoryObservation>,
+    /// The next row, or the publication head, must change before this lane can
+    /// clean more. `next_event_due` says when to look again.
+    waits: bool,
 }
 
 pub(super) struct TableCleanupWork {
@@ -35,6 +38,7 @@ pub(super) struct TableCleanupWork {
         )>,
     >,
     next_event_due: Option<TimestampMillis>,
+    pub(super) public_stream_held: bool,
     needs_more: bool,
     pub deleted_rows: usize,
 }
@@ -61,6 +65,7 @@ impl TableCleanupWork {
             lanes: Vec::new(),
             holds: None,
             next_event_due: None,
+            public_stream_held: false,
             needs_more: false,
             deleted_rows: 0,
         };
@@ -99,25 +104,28 @@ impl TableCleanupWork {
         )? == std::cmp::Ordering::Greater)
     }
 
-    /// How far an empty lane retires: its head; on a paired table at most its
-    /// send record, and nothing without one (the sender refuses history retired
-    /// past the acknowledgment).
+    /// How far an empty lane newly retires: its head; on a paired table at most
+    /// its send record, and nothing without one (the sender refuses history
+    /// retired past the acknowledgment). The head can lag a bound that a stream
+    /// change already retired, and a retired prefix never shrinks.
     fn empty_lane_bound(&self, index: usize) -> StorageResult<Option<SystemStreamOffset>> {
         use crate::regional_receive::offset_order;
         let head = self.lanes[index].through.offset();
-        let Some(holds) = &self.holds else {
-            return Ok(Some(head.clone()));
-        };
         let lineage = &self.state.frontier.lineages[index];
-        let Some((_, hold)) = holds.iter().find(|(known, _)| {
-            known.shard == lineage.shard_id && known.lineage == lineage.lineage_id
-        }) else {
-            return Ok(None);
-        };
-        let bound = if offset_order(Some(head), hold.through.as_ref())?.is_gt() {
-            hold.through.as_ref()
-        } else {
-            Some(head)
+        let bound = match &self.holds {
+            None => Some(head),
+            Some(holds) => {
+                let Some((_, hold)) = holds.iter().find(|(known, _)| {
+                    known.shard == lineage.shard_id && known.lineage == lineage.lineage_id
+                }) else {
+                    return Ok(None);
+                };
+                if offset_order(Some(head), hold.through.as_ref())?.is_gt() {
+                    hold.through.as_ref()
+                } else {
+                    Some(head)
+                }
+            }
         };
         Ok(offset_order(bound, lineage.retired_through.as_ref())?
             .is_gt()
@@ -158,6 +166,7 @@ impl TableCleanupWork {
                 ))?,
                 through,
                 candidates: Vec::new(),
+                waits: false,
             });
         }
         Ok(())
@@ -179,9 +188,9 @@ impl TableCleanupWork {
                 let through = if self.state.retention
                     == storage_types::StreamRetentionDuration::Forever
                 {
-                    progress
-                        .retired_through
-                        .as_ref()
+                    // A row beyond the head can still have an uncommitted
+                    // predecessor, which the cleaned bound must not pass.
+                    earlier_offset(progress.retired_through.as_ref(), lane.through.offset())?
                         .map(TableStreamSequence::try_from)
                         .transpose()?
                         .unwrap_or_else(|| {
@@ -231,8 +240,20 @@ impl TableCleanupWork {
             {
                 self.state.frontier.lineages[index].retired_through = Some(bound);
             }
+            // This page proves the lane empty only through the head.
             let progress = &mut self.state.frontier.lineages[index];
-            progress.cleaned_through = progress.retired_through.clone();
+            let cleaned = earlier_offset(
+                progress.retired_through.as_ref(),
+                self.lanes[index].through.offset(),
+            )?;
+            if crate::regional_receive::offset_order(cleaned, progress.cleaned_through.as_ref())?
+                .is_gt()
+            {
+                progress.cleaned_through = cleaned.cloned();
+            }
+            if progress.has_pending_cleanup()? {
+                self.wait_until(index, now + crate::constants::REGIONAL_HOLD_RECHECK_MILLIS);
+            }
             return Ok(());
         }
         let count = page.entries.len();
@@ -251,6 +272,10 @@ impl TableCleanupWork {
         entry: stream_provider::TableHistoryObservation,
         now: TimestampMillis,
     ) -> StorageResult<bool> {
+        if self.public_stream_held {
+            self.wait_until(index, now + crate::constants::REGIONAL_HOLD_RECHECK_MILLIS);
+            return Ok(false);
+        }
         let retired = self.state.frontier.lineages[index]
             .retired_through
             .as_ref()
@@ -259,14 +284,18 @@ impl TableCleanupWork {
             .map_err(|_| invalid_cleanup())?
             .is_some_and(|order| !order.is_gt());
         if !retired && self.held(index, &entry)? {
-            let recheck = now + crate::constants::REGIONAL_HOLD_RECHECK_MILLIS;
-            self.next_event_due = Some(
-                self.next_event_due
-                    .map_or(recheck, |current| current.min(recheck)),
-            );
+            self.wait_until(index, now + crate::constants::REGIONAL_HOLD_RECHECK_MILLIS);
             return Ok(false);
         }
         let created_at = entry.created_at;
+        // Deletion raises the system stream's floor over every table of the
+        // lineage, so a row that a fresh system reader can still see stays,
+        // even when this table already retired it.
+        let system_expiry = created_at + stream_provider::SYSTEM_HISTORY_WINDOW_MILLIS;
+        if system_expiry > now {
+            self.wait_until(index, system_expiry);
+            return Ok(false);
+        }
         let expires = self
             .state
             .retention
@@ -277,9 +306,7 @@ impl TableCleanupWork {
         if !retired && !expires {
             if let storage_types::StreamRetentionDuration::FiniteHours(hours) = self.state.retention
             {
-                let due = created_at + i64::from(hours) * 3600 * 1000;
-                self.next_event_due =
-                    Some(self.next_event_due.map_or(due, |current| current.min(due)));
+                self.wait_until(index, created_at + i64::from(hours) * 3600 * 1000);
             }
             return Ok(false);
         }
@@ -291,6 +318,11 @@ impl TableCleanupWork {
         Ok(true)
     }
 
+    fn wait_until(&mut self, index: usize, due: TimestampMillis) {
+        self.lanes[index].waits = true;
+        self.next_event_due = Some(self.next_event_due.map_or(due, |current| current.min(due)));
+    }
+
     pub(super) fn select_deletes(
         &mut self,
         maximum: usize,
@@ -298,6 +330,8 @@ impl TableCleanupWork {
         let mut deletes = Vec::new();
         let mut last_lane = None;
         for (index, lane) in self.lanes.iter_mut().enumerate() {
+            // Rows the quota leaves out need another turn, not a later time.
+            lane.waits &= lane.candidates.len() <= maximum.saturating_sub(deletes.len());
             for entry in lane
                 .candidates
                 .drain(..)
@@ -357,7 +391,11 @@ impl TableCleanupWork {
 
     fn schedule_cleanup(&mut self, now: TimestampMillis) -> StorageResult<bool> {
         let pending = self.needs_more || self.state.frontier.has_pending_cleanup()?;
-        self.state.next_due_at = if pending {
+        let mut can_continue = self.needs_more;
+        for (lane, progress) in self.lanes.iter().zip(&self.state.frontier.lineages) {
+            can_continue |= !lane.waits && progress.has_pending_cleanup()?;
+        }
+        self.state.next_due_at = if can_continue {
             // Yield this exact discovery window to other due tables. A bucket
             // or equal deadline can repeatedly select the same full page.
             Some(TimestampMillis::from_timestamp(
@@ -366,18 +404,28 @@ impl TableCleanupWork {
                     .ok_or_else(invalid_cleanup)?,
             ))
         } else {
-            self.next_event_due
-                .into_iter()
-                .min()
-                .or_else(|| match self.state.retention {
-                    storage_types::StreamRetentionDuration::Forever => None,
-                    storage_types::StreamRetentionDuration::FiniteHours(hours) => {
-                        Some(now + i64::from(hours) * 3600 * 1000)
-                    }
-                })
+            self.next_event_due.or_else(|| match self.state.retention {
+                storage_types::StreamRetentionDuration::Forever => None,
+                storage_types::StreamRetentionDuration::FiniteHours(hours) => {
+                    Some(now + i64::from(hours) * 3600 * 1000)
+                }
+            })
         };
         Ok(pending)
     }
+}
+
+fn earlier_offset<'a>(
+    left: Option<&'a SystemStreamOffset>,
+    right: &'a SystemStreamOffset,
+) -> StorageResult<Option<&'a SystemStreamOffset>> {
+    Ok(
+        if crate::regional_receive::offset_order(left, Some(right))?.is_gt() {
+            Some(right)
+        } else {
+            left
+        },
+    )
 }
 
 fn invalid_cleanup() -> StorageError {

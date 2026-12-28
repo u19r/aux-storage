@@ -32,6 +32,21 @@ impl RegionalPeerClient {
         &self.config
     }
 
+    /// Check the complete request, including the region envelope and compressed
+    /// bytes, before advancing a page cursor or attempting delivery.
+    pub fn request_fits(&self, request: &RegionalRequest) -> TransportResult<bool> {
+        let envelope = RegionalEnvelope {
+            from: self.config.local.id,
+            to: self.config.peer.id,
+            request: request.clone(),
+        };
+        match crate::transport::codec::encode(&envelope, self.config.frame_limit_bytes) {
+            Ok(_) => Ok(true),
+            Err(TransportError::FrameTooLarge) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn call(&self, request: RegionalRequest) -> TransportResult<RegionalResponse> {
         let deadline = Instant::now() + self.config.request_timeout;
         let socket = timeout_at(

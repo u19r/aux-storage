@@ -13,6 +13,8 @@ mod cancellation_reason;
 #[cfg(test)]
 mod cancellation_reason_tests;
 pub mod condition;
+mod expression_grammar;
+mod expression_tokens;
 pub use attempt_outcome::{
     AttemptFailure, AttemptKind, CapacityKind, ConflictCause, ErrorClass, FreshCause,
     MissExpectation, NativeCallPhase, NativeCause, NativeCode, NativeEngine, PhysicalWriteMiss,
@@ -31,7 +33,7 @@ mod frozen_image_projection;
 pub use attempt_deadline::{
     AttemptDeadline, AttemptDeadlineSource, AttemptDeadlines, AttemptDurability, AttemptPlan,
     AttemptRequest, AttemptScope, AttemptTry, DEFAULT_ATTEMPT_BUDGETS_MS, DEFAULT_COMMIT_GRACE_MS,
-    DeadlineClass, NativeWork, ReadVersionPolicy, expired_in,
+    DeadlineClass, NativeCommit, NativeWork, ReadVersion, ReadVersionPolicy, expired_in,
 };
 pub(crate) use attribute_value::attribute_value_from_json_value;
 pub use attribute_value::{
@@ -60,7 +62,7 @@ pub use bounded_vec::BoundedVec;
 mod exact_batch;
 #[cfg(test)]
 mod exact_batch_tests;
-pub use exact_batch::{Aligned, Exact};
+pub use exact_batch::{Aligned, Exact, try_vec_with_capacity};
 mod claim_window;
 #[cfg(test)]
 mod claim_window_tests;
@@ -88,15 +90,15 @@ pub use constants::{
     DYNAMODB_PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE, DYNAMODB_REQUEST_LIMIT_EXCEEDED_MESSAGE,
     DYNAMODB_RESOURCE_IN_USE_MESSAGE, DYNAMODB_RESOURCE_NOT_FOUND_MESSAGE,
     DYNAMODB_STREAM_RECORDS_LIMIT_MAX, DYNAMODB_STREAM_RECORDS_LIMIT_MESSAGE,
-    DYNAMODB_STREAM_RECORDS_LIMIT_MIN, DYNAMODB_THROTTLING_MESSAGE,
-    DYNAMODB_TRANSACTION_CANCELED_MESSAGE, DYNAMODB_TRANSACTION_CONFLICT_MESSAGE,
-    FOUNDATIONDB_DEFAULT_CACHE_READ_VERSION_MS, FOUNDATIONDB_DEFAULT_REPLY_BYTE_LIMIT,
-    FOUNDATIONDB_MAX_REPLY_BYTE_LIMIT, FOUNDATIONDB_MIN_REPLY_BYTE_LIMIT, HIDDEN_TTL_INDEX_PREFIX,
-    MAX_ATTRIBUTE_NESTING_DEPTH, MAX_EXPRESSION_BYTES, MAX_INDEX_NAME_BYTES,
-    MAX_INDEXER_DECLARATION_BYTES, MAX_INDEXERS_CAPACITY, MAX_ITEM_SIZE_BYTES,
-    MAX_LIST_TABLES_LIMIT, MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES,
-    MAX_TARGET_INCARNATION_BYTES, MAX_TRANSACTION_ITEM_BYTES, MAX_TRANSACTION_MEMBERS,
-    MAX_TRANSACTION_REQUEST_BYTES, ONE_ONLINE_INDEX_MESSAGE,
+    DYNAMODB_STREAM_RECORDS_LIMIT_MIN, DYNAMODB_TABLE_INDEX_BUSY_MESSAGE,
+    DYNAMODB_THROTTLING_MESSAGE, DYNAMODB_TRANSACTION_CANCELED_MESSAGE,
+    DYNAMODB_TRANSACTION_CONFLICT_MESSAGE, FOUNDATIONDB_DEFAULT_CACHE_READ_VERSION_MS,
+    FOUNDATIONDB_DEFAULT_REPLY_BYTE_LIMIT, FOUNDATIONDB_MAX_REPLY_BYTE_LIMIT,
+    FOUNDATIONDB_MIN_REPLY_BYTE_LIMIT, HIDDEN_TTL_INDEX_PREFIX, MAX_ATTRIBUTE_NESTING_DEPTH,
+    MAX_EXPRESSION_BYTES, MAX_INDEX_NAME_BYTES, MAX_INDEXER_DECLARATION_BYTES,
+    MAX_INDEXERS_CAPACITY, MAX_ITEM_SIZE_BYTES, MAX_LIST_TABLES_LIMIT, MAX_PARTITION_KEY_BYTES,
+    MAX_SORT_KEY_BYTES, MAX_TARGET_INCARNATION_BYTES, MAX_TRANSACTION_ITEM_BYTES,
+    MAX_TRANSACTION_MEMBERS, MAX_TRANSACTION_REQUEST_BYTES, ONE_ONLINE_INDEX_MESSAGE,
     READ_SEQUENCE_DEFAULT_MAX_FANOUT_PER_STEP, READ_SEQUENCE_DEFAULT_MAX_INTERMEDIATE_ITEMS,
     READ_SEQUENCE_DEFAULT_MAX_RESPONSE_BYTES, READ_SEQUENCE_DEFAULT_MAX_ROOT_ITEMS,
     READ_SEQUENCE_DEFAULT_MAX_TOTAL_READ_ITEMS, READ_SEQUENCE_HARD_MAX_ROOT_ITEMS,
@@ -104,7 +106,8 @@ pub use constants::{
     READ_SEQUENCE_TOKEN_VERSION, STORAGE_SERDE_ENCODED_PREFIX_LEN,
     STORAGE_SERDE_RAW_JSON_LIMIT_BYTES, STREAM_RECORDS_MAX_ENCODED_BYTES,
     SYSTEM_STREAM_CHECKPOINT_MAX_ENTRIES, SYSTEM_STREAM_LINEAGE_ID_MAX_BYTES,
-    SYSTEM_STREAM_RECORDS_LIMIT_MAX, SYSTEM_STREAM_SCOPE_VERSION, TTL_PARTITION_ATTRIBUTE,
+    SYSTEM_STREAM_RECORDS_LIMIT_MAX, SYSTEM_STREAM_SCOPE_VERSION,
+    SYSTEM_STREAM_SOURCE_TABLE_NAME_MAX_BYTES, TTL_PARTITION_ATTRIBUTE,
     dynamodb_table_not_found_message, parse_dynamodb_table_not_found_message,
 };
 mod dynamodb_number;
@@ -128,9 +131,8 @@ mod dynamodb_limits_perf_tests;
 mod dynamodb_limits_tests;
 pub(crate) use dynamodb_limits::validate_attribute_value_for_write;
 pub use dynamodb_limits::{
-    attribute_map_numbers_need_write_normalization, batch_write_key_validation_error,
-    normalize_attribute_map_numbers_for_write, normalize_dynamodb_number_for_write,
-    normalized_attribute_map_for_write, read_key_validation_error, validate_index_name,
+    batch_write_key_validation_error, normalize_dynamodb_number_for_write,
+    read_key_validation_error, validate_index_key_attribute_value_for_schema, validate_index_name,
     validate_item_key_attributes_for_schema, validate_key_attribute_value_for_schema,
     validate_key_attributes_for_schema,
 };
@@ -150,7 +152,7 @@ pub use key_attributes::{
 mod key_schema;
 #[cfg(test)]
 mod key_schema_tests;
-pub use key_schema::{KeySchemaElement, PlannedKeyColumn, planned_key_columns};
+pub use key_schema::{GsiKeySchema, KeySchemaElement, PlannedKeyColumn, planned_key_columns};
 mod key_type;
 pub use key_type::KeyType;
 mod stream_record;
@@ -172,6 +174,15 @@ mod table_namespace;
 mod table_namespace_tests;
 pub use table_namespace::TableNamespace;
 mod clock;
+pub mod key_shard;
+#[cfg(test)]
+mod key_shard_tests;
+pub mod table_stamp;
+#[cfg(test)]
+mod table_stamp_tests;
+pub mod time_key;
+#[cfg(test)]
+mod time_key_tests;
 mod timestamp_millis;
 pub use clock::{Clock, SystemClock};
 #[cfg(test)]
@@ -219,7 +230,8 @@ mod materialized_item_record_tests;
 pub use materialized_item_record::MaterializedItemRecord;
 mod item_key;
 mod item_key_ordered;
-pub use item_key::{IndexKey, IndexKeyPrefix, ItemKey, ItemKeyError, TableKey};
+mod item_key_wire;
+pub use item_key::{IndexKey, IndexKeyPrefix, IndexKeyValues, ItemKey, ItemKeyError, TableKey};
 mod indexer_declaration;
 mod table_key_canonical;
 pub use indexer_declaration::IndexerDeclaration;
@@ -292,8 +304,9 @@ pub mod maintenance;
 mod wire_item;
 pub use wire_item::{
     BatchGetWireItemResponse, TryFromWireItem, TryIntoWireItem, VerifiedWireItem,
-    WireAttributeDecode, WireItem, WireScalar, decode_wire_bool, decode_wire_field,
+    WireAttributeDecode, WireItem, WireItemWriter, WireScalar, decode_wire_bool, decode_wire_field,
     decode_wire_field_json, decode_wire_serde_string, dynamo_json, encode_wire_attribute,
+    require_key_values,
 };
 mod validated_entity;
 pub use validated_entity::{NoopValidatedEntity, StoredEntity, ValidatedEntity};
@@ -331,11 +344,15 @@ mod multi_region;
 pub use multi_region::*;
 mod write_wire_request;
 pub use write_wire_request::*;
+mod batch_write_diagnostic;
 #[cfg(test)]
 mod numeric_prop_tests;
 mod serde_types;
+#[cfg(any(test, feature = "test-support"))]
+pub use serde_types::decode_transact_write_items;
 pub use serde_types::{
-    DynamoRequestValidate, undefined_index_keys_message, validate_client_request_token,
+    DynamoRequestValidate, transact_write_capacity_error, undefined_index_keys_message,
+    validate_client_request_token,
 };
 #[cfg(test)]
 mod write_wire_request_tests;
@@ -394,8 +411,8 @@ mod table_binding;
 mod table_binding_tests;
 pub use table_binding::{
     BoundGsi, BoundTableInfo, CatalogVersion, GsiPhase, KeyColumn, PairState, RegionId,
-    RegionalBinding, StoredGsiBinding, StreamBinding, TableBinding, TableHistorySchema,
-    TableHistoryState, TableHistoryTarget, TableStreamIdentity, TtlBinding,
+    RegionalBinding, StoredGsiBinding, StreamBinding, TableBinding, TableHistoryState,
+    TableHistoryTarget, TableStreamIdentity, TtlBinding,
 };
 
 mod stream_user_identity;
@@ -429,3 +446,8 @@ pub use page_byte_budget::PageByteBudget;
 
 mod initial_stream_lineages;
 pub use initial_stream_lineages::InitialStreamLineages;
+
+mod dynamo_operation_contract;
+
+mod wake_family;
+pub use wake_family::WakeFamily;

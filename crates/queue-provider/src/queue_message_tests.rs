@@ -6,68 +6,78 @@ use storage_types::TimestampMillis;
 
 use crate::{QueueDueMark, QueueDueRequest, QueueIncarnation};
 
-fn request(limit: u32, first_attempt: bool, rotation: u32) -> QueueDueRequest {
+fn request(limit: u32, rotation: u32) -> QueueDueRequest<'static> {
     QueueDueRequest {
+        queue_name: "test",
+        backlogged: false,
+        has_message_groups: false,
         incarnation: QueueIncarnation::new(),
+        retention: crate::QueueRetentionBounds {
+            expired_through: TimestampMillis::from_timestamp(-1_000_000),
+            version: 0,
+        },
         captured_at: TimestampMillis::from_timestamp(10_000),
         clock_skew_millis: 500,
         limit: NonZeroU32::new(limit).unwrap(),
         window: NonZeroU32::new(8).unwrap(),
-        head: NonZeroU32::new(8).unwrap(),
-        first_attempt,
         rotation,
         dead_letter_target: None,
     }
 }
 
-fn due(at: i64) -> QueueDueMark {
-    QueueDueMark {
-        due_at: TimestampMillis::from_timestamp(at),
-        leased: false,
+fn head(at: i64, leased: bool) -> crate::QueueDueHead {
+    crate::QueueDueHead {
+        fresh: !leased,
+        inline_body: None,
+        group: None,
+        received_at: None,
+        message_id: crate::MessageId::default(),
+        mark: QueueDueMark {
+            due_at: TimestampMillis::from_timestamp(at),
+            leased,
+        },
+        created_at: TimestampMillis::from_timestamp(0),
+        retention_version: 0,
     }
 }
 
-fn leased(at: i64) -> QueueDueMark {
-    QueueDueMark {
-        due_at: TimestampMillis::from_timestamp(at),
-        leased: true,
-    }
-}
-
-/// D14: a row with a receipt is due only after the clock-skew margin; D15
-/// and D16: a selection that leaves a due entry is not drained, and a drained
-/// one reports the earliest later entry with its margin.
 #[test]
-fn given_leased_and_delayed_entries_when_selected_then_guard_drained_and_next_due_follow_the_rule()
-{
-    let rule = request(2, true, 0);
-    let window = [due(1_000), leased(9_800), leased(9_000), due(9_900)];
-    let selection = rule.select(&window, false, &[due(12_000)]);
-    assert_eq!(
-        selection.positions,
-        vec![0, 2],
-        "the guarded lease is skipped"
+fn claim_skips_guarded_leases_and_reports_the_earliest_effective_wake() {
+    let rule = request(2, 0);
+    let selection = rule.select(
+        vec![
+            head(9_900, false),
+            head(9_800, true),
+            head(9_000, true),
+            head(1_000, false),
+        ],
+        &[],
     );
-    assert!(!selection.drained, "one due entry was left");
-
-    let window = [leased(9_800), due(9_900)];
-    let selection = rule.select(&window, false, &[due(12_000)]);
-    assert_eq!(selection.positions, vec![1]);
+    assert_eq!(
+        selection
+            .selected
+            .iter()
+            .map(|row| row.mark.due_at.timestamp_millis())
+            .collect::<Vec<_>>(),
+        [1_000, 9_000]
+    );
+    assert!(!selection.drained);
+    let selection = rule.select(
+        vec![head(9_800, true), head(9_900, false), head(12_000, false)],
+        &[],
+    );
+    assert_eq!(selection.selected.len(), 1);
     assert!(selection.drained);
     assert_eq!(
         selection.next_due,
-        Some(TimestampMillis::from_timestamp(10_300)),
-        "the guarded lease is due at its end plus the margin"
+        Some(TimestampMillis::from_timestamp(10_300))
     );
-
-    let selection = rule.select(&[], false, &[leased(11_000), due(11_200)]);
-    assert!(selection.drained && selection.positions.is_empty());
+    let selection = rule.select(vec![head(11_000, true), head(11_200, false)], &[]);
+    assert!(selection.drained && selection.selected.is_empty());
     assert_eq!(
         selection.next_due,
         Some(TimestampMillis::from_timestamp(11_200))
     );
-    let full = rule.select(&[due(1), due(2)], true, &[]);
-    assert!(!full.drained, "a full window is never drained");
 }
 
 #[test]
@@ -164,4 +174,33 @@ fn given_queue_request_constants_when_read_then_each_has_its_mode_class_durabili
         assert_eq!(request.work, work, "{name} work");
         assert_eq!(request.retry.max_attempts(), 5, "{name} max attempts");
     }
+}
+
+#[test]
+fn live_leases_prefer_quiet_tenants_and_use_remaining_capacity() {
+    let request = request(2, 0);
+    let slow = crate::MessageGroupId::try_from("slow".to_owned()).unwrap();
+    let now = request.captured_at;
+    let busy = (Some(slow.clone()), now);
+    for (count, classified) in [(29, false), (30, true)] {
+        assert_eq!(
+            !request
+                .noisy_groups(std::iter::repeat_n(busy.clone(), count))
+                .is_empty(),
+            classified
+        );
+    }
+    // Exactly 10% of processing time is quiet. A single slow lease over the
+    // threshold can still dominate consumers even without 30 messages.
+    let leases = |age| [(Some(slow.clone()), now - age), (None, now - 900)];
+    assert!(request.noisy_groups(leases(100)).is_empty());
+    let noisy = request.noisy_groups(leases(101));
+    assert_eq!(noisy, std::slice::from_ref(&slow));
+    let mut old = head(10, false);
+    old.group = Some(slow);
+    let rows = request
+        .select(vec![old.clone(), old, head(100, false)], &noisy)
+        .selected;
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].group.is_none() && rows[1].group.is_some());
 }

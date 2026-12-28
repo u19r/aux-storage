@@ -1,0 +1,38 @@
+[
+  {
+    "path": "/discover",
+    "header": {
+      "typ": "JWT",
+      "alg": "EdDSA",
+      "kid": "publickeyv1_5JaJcCv6qArMrCbQehSyWUhymagbbpt91XxAEZQdTqkY"
+    },
+    "claims": {
+      "aud": "/discover",
+      "exp": 1797725969,
+      "iat": 1797725909,
+      "nbf": 1797725849,
+      "target": {
+        "method": "GET",
+        "path_and_query": "/discover"
+      }
+    }
+  },
+  {
+    "path": "/invoke/Claims/echo",
+    "header": {
+      "typ": "JWT",
+      "alg": "EdDSA",
+      "kid": "publickeyv1_5JaJcCv6qArMrCbQehSyWUhymagbbpt91XxAEZQdTqkY"
+    },
+    "claims": {
+      "aud": "/invoke/Claims/echo",
+      "exp": 1797725971,
+      "iat": 1797725911,
+      "nbf": 1797725851,
+      "target": {
+        "method": "POST",
+        "path_and_query": "/invoke/Claims/echo"
+      }
+    }
+  }
+]

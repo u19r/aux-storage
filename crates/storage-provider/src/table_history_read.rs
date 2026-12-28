@@ -19,7 +19,7 @@ pub(crate) struct TableHistoryReadLane {
 }
 
 pub(crate) struct TableHistoryReadState {
-    pub source: SystemStreamHistory,
+    pub source_scope: storage_types::SystemStreamScope,
     pub retention: StreamTrimState,
     pub lanes: Vec<TableHistoryReadLane>,
 }
@@ -29,10 +29,8 @@ impl TableHistoryReadState {
         attempt: &mut impl StreamRetentionPort,
         table: &BoundTableInfo,
     ) -> StorageResult<Self> {
-        let source = attempt.read_system_page_start().await?;
-        let retention = attempt
-            .load_table_history_retention(table, storage_types::ReadProtection::Snapshot)
-            .await?
+        let (source, retention) = attempt.read_table_history_start(table).await?;
+        let retention = retention
             .ok_or_else(|| StorageError::internal("Table history has no retention authority"))?;
         retention.require_valid_frontier()?;
         if retention.frontier.table_history_id != table.history_id
@@ -54,10 +52,69 @@ impl TableHistoryReadState {
             .map(|bounds| TableHistoryReadLane::bind_source(table, &source, bounds))
             .collect::<StorageResult<Vec<_>>>()?;
         Ok(Self {
-            source,
+            source_scope: source.as_ref().source_scope().clone(),
             retention,
             lanes,
         })
+    }
+
+    pub(crate) async fn load_public(
+        attempt: &mut impl StreamRetentionPort,
+        table: &BoundTableInfo,
+        stream: &crate::PublicStreamHistory,
+    ) -> StorageResult<Self> {
+        let mut state = if let Some(closed) = &stream.closed {
+            let scope = &closed.retention.frontier.source_scope;
+            let lanes = closed
+                .lanes
+                .iter()
+                .map(|lane| {
+                    let lineage = SystemStreamLineage::try_new(
+                        lane.origin.shard_id().to_string(),
+                        lane.origin.lineage_id().to_string(),
+                        lane.parent.clone(),
+                        true,
+                    )
+                    .map_err(|_| StorageError::internal("invalid closed stream lineage"))?;
+                    Ok(TableHistoryReadLane {
+                        lane: TableHistoryLane::try_from((table.history_id, scope, &lane.origin))?,
+                        lineage,
+                        origin: lane.origin.clone(),
+                        through: lane.through.clone(),
+                    })
+                })
+                .collect::<StorageResult<Vec<_>>>()?;
+            Self {
+                source_scope: scope.clone(),
+                retention: closed.retention.clone(),
+                lanes,
+            }
+        } else {
+            Self::load(attempt, table).await?
+        };
+        for lane in &mut state.lanes {
+            if let Some(start) = stream.starts.iter().find(|start| {
+                start.shard_id() == lane.origin.shard_id()
+                    && start.lineage_id() == lane.origin.lineage_id()
+            }) && start
+                .offset()
+                .compare_order(lane.origin.offset())
+                .map_err(|_| StorageError::internal("invalid stream start"))?
+                .is_gt()
+            {
+                lane.origin = start.clone();
+                if lane
+                    .through
+                    .offset()
+                    .compare_order(start.offset())
+                    .map_err(|_| StorageError::internal("invalid stream start"))?
+                    .is_lt()
+                {
+                    lane.through = start.clone();
+                }
+            }
+        }
+        Ok(state)
     }
 
     pub(crate) fn select_lanes(
@@ -87,7 +144,7 @@ impl TableHistoryReadState {
     ) -> StorageResult<TableStreamCheckpoint> {
         TableStreamCheckpoint::try_new(
             table.history_id,
-            self.source.as_ref().source_scope().clone(),
+            self.source_scope.clone(),
             self.lanes.iter().map(|lane| lane.through.clone()).collect(),
             storage_types::TableStreamReadProgress {
                 next_lane: 0,
@@ -118,7 +175,7 @@ impl TableHistoryReadState {
             .collect::<StorageResult<Vec<_>>>()?;
         Ok(TableStreamFrontier {
             table_history_id: table.history_id,
-            source_scope: self.source.as_ref().source_scope().clone(),
+            source_scope: self.source_scope.clone(),
             lanes,
         })
     }

@@ -1,0 +1,397 @@
+{
+  "services": {
+    "Steps": {
+      "kind": "stateless",
+      "handlers": {
+        "echo": [{"return": "$input"}],
+        "headers": [{"header": ["x-tenant", "tenant"]}, {"return": "$tenant"}],
+        "run": [
+          {"run": {"name": "steps-first", "value": {"input": "$input"}, "as": "first"}},
+          {"run": {"name": "steps-second", "value": ["$first", 2], "as": "second"}},
+          {"return": "$second"}
+        ],
+        "parallel": [
+          {"join": [
+            [{"run": {"name": "slow", "value": 1, "delay_ms": 30, "as": "a"}}],
+            [{"run": {"name": "fast", "value": 2, "as": "b"}}],
+            [{"sleep": 10}],
+            [{"run": {"name": "medium", "value": 3, "delay_ms": 10, "as": "c"}}]
+          ]},
+          {"return": ["$a", "$b", "$c"]}
+        ],
+        "select": [
+          {"select": [[
+            [{"run": {"name": "loser", "value": 1, "delay_ms": 3600000}}],
+            [{"sleep": 20}]
+          ], "winner"]},
+          {"run": {"name": "after-select", "value": "$winner", "as": "after"}},
+          {"return": "$after"}
+        ],
+        "fail": [{"fail": {"code": 422, "message": "no such order", "metadata": {"order": "7"}}}],
+        "step-failure": [
+          {"try": [[{"run": {"name": "declined", "value": null, "failure": {"code": 402, "message": "declined"}}}], "error"]},
+          {"return": "$error"}
+        ],
+        "retry-step": [
+          {"run": {"name": "before-retry", "value": 1, "as": "first"}},
+          {"run": {"name": "retried", "value": 2, "retries": 2, "as": "second"}},
+          {"return": ["$first", "$second"]}
+        ],
+        "exhaust": [{"run": {"name": "exhausted", "value": 1, "retries": 100}}]
+      },
+      "max_attempts": 5
+    },
+    "Suspending": {
+      "kind": "stateless",
+      "inactivity_ms": 40,
+      "handlers": {
+        "sleep": [
+          {"identity": "before"},
+          {"run": {"name": "before-sleep", "value": 1, "as": "first"}},
+          {"sleep": 400},
+          {"run": {"name": "after-sleep", "value": "$before", "as": "recorded"}},
+          {"assert_equal": ["$recorded", "$before"]},
+          {"return": "$first"}
+        ],
+        "callback": [
+          {"callback": {"publish": "suspended-callback", "as": "value"}},
+          {"return": "$value"}
+        ],
+        "join": [
+          {"join": [
+            [{"sleep": 300}, {"run": {"name": "join-a", "value": "a", "as": "a"}}],
+            [{"sleep": 200}, {"run": {"name": "join-b", "value": "b", "as": "b"}}],
+            [{"call": {"target": {"service": "Steps", "handler": "echo"}, "input": "c", "as": "c"}}]
+          ]},
+          {"return": ["$a", "$b", "$c"]}
+        ]
+      }
+    },
+    "Counter": {
+      "kind": "keyed",
+      "exclusive": {
+        "add": [
+          {"get": ["count", "before"]},
+          {"set": ["count", "$input"]},
+          {"get": ["count", "after"]},
+          {"return": ["$before", "$after"]}
+        ],
+        "keys": [
+          {"set": ["a", 1]},
+          {"set": ["b", 2]},
+          {"clear": "a"},
+          {"state_keys": "partly"},
+          {"clear_all": null},
+          {"state_keys": "none"},
+          {"get": ["b", "b"]},
+          {"return": ["$partly", "$none", "$b"]}
+        ]
+      },
+      "shared": {"read": [{"get": ["count", "count"]}, {"return": "$count"}]}
+    },
+    "LazyCounter": {
+      "kind": "keyed",
+      "lazy_state": true,
+      "inactivity_ms": 40,
+      "exclusive": {
+        "add": [
+          {"get": ["count", "before"]},
+          {"set": ["count", "$input"]},
+          {"sleep": 150},
+          {"state_keys": "keys"},
+          {"get": ["missing", "missing"]},
+          {"return": ["$before", "$keys", "$missing"]}
+        ]
+      }
+    },
+    "Approval": {
+      "kind": "workflow",
+      "inactivity_ms": 40,
+      "run": {
+        "run": [
+          {"promise_peek": ["approved", "early"]},
+          {"publish": ["approval-started", true]},
+          {"promise_get": ["approved", "approved"]},
+          {"identity": "identity"},
+          {"return": ["$early", "$approved"]}
+        ]
+      },
+      "shared": {
+        "approve": [{"promise_resolve": ["approved", "$input"]}, {"return": true}],
+        "reject": [{"promise_reject": ["approved", {"code": 403, "message": "rejected"}]}, {"return": true}]
+      }
+    },
+    "Parent": {
+      "kind": "stateless",
+      "handlers": {
+        "call": [
+          {"call": {"target": {"service": "Private", "handler": "double"}, "input": "$input", "as": "child"}},
+          {"call": {"target": {"service": "Counter", "handler": "add", "key": "from-parent"}, "input": 4, "as": "count"}},
+          {"return": ["$child", "$count"]}
+        ],
+        "call-failure": [
+          {"try": [[{"call": {"target": {"service": "Steps", "handler": "fail"}, "as": "x"}}], "error"]},
+          {"return": "$error"}
+        ],
+        "send": [
+          {"send": {"target": {"service": "Steps", "handler": "echo"}, "input": 5, "delay_ms": 20, "as": "id"}},
+          {"attach": ["$id", "result"]},
+          {"output": ["$id", "output"]},
+          {"return": ["$result", "$output"]}
+        ],
+        "fan-out": [
+          {"join": [
+            [{"call": {"target": {"service": "Steps", "handler": "echo"}, "input": 1, "as": "a"}}],
+            [{"call": {"target": {"service": "Steps", "handler": "run"}, "input": 2, "as": "b"}}],
+            [{"call": {"target": {"service": "Steps", "handler": "echo"}, "input": 3, "as": "c"}}],
+            [{"call": {"target": {"service": "Steps", "handler": "echo"}, "input": 4, "as": "d"}}]
+          ]},
+          {"return": ["$a", "$b", "$c", "$d"]}
+        ],
+        "resolve": [{"resolve_callback": ["$input", "from a handler"]}, {"return": true}],
+        "reject": [{"reject_callback": ["$input", {"code": 418, "message": "teapot"}]}, {"return": true}],
+        "signal": [
+          {"send_signal": ["$input", "go", 1]},
+          {"send_signal": ["$input", "go", 2]},
+          {"return": true}
+        ],
+        "cancel-child": [
+          {"call_id": {"target": {"service": "Cancelled", "handler": "wait"}, "input": "cancel-child", "as": "child"}},
+          {"cancel": "$child"},
+          {"try": [[{"attach": ["$child", "x"]}], "error"]},
+          {"return": "$error"}
+        ]
+      }
+    },
+    "Private": {
+      "kind": "stateless",
+      "private": true,
+      "handlers": {"double": [{"return": ["$input", "$input"]}]}
+    },
+    "Cancelled": {
+      "kind": "stateless",
+      "inactivity_ms": 40,
+      "handlers": {
+        "wait": [
+          {"publish": ["$input", true]},
+          {"sleep": 60000}
+        ],
+        "parent": [
+          {"try": [[{"call": {"target": {"service": "Cancelled", "handler": "child"}, "as": "x"}}], "error"]},
+          {"return": "$error"}
+        ],
+        "child": [
+          {"publish": ["child-running", true]},
+          {"try": [[{"sleep": 60000}], "error"]},
+          {"publish": ["child-cancelled", "$error"]},
+          {"fail": {"code": 409, "message": "cancelled"}}
+        ]
+      }
+    },
+    "Callbacks": {
+      "kind": "stateless",
+      "handlers": {
+        "resolved": [{"callback": {"publish": "resolved-callback", "as": "value"}}, {"return": "$value"}],
+        "rejected": [{"callback": {"publish": "rejected-callback", "as": "value"}}, {"return": "$value"}],
+        "by-handler": [{"callback": {"publish": "handler-callback", "as": "value"}}, {"return": "$value"}],
+        "rejected-by-handler": [{"callback": {"publish": "handler-rejected-callback", "as": "value"}}, {"return": "$value"}],
+        "step": [
+          {"try": [[{"join": [
+            [{"run": {"name": "cancelled-step", "value": 1, "delay_ms": 60000}}],
+            [{"sleep": 50}, {"publish": ["step-running", true]}, {"sleep": 60000}]
+          ]}], "error"]},
+          {"run": {"name": "compensate", "value": "$error", "as": "error"}},
+          {"return": "$error"}
+        ],
+        "signals": [{"signal": ["go", "first"]}, {"signal": ["go", "second"]}, {"return": ["$first", "$second"]}]
+      }
+    },
+    "Limited": {
+      "kind": "stateless",
+      "handlers": {
+        "hold": [{"callback": {"publish": "limited-callback", "as": "value"}}, {"return": "$value"}],
+        "next": [{"publish": ["limited-next", true]}, {"return": "next"}]
+      }
+    }
+  },
+  "scenarios": {
+    "a call returns its payload": [
+      {"call": {"target": {"service": "Steps", "handler": "echo"}, "input": {"nested": [1, null, "x"]}, "expect": {"ok": {"nested": [1, null, "x"]}}}}
+    ],
+    "a handler reads request headers": [
+      {"call": {"target": {"service": "Steps", "handler": "headers", "headers": {"x-tenant": "t1"}}, "expect": {"ok": "t1"}}}
+    ],
+    "a step runs once": [
+      {"call": {"target": {"service": "Steps", "handler": "run"}, "input": 1, "expect": {"ok": [{"input": 1}, 2]}}}
+    ],
+    "steps and timers run in parallel": [
+      {"call": {"target": {"service": "Steps", "handler": "parallel"}, "expect": {"ok": [1, 2, 3]}}}
+    ],
+    "a timer wins against a slow step": [
+      {"call": {"target": {"service": "Steps", "handler": "select"}, "expect": {"ok": 1}}}
+    ],
+    "a terminal failure keeps its code and metadata": [
+      {"call": {"target": {"service": "Steps", "handler": "fail"}, "expect": {"failure": {"code": 422, "message": "no such order", "metadata": {"order": "7"}}}}}
+    ],
+    "a handler catches a failed step": [
+      {"call": {"target": {"service": "Steps", "handler": "step-failure"}, "expect": {"ok": {"code": 402, "message": "declined"}}}}
+    ],
+    "a retried attempt replays completed steps": [
+      {"call": {"target": {"service": "Steps", "handler": "retry-step"}, "expect": {"ok": [1, 2]}}},
+      {"executions": ["/before-retry", 1]},
+      {"executions": ["/retried", 3]}
+    ],
+    "exhausted retries end the execution": [
+      {"call": {"target": {"service": "Steps", "handler": "exhaust"}, "expect": {"failure": {"code": 500, "message": "the step is not ready"}}}}
+    ],
+    "a suspended timer resumes without repeating steps": [
+      {"start": {"target": {"service": "Suspending", "handler": "sleep"}, "as": "id"}},
+      {"pending": "$id"},
+      {"await": ["$id", {"ok": 1}]},
+      {"executions": ["/before-sleep", 1]},
+      {"executions": ["/after-sleep", 1]}
+    ],
+    "a suspended callback resumes": [
+      {"start": {"target": {"service": "Suspending", "handler": "callback"}, "as": "id"}},
+      {"published": ["suspended-callback", "callback"]},
+      {"sleep": 200},
+      {"resolve_callback": ["$callback", {"done": true}]},
+      {"await": ["$id", {"ok": {"done": true}}]}
+    ],
+    "concurrent branches keep their order across suspension": [
+      {"call": {"target": {"service": "Suspending", "handler": "join"}, "expect": {"ok": ["a", "b", "c"]}}},
+      {"executions": ["/join-a", 1]},
+      {"executions": ["/join-b", 1]}
+    ],
+    "state survives between executions": [
+      {"call": {"target": {"service": "Counter", "handler": "add", "key": "k/1 +"}, "input": 1, "expect": {"ok": [null, 1]}}},
+      {"call": {"target": {"service": "Counter", "handler": "add", "key": "k/1 +"}, "input": 2, "expect": {"ok": [1, 2]}}},
+      {"call": {"target": {"service": "Counter", "handler": "read", "key": "k/1 +"}, "expect": {"ok": 2}}},
+      {"call": {"target": {"service": "Counter", "handler": "read", "key": "other"}, "expect": {"ok": null}}}
+    ],
+    "a handler observes its own state writes": [
+      {"call": {"target": {"service": "Counter", "handler": "keys", "key": "keys"}, "expect": {"ok": [["b"], [], null]}}}
+    ],
+    "lazy state replays after suspension": [
+      {"call": {"target": {"service": "LazyCounter", "handler": "add", "key": "lazy"}, "input": 1, "expect": {"ok": [null, ["count"], null]}}},
+      {"call": {"target": {"service": "LazyCounter", "handler": "add", "key": "lazy"}, "input": 2, "expect": {"ok": [1, ["count"], null]}}}
+    ],
+    "a workflow waits for a promise": [
+      {"start": {"target": {"service": "Approval", "handler": "run", "key": "w1"}, "as": "id"}},
+      {"published": ["approval-started", "started"]},
+      {"start": {"target": {"service": "Approval", "handler": "run", "key": "w1"}, "existing": true, "as": "again"}},
+      {"pending": "$again"},
+      {"call": {"target": {"service": "Approval", "handler": "approve", "key": "w1"}, "input": "yes", "expect": {"ok": true}}},
+      {"await": ["$id", {"ok": [null, "yes"]}]},
+      {"call": {"target": {"service": "Approval", "handler": "approve", "key": "w1"}, "input": "no", "expect": {"failure": {"code": 409, "message": "promise already completed"}}}}
+    ],
+    "a rejected promise fails its workflow": [
+      {"start": {"target": {"service": "Approval", "handler": "run", "key": "w2"}, "as": "id"}},
+      {"call": {"target": {"service": "Approval", "handler": "reject", "key": "w2"}, "expect": {"ok": true}}},
+      {"await": ["$id", {"failure": {"code": 403, "message": "rejected"}}]}
+    ],
+    "a handler calls other services": [
+      {"call": {"target": {"service": "Parent", "handler": "call"}, "input": 3, "expect": {"ok": [[3, 3], [null, 4]]}}}
+    ],
+    "a caller observes the failure of its child": [
+      {"call": {"target": {"service": "Parent", "handler": "call-failure"}, "expect": {"ok": {"code": 422, "message": "no such order"}}}}
+    ],
+    "a handler sends and attaches": [
+      {"call": {"target": {"service": "Parent", "handler": "send"}, "expect": {"ok": [5, 5]}}}
+    ],
+    "parallel calls all complete": [
+      {"call": {"target": {"service": "Parent", "handler": "fan-out"}, "expect": {"ok": [1, [{"input": 2}, 2], 3, 4]}}}
+    ],
+    "a private service rejects outside calls": [
+      {"call_error": {"target": {"service": "Private", "handler": "double"}, "code": "handler-not-found"}},
+      {"call_error": {"target": {"service": "Absent", "handler": "double"}, "code": "service-not-found"}},
+      {"services": ["Private", "Steps", "Counter", "Approval"]}
+    ],
+    "the host completes a callback": [
+      {"start": {"target": {"service": "Callbacks", "handler": "resolved"}, "as": "id"}},
+      {"published": ["resolved-callback", "callback"]},
+      {"resolve_callback": ["$callback", [1]]},
+      {"await": ["$id", {"ok": [1]}]}
+    ],
+    "the host rejects a callback": [
+      {"start": {"target": {"service": "Callbacks", "handler": "rejected"}, "as": "id"}},
+      {"published": ["rejected-callback", "callback"]},
+      {"reject_callback": ["$callback", {"code": 451, "message": "blocked", "metadata": {"by": "host"}}]},
+      {"await": ["$id", {"failure": {"code": 451, "message": "blocked", "metadata": {"by": "host"}}}]}
+    ],
+    "a handler completes a callback": [
+      {"start": {"target": {"service": "Callbacks", "handler": "by-handler"}, "as": "id"}},
+      {"published": ["handler-callback", "callback"]},
+      {"call": {"target": {"service": "Parent", "handler": "resolve"}, "input": "$callback", "expect": {"ok": true}}},
+      {"await": ["$id", {"ok": "from a handler"}]}
+    ],
+    "a handler rejects a callback": [
+      {"start": {"target": {"service": "Callbacks", "handler": "rejected-by-handler"}, "as": "id"}},
+      {"published": ["handler-rejected-callback", "callback"]},
+      {"call": {"target": {"service": "Parent", "handler": "reject"}, "input": "$callback", "expect": {"ok": true}}},
+      {"await": ["$id", {"failure": {"code": 418, "message": "teapot"}}]}
+    ],
+    "repeated signals arrive in order": [
+      {"start": {"target": {"service": "Callbacks", "handler": "signals"}, "as": "id"}},
+      {"call": {"target": {"service": "Parent", "handler": "signal"}, "input": "$id", "expect": {"ok": true}}},
+      {"await": ["$id", {"ok": [1, 2]}]}
+    ],
+    "cancellation ends a suspended wait": [
+      {"start": {"target": {"service": "Cancelled", "handler": "wait"}, "input": "wait-running", "as": "id"}},
+      {"sleep": 200},
+      {"control": ["$id", "cancel"]},
+      {"await": ["$id", {"failure": {"code": 409, "message": "cancelled"}}]}
+    ],
+    "cancellation drops a step and lets the handler compensate": [
+      {"start": {"target": {"service": "Callbacks", "handler": "step"}, "as": "id"}},
+      {"published": ["step-running", "running"]},
+      {"control": ["$id", "cancel"]},
+      {"await": ["$id", {"ok": {"code": 409, "message": "cancelled"}}]},
+      {"executions": ["/compensate", 1]}
+    ],
+    "cancellation reaches the called child": [
+      {"start": {"target": {"service": "Cancelled", "handler": "parent"}, "as": "id"}},
+      {"published": ["child-running", "running"]},
+      {"control": ["$id", "cancel"]},
+      {"await": ["$id", {"ok": {"code": 409, "message": "cancelled"}}]},
+      {"published": ["child-cancelled", "child"]}
+    ],
+    "a handler cancels its child": [
+      {"call": {"target": {"service": "Parent", "handler": "cancel-child"}, "expect": {"ok": {"code": 409, "message": "cancelled"}}}}
+    ],
+    "a killed execution fails": [
+      {"start": {"target": {"service": "Cancelled", "handler": "wait"}, "input": "kill-running", "as": "id"}},
+      {"control": ["$id", "kill"]},
+      {"await": ["$id", {"failure": {"code": 409, "message": "killed"}}]}
+    ],
+    "an idempotency key shares one execution": [
+      {"start": {"target": {"service": "Steps", "handler": "echo", "idempotency_key": "once"}, "input": 1, "as": "first"}},
+      {"await": ["$first", {"ok": 1}]},
+      {"start": {"target": {"service": "Steps", "handler": "echo", "idempotency_key": "once"}, "input": 2, "existing": true, "as": "second"}},
+      {"await": ["$second", {"ok": 1}]}
+    ],
+    "a delayed start waits": [
+      {"start": {"target": {"service": "Steps", "handler": "echo"}, "input": 9, "delay_ms": 300, "as": "id"}},
+      {"pending": "$id"},
+      {"await": ["$id", {"ok": 9}]}
+    ],
+    "a restart repeats the input": [
+      {"start": {"target": {"service": "Steps", "handler": "echo"}, "input": 6, "as": "id"}},
+      {"await": ["$id", {"ok": 6}]},
+      {"restart": ["$id", "again"]},
+      {"await": ["$again", {"ok": 6}]}
+    ],
+    "a concurrency rule delays the next execution": [
+      {"put_rule": ["tenant-a", 1]},
+      {"start": {"target": {"service": "Limited", "handler": "hold", "scope": "tenant-a"}, "as": "held"}},
+      {"published": ["limited-callback", "callback"]},
+      {"start": {"target": {"service": "Limited", "handler": "next", "scope": "tenant-a"}, "as": "next"}},
+      {"sleep": 200},
+      {"pending": "$next"},
+      {"resolve_callback": ["$callback", "released"]},
+      {"await": ["$held", {"ok": "released"}]},
+      {"await": ["$next", {"ok": "next"}]},
+      {"delete_rule": "tenant-a"}
+    ]
+  }
+}

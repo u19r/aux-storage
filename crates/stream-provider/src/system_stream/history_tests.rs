@@ -7,11 +7,26 @@ use storage_types::{StorageEnum, SystemStreamCheckpoint, SystemStreamPosition, S
 
 use super::{
     SystemStreamHistory, SystemStreamHistoryBounds, SystemStreamHistoryObservation,
-    SystemStreamHistoryPage, SystemStreamHistoryRecord, SystemStreamLineage,
-    SystemStreamLineageCatalog, lineage_frontier_high,
+    SystemStreamHistoryOrdering, SystemStreamHistoryPage, SystemStreamHistoryRecord,
+    SystemStreamLineage, SystemStreamLineageCatalog, lineage_frontier_high,
 };
 
 fn history() -> SystemStreamHistory {
+    let (catalog, bounds) = history_parts();
+    SystemStreamHistory::try_new(catalog, bounds).unwrap()
+}
+
+fn native_history(
+    ordering: SystemStreamHistoryOrdering,
+    frontiers: Vec<SystemStreamPosition>,
+    minimum: NonZeroU64,
+) -> SystemStreamHistory {
+    let (catalog, bounds) = history_parts();
+    SystemStreamHistory::try_new_with_frontiers(catalog, bounds, ordering, frontiers, minimum)
+        .unwrap()
+}
+
+fn history_parts() -> (SystemStreamLineageCatalog, Vec<SystemStreamHistoryBounds>) {
     let scope = SystemStreamScope::try_new("history-test", 1).unwrap();
     let root = SystemStreamLineage::try_new("root-shard", "root", None, true).unwrap();
     let left =
@@ -31,11 +46,10 @@ fn history() -> SystemStreamHistory {
         sealed_after: seal.and_then(NonZeroU64::new),
     })
     .collect();
-    SystemStreamHistory::try_new(
+    (
         SystemStreamLineageCatalog::try_new(scope, vec![root, left, right]).unwrap(),
         bounds,
     )
-    .unwrap()
 }
 
 fn position(lineage: &str, offset: u64) -> SystemStreamPosition {
@@ -63,7 +77,11 @@ fn given_versionstamped_history_when_capturing_high_then_exact_commit_ordinals_s
             position.with_versionstamp(stamp).unwrap()
         })
         .collect::<Vec<_>>();
-    let history = history().with_commit_ordering(positions.clone(), NonZeroU64::new(9).unwrap());
+    let history = native_history(
+        SystemStreamHistoryOrdering::Versionstamped,
+        positions.clone(),
+        NonZeroU64::new(9).unwrap(),
+    );
     assert!(history.uses_commit_versionstamps());
     assert_eq!(history.capture_high().unwrap().frontier(), positions);
 }
@@ -347,7 +365,7 @@ fn given_retired_parent_and_children_when_a_fresh_checkpoint_is_issued_then_all_
 fn sparse_history() -> SystemStreamHistory {
     let scope = SystemStreamScope::try_new("history-test", 1).unwrap();
     let root = SystemStreamLineage::try_new("root-shard", "root", None, false).unwrap();
-    SystemStreamHistory::try_new(
+    SystemStreamHistory::try_new_with_frontiers(
         SystemStreamLineageCatalog::try_new(scope, vec![root]).unwrap(),
         vec![SystemStreamHistoryBounds {
             lineage_id: storage_types::SystemStreamLineageId::try_new("root").unwrap(),
@@ -355,9 +373,11 @@ fn sparse_history() -> SystemStreamHistory {
             next_sequence: NonZeroU64::new(101).unwrap(),
             sealed_after: None,
         }],
+        SystemStreamHistoryOrdering::SparseNumeric,
+        vec![position("root", 90)],
+        NonZeroU64::new(91).unwrap(),
     )
     .unwrap()
-    .with_sparse_numeric_ordering(vec![position("root", 90)], NonZeroU64::new(91).unwrap())
 }
 
 #[test]
@@ -482,11 +502,12 @@ fn given_native_history_when_child_start_exceeds_next_possible_event_then_split_
         let base = history();
         let frontiers = base.capture_high().unwrap().frontier().to_vec();
         let minimum = NonZeroU64::new(9).unwrap();
-        let native = if uses_versionstamps {
-            base.with_commit_ordering(frontiers, minimum)
+        let ordering = if uses_versionstamps {
+            SystemStreamHistoryOrdering::Versionstamped
         } else {
-            base.with_sparse_numeric_ordering(frontiers, minimum)
+            SystemStreamHistoryOrdering::SparseNumeric
         };
+        let native = native_history(ordering, frontiers, minimum);
         for initial in [1, 9] {
             assert!(native.plan_split(&make_request(&native, initial)).is_ok());
         }
@@ -509,22 +530,24 @@ fn given_native_positions_when_page_budget_is_one_then_least_advanced_lineage_is
         let lineages = ["left", "right"].map(|id| {
             SystemStreamLineage::try_new(format!("{id}-shard"), id, None, false).unwrap()
         });
-        let bounds = lineages
-            .iter()
-            .map(|lineage| SystemStreamHistoryBounds {
-                lineage_id: lineage.lineage_id().clone(),
-                initial_sequence: NonZeroU64::MIN,
-                next_sequence: NonZeroU64::new(20).unwrap(),
-                sealed_after: None,
-            })
-            .collect();
+        let bounds = || {
+            lineages
+                .iter()
+                .map(|lineage| SystemStreamHistoryBounds {
+                    lineage_id: lineage.lineage_id().clone(),
+                    initial_sequence: NonZeroU64::MIN,
+                    next_sequence: NonZeroU64::new(20).unwrap(),
+                    sealed_after: None,
+                })
+                .collect()
+        };
         let base = SystemStreamHistory::try_new(
             SystemStreamLineageCatalog::try_new(
                 SystemStreamScope::try_new("history-test", 1).unwrap(),
                 lineages.to_vec(),
             )
             .unwrap(),
-            bounds,
+            bounds(),
         )
         .unwrap();
         let offsets = [("left", 8, 2_u8), ("right", 8, 1_u8)];
@@ -562,11 +585,19 @@ fn given_native_positions_when_page_budget_is_one_then_least_advanced_lineage_is
             let page = base.plan_page(&current, &high, 1).unwrap();
             assert_eq!(page.as_ref()[0].after.lineage_id().as_str(), "left");
         }
-        let native = if versionstamped {
-            base.with_commit_ordering(high.frontier().to_vec(), NonZeroU64::new(9).unwrap())
+        let ordering = if versionstamped {
+            SystemStreamHistoryOrdering::Versionstamped
         } else {
-            base.with_sparse_numeric_ordering(high.frontier().to_vec(), NonZeroU64::new(9).unwrap())
+            SystemStreamHistoryOrdering::SparseNumeric
         };
+        let native = SystemStreamHistory::try_new_with_frontiers(
+            base.as_ref().clone(),
+            bounds(),
+            ordering,
+            high.frontier().to_vec(),
+            NonZeroU64::new(9).unwrap(),
+        )
+        .unwrap();
         let page = native.plan_page(&current, &high, 1).unwrap();
         assert_eq!(page.as_ref().len(), 1);
         assert_eq!(page.as_ref()[0].after.lineage_id().as_str(), "right");
@@ -605,5 +636,111 @@ fn given_lineage_bounds_then_frontier_follows_shared_rule() {
             panic!("initial {initial}, next {next}, sealed {sealed:?}, upper {upper}");
         };
         assert!(matches!(error.as_ref(), StorageEnum::HistoryUnavailable));
+    }
+}
+
+#[test]
+fn given_almost_full_record_page_when_checkpoint_has_many_lineages_then_wire_response_fits() {
+    use storage_types::{
+        GetStreamRecordsResponse, StreamRecord, SystemStreamCheckpointToken, TimestampMillis,
+        storage_serde,
+    };
+
+    use super::{
+        SystemStreamPageRequest, page_preparation::PreparedSystemStreamPage,
+        snapshot_page::SystemSnapshotPage,
+    };
+    let history = history();
+    let high = history.capture_high().unwrap();
+    let plan = history
+        .plan_page(&checkpoint(vec![position("root", 1)]), &high, 32)
+        .unwrap();
+    let at = TimestampMillis::from_timestamp(0);
+    let request = SystemStreamPageRequest::try_new(high.scope().clone(), None, 32).unwrap();
+    let prepared = PreparedSystemStreamPage::new(request, at);
+    let mut page = SystemSnapshotPage::new(&plan, &prepared, at);
+    let frontier = checkpoint(
+        (0..32)
+            .map(|n| position(&format!("lineage-{n:02}"), 22))
+            .collect(),
+    );
+    let token = SystemStreamCheckpointToken::encode(&frontier, at).unwrap();
+    let record = |size| StreamRecord {
+        cursor: None,
+        source_table_name: Some(storage_types::TableName::new("orders")),
+        keys: Default::default(),
+        sequence_number: "1".into(),
+        item: Some(
+            serde_json::from_value(serde_json::json!({"data":{"S":"x".repeat(size)}})).unwrap(),
+        ),
+        system_position: Some(position("lineage-00", 1)),
+    };
+    // Leave 512 bytes after 22 individually legal items. A multi-lineage
+    // checkpoint consumes more than that even before adding the response
+    // fields.
+    let cap = u64::from(storage_types::STREAM_RECORDS_MAX_ENCODED_BYTES);
+    let size = (cap - 512) / 22 - storage_serde::json_encoded_len(&record(0)).unwrap() - 1;
+    let row = record(size as usize);
+    let mut records = Vec::new();
+    for _ in 0..22 {
+        if !page.include_record(row.clone()).unwrap() {
+            break;
+        }
+        records.push(row.clone());
+    }
+    let response =
+        GetStreamRecordsResponse::system_stream(high.scope().clone(), records, Some(token))
+            .unwrap();
+    let bytes = storage_serde::json_encoded_len(&response).unwrap();
+    assert!(bytes <= cap, "response used {bytes} bytes, cap is {cap}");
+    assert_eq!(response.records().len(), 21);
+}
+
+#[test]
+fn given_a_trimmed_child_when_its_parent_drains_then_only_the_fresh_reader_starts_at_its_floor() {
+    let history = history();
+    let high = history.capture_high().unwrap();
+    // The first page observed that the left child had lost its first record.
+    let fresh = history.retained_checkpoint(&[position("left", 7)]).unwrap();
+    assert_eq!(fresh.frontier(), [position("root", 0)]);
+    assert_eq!(fresh.retained_starts(), [position("left", 7)]);
+    let resumed = SystemStreamCheckpoint::decode_state(&fresh.encode_state().unwrap()).unwrap();
+    assert_eq!(resumed, fresh);
+    let parent = history.plan_page(&resumed, &high, 10).unwrap();
+    let drained = finish(&parent, vec![vec![record("root", 1), record("root", 2)]]).unwrap();
+    assert_eq!(drained.retained_starts(), [position("left", 7)]);
+    let children = history.plan_page(&drained, &high, 10).unwrap();
+    assert_eq!(
+        children.expanded_checkpoint(),
+        &checkpoint(vec![position("left", 7), position("right", 6)])
+    );
+    // A checkpoint issued before the trim carries no floor. It starts the
+    // child at its origin, where the page read reports the lost history.
+    let strict = history
+        .plan_page(&checkpoint(vec![position("root", 2)]), &high, 10)
+        .unwrap();
+    assert!(
+        strict
+            .expanded_checkpoint()
+            .frontier()
+            .contains(&position("left", 6))
+    );
+}
+
+#[test]
+fn given_a_start_outside_the_frontier_when_a_page_is_planned_then_the_checkpoint_is_rejected() {
+    let history = history();
+    let high = history.capture_high().unwrap();
+    let children = vec![position("left", 7), position("right", 7)];
+    for (frontier, start) in [
+        (children.clone(), position("left", 7)),
+        (children, position("root", 1)),
+        (vec![position("root", 1)], position("left", 99)),
+        (vec![position("root", 1)], position("unknown", 7)),
+    ] {
+        let forged = checkpoint(frontier)
+            .with_retained_starts(vec![start])
+            .unwrap();
+        assert!(history.plan_page(&forged, &high, 10).is_err());
     }
 }

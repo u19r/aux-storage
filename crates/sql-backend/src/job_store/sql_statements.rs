@@ -19,13 +19,16 @@ pub(super) fn schema(engine: SqlEngine) -> StorageResult<[SqlStatement; 1]> {
     )])
 }
 
-pub(crate) fn points(engine: SqlEngine, keys: &[StoreKey]) -> StorageResult<SqlStatement> {
+pub(crate) fn points<'a>(
+    engine: SqlEngine,
+    keys: impl ExactSizeIterator<Item = &'a StoreKey>,
+) -> StorageResult<SqlStatement> {
     let mut sql = SqlText::default();
     sql.append(format_args!(
         "SELECT key, value FROM {SCHEDULED_JOB_DATA_TABLE} WHERE key IN ("
     ))?;
-    let mut binds = bind_slots(keys.len())?;
-    for (ordinal, key) in keys.iter().enumerate() {
+    let mut binds = storage_types::try_vec_with_capacity(keys.len())?;
+    for (ordinal, key) in keys.enumerate() {
         if ordinal != 0 {
             sql.append(format_args!(", "))?;
         }
@@ -41,7 +44,7 @@ pub(super) fn range(engine: SqlEngine, request: &RangeRequest) -> StorageResult<
     sql.append(format_args!(
         "SELECT key, value FROM {SCHEDULED_JOB_DATA_TABLE}"
     ))?;
-    let mut binds = bind_slots(4)?;
+    let mut binds = storage_types::try_vec_with_capacity(4)?;
     for (key, operator) in [
         (request.start(), ">="),
         (request.end(), "<"),
@@ -77,18 +80,8 @@ pub(super) fn range(engine: SqlEngine, request: &RangeRequest) -> StorageResult<
 
 pub(crate) fn put(engine: SqlEngine, key: &[u8], value: &[u8]) -> StorageResult<SqlStatement> {
     let mut sql = SqlText::default();
-    sql.append(format_args!(
-        "INSERT INTO {SCHEDULED_JOB_DATA_TABLE} (key, value) VALUES ("
-    ))?;
-    sql.append_parameter(engine, 1, false)?;
-    sql.append(format_args!(", "))?;
-    sql.append_parameter(engine, 2, false)?;
-    sql.append(format_args!(
-        ") ON CONFLICT (key) DO UPDATE SET value = excluded.value"
-    ))?;
-    let mut binds = bind_slots(2)?;
-    binds.push(SqlValue::Blob(copy_blob(key)?));
-    binds.push(SqlValue::Blob(copy_blob(value)?));
+    append_put(&mut sql, engine)?;
+    let binds = bind_blobs([key, value])?;
     Ok(SqlStatement::new(sql.finish()?, binds))
 }
 
@@ -98,8 +91,7 @@ pub(super) fn delete(engine: SqlEngine, key: &[u8]) -> StorageResult<SqlStatemen
         "DELETE FROM {SCHEDULED_JOB_DATA_TABLE} WHERE key = "
     ))?;
     sql.append_parameter(engine, 1, false)?;
-    let mut binds = bind_slots(1)?;
-    binds.push(SqlValue::Blob(copy_blob(key)?));
+    let binds = bind_blobs([key])?;
     Ok(SqlStatement::new(sql.finish()?, binds))
 }
 
@@ -116,9 +108,7 @@ pub(super) fn delete_range(
     sql.append_parameter(engine, 1, false)?;
     sql.append(format_args!(" AND key < "))?;
     sql.append_parameter(engine, 2, false)?;
-    let mut binds = bind_slots(2)?;
-    binds.push(SqlValue::Blob(copy_blob(begin)?));
-    binds.push(SqlValue::Blob(copy_blob(end)?));
+    let binds = bind_blobs([begin, end])?;
     Ok(SqlStatement::new(sql.finish()?, binds))
 }
 
@@ -132,8 +122,7 @@ pub(crate) fn lock_point(engine: SqlEngine, key: &StoreKey) -> StorageResult<Sql
     ))?;
     sql.append_parameter(engine, 1, false)?;
     sql.append(format_args!(" RETURNING key, value"))?;
-    let mut binds = bind_slots(1)?;
-    binds.push(SqlValue::Blob(copy_blob(key.as_bytes())?));
+    let binds = bind_blobs([key.as_bytes()])?;
     Ok(SqlStatement::new(sql.finish()?, binds))
 }
 
@@ -144,6 +133,15 @@ pub(crate) fn counted_put(
     value: Vec<u8>,
 ) -> StorageResult<crate::SqlCountedWrite> {
     let mut sql = SqlText::start_counted_write()?;
+    append_put(&mut sql, engine)?;
+    sql.finish_counted_write(
+        vec![SqlValue::Blob(copy_blob(key)?), SqlValue::Blob(value)],
+        crate::catalog::SqlDynamoCount::ExactlyOne,
+        crate::transact_write::receipt_count_error,
+    )
+}
+
+fn append_put(sql: &mut SqlText, engine: SqlEngine) -> StorageResult<()> {
     sql.append(format_args!(
         "INSERT INTO {SCHEDULED_JOB_DATA_TABLE} (key, value) VALUES ("
     ))?;
@@ -152,27 +150,19 @@ pub(crate) fn counted_put(
     sql.append_parameter(engine, 2, false)?;
     sql.append(format_args!(
         ") ON CONFLICT (key) DO UPDATE SET value = excluded.value"
-    ))?;
-    sql.finish_counted_write(
-        vec![SqlValue::Blob(copy_blob(key)?), SqlValue::Blob(value)],
-        crate::catalog::SqlDynamoCount::ExactlyOne,
-        crate::transact_write::receipt_count_error,
-    )
+    ))
+}
+
+fn bind_blobs<const N: usize>(values: [&[u8]; N]) -> StorageResult<Vec<SqlValue>> {
+    let mut binds = storage_types::try_vec_with_capacity(N)?;
+    for value in values {
+        binds.push(SqlValue::Blob(copy_blob(value)?));
+    }
+    Ok(binds)
 }
 
 pub(crate) fn copy_blob(value: &[u8]) -> StorageResult<Vec<u8>> {
-    let mut owned = Vec::new();
-    owned
-        .try_reserve_exact(value.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut owned = storage_types::try_vec_with_capacity(value.len())?;
     owned.extend_from_slice(value);
     Ok(owned)
-}
-
-fn bind_slots(count: usize) -> StorageResult<Vec<SqlValue>> {
-    let mut binds = Vec::new();
-    binds
-        .try_reserve_exact(count)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-    Ok(binds)
 }

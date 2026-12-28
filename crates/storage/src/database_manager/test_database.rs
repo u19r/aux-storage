@@ -44,7 +44,7 @@ impl DatabaseManager {
         );
         Self::from_initialized_store(
             immediate_sqlite_test_config(),
-            crate::InitializedStore::native(store),
+            crate::InitializedStore::initialize_native(store),
             DatabaseManagerRuntimeOptions::builder()
                 .enable_database_jobs(false)
                 .build(),
@@ -89,5 +89,84 @@ pub(crate) fn immediate_sqlite_test_config() -> StorageConfig {
         rocksdb: None,
         foundationdb: None,
         remote: None,
+    }
+}
+
+#[cfg(all(feature = "sqlite", feature = "test-support"))]
+impl DatabaseManager {
+    /// One native SQLite fixture with explicitly controlled index publication.
+    pub async fn new_for_test_with_delayed_indexes() -> StorageResult<(Self, crate::DelayedIndexes)>
+    {
+        let driver = sql_backend::sqlite::SqliteBackend::initialize(
+            ":memory:",
+            storage_types::AttemptDeadlines::default(),
+        )
+        .await?;
+        let store = sql_backend::SqlStore::initialize_schema(
+            driver,
+            storage_types::InitialStreamLineages::ONE,
+            true,
+        )
+        .await?;
+        let (store, indexes) = store.with_delayed_indexes();
+        let manager = Self::from_initialized_store(
+            immediate_sqlite_test_config(),
+            crate::InitializedStore::initialize_native(Arc::new(store)),
+            DatabaseManagerRuntimeOptions::builder()
+                .enable_database_jobs(false)
+                .build(),
+        )
+        .await?;
+        Ok((manager, indexes))
+    }
+}
+
+/// In-memory estates for fixture runners: build one, capture it, then load a
+/// private copy per fixture or worker.
+#[cfg(all(feature = "sqlite", feature = "test-support"))]
+impl DatabaseManager {
+    /// An empty in-memory database whose state `capture` can save.
+    pub async fn new_for_test_capturable(
+        runtime_options: DatabaseManagerRuntimeOptions,
+    ) -> StorageResult<(Self, sql_backend::sqlite::SqliteSnapshotSource)> {
+        let driver = sql_backend::sqlite::SqliteBackend::initialize(
+            ":memory:",
+            runtime_options.attempt_deadlines,
+        )
+        .await?;
+        Self::from_sqlite_test_driver(driver, runtime_options).await
+    }
+
+    /// An in-memory database holding a private copy of `snapshot`.
+    pub async fn new_for_test_from_snapshot(
+        snapshot: &sql_backend::sqlite::SqliteSnapshot,
+        runtime_options: DatabaseManagerRuntimeOptions,
+    ) -> StorageResult<(Self, sql_backend::sqlite::SqliteSnapshotSource)> {
+        let driver = sql_backend::sqlite::SqliteBackend::initialize_from_snapshot(
+            snapshot,
+            runtime_options.attempt_deadlines,
+        )
+        .await?;
+        Self::from_sqlite_test_driver(driver, runtime_options).await
+    }
+
+    async fn from_sqlite_test_driver(
+        driver: sql_backend::sqlite::SqliteBackend,
+        runtime_options: DatabaseManagerRuntimeOptions,
+    ) -> StorageResult<(Self, sql_backend::sqlite::SqliteSnapshotSource)> {
+        let source = driver.snapshot_source();
+        let store = sql_backend::SqlStore::initialize_schema(
+            driver,
+            storage_types::InitialStreamLineages::ONE,
+            true,
+        )
+        .await?;
+        let manager = Self::from_initialized_store(
+            immediate_sqlite_test_config(),
+            crate::InitializedStore::initialize_native(Arc::new(store)),
+            runtime_options,
+        )
+        .await?;
+        Ok((manager, source))
     }
 }

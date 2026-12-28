@@ -1,11 +1,10 @@
-//! A user stream addressed by name resolves its catalog row on the
-//! operation's own native attempt: one attempt, and against the same
-//! operation by internal id one catalog lookup fewer on KV.
+//! Name and internal ID resolve the same immutable stream in one lookup.
+//! Deleting a stream removes both addresses and invalidates its cursors.
 
 use std::panic::{AssertUnwindSafe, resume_unwind};
 
 use futures::FutureExt as _;
-use storage_types::UserStreamName;
+use storage_types::{StreamItemId, UserStreamName};
 use stream_provider::{
     CursorName, CursorPosition, StreamAddress, StreamEnum, StreamPartitioningMode,
 };
@@ -17,8 +16,6 @@ async fn given_user_stream_when_addressed_by_name_then_one_attempt_resolves_the_
     let census = NativeCensus::new();
     let store = TestStore::new_with_census(census.clone()).await;
     let outcome = AssertUnwindSafe(async {
-        let backend = TestStore::selected_backend();
-        let kv = matches!(backend.as_str(), "rocksdb" | "foundationdb");
         let name = UserStreamName::new(&format!("census_{}", uuid::Uuid::new_v4().simple()));
         let stream = store
             .stream_operations
@@ -30,7 +27,7 @@ async fn given_user_stream_when_addressed_by_name_then_one_attempt_resolves_the_
             receipts.push(
                 store
                     .stream_operations
-                    .append_item(name.clone(), data, None)
+                    .append_item(name.clone(), data.to_vec(), None)
                     .await
                     .unwrap(),
             );
@@ -104,45 +101,44 @@ async fn given_user_stream_when_addressed_by_name_then_one_attempt_resolves_the_
             "{id_cursor} / {name_cursor}"
         );
 
-        if kv {
-            assert_eq!(name_read.keys + 1, id_read.keys, "{id_read} / {name_read}");
-            assert_eq!(
-                name_cursor.keys + 1,
-                id_cursor.keys,
-                "{id_cursor} / {name_cursor}"
-            );
-        } else {
-            assert_eq!(name_read.waves, id_read.waves, "{id_read} / {name_read}");
-            assert_eq!(
-                name_read.statements, id_read.statements,
-                "{id_read} / {name_read}"
-            );
-            assert_eq!(
-                name_cursor.waves, id_cursor.waves,
-                "{id_cursor} / {name_cursor}"
-            );
-            assert_eq!(
-                name_cursor.statements, id_cursor.statements,
-                "{id_cursor} / {name_cursor}"
-            );
+        for (by_name, by_id) in [(name_read, id_read), (name_cursor, id_cursor)] {
+            assert_eq!(by_name.keys, by_id.keys, "{by_name} / {by_id}");
+            assert_eq!(by_name.waves, by_id.waves, "{by_name} / {by_id}");
+            assert_eq!(by_name.statements, by_id.statements, "{by_name} / {by_id}");
+            assert_eq!(by_name.conflicts.read_keys, by_id.conflicts.read_keys);
         }
-        if backend == "foundationdb" {
-            assert_eq!(
-                name_read.waves + 1,
-                id_read.waves,
-                "{id_read} / {name_read}"
-            );
-            assert_eq!(
-                name_cursor.waves + 1,
-                id_cursor.waves,
-                "{id_cursor} / {name_cursor}"
-            );
-            assert_eq!(
-                name_cursor.conflicts.read_keys + 1,
-                id_cursor.conflicts.read_keys,
-                "{id_cursor} / {name_cursor}"
-            );
-        }
+
+        let streams = &store.stream_operations;
+        streams.delete_stream(name.clone()).await.unwrap();
+        assert!(streams.get_stream(name.clone()).await.unwrap().is_none());
+        let replacement = streams
+            .create_stream(name.clone(), None, StreamPartitioningMode::Single)
+            .await
+            .unwrap();
+        assert_ne!(stream, replacement);
+        let error = streams
+            .read_forward(stream.into(), None, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.base_error(),
+            Some(StreamEnum::ResourceNotFound { .. })
+        ));
+        assert!(
+            streams
+                .read_forward(name.into(), None, 1)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(
+            streams
+                .get_cursor(replacement.into(), CursorName::new("by_id"))
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // A missing name: one attempt, stream not found by the user name.
         census.reset();
@@ -166,6 +162,57 @@ async fn given_user_stream_when_addressed_by_name_then_one_attempt_resolves_the_
     })
     .catch_unwind()
     .await;
+    store.finish().await;
+    if let Err(panic) = outcome {
+        resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn cursors_require_a_visible_target_without_reading_its_payload() {
+    let census = NativeCensus::new();
+    let store = TestStore::new_with_census(census.clone()).await;
+    let outcome = AssertUnwindSafe(async {
+        let streams = &store.stream_operations;
+        let data = vec![42; 1024 * 1024];
+        for (mode, key) in [
+            (StreamPartitioningMode::Single, None),
+            (StreamPartitioningMode::KeyOrdered, Some("tenant")),
+        ] {
+            let name = UserStreamName::new(&format!("cursor_{}", uuid::Uuid::new_v4().simple()));
+            let stream = streams.create_stream(name.clone(), None, mode).await.unwrap();
+            let address = || StreamAddress::from(stream.clone());
+            let reader = CursorName::new("reader");
+            streams.create_cursor(address(), reader.clone(), CursorPosition::Tail).await.unwrap();
+            let empty = streams.get_cursor(address(), reader.clone()).await.unwrap().unwrap();
+            assert_eq!(empty.position, StreamItemId::default());
+
+            let target = streams.append_item(name.clone(), data.clone(), key).await.unwrap();
+            store.wait_until_user_item_is_readable(target).await;
+            census.reset();
+            let tail = CursorName::new("tail");
+            streams.create_cursor(address(), tail.clone(), CursorPosition::Tail).await.unwrap();
+            for _ in 0..2 {
+                streams.advance_cursor(address(), reader.clone(), target).await.unwrap();
+            }
+            for (id, expected) in [
+                (StreamItemId::MAX, "target item not found in stream"),
+                (empty.position, "cursor position cannot move backward"),
+            ] {
+                let error = streams.advance_cursor(address(), reader.clone(), id).await.unwrap_err();
+                assert!(matches!(error.into_storage_enum(), storage_types::StorageEnum::Validation { message, .. } if message == expected));
+            }
+            for cursor in [reader, tail] {
+                let saved = streams.get_cursor(address(), cursor).await.unwrap().unwrap();
+                assert_eq!(saved.position, target);
+            }
+            if matches!(TestStore::selected_backend().as_str(), "foundationdb" | "rocksdb") {
+                assert_eq!(census.chunk_key_reads(), 0);
+                assert!(census.returned_data().1 < 64 * 1024);
+            }
+            streams.delete_stream(name).await.unwrap();
+        }
+    }).catch_unwind().await;
     store.finish().await;
     if let Err(panic) = outcome {
         resume_unwind(panic);

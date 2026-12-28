@@ -1,6 +1,4 @@
-/// Design-level model of SNS delivery safety (W3 design, section 9.3:
-/// docs/plans/incomplete/fable-w3-sns-design.md). It checks abstract
-/// transitions and the stated transaction assumptions, not a provider.
+/// SNS delivery safety under the transaction assumptions below.
 ///
 /// Shape: two messages, two subscriptions ("q" delivers to a local queue on
 /// the same store, "h" delivers to an HTTP endpoint and has a dead-letter

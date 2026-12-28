@@ -79,13 +79,13 @@ pub(crate) async fn store_retired_offsets<A: SqlAttempt>(
     Ok(())
 }
 
-pub(crate) async fn load_retired_offsets<A: SqlAttempt>(
+pub(crate) async fn load_retired_offsets<'origin, A: SqlAttempt>(
     attempt: &mut A,
     engine: impl crate::SqlLayout,
-    origins: &[storage_types::SystemStreamPosition],
+    origins: impl Iterator<Item = &'origin storage_types::SystemStreamPosition> + Clone + Send,
 ) -> StorageResult<storage_types::Exact<Option<storage_types::SystemStreamPosition>>> {
     let statements = origins
-        .iter()
+        .clone()
         .map(|origin| {
             SqlStatement::new(
                 crate::sql_template::sql_template!(
@@ -134,7 +134,8 @@ pub(crate) async fn load_retired_offsets<A: SqlAttempt>(
 /// No transaction ID is assigned. Each high is read by index range: the tail
 /// of each lineage, and the last `XID1` ID of each user stream (a skip scan
 /// over the stream names of the primary key). The user range holds
-/// `XID1 || int8send(id)`, so the last 12-byte ID is the numeric maximum.
+/// `XID1 || int8send(id)`, so the last 12-byte ID is the numeric maximum. A
+/// cursor can name an ID whose item was trimmed; cursors are few and scanned.
 pub(crate) const POSTGRES_STREAM_POSITIONS: &str =
     "WITH RECURSIVE streams(name) AS ( (SELECT stream_name FROM sys_dynamo_stream_items ORDER BY \
      stream_name LIMIT 1) UNION ALL SELECT (SELECT i.stream_name FROM sys_dynamo_stream_items AS \
@@ -145,12 +146,23 @@ pub(crate) const POSTGRES_STREAM_POSITIONS: &str =
      0))) FROM sys_system_stream_lineage AS l LEFT JOIN LATERAL (SELECT split_part(r.offset_text, \
      '-', 1)::bigint AS position FROM sys_stream_entries AS r WHERE r.shard_id = l.shard_id AND \
      r.lineage_id = l.lineage_id ORDER BY r.offset_order DESC, r.offset_text DESC LIMIT 1) AS \
-     tail ON TRUE WHERE l.scope_key = 'system'), 0), COALESCE((SELECT MAX(tail.id) FROM streams \
-     CROSS JOIN LATERAL (SELECT ('x' || encode(substring(i.item_id FROM 5 FOR 8), \
+     tail ON TRUE WHERE l.scope_key = 'system'), 0), GREATEST(COALESCE((SELECT MAX(tail.id) FROM \
+     streams CROSS JOIN LATERAL (SELECT ('x' || encode(substring(i.item_id FROM 5 FOR 8), \
      'hex'))::bit(64)::bigint AS id FROM sys_dynamo_stream_items AS i WHERE i.stream_name = \
      streams.name AND i.item_id >= decode('58494431', 'hex') AND i.item_id < decode('58494432', \
-     'hex') AND octet_length(i.item_id) = 12 ORDER BY i.item_id DESC LIMIT 1) AS tail), 0) FROM \
-     sys_system_stream_scope AS s WHERE s.scope_key = 'system'";
+     'hex') AND octet_length(i.item_id) = 12 ORDER BY i.item_id DESC LIMIT 1) AS tail), 0), \
+     COALESCE((SELECT ('x' || encode(substring(c.position FROM 5 FOR 8), 'hex'))::bit(64)::bigint \
+     FROM sys_user_stream_cursors AS c WHERE c.position >= decode('58494431', 'hex') AND \
+     c.position < decode('58494432', 'hex') AND octet_length(c.position) = 12 ORDER BY c.position \
+     DESC LIMIT 1), 0)) FROM sys_system_stream_scope AS s WHERE s.scope_key = 'system'";
+
+/// Table retention frontiers: one state per table with a stream policy.
+const POSTGRES_RETENTION_STATES: &str = "SELECT scope_id, state_blob FROM sys_stream_trim_state \
+                                         WHERE scope_id > $1 ORDER BY scope_id LIMIT 256";
+/// Public stream bounds: one descriptor per open or retained closed stream.
+const POSTGRES_STREAM_DESCRIPTORS: &str = "SELECT resource, bytes FROM sys_infrastructure_records \
+                                           WHERE namespace = $2 AND resource > $1 ORDER BY \
+                                           resource LIMIT 256";
 
 /// Keep restored history before every subsequently assigned transaction. This
 /// runs after schema setup, before publication, and never rewrites history.
@@ -185,6 +197,10 @@ pub(crate) async fn initialize_postgres_positions<A: SqlAttempt>(
 
 /// The stored offset and the offset that covers every restored ID.
 async fn observe_postgres_positions<A: SqlAttempt>(attempt: &mut A) -> StorageResult<(i64, i64)> {
+    // Each statement has its own snapshot. The encoded authorities come first,
+    // so a bound that a running node saves meanwhile cannot look newer than the
+    // transaction clock below.
+    let saved_high = observe_saved_bounds(attempt).await?;
     let page = attempt
         .query(
             SqlStatement::new(POSTGRES_STREAM_POSITIONS, vec![]),
@@ -199,7 +215,7 @@ async fn observe_postgres_positions<A: SqlAttempt>(attempt: &mut A) -> StorageRe
     let old_offset = integer(row, 0)?;
     // Every transaction ID assigned after the snapshot is above this value.
     let last_transaction = integer(row, 1)?;
-    let system_high = integer(row, 2)?;
+    let system_high = integer(row, 2)?.max(saved_high);
     // XID1 plus exactly eight bytes is the existing Postgres user-ID format.
     // Other explicit IDs are opaque and are not native clock authorities.
     let user_high = integer(row, 3)?;
@@ -208,6 +224,68 @@ async fn observe_postgres_positions<A: SqlAttempt>(attempt: &mut A) -> StorageRe
         i64::try_from(old_offset).map_err(|_| invalid_allocation())?,
         offset,
     ))
+}
+
+/// The highest position of the authorities stored in encoded records. They can
+/// exceed every retained row and lineage bound: an empty table retires through
+/// the publication head.
+async fn observe_saved_bounds<A: SqlAttempt>(attempt: &mut A) -> StorageResult<u64> {
+    let retention = read_highest_order(
+        attempt,
+        SqlValue::Text(String::new()),
+        |after| SqlStatement::new(POSTGRES_RETENTION_STATES, vec![after]),
+        |state| {
+            storage_types::storage_serde::from_bytes::<storage_provider::StreamTrimState>(state)?
+                .frontier
+                .highest_order()
+        },
+    )
+    .await?;
+    let streams = read_highest_order(
+        attempt,
+        SqlValue::Blob(Vec::new()),
+        |after| {
+            let namespace = SqlValue::Text(storage_provider::PUBLIC_STREAM_DESCRIPTORS.to_owned());
+            SqlStatement::new(POSTGRES_STREAM_DESCRIPTORS, vec![after, namespace])
+        },
+        storage_provider::PublicStreamHistory::highest_order,
+    )
+    .await?;
+    Ok(retention.max(streams))
+}
+
+/// Walk `(key, record)` rows in key order, 256 at a time.
+async fn read_highest_order<A: SqlAttempt>(
+    attempt: &mut A,
+    mut after: SqlValue,
+    page_after: impl Fn(SqlValue) -> SqlStatement + Send,
+    decode: impl Fn(&[u8]) -> StorageResult<u64> + Send,
+) -> StorageResult<u64> {
+    let mut high = 0;
+    loop {
+        let page = attempt
+            .query(
+                page_after(after),
+                ReadProtection::Snapshot,
+                storage_provider::SYSTEM_STREAM_SNAPSHOT_BYTES,
+            )
+            .await?;
+        let mut last = None;
+        for row in page.rows {
+            let [key, SqlValue::Blob(record)]: [SqlValue; 2] =
+                row.into_columns(invalid_allocation)?
+            else {
+                return Err(invalid_allocation());
+            };
+            high = high.max(decode(&record)?);
+            last = Some(key);
+        }
+        match last {
+            Some(key) => after = key,
+            None if page.more => return Err(invalid_allocation()),
+            None => return Ok(high),
+        }
+    }
 }
 
 pub(super) fn restored_transaction_offset(

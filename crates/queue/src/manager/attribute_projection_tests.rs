@@ -190,22 +190,22 @@ impl queue_provider::QueueOperations for AttributeProvider {
     {
         unreachable!()
     }
-    async fn publish_message(
+    async fn publish_validated(
         &self,
-        _: queue_provider::QueueMessage,
-    ) -> queue_provider::QueueResult<queue_provider::MessageId> {
+        _: queue_provider::ValidatedMessage,
+    ) -> queue_provider::QueueResult<queue_provider::PublishedMessage> {
         unreachable!("attribute fixture does not publish messages")
     }
 
-    async fn send_message(
+    async fn send_validated(
         &self,
-        _: queue_provider::QueueMessage,
+        _: queue_provider::ValidatedMessage,
     ) -> queue_provider::QueueResult<queue_provider::MessageId> {
         unreachable!()
     }
-    async fn send_messages(
+    async fn send_batch_validated(
         &self,
-        _: Vec<queue_provider::QueueMessage>,
+        _: Vec<queue_provider::ValidatedMessage>,
     ) -> queue_provider::QueueResult<Vec<queue_provider::QueueResult<queue_provider::MessageId>>>
     {
         unreachable!()
@@ -227,12 +227,10 @@ impl queue_provider::QueueOperations for AttributeProvider {
     ) -> queue_provider::QueueResult<Vec<queue_provider::QueueResult<()>>> {
         unreachable!()
     }
-    async fn receive_messages(
+    async fn receive_validated(
         &self,
-        _: &str,
-        _: u32,
-        _: Option<storage_types::DurationSeconds>,
-        _: Option<storage_types::DurationSeconds>,
+        _: queue_provider::ValidatedReceive,
+        _: bool,
     ) -> queue_provider::QueueResult<queue_provider::ReceivedMessages> {
         unreachable!()
     }
@@ -352,4 +350,29 @@ async fn given_failed_count_storage_when_attribute_projection_then_only_demanded
             .await;
         assert_eq!(result.is_err(), needs_counts, "{requested:?}: {result:?}");
     }
+}
+
+#[test]
+fn given_historical_key_metadata_when_attributes_are_selected_then_effective_defaults_leave_unrelated_absence_unchanged()
+ {
+    let stored = HashMap::from([("KmsMasterKeyId".to_owned(), "legacy-key".to_owned())]);
+    let selected = super::selected_queue_attributes(
+        stored.clone(),
+        QueueMessageCounts::default(),
+        &names(&["SqsManagedSseEnabled", "KmsDataKeyReusePeriodSeconds"]),
+    );
+    assert_eq!(
+        selected,
+        HashMap::from([
+            ("SqsManagedSseEnabled".to_owned(), "false".to_owned()),
+            ("KmsDataKeyReusePeriodSeconds".to_owned(), "300".to_owned())
+        ])
+    );
+    assert_eq!(stored.len(), 1);
+    let selected = super::selected_queue_attributes(
+        HashMap::new(),
+        QueueMessageCounts::default(),
+        &names(&["KmsMasterKeyId", "KmsDataKeyReusePeriodSeconds"]),
+    );
+    assert!(selected.is_empty());
 }

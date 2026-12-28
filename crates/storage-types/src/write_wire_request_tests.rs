@@ -182,3 +182,19 @@ fn transact_write_items_encode_request_converts_put_item_tests() {
         Some("attribute_not_exists(pk)")
     );
 }
+
+#[test]
+fn given_owned_transaction_members_when_converted_then_the_vector_is_reused() {
+    let request = transaction_with_25_four_kib_items();
+    let guard = alloc_counter::AllocationGuard::start(
+        module_path!(),
+        "convert_transaction_members",
+        file!(),
+        line!(),
+        None,
+    );
+    let converted = crate::TransactWriteItemsRequest::try_from(request).unwrap();
+    let measured = guard.finish();
+    assert_eq!(converted.transact_items.len(), 25);
+    assert_eq!(measured.allocated_bytes, 0);
+}

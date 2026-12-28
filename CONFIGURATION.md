@@ -27,15 +27,44 @@ Check the target crate's `Cargo.toml` for the exact feature names and transitive
 
 ## Runtime Service
 
-The standalone storage API can be configured through a JSON file, environment variables, and command-line arguments. When configuration sources overlap, command-line arguments take precedence over environment variables, and environment variables take precedence over values from `config.json`.
+The server loads defaults, then the JSON file, supported environment variables,
+command-line flags and finally `--overrides`. Later settings take precedence.
+To use a PostgreSQL configuration, save this example as `storage-api.json`
+and put the connection string in `secrets/postgres-dsn.txt` beside the file.
 
-The standalone storage API can be started directly:
-
-```bash
-cargo run -p storage-api -- --config config.json --storage sqlite --db-path ./data/storage --port 3000
+```json
+{
+  "http": { "bind_addr": "127.0.0.1:3000" },
+  "features": {
+    "backends": {
+      "sqlite": null,
+      "postgres": {
+        "dsn": "file::secrets/postgres-dsn.txt::",
+        "max_pool_size": 16,
+        "tls": true
+      }
+    }
+  }
+}
 ```
 
-Common options and flags:
+```bash
+just run-local --no-default-features --features postgres -- --config storage-api.json
+```
+
+Keep `--storage` out of that command. It clears the backend settings from the
+file and starts the selected backend with defaults. Likewise, `--port` sets
+the listener to `0.0.0.0`. To keep a private listener, override the full address
+with `--overrides http.bind_addr=127.0.0.1:3000`.
+
+String values support `${ENV}` and `file::path::` interpolation. File paths are
+relative to the configuration file. A missing variable or unreadable file stops
+startup. Object keys are literal. Keep connection strings and credentials out of
+logs and shell history.
+
+Use `--overrides` repeatedly or separate assignments with commas. Values are
+parsed as JSON when possible. Escape literal commas and equals signs with a
+backslash.
 
 | Option / Flag                     | Purpose                                                                                           |
 | --------------------------------- | ------------------------------------------------------------------------------------------------- |
@@ -133,7 +162,7 @@ switch. With both switches off the remote backend starts. Set them in the config
 | `features.backends.initial_stream_lineages` | none | Number of initial stream roots (1 to 128) for a provider scope that does not exist yet. Existing scopes keep their topology. |
 | `features.storage_deadlines.*_ms` | `point_read_ms` 5000, `range_read_ms` 10000, `write_ms` 10000, `transaction_ms` 15000, `schema_change_ms` 30000, `background_page_ms` 10000, `long_poll_probe_ms` 1000, `commit_grace_ms` 2000 | Deadline budget of a native attempt for each deadline class, and the wait after a deadline once a commit has begun (`commit_grace_ms`). The defaults are `DEFAULT_ATTEMPT_BUDGETS_MS` and `DEFAULT_COMMIT_GRACE_MS` in `crates/storage-types/src/attempt_deadline.rs`. Environment names are `AUX_STORAGE_DEADLINES_<KEY>_MS`, for example `AUX_STORAGE_DEADLINES_WRITE_MS`. See [OBSERVABILITY.md](OBSERVABILITY.md) for the classes. |
 | `jobs.gsi_backfill_interval_ms` | `30000` | Interval of the GSI backfill job. |
-| `features.runtime.enable_background_workers` | `true` | Starts background workers. |
+| `features.runtime.enable_background_workers` | `true` | Runs optional maintenance. Native stores still finish accepted table creation and deletion when this is off. |
 | `features.runtime.shutdown_grace_seconds` | `5` | Seconds the HTTP server drains after a shutdown signal. |
 | `features.runtime.worker_threads` | available parallelism | Tokio worker threads. |
 | `features.runtime.tokio_console` | `false` | Starts the tokio console layer; needs the `tokio-console` build feature. |
@@ -145,7 +174,7 @@ switch. With both switches off the remote backend starts. Set them in the config
 | `features.backends.remote.tls` | `true` | Use TLS. |
 | `features.backends.remote.credentials.static.{access_key,secret_key,session_token}` | none | Static credentials. Without `static`, the remote client uses the default AWS credential chain. |
 | `features.backends.remote.timeout_overrides.{connect_timeout_ms,request_timeout_ms}` | connect: a quarter of `request_timeout_ms`, at most 2000 (2000 without it); request: none | Override the remote client timeouts. When both are set, `connect_timeout_ms` must be less than `request_timeout_ms` or the config is rejected at load: only a connect that fails first is known not sent; a write cut off later answers an unknown outcome. Idle pooled connections close after 20 s. |
-| `features.storage_connections.{connections,default_connection}` | none | Named storage connections; `default_connection` must name an entry in `connections`, and both must be non-empty. |
+| `features.storage_connections.{connections,default_connection}` | none | Named storage connections; `default_connection` must name an entry in `connections`, and both must be non-empty. The id `default` is reserved for the default route: only the default connection may use it. |
 | `features.tracing.log_level` | `warn` | Log level. |
 | `http.cors.allow_origins` | `[]` | Origins allowed by CORS. |
 

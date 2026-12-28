@@ -3,8 +3,8 @@
 use storage_types::{ReadProtection, StorageResult};
 
 use crate::{
-    Queue, QueueAttempt, QueueCatalogRecord, QueueError, QueueResult,
-    queue_redrive::{RedrivePolicy, find_redrive_target},
+    Queue, QueueAttempt, QueueCatalogRecord, QueueError, QueueResult, QueueSlot as _,
+    queue_redrive::{RedrivePolicy, check_redrive_assignment},
 };
 
 pub enum QueueCreation {
@@ -28,6 +28,7 @@ pub async fn create_queue_in_attempt<A: QueueAttempt>(
     attempt: &mut A,
     proposed: QueueCatalogRecord,
     dead_letter_target: Option<&RedrivePolicy>,
+    clock: &dyn storage_types::Clock,
 ) -> StorageResult<QueueResult<QueueCreation>> {
     if let Some(existing) = attempt
         .read_queue_by_name(&proposed.queue.queue_name, ReadProtection::Conflict)
@@ -38,13 +39,23 @@ pub async fn create_queue_in_attempt<A: QueueAttempt>(
             Some(difference) => Err(queue_exists(&difference)),
         });
     }
+    if attempt
+        .read_queue_name_cooldown(&proposed.queue.queue_name)
+        .await?
+        .is_some_and(|cooldown| clock.now() < cooldown.reuse_after)
+    {
+        return Ok(Err(QueueError::validation(
+            crate::QueueValidationKind::QueueDeletedRecently,
+        )));
+    }
     if let Some(target) = dead_letter_target
-        && let Err(error) = find_redrive_target(attempt, target, &proposed.queue.queue_name).await?
+        && let Err(error) =
+            check_redrive_assignment(attempt, target, &proposed.queue, None, None).await?
     {
         return Ok(Err(error));
     }
     attempt.write_queue_record(proposed.clone(), None).await?;
-    attempt.stage_queue_wake(crate::QueueWakeSlot::of_queue(&proposed.queue.queue_name))?;
+    attempt.stage_queue_wake(crate::WakeSlot::of_queue(&proposed.queue.queue_name))?;
     Ok(Ok(QueueCreation::Created(proposed)))
 }
 
@@ -61,11 +72,7 @@ fn first_difference(existing: &Queue, requested: &Queue) -> Option<String> {
             .attributes
             .get(name)
             .map(String::as_str)
-            .or_else(|| {
-                crate::constants::QUEUE_ATTRIBUTE_DEFAULTS
-                    .iter()
-                    .find_map(|(default, value)| (default == name).then_some(*value))
-            });
+            .or_else(|| crate::default_queue_attribute(name, &existing.attributes));
         let same = if name == "Policy" {
             held.is_some_and(|held| policies_match(held, wanted))
         } else {

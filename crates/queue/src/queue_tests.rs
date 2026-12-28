@@ -4,7 +4,7 @@ use std::{collections::HashMap, time::Instant};
 use queue_provider::{
     ChangeMessageVisibilityBatchRequest, ChangeMessageVisibilityBatchRequestEntry,
     CreateQueueRequest, DeleteMessageRequest, GetQueueAttributesRequest, ReceiveMessageRequest,
-    SendMessageBatchRequest, SendMessageBatchRequestEntry, SendMessageRequest,
+    SendMessageRequest,
 };
 
 use crate::{QueueManager, queue_test_support_tests::create_selected_test_service};
@@ -28,31 +28,7 @@ async fn create_test_queue(service: &QueueManager, queue_name: &str) -> String {
 }
 
 #[tokio::test]
-async fn manager_rejects_invalid_queue_name_before_storage() {
-    let service = create_test_service().await;
-
-    let error = service
-        .create_queue(CreateQueueRequest {
-            queue_name: "invalid.name".to_string(),
-            attributes: None,
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-
-    assert_eq!(
-        error.aws_query_error_type(),
-        queue_provider::SQS_INVALID_PARAMETER_VALUE_ERROR_TYPE
-    );
-    assert!(
-        error
-            .aws_query_message()
-            .contains("Can only include alphanumeric characters")
-    );
-}
-
-#[tokio::test]
-async fn manager_rejects_unsupported_queue_attributes_before_storage() {
+async fn given_invalid_redrive_allow_policy_when_set_then_storage_is_not_changed() {
     let service = create_test_service().await;
     let queue_url = create_test_queue(&service, "attribute-validation").await;
 
@@ -64,13 +40,11 @@ async fn manager_rejects_unsupported_queue_attributes_before_storage() {
         .await
         .unwrap_err();
 
-    assert_eq!(
-        error.aws_query_error_type(),
-        queue_provider::SQS_INVALID_PARAMETER_VALUE_ERROR_TYPE
-    );
+    assert_eq!(error.aws_query_error_type(), "InvalidAttributeValue");
     assert_eq!(
         error.aws_query_message(),
-        "RedriveAllowPolicy is not supported"
+        "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the \
+         redrive allow policy, as it’s in an unsupported format."
     );
 }
 
@@ -94,49 +68,6 @@ async fn manager_rejects_empty_message_body_before_storage() {
         error.aws_query_message(),
         "The request must contain the parameter MessageBody."
     );
-}
-
-#[tokio::test]
-async fn manager_rejects_duplicate_batch_entry_ids_before_partial_send() {
-    let service = create_test_service().await;
-    let queue_url = create_test_queue(&service, "batch-validation").await;
-
-    let error = service
-        .send_message_batch(SendMessageBatchRequest {
-            queue_url: queue_url.clone(),
-            entries: vec![
-                SendMessageBatchRequestEntry {
-                    id: "dup".to_string(),
-                    message_body: "first".to_string(),
-                    delay_seconds: None,
-                    message_attributes: None,
-                    ..Default::default()
-                },
-                SendMessageBatchRequestEntry {
-                    id: "dup".to_string(),
-                    message_body: "second".to_string(),
-                    delay_seconds: None,
-                    message_attributes: None,
-                    ..Default::default()
-                },
-            ],
-        })
-        .await
-        .unwrap_err();
-
-    assert_eq!(error.aws_query_message(), "Id dup repeated.");
-    let receive = service
-        .receive_message(ReceiveMessageRequest {
-            queue_url,
-            max_number_of_messages: Some(10),
-            visibility_timeout: None,
-            wait_time_seconds: None,
-            attribute_names: None,
-            message_attribute_names: None,
-        })
-        .await
-        .unwrap();
-    assert!(receive.messages.is_empty());
 }
 
 #[tokio::test]

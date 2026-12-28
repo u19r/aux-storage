@@ -41,7 +41,6 @@ async fn given_sqlite_deliveries_when_job_runs_then_payloads_claims_and_allocati
                 .await
                 .unwrap(),
         );
-        PubsubProvider::initialize(provider.as_ref()).await.unwrap();
         let queue = Arc::new(QueueManager::new(provider.clone()));
         queue
             .create_queue(CreateQueueRequest {
@@ -74,6 +73,7 @@ async fn given_sqlite_deliveries_when_job_runs_then_payloads_claims_and_allocati
         for _ in 0..10 {
             let published = manager
                 .publish(PublishRequest {
+                    message_group_id: None,
                     topic_arn: topic.topic_arn.clone(),
                     message: body.clone(),
                     subject: Some("subject雪".to_string()),

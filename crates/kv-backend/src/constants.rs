@@ -20,7 +20,7 @@ pub(crate) const PRIMARY_ITEM_KEY_PREFIX_BYTES: usize =
     crate::table_key_layout::TABLE_KEY_PREFIX_BYTES;
 pub(crate) const GSI_PROJECTION_KEY_PREFIX_BYTES: usize =
     PRIMARY_ITEM_KEY_PREFIX_BYTES + size_of::<u16>();
-pub(crate) const PRIMARY_ITEM_FORMAT: u8 = 3;
+pub(crate) const PRIMARY_ITEM_FORMAT: u8 = 1;
 pub(crate) const PRIMARY_ITEM_HEADER_BYTES: std::num::NonZeroUsize =
     std::num::NonZeroUsize::MIN.saturating_add(13);
 pub(crate) const KV_CHUNK_HEADER_BYTES: usize = 7;
@@ -40,25 +40,32 @@ pub(crate) const KV_UNQUALIFIED_VALUE_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const KV_UNQUALIFIED_RANGE_HEAD_BYTES: usize =
     KV_UNQUALIFIED_VALUE_BYTES + KV_CHUNK_HEADER_BYTES;
 
-pub(crate) const GSI_PROJECTION_FORMAT: u8 = 2;
-// Partition digest, doubled sort, terminator and full length-prefixed primary
-// tie.
-pub(crate) const GSI_PROJECTION_SUFFIX_MAX_BYTES: usize =
-    32 + 3 * storage_types::MAX_SORT_KEY_BYTES + storage_types::MAX_PARTITION_KEY_BYTES + 5;
+pub(crate) const GSI_PROJECTION_FORMAT: u8 = 1;
+// Partition digest, four grouped sort components, and the complete primary tie.
+// Each eight-byte sort group adds one marker; a final padded group terminates
+// each component. Scalar sort keys retain their smaller existing
+// representation.
+pub(crate) const GSI_PROJECTION_SUFFIX_MAX_BYTES: usize = 32
+    + 4 * ((storage_types::MAX_SORT_KEY_BYTES / 8 + 1) * 9)
+    + storage_types::MAX_PARTITION_KEY_BYTES
+    + storage_types::MAX_SORT_KEY_BYTES
+    + 4;
 pub(crate) const TABLE_RECLAIM_PREFIX: &[u8] = b"\x7fm/t/";
 pub(crate) const TABLE_ID_ALLOCATOR_KEY: &[u8] = b"aT";
 /// The last issued stream-enable stamp (big-endian millis).
 pub(crate) const STREAM_LABEL_CLOCK_KEY: &[u8] = b"aL";
 pub(crate) const INITIAL_REVISION: NonZeroU64 = NonZeroU64::MIN;
+pub(crate) const QUEUE_NAME_COOLDOWN_PREFIX: &[u8] = b"\x7fq/c/";
 pub(crate) const QUEUE_NAME_PREFIX: &[u8] = b"\x7fq/n/";
 pub(crate) const PUBSUB_TOPIC_PREFIX: &[u8] = b"\x7fp/t/";
 pub(crate) const PUBSUB_SUBSCRIPTION_PREFIX: &[u8] = b"\x7fp/s/";
-pub(crate) const PUBSUB_SUBSCRIPTION_TOPIC_PREFIX: &[u8] = b"\x7fp/x/";
 pub(crate) const PUBSUB_SUBSCRIPTION_IDENTITY_PREFIX: &[u8] = b"\x7fp/d/";
 pub(crate) const PUBSUB_SUBSCRIPTION_TOKEN_PREFIX: &[u8] = b"\x7fp/k/";
 pub const PUBSUB_PUBLISH_INTENT_PREFIX: &[u8] = b"\x7fp/i/";
-pub(crate) const PUBSUB_PUBLISH_CHUNK_PREFIX: &[u8] = b"\x7fp/c/";
-pub(crate) const PUBSUB_PUBLISH_DUE_PREFIX: &[u8] = b"\x7fp/j/";
+pub const PUBSUB_AUDIENCE_MEMBER_PREFIX: &[u8] = b"\x7fp/a/";
+pub(crate) const PUBSUB_AUDIENCE_RETIRED_PREFIX: &[u8] = b"\x7fp/r/";
+pub const PUBSUB_PUBLISH_REFERENCE_PREFIX: &[u8] = b"\x7fp/o/";
+pub const PUBSUB_PUBLISH_DUE_PREFIX: &[u8] = b"\x7fp/j/";
 /// Delivery payloads, written once (W3S R1).
 pub const PUBSUB_DELIVERY_PAYLOAD_PREFIX: &[u8] = b"\x7fp/v/";
 /// Delivery states: destination id, due time, id (W3S R2).
@@ -67,12 +74,13 @@ pub(crate) const CATALOG_BYTES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(
 /// Message bodies (W7): `MESSAGE_PREFIX | incarnation | message id`, written
 /// once; chunks of large bodies are under `QUEUE_MESSAGE_CHUNK_PREFIX`.
 pub(crate) const MESSAGE_PREFIX: &[u8] = b"\x7fq/m/";
-/// Message states (W7): `QUEUE_STATE_PREFIX | incarnation | message id`,
-/// bounded and never chunked.
+/// Message states: prefix, ready or scheduled, incarnation, message ID.
+/// Both ranges are bounded and the state is never chunked.
 pub(crate) const QUEUE_STATE_PREFIX: &[u8] = b"\x7fq/s/";
+pub(crate) const READY_STATE_PREFIX: &[u8] = b"\x7fq/s/r";
+pub(crate) const SCHEDULED_STATE_PREFIX: &[u8] = b"\x7fq/s/t";
 pub(crate) const DUE_PREFIX: &[u8] = b"\x7fq/d/";
-pub(crate) const RECEIPT_PREFIX: &[u8] = b"\x7fq/r/";
-pub(crate) const QUEUE_WAKE_PREFIX: &[u8] = b"\x7fq/w/";
+
 /// Chunks of queue messages: `QUEUE_MESSAGE_CHUNK_PREFIX | incarnation | u16
 /// length | message id | u16 n`.
 pub(crate) const QUEUE_MESSAGE_CHUNK_PREFIX: &[u8] = b"\x7fq/k/";
@@ -150,19 +158,20 @@ pub(crate) const SYSTEM_STREAM_PAGE_READ_BYTES: NonZeroUsize =
     NonZeroUsize::MIN.saturating_add(1024 * 1024 - 1);
 pub(crate) const USER_STREAM_SEQUENCE_PREFIX: &[u8] = b"\x7fu/q/";
 pub(crate) const USER_STREAM_SEQUENCE_BYTES: usize = std::mem::size_of::<u64>();
-pub(crate) const STREAM_ROUTE_BYTES: usize = 2 * std::mem::size_of::<u16>();
-pub(crate) const PARTITION_STATE_PREFIX: &[u8] = b"\x7fu/p/";
-pub(crate) const PARTITION_ROW_PREFIX: &[u8] = b"\x7fu/d/";
-pub(crate) const PARTITION_ITEM_INDEX_PREFIX: &[u8] = b"\x7fu/x/";
-
-pub(crate) const PARTITION_SAMPLE_PREFIX: &[u8] = b"\x7fu/l/";
+/// Small ordered-log rows fit beside their route in the existing range read.
+pub(crate) const STREAM_INLINE_BYTES: usize = 256;
+/// Bounded materialization of up to sixteen maximum-sized rows per page.
+pub(crate) const STREAM_PAGE_MAX_BODIES: usize = 16;
+pub(crate) const STREAM_PAYLOAD_PREFIX: &[u8] = b"\x7fu/d/";
+pub(crate) const STREAM_ORDER_PREFIX: &[u8] = b"\x7fu/x/";
+pub(crate) const STREAM_EXPIRY_PREFIX: &[u8] = b"\x7fu/e/";
 
 pub(crate) const SYSTEM_STREAM_RETIRED_PREFIX: &[u8] = b"\0system-retired/";
 
 pub(crate) const INFRASTRUCTURE_PREFIX: &[u8] = b"\x7fi/";
 pub(crate) const INFRASTRUCTURE_FORMAT_KEY: &[u8] = b"\x7fi/v";
 pub(crate) const INFRASTRUCTURE_RECORD_PREFIX: &[u8] = b"\x7fi/r/";
-pub(crate) const INFRASTRUCTURE_LAYOUT_VERSION: u8 = 47;
+pub(crate) const INFRASTRUCTURE_LAYOUT_VERSION: u8 = 2;
 pub(crate) const INFRASTRUCTURE_RECORD_HEADER_BYTES: usize = 8;
 // Generation bytes plus three tuple segment terminators.
 pub(crate) const INFRASTRUCTURE_KEY_FRAMING_BYTES: usize = 14;
@@ -174,7 +183,10 @@ pub(crate) const TABLE_HISTORY_RECLAIM_ROWS: std::num::NonZeroU32 =
     std::num::NonZeroU32::MIN.saturating_add(63);
 
 /// Raw FoundationDB system key; never apply the application tuple prefix.
-#[cfg(any(test, feature = "foundationdb"))]
+#[cfg(any(
+    feature = "foundationdb",
+    all(test, feature = "fault-injection", feature = "rocksdb")
+))]
 pub(crate) const FOUNDATIONDB_METADATA_VERSION_KEY: &[u8] = b"\xff/metadataVersion";
 /// Durable RocksDB catalog counter in the application's native namespace.
 #[cfg(any(feature = "rocksdb", test))]

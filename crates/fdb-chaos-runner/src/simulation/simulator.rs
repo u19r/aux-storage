@@ -26,6 +26,13 @@ pub(crate) fn run_simulation(mut args: CliArgs) -> Result<(), String> {
     let copied_test_file = artifact_dir.join("simulation.toml");
     materialize_test_file(&args, &copied_test_file)?;
 
+    args.test_file = copied_test_file.clone();
+    args.library_path = artifact_dir
+        .join(WORKLOAD_LIBRARY_PATH)
+        .display()
+        .to_string();
+    args.fdbserver = fdbserver.display().to_string();
+
     let metadata = SimulationRunMetadata::new(SimulationRunMetadataInput {
         workload: args.workload.clone(),
         profile: args.profile.clone(),
@@ -99,19 +106,36 @@ pub(crate) fn run_simulation(mut args: CliArgs) -> Result<(), String> {
         ))
     }
 }
-fn prepare_artifact_dir(args: &CliArgs) -> Result<PathBuf, String> {
+pub(super) fn prepare_artifact_dir(args: &CliArgs) -> Result<PathBuf, String> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|err| format!("system clock is before UNIX_EPOCH: {err}"))?
-        .as_secs();
-    let artifact_dir = args
-        .artifact_root
-        .join(&args.profile)
-        .join(format!("{}-seed-{}-{timestamp}", args.workload, args.seed));
-    fs::create_dir_all(&artifact_dir)
-        .map_err(|err| format!("failed to create {}: {err}", artifact_dir.display()))?;
-    fs::canonicalize(&artifact_dir)
-        .map_err(|err| format!("failed to resolve {}: {err}", artifact_dir.display()))
+        .as_nanos();
+    let parent = args.artifact_root.join(&args.profile);
+    fs::create_dir_all(&parent)
+        .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    for suffix in 0_u64.. {
+        let artifact_dir = parent.join(format!(
+            "{}-seed-{}-{timestamp}-{}-{suffix}",
+            args.workload,
+            args.seed,
+            std::process::id()
+        ));
+        match fs::create_dir(&artifact_dir) {
+            Ok(()) => {
+                return fs::canonicalize(&artifact_dir)
+                    .map_err(|err| format!("failed to resolve {}: {err}", artifact_dir.display()));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create {}: {err}",
+                    artifact_dir.display()
+                ));
+            }
+        }
+    }
+    unreachable!("artifact directory suffix space exhausted")
 }
 
 /// Copy the workload library into the artifact, so that a later build in the

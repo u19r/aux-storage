@@ -16,6 +16,8 @@ mod logical_mutation_tests;
 mod page;
 mod page_preparation;
 pub(crate) mod read;
+#[cfg(test)]
+mod serialization_tests;
 mod snapshot_page;
 mod split;
 mod trim;
@@ -38,5 +40,6 @@ pub use split::{
 pub use trim::{
     SystemStreamTrimContinuation, SystemStreamTrimOperationId, SystemStreamTrimPageReceipt,
     SystemStreamTrimPageRequest, SystemStreamTrimPageResult, SystemStreamTrimRecord,
-    execute_trim_page, retired_frontiers,
+    compare_and_raise_frontiers, execute_trim_page, raise_system_retired_frontiers,
+    retired_frontiers,
 };

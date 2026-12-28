@@ -127,7 +127,7 @@ impl BackgroundServices {
 }
 
 impl DatabaseManager {
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn stop_database_jobs_for_test(&self) -> StorageResult<()> {
         let mut state = self.background_services.lock().await;
         let BackgroundServiceState::Running(services) = &mut *state else {

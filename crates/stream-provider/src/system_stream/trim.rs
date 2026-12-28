@@ -1,6 +1,6 @@
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use storage_types::{
     StorageError, StorageResult, SystemStreamPosition, SystemStreamScope, TimestampMillis,
     storage_serde,
@@ -28,7 +28,8 @@ struct TrimScanCursor {
 }
 
 /// Stable identity of one logical SystemStream trim operation.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SystemStreamTrimOperationId {
     scope: SystemStreamScope,
     cutoff_timestamp: TimestampMillis,
@@ -54,41 +55,10 @@ impl SystemStreamTrimOperationId {
     }
 }
 
-#[derive(Serialize)]
-#[serde(deny_unknown_fields)]
-struct OperationIdWire<'a> {
-    scope: &'a SystemStreamScope,
-    cutoff_timestamp: TimestampMillis,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OwnedOperationIdWire {
-    scope: SystemStreamScope,
-    cutoff_timestamp: TimestampMillis,
-}
-
-impl Serialize for SystemStreamTrimOperationId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        OperationIdWire {
-            scope: &self.scope,
-            cutoff_timestamp: self.cutoff_timestamp,
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for SystemStreamTrimOperationId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = OwnedOperationIdWire::deserialize(deserializer)?;
-        Ok(Self::new(&wire.scope, wire.cutoff_timestamp))
-    }
-}
-
 /// Opaque provider-owned position used to resume one bounded logical trim
 /// scan. The bytes are continuation state, never a caller-authoritative
 /// frontier or protection value.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct SystemStreamTrimContinuation {
     operation_id: SystemStreamTrimOperationId,
     sequence: u64,
@@ -112,18 +82,8 @@ impl SystemStreamTrimContinuation {
         sequence: u64,
         bytes: impl AsRef<[u8]>,
     ) -> StorageResult<Self> {
-        if sequence == 0 {
-            return Err(StorageError::validation(
-                "system stream trim continuation sequence must be positive",
-            ));
-        }
         let bytes = bytes.as_ref();
-        if bytes.is_empty() || bytes.len() > MAX_SYSTEM_STREAM_TRIM_CONTINUATION_BYTES {
-            return Err(StorageError::validation(format!(
-                "system stream trim continuation must contain 1 through {} bytes",
-                MAX_SYSTEM_STREAM_TRIM_CONTINUATION_BYTES
-            )));
-        }
+        validate_continuation(sequence, bytes)?;
         Ok(Self {
             operation_id,
             sequence,
@@ -147,7 +107,7 @@ impl SystemStreamTrimContinuation {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContinuationWire {
     operation_id: SystemStreamTrimOperationId,
@@ -155,27 +115,37 @@ struct ContinuationWire {
     bytes: Vec<u8>,
 }
 
-impl Serialize for SystemStreamTrimContinuation {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        ContinuationWire {
-            operation_id: self.operation_id.clone(),
-            sequence: self.sequence,
-            bytes: self.bytes.clone(),
-        }
-        .serialize(serializer)
-    }
-}
-
 impl<'de> Deserialize<'de> for SystemStreamTrimContinuation {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = ContinuationWire::deserialize(deserializer)?;
-        Self::try_new(wire.operation_id, wire.sequence, wire.bytes).map_err(D::Error::custom)
+        validate_continuation(wire.sequence, &wire.bytes).map_err(D::Error::custom)?;
+        Ok(Self {
+            operation_id: wire.operation_id,
+            sequence: wire.sequence,
+            bytes: wire.bytes,
+        })
     }
 }
 
+fn validate_continuation(sequence: u64, bytes: &[u8]) -> StorageResult<()> {
+    if sequence == 0 {
+        return Err(StorageError::validation(
+            "system stream trim continuation sequence must be positive",
+        ));
+    }
+    if bytes.is_empty() || bytes.len() > MAX_SYSTEM_STREAM_TRIM_CONTINUATION_BYTES {
+        return Err(StorageError::validation(format!(
+            "system stream trim continuation must contain 1 through {} bytes",
+            MAX_SYSTEM_STREAM_TRIM_CONTINUATION_BYTES
+        )));
+    }
+    Ok(())
+}
+
 /// Provider-neutral bounded logical SystemStream reclamation request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SystemStreamTrimPageRequest {
+    #[serde(skip)]
     operation_id: SystemStreamTrimOperationId,
     scope: SystemStreamScope,
     cutoff_timestamp: TimestampMillis,
@@ -377,29 +347,71 @@ async fn read_trim_receipts<A: StreamAttempt>(
     Ok((current, predecessor))
 }
 
-/// The greatest selected position of each lane, ordered by
-/// `(shard_id, lineage_id)`.
-pub fn retired_frontiers(
-    selected: &[SystemStreamTrimRecord],
+/// The greatest position of each lane, ordered by `(shard_id, lineage_id)`.
+pub fn retired_frontiers<'a>(
+    positions: impl IntoIterator<Item = &'a SystemStreamPosition>,
 ) -> StorageResult<Vec<SystemStreamPosition>> {
     let mut frontiers: Vec<SystemStreamPosition> = Vec::new();
-    for record in selected {
+    for position in positions {
         match frontiers.iter_mut().find(|frontier| {
-            frontier.shard_id() == record.position.shard_id()
-                && frontier.lineage_id() == record.position.lineage_id()
+            frontier.shard_id() == position.shard_id()
+                && frontier.lineage_id() == position.lineage_id()
         }) {
             Some(frontier) => {
-                if precedes_position(frontier, &record.position)? {
-                    *frontier = record.position.clone();
+                if precedes_position(frontier, position)? {
+                    *frontier = position.clone();
                 }
             }
-            None => frontiers.push(record.position.clone()),
+            None => frontiers.push(position.clone()),
         }
     }
     frontiers.sort_by(|left, right| {
         (left.shard_id(), left.lineage_id()).cmp(&(right.shard_id(), right.lineage_id()))
     });
     Ok(frontiers)
+}
+
+/// Raise the system stream's durable retired floors over records that another
+/// owner deletes in this same attempt, so a checkpoint behind a deleted record
+/// reports lost history instead of skipping it. `execute_trim_page` reads the
+/// floors under conflict, so a raise that commits first makes it retry. This
+/// raise reads them only on an adapter without an atomic maximum. Item writes
+/// never read them, and a page read is a read-only attempt.
+///
+/// A floor covers every table in its lineage. The caller must delete only
+/// records outside `SYSTEM_HISTORY_WINDOW_MILLIS`; other tables' records below
+/// the floor committed before them, so they are outside the window too, up to
+/// the clock skew between writers.
+pub async fn raise_system_retired_frontiers<'a, A: StreamAttempt>(
+    attempt: &mut A,
+    deleted: impl IntoIterator<Item = &'a SystemStreamPosition>,
+) -> StorageResult<()> {
+    let frontiers = retired_frontiers(deleted)?;
+    if frontiers.is_empty() {
+        return Ok(());
+    }
+    attempt.raise_system_retired_frontiers(frontiers).await
+}
+
+/// The raise of an adapter without an atomic maximum.
+pub async fn compare_and_raise_frontiers<A: StreamAttempt + ?Sized>(
+    attempt: &mut A,
+    frontiers: Vec<SystemStreamPosition>,
+) -> StorageResult<()> {
+    let retired = attempt.load_system_retired_frontiers(&frontiers).await?;
+    let mut raised = Vec::with_capacity(frontiers.len());
+    for (frontier, retired) in retired.zip(frontiers) {
+        if match &retired {
+            Some(retired) => precedes_position(retired, &frontier)?,
+            None => true,
+        } {
+            raised.push(frontier);
+        }
+    }
+    if raised.is_empty() {
+        return Ok(());
+    }
+    attempt.store_system_retired_frontiers(&raised).await
 }
 
 pub async fn execute_trim_page<A: StreamAttempt>(
@@ -447,7 +459,7 @@ pub async fn execute_trim_page<A: StreamAttempt>(
             .retirement_boundaries()
             .map_err(|_| StorageError::internal("Invalid SystemStream publication frontier"))?;
         let (selected, receipt) = request.select_records(records, more, &boundaries)?;
-        let frontiers = retired_frontiers(&selected)?;
+        let frontiers = retired_frontiers(selected.iter().map(|record| &record.position))?;
         attempt
             .apply_trim_page(&selected, &frontiers, &receipt)
             .await?;
@@ -503,15 +515,6 @@ fn precedes_position(
     Ok(first < second)
 }
 
-#[derive(Serialize)]
-#[serde(deny_unknown_fields)]
-struct RequestWire<'a> {
-    scope: &'a SystemStreamScope,
-    cutoff_timestamp: TimestampMillis,
-    page_limit: usize,
-    continuation: &'a Option<SystemStreamTrimContinuation>,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnedRequestWire {
@@ -519,18 +522,6 @@ struct OwnedRequestWire {
     cutoff_timestamp: TimestampMillis,
     page_limit: usize,
     continuation: Option<SystemStreamTrimContinuation>,
-}
-
-impl Serialize for SystemStreamTrimPageRequest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        RequestWire {
-            scope: &self.scope,
-            cutoff_timestamp: self.cutoff_timestamp,
-            page_limit: self.page_limit,
-            continuation: &self.continuation,
-        }
-        .serialize(serializer)
-    }
 }
 
 impl<'de> Deserialize<'de> for SystemStreamTrimPageRequest {
@@ -630,7 +621,7 @@ impl SystemStreamTrimPageReceipt {
 }
 
 /// Result of one bounded logical SystemStream reclaim transaction.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SystemStreamTrimPageResult {
     operation_id: SystemStreamTrimOperationId,
     reclaimed_records: usize,
@@ -740,25 +731,13 @@ impl SystemStreamTrimPageResult {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResultWire {
     operation_id: SystemStreamTrimOperationId,
     reclaimed_records: usize,
     scanned_records: usize,
     next_continuation: Option<SystemStreamTrimContinuation>,
-}
-
-impl Serialize for SystemStreamTrimPageResult {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        ResultWire {
-            operation_id: self.operation_id.clone(),
-            reclaimed_records: self.reclaimed_records,
-            scanned_records: self.scanned_records,
-            next_continuation: self.next_continuation.clone(),
-        }
-        .serialize(serializer)
-    }
 }
 
 impl<'de> Deserialize<'de> for SystemStreamTrimPageResult {

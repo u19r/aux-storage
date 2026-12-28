@@ -2,8 +2,9 @@ use std::{collections::HashMap, convert::TryFrom, num::NonZeroU64};
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use storage_types::{
-    AttributeValue, HIDDEN_TTL_INDEX_PREFIX, IndexName, ItemKey, StorageError, StorageResult,
-    StoredTableInfo, TableName, TimeToLiveStatus, TimestampMillis, TtlBinding, WireItem,
+    AttributeValue, HIDDEN_TTL_INDEX_PREFIX, IndexName, ItemKey, KeyAttributes, StorageError,
+    StorageResult, StoredTableInfo, TableName, TimeToLiveStatus, TimestampMillis, TtlBinding,
+    WireItem,
 };
 
 use super::{TtlIndexWrite, TtlIndexWriteBatch, TtlMaintenanceCheckpoint, TtlMaintenanceCursor};
@@ -84,11 +85,9 @@ impl PreparedTtlPut {
         let Some(ttl) = ttl.filter(|ttl| ttl.tracks()) else {
             return Ok(Self::Disabled);
         };
-        let key = TtlIndexKey::for_wire_item(table, &ttl.attribute, item)?;
-        let token = match &key {
-            Some(key) => key.token.clone(),
-            None => TtlIndexKeyToken::from_wire_item(table, item)?,
-        };
+        let (seconds, token) = item.ttl_value_and_table_key_token(table, &ttl.attribute)?;
+        let token = TtlIndexKeyToken::from(token);
+        let key = seconds.map(|seconds| TtlIndexKey::new(seconds, token.clone()));
         Ok(Self::NewItem {
             attribute_name: ttl.attribute.clone(),
             token,
@@ -120,13 +119,9 @@ impl PreparedTtlPut {
                 Some(ttl),
             ) if *attribute_name == ttl.attribute => {
                 let old_key = old
-                    .map(|item| item.scalar_attributes(&[attribute_name.as_str()]))
+                    .map(|item| item.ttl_seconds(attribute_name))
                     .transpose()?
-                    .and_then(|values| {
-                        values[0]
-                            .as_deref()
-                            .and_then(|value| value.parse::<i64>().ok())
-                    })
+                    .flatten()
                     .map(|seconds| TtlIndexKey::new(seconds, token.clone()));
                 Ok(TtlIndexWriteBatch::from_keys(old_key, key.clone()))
             }
@@ -498,12 +493,23 @@ impl TtlIndexKeyToken {
         &self,
         table_info: &StoredTableInfo,
     ) -> StorageResult<HashMap<String, AttributeValue>> {
-        let item_key = ItemKey::item_key_from_next_page_token(&self.0, table_info, &None)
+        Ok(Self::decode_key_attributes(&self.0, table_info)?
+            .into_iter()
+            .map(|key| (key.name, key.value))
+            .collect())
+    }
+
+    /// Decode the stored TTL address directly into its Dynamo key fields.
+    pub fn decode_key_attributes(
+        token: &str,
+        table_info: &StoredTableInfo,
+    ) -> StorageResult<KeyAttributes> {
+        let item_key = ItemKey::item_key_from_next_page_token(token, table_info, &None)
             .map_err(|err| {
                 StorageError::internal(&format!("ttl index token decode failed: {err}"))
             })?
             .ok_or_else(|| StorageError::internal("ttl index token missing key data"))?;
-        let mut key_map = HashMap::new();
+        let mut key_map = KeyAttributes::new();
         for element in &table_info.key_schema {
             match element.key_type {
                 storage_types::KeyType::Hash => {
@@ -626,11 +632,8 @@ impl TtlIndexKey {
         ttl_attribute: &str,
         item: &WireItem,
     ) -> StorageResult<Option<Self>> {
-        let value_and_token = item.ttl_value_and_table_key_token(table_info, ttl_attribute)?;
-        let Some((ttl_seconds, token)) = value_and_token else {
-            return Ok(None);
-        };
-        Ok(Some(Self::new(ttl_seconds, token.into())))
+        let (seconds, token) = item.ttl_value_and_table_key_token(table_info, ttl_attribute)?;
+        Ok(seconds.map(|seconds| Self::new(seconds, token.into())))
     }
 }
 

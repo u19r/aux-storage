@@ -167,6 +167,10 @@ pub fn gsi_readiness_from_catalog(
                 table_name: table.table_name.clone(),
                 index_name: index.index_name.clone(),
                 readiness: match bound.phase {
+                    GsiPhase::Allocating => GsiIndexReadiness {
+                        index_status: IndexStatus::Creating,
+                        backfilling: false,
+                    },
                     GsiPhase::Active => GsiIndexReadiness::active(),
                     GsiPhase::Filling | GsiPhase::Building => GsiIndexReadiness::creating(),
                 },

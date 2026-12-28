@@ -2,6 +2,7 @@ mod ambient_source;
 mod catalog_stream_qualification;
 mod common;
 mod constants;
+mod execution_flow;
 mod factory;
 mod imports;
 mod kv_smoke;
@@ -20,6 +21,7 @@ mod queue_dead_letter;
 mod queue_dead_letter_audit;
 #[cfg(test)]
 mod queue_dead_letter_audit_tests;
+mod queue_payload;
 mod queue_visibility;
 mod queue_wake;
 mod queue_wake_audit;
@@ -46,6 +48,9 @@ mod table_recreate_audit_tests;
 mod table_stream_audit;
 #[cfg(test)]
 mod table_stream_audit_tests;
+mod user_stream;
+#[cfg(test)]
+mod user_stream_tests;
 
 #[cfg(test)]
 mod table_atomicity_phases_tests;

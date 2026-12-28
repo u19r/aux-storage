@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    io,
-    str::Utf8Error,
-};
+use std::{collections::HashMap, io, str::Utf8Error};
 
 use http_request::reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use pubsub_provider::{
@@ -25,6 +21,7 @@ pub struct PubsubNotificationSignRequest<'a> {
 }
 
 pub(crate) struct NotificationRenderContext<'a> {
+    pub published_at: TimestampMillis,
     pub request: &'a PublishRequest,
     pub message_id: &'a PubsubMessageId,
     pub subscription: &'a Subscription,
@@ -36,12 +33,13 @@ pub(crate) struct ConfirmationRenderContext<'a> {
     pub topic_arn: &'a TopicArn,
     pub message_id: &'a PubsubMessageId,
     pub token: &'a str,
+    pub sent_at: TimestampMillis,
     pub delivery_config: &'a PubsubDeliveryConfig,
     pub signer: Option<&'a dyn PubsubNotificationSigner>,
 }
 
 pub(crate) fn notification_body(context: NotificationRenderContext<'_>) -> PubsubResult<String> {
-    let timestamp = TimestampMillis::now().to_rfc3339();
+    let timestamp = format_notification_timestamp(context.published_at);
     let signing_cert_url = context
         .delivery_config
         .signing_cert_url
@@ -52,47 +50,32 @@ pub(crate) fn notification_body(context: NotificationRenderContext<'_>) -> Pubsu
         notification_string_to_sign(context.request, context.message_id, &timestamp)
     })?;
 
-    let mut body = String::with_capacity(notification_body_capacity(
-        &context,
-        &timestamp,
-        signing_cert_url,
-        &unsubscribe_url,
-        &signature,
-    ));
-    body.push_str("{\n");
-    append_json_string_field(&mut body, "Type", "Notification", false)?;
-    append_json_string_field(&mut body, "MessageId", context.message_id.as_str(), false)?;
-    append_json_string_field(
-        &mut body,
-        "TopicArn",
-        context.request.topic_arn.as_str(),
-        false,
-    )?;
-    if let Some(subject) = context.request.subject.as_deref() {
-        append_json_string_field(&mut body, "Subject", subject, false)?;
-    }
-    append_json_string_field(&mut body, "Message", &context.request.message, false)?;
-    append_json_string_field(&mut body, "Timestamp", &timestamp, false)?;
-    append_json_string_field(&mut body, "SignatureVersion", "1", false)?;
-    append_json_string_field(&mut body, "Signature", &signature, false)?;
-    append_json_string_field(&mut body, "SigningCertURL", signing_cert_url, false)?;
-    append_json_string_field(
-        &mut body,
-        "UnsubscribeURL",
-        &unsubscribe_url,
-        context.request.message_attributes.is_empty(),
-    )?;
-    if !context.request.message_attributes.is_empty() {
-        body.push_str("  \"MessageAttributes\" : {\n");
-        append_message_attributes(&mut body, &context.request.message_attributes)?;
-        body.push_str("  }\n");
-    }
-    body.push('}');
-    Ok(body)
+    let fields = [
+        ("Type", "Notification"),
+        ("MessageId", context.message_id.as_str()),
+        ("TopicArn", context.request.topic_arn.as_str()),
+    ]
+    .into_iter()
+    .chain(
+        context
+            .request
+            .subject
+            .as_deref()
+            .map(|subject| ("Subject", subject)),
+    )
+    .chain([
+        ("Message", context.request.message.as_str()),
+        ("Timestamp", timestamp.as_str()),
+        ("SignatureVersion", "1"),
+        ("Signature", signature.as_str()),
+        ("SigningCertURL", signing_cert_url),
+        ("UnsubscribeURL", unsubscribe_url.as_str()),
+    ]);
+    render_body(fields, Some(&context.request.message_attributes))
 }
 
 pub(crate) fn confirmation_body(context: ConfirmationRenderContext<'_>) -> PubsubResult<String> {
-    let timestamp = TimestampMillis::now().to_rfc3339();
+    let timestamp = format_notification_timestamp(context.sent_at);
     let signing_cert_url = context
         .delivery_config
         .signing_cert_url
@@ -115,27 +98,22 @@ pub(crate) fn confirmation_body(context: ConfirmationRenderContext<'_>) -> Pubsu
         )
     })?;
 
-    let mut body = String::with_capacity(confirmation_body_capacity(
-        &context,
-        &message,
-        &subscribe_url,
-        &timestamp,
-        signing_cert_url,
-        &signature,
-    ));
-    body.push_str("{\n");
-    append_json_string_field(&mut body, "Type", "SubscriptionConfirmation", false)?;
-    append_json_string_field(&mut body, "MessageId", context.message_id.as_str(), false)?;
-    append_json_string_field(&mut body, "Token", context.token, false)?;
-    append_json_string_field(&mut body, "TopicArn", context.topic_arn.as_str(), false)?;
-    append_json_string_field(&mut body, "Message", &message, false)?;
-    append_json_string_field(&mut body, "SubscribeURL", &subscribe_url, false)?;
-    append_json_string_field(&mut body, "Timestamp", &timestamp, false)?;
-    append_json_string_field(&mut body, "SignatureVersion", "1", false)?;
-    append_json_string_field(&mut body, "Signature", &signature, false)?;
-    append_json_string_field(&mut body, "SigningCertURL", signing_cert_url, true)?;
-    body.push('}');
-    Ok(body)
+    render_body(
+        [
+            ("Type", "SubscriptionConfirmation"),
+            ("MessageId", context.message_id.as_str()),
+            ("Token", context.token),
+            ("TopicArn", context.topic_arn.as_str()),
+            ("Message", message.as_str()),
+            ("SubscribeURL", subscribe_url.as_str()),
+            ("Timestamp", timestamp.as_str()),
+            ("SignatureVersion", "1"),
+            ("Signature", signature.as_str()),
+            ("SigningCertURL", signing_cert_url),
+        ]
+        .into_iter(),
+        None,
+    )
 }
 
 pub(crate) fn notification_headers(
@@ -144,6 +122,16 @@ pub(crate) fn notification_headers(
     request: &PublishRequest,
 ) -> PubsubResult<HeaderMap> {
     let mut headers = base_headers();
+    if let Some(content_type) = subscription
+        .effective_http_policy
+        .as_ref()
+        .and_then(|policy| policy.content_type.as_deref())
+    {
+        insert_header(&mut headers, "content-type", content_type)?;
+    }
+    if subscription.raw_message_delivery {
+        insert_header(&mut headers, "x-amz-sns-rawdelivery", "true")?;
+    }
     insert_header(&mut headers, "x-amz-sns-message-type", "Notification")?;
     insert_header(&mut headers, "x-amz-sns-message-id", message_id.as_str())?;
     insert_header(
@@ -179,18 +167,24 @@ pub(crate) fn notification_string_to_sign(
     message_id: &PubsubMessageId,
     timestamp: &str,
 ) -> String {
-    let mut rendered = String::with_capacity(notification_string_to_sign_capacity(
-        request, message_id, timestamp,
-    ));
-    append_string_to_sign_part(&mut rendered, "Message", request.message.as_str());
-    append_string_to_sign_part(&mut rendered, "MessageId", message_id.as_str());
-    if let Some(subject) = request.subject.as_deref() {
-        append_string_to_sign_part(&mut rendered, "Subject", subject);
-    }
-    append_string_to_sign_part(&mut rendered, "Timestamp", timestamp);
-    append_string_to_sign_part(&mut rendered, "TopicArn", request.topic_arn.as_str());
-    append_string_to_sign_part(&mut rendered, "Type", "Notification");
-    rendered
+    render_string_to_sign(
+        [
+            ("Message", request.message.as_str()),
+            ("MessageId", message_id.as_str()),
+        ]
+        .into_iter()
+        .chain(
+            request
+                .subject
+                .as_deref()
+                .map(|subject| ("Subject", subject)),
+        )
+        .chain([
+            ("Timestamp", timestamp),
+            ("TopicArn", request.topic_arn.as_str()),
+            ("Type", "Notification"),
+        ]),
+    )
 }
 
 pub(crate) fn confirmation_string_to_sign(
@@ -201,22 +195,18 @@ pub(crate) fn confirmation_string_to_sign(
     token: &str,
     topic_arn: &TopicArn,
 ) -> String {
-    let mut rendered = String::with_capacity(confirmation_string_to_sign_capacity(
-        message,
-        message_id,
-        subscribe_url,
-        timestamp,
-        token,
-        topic_arn,
-    ));
-    append_string_to_sign_part(&mut rendered, "Message", message);
-    append_string_to_sign_part(&mut rendered, "MessageId", message_id.as_str());
-    append_string_to_sign_part(&mut rendered, "SubscribeURL", subscribe_url);
-    append_string_to_sign_part(&mut rendered, "Timestamp", timestamp);
-    append_string_to_sign_part(&mut rendered, "Token", token);
-    append_string_to_sign_part(&mut rendered, "TopicArn", topic_arn.as_str());
-    append_string_to_sign_part(&mut rendered, "Type", "SubscriptionConfirmation");
-    rendered
+    render_string_to_sign(
+        [
+            ("Message", message),
+            ("MessageId", message_id.as_str()),
+            ("SubscribeURL", subscribe_url),
+            ("Timestamp", timestamp),
+            ("Token", token),
+            ("TopicArn", topic_arn.as_str()),
+            ("Type", "SubscriptionConfirmation"),
+        ]
+        .into_iter(),
+    )
 }
 
 fn sign(
@@ -236,7 +226,8 @@ fn append_message_attributes(
     body: &mut String,
     message_attributes: &HashMap<String, pubsub_provider::MessageAttribute>,
 ) -> PubsubResult<()> {
-    let attributes: BTreeMap<_, _> = message_attributes.iter().collect();
+    let mut attributes = message_attributes.iter().collect::<Vec<_>>();
+    attributes.sort_unstable_by(|left, right| left.0.cmp(right.0));
     for (index, (name, value)) in attributes.iter().enumerate() {
         let trailing_comma = if index + 1 == attributes.len() {
             ""
@@ -244,34 +235,52 @@ fn append_message_attributes(
             ","
         };
         body.push_str("    ");
-        append_json_string(body, name)?;
-        let data_type = value.data_type();
-        body.push_str(" : {\"Type\":");
-        append_json_string(body, data_type)?;
-        body.push_str(",\"Value\":");
-        append_json_string(body, &value.wire_value())?;
-        body.push('}');
+        append_json_value(body, name)?;
+        body.push_str(" : ");
+        append_json_value(body, value)?;
         body.push_str(trailing_comma);
         body.push('\n');
     }
     Ok(())
 }
 
-fn append_json_string_field(
-    body: &mut String,
-    name: &str,
-    value: &str,
-    final_field: bool,
-) -> PubsubResult<()> {
-    body.push_str("  ");
-    append_json_string(body, name)?;
-    body.push_str(" : ");
-    append_json_string(body, value)?;
-    if !final_field {
-        body.push(',');
+fn render_body<'a>(
+    fields: impl Iterator<Item = (&'static str, &'a str)> + Clone,
+    message_attributes: Option<&HashMap<String, pubsub_provider::MessageAttribute>>,
+) -> PubsubResult<String> {
+    let attributes = message_attributes.filter(|attributes| !attributes.is_empty());
+    // Keep room for ordinary JSON escapes without scanning payloads twice.
+    let capacity = 128
+        + fields
+            .clone()
+            .map(|(name, value)| name.len() + value.len() + 11)
+            .sum::<usize>()
+        + attributes.map_or(0, |attributes| {
+            32 + attributes
+                .iter()
+                .map(|(name, value)| 42 + name.len() + value.byte_len())
+                .sum::<usize>()
+        });
+    let mut body = String::with_capacity(capacity);
+    body.push_str("{\n");
+    let mut fields = fields.peekable();
+    while let Some((name, value)) = fields.next() {
+        body.push_str("  ");
+        append_json_value(&mut body, name)?;
+        body.push_str(" : ");
+        append_json_value(&mut body, value)?;
+        if fields.peek().is_some() || attributes.is_some() {
+            body.push(',');
+        }
+        body.push('\n');
     }
-    body.push('\n');
-    Ok(())
+    if let Some(attributes) = attributes {
+        body.push_str("  \"MessageAttributes\" : {\n");
+        append_message_attributes(&mut body, attributes)?;
+        body.push_str("  }\n");
+    }
+    body.push('}');
+    Ok(body)
 }
 
 fn base_headers() -> HeaderMap {
@@ -334,7 +343,13 @@ fn append_raw_query_pairs<const N: usize>(
     pairs: [(&str, &str); N],
 ) -> PubsubResult<String> {
     Url::parse(base).map_err(PubsubError::storage)?;
-    let mut rendered = String::with_capacity(raw_query_pairs_capacity(base, &pairs));
+    let mut rendered = String::with_capacity(
+        base.len()
+            + pairs
+                .iter()
+                .map(|(name, value)| name.len() + value.len() + 2)
+                .sum::<usize>(),
+    );
     rendered.push_str(base);
     for (index, (name, value)) in pairs.iter().copied().enumerate() {
         let separator = if index == 0 {
@@ -358,118 +373,29 @@ fn append_raw_query_pairs<const N: usize>(
     Ok(rendered)
 }
 
-fn append_json_string(body: &mut String, value: &str) -> PubsubResult<()> {
+fn append_json_value<T: Serialize + ?Sized>(body: &mut String, value: &T) -> PubsubResult<()> {
     value
         .serialize(&mut serde_json::Serializer::new(StringWriter { body }))
         .map_err(PubsubError::storage)
 }
 
-fn append_string_to_sign_part(rendered: &mut String, name: &str, value: &str) {
-    if !rendered.is_empty() {
+fn render_string_to_sign<'a>(
+    fields: impl Iterator<Item = (&'static str, &'a str)> + Clone,
+) -> String {
+    let capacity = fields
+        .clone()
+        .map(|(name, value)| name.len() + value.len() + 2)
+        .sum();
+    let mut rendered = String::with_capacity(capacity);
+    for (name, value) in fields {
+        if !rendered.is_empty() {
+            rendered.push('\n');
+        }
+        rendered.push_str(name);
         rendered.push('\n');
+        rendered.push_str(value);
     }
-    rendered.push_str(name);
-    rendered.push('\n');
-    rendered.push_str(value);
-}
-
-fn notification_body_capacity(
-    context: &NotificationRenderContext<'_>,
-    timestamp: &str,
-    signing_cert_url: &str,
-    unsubscribe_url: &str,
-    signature: &str,
-) -> usize {
-    let request = context.request;
-    let mut capacity = 320
-        + context.message_id.as_str().len()
-        + request.topic_arn.as_str().len()
-        + request.message.len()
-        + timestamp.len()
-        + signature.len()
-        + signing_cert_url.len()
-        + unsubscribe_url.len()
-        + message_attributes_capacity(&request.message_attributes);
-    if let Some(subject) = request.subject.as_deref() {
-        capacity += subject.len() + 18;
-    }
-    capacity
-}
-
-fn confirmation_body_capacity(
-    context: &ConfirmationRenderContext<'_>,
-    message: &str,
-    subscribe_url: &str,
-    timestamp: &str,
-    signing_cert_url: &str,
-    signature: &str,
-) -> usize {
-    360 + context.message_id.as_str().len()
-        + context.token.len()
-        + context.topic_arn.as_str().len()
-        + message.len()
-        + subscribe_url.len()
-        + timestamp.len()
-        + signature.len()
-        + signing_cert_url.len()
-}
-
-fn message_attributes_capacity(
-    message_attributes: &HashMap<String, pubsub_provider::MessageAttribute>,
-) -> usize {
-    if message_attributes.is_empty() {
-        return 0;
-    }
-    32 + message_attributes
-        .iter()
-        .map(|(name, value)| 42 + name.len() + value.byte_len())
-        .sum::<usize>()
-}
-
-fn notification_string_to_sign_capacity(
-    request: &PublishRequest,
-    message_id: &PubsubMessageId,
-    timestamp: &str,
-) -> usize {
-    string_to_sign_part_capacity("Message", request.message.as_str())
-        + string_to_sign_part_capacity("MessageId", message_id.as_str())
-        + request
-            .subject
-            .as_deref()
-            .map(|subject| string_to_sign_part_capacity("Subject", subject))
-            .unwrap_or(0)
-        + string_to_sign_part_capacity("Timestamp", timestamp)
-        + string_to_sign_part_capacity("TopicArn", request.topic_arn.as_str())
-        + string_to_sign_part_capacity("Type", "Notification")
-}
-
-fn confirmation_string_to_sign_capacity(
-    message: &str,
-    message_id: &PubsubMessageId,
-    subscribe_url: &str,
-    timestamp: &str,
-    token: &str,
-    topic_arn: &TopicArn,
-) -> usize {
-    string_to_sign_part_capacity("Message", message)
-        + string_to_sign_part_capacity("MessageId", message_id.as_str())
-        + string_to_sign_part_capacity("SubscribeURL", subscribe_url)
-        + string_to_sign_part_capacity("Timestamp", timestamp)
-        + string_to_sign_part_capacity("Token", token)
-        + string_to_sign_part_capacity("TopicArn", topic_arn.as_str())
-        + string_to_sign_part_capacity("Type", "SubscriptionConfirmation")
-}
-
-fn string_to_sign_part_capacity(name: &str, value: &str) -> usize {
-    name.len() + value.len() + 2
-}
-
-fn raw_query_pairs_capacity(base: &str, pairs: &[(&str, &str)]) -> usize {
-    base.len()
-        + pairs
-            .iter()
-            .map(|(name, value)| 2 + name.len() + value.len())
-            .sum::<usize>()
+    rendered
 }
 
 struct StringWriter<'a> {
@@ -490,4 +416,14 @@ impl io::Write for StringWriter<'_> {
 
 fn invalid_utf8(error: Utf8Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+// SNS uses exactly milliseconds and the UTC Z suffix, including at whole
+// seconds.
+pub(crate) fn format_notification_timestamp(timestamp: TimestampMillis) -> String {
+    let mut formatted = timestamp.to_rfc3339().replace("+00:00", "Z");
+    if !formatted.contains('.') {
+        formatted.insert_str(formatted.len() - 1, ".000");
+    }
+    formatted
 }

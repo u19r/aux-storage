@@ -1,5 +1,5 @@
 use storage_types::{
-    AttributeMap, AttributeValue, AttributeValueLookup, StorageError, StorageResult,
+    AttributeMap, AttributeValue, StorageError, StorageResult,
     condition::{AttributePath, PathElement},
 };
 
@@ -78,16 +78,6 @@ pub(super) fn set_attribute_value(
     set_path_value(item, path.elements(), value)
 }
 
-pub(super) fn get_attribute_value<'a>(
-    item: &'a impl AttributeValueLookup,
-    path: &AttributePath,
-) -> Option<&'a AttributeValue> {
-    if let Some(name) = path.top_level() {
-        return item.get_attribute_value(name);
-    }
-    get_path_value(item, path.elements())
-}
-
 pub(super) fn remove_attribute_value(
     item: &mut AttributeMap,
     path: &AttributePath,
@@ -97,29 +87,6 @@ pub(super) fn remove_attribute_value(
         return Ok(());
     }
     remove_path_value(item, path.elements())
-}
-
-fn get_path_value<'a>(
-    item: &'a impl AttributeValueLookup,
-    path: &[PathElement],
-) -> Option<&'a AttributeValue> {
-    let (first, rest) = path.split_first()?;
-    let PathElement::Name(name) = first else {
-        return None;
-    };
-    let mut value = item.get_attribute_value(name)?;
-    for segment in rest {
-        match (segment, value) {
-            (PathElement::Name(name), AttributeValue::M(map)) => {
-                value = map.get(name)?;
-            }
-            (PathElement::Index(index), AttributeValue::L(list)) => {
-                value = list.get(*index)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(value)
 }
 
 fn set_path_value(
@@ -277,24 +244,12 @@ pub(super) fn require_update_parent(
     item: &AttributeMap,
     path: &AttributePath,
 ) -> StorageResult<()> {
-    let elements = path.elements();
-    let Some((last, parents)) = elements.split_last() else {
+    let Some(last) = path.elements().last() else {
         return Ok(());
     };
-    let Some((PathElement::Name(root), nested)) = parents.split_first() else {
-        return Err(invalid_update_document_path());
-    };
-    let Some(mut value) = item.get_attribute_value(root) else {
-        return Err(invalid_update_document_path());
-    };
-    for segment in nested {
-        value = match (segment, value) {
-            (PathElement::Name(name), AttributeValue::M(map)) => map.get(name),
-            (PathElement::Index(index), AttributeValue::L(list)) => list.get(*index),
-            _ => None,
-        }
+    let value = path
+        .lookup_parent(item)
         .ok_or_else(invalid_update_document_path)?;
-    }
     match (last, value) {
         (PathElement::Name(_), AttributeValue::M(_))
         | (PathElement::Index(_), AttributeValue::L(_)) => Ok(()),

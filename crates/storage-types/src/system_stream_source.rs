@@ -1,7 +1,6 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::{
     SystemStreamContractError, TableName, constants::SYSTEM_STREAM_SOURCE_TABLE_NAME_MAX_BYTES,
@@ -13,8 +12,9 @@ use crate::{
 /// partition, pointer, or provider key.  Its restricted grammar matches the
 /// DynamoDB table-name character set so an ARN or provider path cannot cross
 /// the public SystemStream boundary by accident.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
-#[schema(value_type = String)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(value_type = String))]
 #[serde(try_from = "String", into = "String")]
 pub struct SystemStreamSourceTableName(String);
 

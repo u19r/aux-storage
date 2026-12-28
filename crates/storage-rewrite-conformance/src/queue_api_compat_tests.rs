@@ -2,57 +2,24 @@
 //! selects. Each request goes through the JSON wire decode,
 //! `QueueManager::dispatch`, and the JSON encode, as `storage-api` runs it.
 
-use http_error::HttpApiError;
 use queue::{QueueEndpoint, QueueManager};
-use queue_provider::wire::{
-    QueueProtocol, WireRequestParts, decode_wire_request, encode_error, encode_success,
-};
 use serde_json::{Value, json};
 
-use super::{queue_claim_tests::probed_store, test_support::TestStore};
+use super::{
+    queue_wire_test_support::{BASE_URL, create_named as create, manager, ok, sqs, unique},
+    test_support::TestStore,
+    transaction_test_support::probed_store,
+};
 
-const BASE_URL: &str = "http://aux.test/queue";
-
-/// The manager stamps sends with the system clock, so the store uses it too.
-fn manager(store: &TestStore) -> QueueManager {
-    store.use_system_time();
-    QueueManager::new(store.queue_operations.clone()).with_endpoint(QueueEndpoint {
-        public_base_url: BASE_URL.to_owned(),
-    })
-}
-
-/// One SQS JSON request through decode, dispatch, and encode.
-async fn sqs(manager: &QueueManager, action: &str, body: Value) -> (u16, Value) {
-    let target = format!("AmazonSQS.{action}");
-    let body = body.to_string();
-    let response = match decode_wire_request(WireRequestParts {
-        content_type: Some("application/x-amz-json-1.0"),
-        target: Some(&target),
-        body: body.as_bytes(),
-        queue_url: None,
-    }) {
-        Ok(wire) => match manager.dispatch(wire.request, || {}).await {
-            Ok(response) => encode_success(QueueProtocol::Json, "test", &response),
-            Err(error) => encode_error(QueueProtocol::Json, "test", &HttpApiError::from(error)),
-        },
-        Err(rejection) => encode_error(rejection.protocol, "test", &rejection.error),
-    };
-    let value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-    (response.status, value)
-}
-
-async fn create(manager: &QueueManager, name: &str, extra: Value) -> String {
-    let mut body = json!({ "QueueName": name });
-    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
-        body.extend(extra.clone());
-    }
-    let (status, created) = sqs(manager, "CreateQueue", body).await;
-    assert_eq!(status, 200, "{created}");
-    created["QueueUrl"].as_str().unwrap().to_owned()
-}
-
-fn unique(label: &str) -> String {
-    format!("{label}{}", uuid::Uuid::new_v4().simple())
+/// A public receive with an immediately expired lease can exercise repeated
+/// delivery and redrive without advancing the test clock.
+async fn receive_with_zero_visibility(manager: &QueueManager, url: &str) -> Value {
+    ok(
+        manager,
+        "ReceiveMessage",
+        json!({"QueueUrl": url, "VisibilityTimeout": 0}),
+    )
+    .await
 }
 
 fn assert_missing_queue((status, body): &(u16, Value)) {
@@ -64,27 +31,6 @@ fn assert_missing_queue((status, body): &(u16, Value)) {
     assert!(body.get("Successful").is_none() && body.get("Failed").is_none());
 }
 
-/// W14-L1 and probe 6: a call on a missing queue fails the whole request.
-#[tokio::test]
-async fn given_missing_queue_when_batches_or_delete_are_called_then_whole_request_fails() {
-    let store = TestStore::new().await;
-    let manager = manager(&store);
-    let ghost = format!("{BASE_URL}/000000000000/{}", unique("ghost"));
-
-    let send = json!({"QueueUrl": ghost, "Entries": [
-        {"Id": "a", "MessageBody": "one"}, {"Id": "b", "MessageBody": "two"}]});
-    assert_missing_queue(&sqs(&manager, "SendMessageBatch", send).await);
-    let delete = json!({"QueueUrl": ghost, "Entries": [
-        {"Id": "a", "ReceiptHandle": "AQEB-a"}, {"Id": "b", "ReceiptHandle": "AQEB-b"}]});
-    assert_missing_queue(&sqs(&manager, "DeleteMessageBatch", delete).await);
-    let visibility = json!({"QueueUrl": ghost, "Entries": [
-        {"Id": "a", "ReceiptHandle": "AQEB-a", "VisibilityTimeout": 5},
-        {"Id": "b", "ReceiptHandle": "AQEB-b", "VisibilityTimeout": 5}]});
-    assert_missing_queue(&sqs(&manager, "ChangeMessageVisibilityBatch", visibility).await);
-    assert_missing_queue(&sqs(&manager, "DeleteQueue", json!({"QueueUrl": ghost})).await);
-    store.finish().await;
-}
-
 /// W14-L2 and probe 7: no names select nothing; an unknown name is
 /// `InvalidAttributeName`.
 #[tokio::test]
@@ -94,19 +40,19 @@ async fn given_queue_with_messages_when_attributes_are_selected_then_only_named_
     let url = create(&manager, &unique("orders"), json!({})).await;
     for body in ["one", "two", "three"] {
         let sent = json!({"QueueUrl": url, "MessageBody": body});
-        assert_eq!(sqs(&manager, "SendMessage", sent).await.0, 200);
+        ok(&manager, "SendMessage", sent).await;
     }
 
     let (status, none) = sqs(&manager, "GetQueueAttributes", json!({"QueueUrl": url})).await;
     assert_eq!((status, &none), (200, &json!({})));
     let empty = json!({"QueueUrl": url, "AttributeNames": []});
-    assert_eq!(sqs(&manager, "GetQueueAttributes", empty).await.1, none);
+    assert_eq!(ok(&manager, "GetQueueAttributes", empty).await, none);
     // The fixture clock can differ from the send time, so count every state.
     let count = json!({"QueueUrl": url, "AttributeNames": [
         "ApproximateNumberOfMessages",
         "ApproximateNumberOfMessagesDelayed",
         "ApproximateNumberOfMessagesNotVisible"]});
-    let (_, counted) = sqs(&manager, "GetQueueAttributes", count).await;
+    let counted = ok(&manager, "GetQueueAttributes", count).await;
     let total = counted["Attributes"]
         .as_object()
         .unwrap()
@@ -143,11 +89,11 @@ async fn given_three_queues_when_listed_two_at_a_time_then_token_continues_the_l
     assert_eq!(page["QueueUrls"], json!(urls[..2]));
     let token = page["NextToken"].as_str().expect("NextToken").to_owned();
     let second = json!({"QueueNamePrefix": prefix, "MaxResults": 2, "NextToken": token});
-    let (_, page) = sqs(&manager, "ListQueues", second).await;
+    let page = ok(&manager, "ListQueues", second).await;
     assert_eq!(page["QueueUrls"], json!(urls[2..]));
     assert!(page.get("NextToken").is_none(), "{page}");
     let unbounded = json!({"QueueNamePrefix": prefix});
-    let (_, page) = sqs(&manager, "ListQueues", unbounded).await;
+    let page = ok(&manager, "ListQueues", unbounded).await;
     assert_eq!(page["QueueUrls"], json!(urls));
     assert!(page.get("NextToken").is_none(), "{page}");
 
@@ -189,16 +135,11 @@ async fn given_attribute_and_list_requests_when_measured_then_native_calls_stay_
         json!({"QueueUrl": url, "AttributeNames": ["All"]}),
     ] {
         probe.reset();
-        assert_eq!(sqs(&manager, "GetQueueAttributes", body).await.0, 200);
+        ok(&manager, "GetQueueAttributes", body).await;
         calls.push(probe.calls());
     }
     probe.reset();
-    assert_eq!(
-        sqs(&manager, "ListQueues", json!({"MaxResults": 5}))
-            .await
-            .0,
-        200
-    );
+    ok(&manager, "ListQueues", json!({"MaxResults": 5})).await;
     let list_calls = probe.calls();
     eprintln!("native calls: attributes none/named/All = {calls:?}, ListQueues = {list_calls}");
     assert_eq!(calls[0], calls[1]);
@@ -238,13 +179,13 @@ async fn given_terraform_attributes_when_queue_is_created_then_they_read_back_un
     assert_eq!(created.len(), 10, "{created}");
     assert_eq!(attributes["LastModifiedTimestamp"], created);
     let sse = json!({"QueueUrl": plain, "AttributeNames": ["SqsManagedSseEnabled"]});
-    let (_, plain_read) = sqs(&manager, "GetQueueAttributes", sse).await;
+    let plain_read = ok(&manager, "GetQueueAttributes", sse).await;
     assert_eq!(plain_read["Attributes"]["SqsManagedSseEnabled"], "true");
 
     let removal = json!({"QueueUrl": url, "Attributes": {"Policy": ""}});
-    assert_eq!(sqs(&manager, "SetQueueAttributes", removal).await.0, 200);
+    ok(&manager, "SetQueueAttributes", removal).await;
     let policy_read = json!({"QueueUrl": url, "AttributeNames": ["Policy"]});
-    let (_, read) = sqs(&manager, "GetQueueAttributes", policy_read).await;
+    let read = ok(&manager, "GetQueueAttributes", policy_read).await;
     assert_eq!(read, json!({}));
     store.finish().await;
 }
@@ -259,9 +200,9 @@ async fn given_parameters_that_aws_accepts_or_rejects_when_sent_then_aux_answers
     let url = create(&manager, &name, json!({})).await;
 
     let receive = json!({"QueueUrl": url, "ReceiveRequestAttemptId": "r1"});
-    assert_eq!(sqs(&manager, "ReceiveMessage", receive).await.0, 200);
+    ok(&manager, "ReceiveMessage", receive).await;
     let group = json!({"QueueUrl": url, "MessageBody": "x", "MessageGroupId": "g1"});
-    assert_eq!(sqs(&manager, "SendMessage", group).await.0, 200);
+    ok(&manager, "SendMessage", group).await;
     let dedup = json!({"QueueUrl": url, "MessageBody": "x", "MessageDeduplicationId": "d"});
     let (status, error) = sqs(&manager, "SendMessage", dedup).await;
     assert_eq!(status, 400);
@@ -280,12 +221,10 @@ async fn given_parameters_that_aws_accepts_or_rejects_when_sent_then_aux_answers
         assert_eq!(error["__type"], "com.amazonaws.sqs#InvalidAttributeName");
         assert_eq!(error["message"], expected);
     }
-    for (attribute, value) in [
-        ("RedriveAllowPolicy", r#"{"redrivePermission":"allowAll"}"#),
-        ("FifoQueue", "true"),
-    ] {
+    for (attribute, value) in [("FifoQueue", "true")] {
         let set = json!({"QueueUrl": url, "Attributes": {attribute: value}});
-        let (_, error) = sqs(&manager, "SetQueueAttributes", set).await;
+        let (status, error) = sqs(&manager, "SetQueueAttributes", set).await;
+        assert_eq!(status, 400, "{error}");
         assert_eq!(
             error["__type"],
             "com.amazon.coral.service#InvalidParameterValueException"
@@ -294,7 +233,7 @@ async fn given_parameters_that_aws_accepts_or_rejects_when_sent_then_aux_answers
     let owner = json!({"QueueName": name, "QueueOwnerAWSAccountId": "111111111111"});
     assert_missing_queue(&sqs(&manager, "GetQueueUrl", owner).await);
     let own = json!({"QueueName": name, "QueueOwnerAWSAccountId": "000000000000"});
-    assert_eq!(sqs(&manager, "GetQueueUrl", own).await.0, 200);
+    ok(&manager, "GetQueueUrl", own).await;
     store.finish().await;
 }
 
@@ -315,16 +254,11 @@ async fn given_terraform_sequence_when_applied_and_destroyed_then_every_value_re
     let url = create(&manager, &name, json!({"Attributes": sent})).await;
 
     let all = json!({"QueueUrl": url, "AttributeNames": ["All"]});
-    let (_, read) = sqs(&manager, "GetQueueAttributes", all).await;
+    let read = ok(&manager, "GetQueueAttributes", all).await;
     for (attribute, value) in sent.as_object().unwrap() {
         assert_eq!(&read["Attributes"][attribute], value, "{attribute}");
     }
-    assert_eq!(
-        sqs(&manager, "DeleteQueue", json!({"QueueUrl": url}))
-            .await
-            .0,
-        200
-    );
+    ok(&manager, "DeleteQueue", json!({"QueueUrl": url})).await;
     assert_missing_queue(&sqs(&manager, "GetQueueUrl", json!({"QueueName": name})).await);
     store.finish().await;
 }
@@ -338,9 +272,9 @@ async fn given_expired_handle_not_received_again_when_used_then_visibility_and_d
     let manager = manager(&store);
     let url = create(&manager, &unique("expired"), json!({})).await;
     let sent = json!({"QueueUrl": url, "MessageBody": "x"});
-    assert_eq!(sqs(&manager, "SendMessage", sent).await.0, 200);
+    ok(&manager, "SendMessage", sent).await;
     let receive = json!({"QueueUrl": url, "VisibilityTimeout": 0});
-    let (_, received) = sqs(&manager, "ReceiveMessage", receive.clone()).await;
+    let received = ok(&manager, "ReceiveMessage", receive.clone()).await;
     let handle = received["Messages"][0]["ReceiptHandle"]
         .as_str()
         .unwrap()
@@ -349,7 +283,7 @@ async fn given_expired_handle_not_received_again_when_used_then_visibility_and_d
     let hide = json!({"QueueUrl": url, "ReceiptHandle": handle, "VisibilityTimeout": 5});
     let (status, body) = sqs(&manager, "ChangeMessageVisibility", hide).await;
     assert_eq!(status, 200, "{body}");
-    let (_, hidden) = sqs(&manager, "ReceiveMessage", receive).await;
+    let hidden = ok(&manager, "ReceiveMessage", receive).await;
     assert!(
         hidden
             .get("Messages")
@@ -357,9 +291,9 @@ async fn given_expired_handle_not_received_again_when_used_then_visibility_and_d
         "{hidden}"
     );
     let delete = json!({"QueueUrl": url, "ReceiptHandle": handle});
-    assert_eq!(sqs(&manager, "DeleteMessage", delete).await.0, 200);
+    ok(&manager, "DeleteMessage", delete).await;
     let counts = json!({"QueueUrl": url, "AttributeNames": ["All"]});
-    let (_, read) = sqs(&manager, "GetQueueAttributes", counts).await;
+    let read = ok(&manager, "GetQueueAttributes", counts).await;
     for name in [
         "ApproximateNumberOfMessages",
         "ApproximateNumberOfMessagesNotVisible",
@@ -392,7 +326,7 @@ async fn given_trace_header_when_sent_then_receive_returns_it() {
     );
     let batch = json!({"QueueUrl": url, "Entries": [{"Id": "a", "MessageBody": "y",
         "MessageSystemAttributes": trace("Root=1-def")}]});
-    let (_, batch) = sqs(&manager, "SendMessageBatch", batch).await;
+    let batch = ok(&manager, "SendMessageBatch", batch).await;
     assert!(
         batch["Successful"][0]["MD5OfMessageSystemAttributes"].is_string(),
         "{batch}"
@@ -439,25 +373,25 @@ async fn given_queue_tags_when_tagged_untagged_and_recreated_then_the_merged_set
     let list = || json!({"QueueUrl": url});
 
     let tag = json!({"QueueUrl": url, "Tags": {"b": "2"}});
-    assert_eq!(sqs(&manager, "TagQueue", tag).await.0, 200);
+    ok(&manager, "TagQueue", tag).await;
     let untag = json!({"QueueUrl": url, "TagKeys": ["a", "unknown"]});
-    assert_eq!(sqs(&manager, "UntagQueue", untag).await.0, 200);
-    let (_, tags) = sqs(&manager, "ListQueueTags", list()).await;
+    ok(&manager, "UntagQueue", untag).await;
+    let tags = ok(&manager, "ListQueueTags", list()).await;
     assert_eq!(tags, json!({"Tags": {"b": "2"}}));
 
     // CreateQueue of the existing queue with the same tags keeps them; other
     // tags are a name clash.
     let again = json!({"QueueName": name, "tags": {"b": "2"}});
-    assert_eq!(sqs(&manager, "CreateQueue", again).await.0, 200);
+    ok(&manager, "CreateQueue", again).await;
     let different = json!({"QueueName": name, "tags": {"c": "3"}});
     assert_eq!(sqs(&manager, "CreateQueue", different).await.0, 400);
-    assert_eq!(sqs(&manager, "ListQueueTags", list()).await.1, tags);
+    assert_eq!(ok(&manager, "ListQueueTags", list()).await, tags);
 
     let many = (0..49)
         .map(|index| (format!("k{index}"), json!("v")))
         .collect::<serde_json::Map<_, _>>();
     let fill = json!({"QueueUrl": url, "Tags": many});
-    assert_eq!(sqs(&manager, "TagQueue", fill).await.0, 200);
+    ok(&manager, "TagQueue", fill).await;
     let over = json!({"QueueUrl": url, "Tags": {"new": "x"}});
     let (status, error) = sqs(&manager, "TagQueue", over).await;
     assert_eq!(status, 400, "{error}");
@@ -465,12 +399,12 @@ async fn given_queue_tags_when_tagged_untagged_and_recreated_then_the_merged_set
         error["__type"],
         "com.amazon.coral.service#InvalidParameterValueException"
     );
-    let (_, kept) = sqs(&manager, "ListQueueTags", list()).await;
+    let kept = ok(&manager, "ListQueueTags", list()).await;
     assert_eq!(kept["Tags"].as_object().unwrap().len(), 50);
 
     let capital = unique("capital");
     let capital_url = create(&manager, &capital, json!({"Tags": {"env": "dev"}})).await;
-    let (_, none) = sqs(&manager, "ListQueueTags", json!({"QueueUrl": capital_url})).await;
+    let none = ok(&manager, "ListQueueTags", json!({"QueueUrl": capital_url})).await;
     assert_eq!(none, json!({}));
     let ghost = json!({"QueueUrl": format!("{BASE_URL}/000000000000/{}", unique("ghost"))});
     assert_missing_queue(&sqs(&manager, "ListQueueTags", ghost.clone()).await);
@@ -493,7 +427,7 @@ async fn given_tags_or_trace_header_when_measured_then_native_calls_do_not_grow(
     let url = create(&manager, &unique("send"), json!({})).await;
     // Unmeasured warm-up: both measured sends then run with a catalog hint.
     let warm = json!({"QueueUrl": url, "MessageBody": "warm"});
-    assert_eq!(sqs(&manager, "SendMessage", warm).await.0, 200);
+    ok(&manager, "SendMessage", warm).await;
     for extra in [
         json!({}),
         json!({"MessageSystemAttributes": trace("Root=1-abc")}),
@@ -503,7 +437,7 @@ async fn given_tags_or_trace_header_when_measured_then_native_calls_do_not_grow(
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         probe.reset();
-        assert_eq!(sqs(&manager, "SendMessage", body).await.0, 200);
+        ok(&manager, "SendMessage", body).await;
         calls.push(probe.calls());
     }
     eprintln!("native calls: create plain/tags, send plain/trace = {calls:?}");
@@ -540,14 +474,14 @@ async fn given_queue_created_on_one_node_when_another_base_url_uses_it_then_it_i
     {
         let body = format!("m{index}");
         let sent = json!({"QueueUrl": address, "MessageBody": body});
-        assert_eq!(sqs(&node_b, "SendMessage", sent).await.0, 200);
+        ok(&node_b, "SendMessage", sent).await;
         let receive = json!({"QueueUrl": address, "WaitTimeSeconds": 1});
         let (status, received) = sqs(&node_b, "ReceiveMessage", receive).await;
         assert_eq!(status, 200, "{received}");
         assert_eq!(received["Messages"][0]["Body"], body.as_str());
         let handle = received["Messages"][0]["ReceiptHandle"].clone();
         let delete = json!({"QueueUrl": address, "ReceiptHandle": handle});
-        assert_eq!(sqs(&node_b, "DeleteMessage", delete).await.0, 200);
+        ok(&node_b, "DeleteMessage", delete).await;
     }
     let foreign = format!("http://10.0.0.6:3001/queue/999999999999/{name}");
     assert_missing_queue(&sqs(&node_b, "GetQueueAttributes", json!({"QueueUrl": foreign})).await);
@@ -557,13 +491,8 @@ async fn given_queue_created_on_one_node_when_another_base_url_uses_it_then_it_i
         public_base_url: "https://sqs.aux.example".to_owned(),
     });
     let attributes = json!({"QueueUrl": url_a, "AttributeNames": ["QueueArn"]});
-    assert_eq!(sqs(&moved, "GetQueueAttributes", attributes).await.0, 200);
-    assert_eq!(
-        sqs(&moved, "DeleteQueue", json!({"QueueUrl": url_b}))
-            .await
-            .0,
-        200
-    );
+    ok(&moved, "GetQueueAttributes", attributes).await;
+    ok(&moved, "DeleteQueue", json!({"QueueUrl": url_b})).await;
     assert_missing_queue(&sqs(&node_a, "GetQueueAttributes", json!({"QueueUrl": url_a})).await);
     store.finish().await;
 }
@@ -586,5 +515,582 @@ async fn given_existing_queue_when_created_with_default_values_then_it_is_the_sa
         body["__type"], "com.amazonaws.sqs#QueueNameExists",
         "{body}"
     );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_destination_allow_policy_when_sources_attach_then_only_permitted_new_assignments_are_stored()
+ {
+    let store = TestStore::new().await;
+    let manager = manager(&store);
+    let target = create(&manager, &unique("allow_target"), json!({})).await;
+    let absent = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": target, "AttributeNames": ["RedriveAllowPolicy"]}),
+    )
+    .await;
+    assert_eq!(absent, json!({}));
+    let attrs = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": target, "AttributeNames": ["QueueArn"]}),
+    )
+    .await;
+    let target_arn = attrs["Attributes"]["QueueArn"].as_str().unwrap();
+    let source_name = unique("allowed_source");
+    let source_arn =
+        queue_provider::QueueArn::of(&storage_types::MessagingIdentity::default(), &source_name)
+            .to_string();
+    let allow =
+        json!({"redrivePermission": "byQueue", "sourceQueueArns": [source_arn]}).to_string();
+    ok(
+        &manager,
+        "SetQueueAttributes",
+        json!({"QueueUrl": target, "Attributes": {"RedriveAllowPolicy": allow}}),
+    )
+    .await;
+    let policy = json!({"deadLetterTargetArn": target_arn, "maxReceiveCount": 3}).to_string();
+    let source = create(
+        &manager,
+        &source_name,
+        json!({"Attributes": {"RedrivePolicy": policy}}),
+    )
+    .await;
+    let denied_name = unique("denied_source");
+    let (status, denied) = sqs(
+        &manager,
+        "CreateQueue",
+        json!({"QueueName": denied_name, "Attributes": {"RedrivePolicy": policy}}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        denied["__type"],
+        "com.amazon.coral.service#InvalidParameterValueException"
+    );
+    assert!(
+        denied["message"]
+            .as_str()
+            .unwrap()
+            .contains("dead-letter queue's RedriveAllowPolicy")
+    );
+    assert_missing_queue(&sqs(&manager, "GetQueueUrl", json!({"QueueName": denied_name})).await);
+    let other = create(
+        &manager,
+        &unique("existing_denied"),
+        json!({"Attributes": {"DelaySeconds": "1"}}),
+    )
+    .await;
+    assert_eq!(
+        sqs(
+            &manager,
+            "SetQueueAttributes",
+            json!({"QueueUrl": other, "Attributes": {"RedrivePolicy": policy, "DelaySeconds": "9"}})
+        )
+        .await
+        .0,
+        400
+    );
+    let unchanged = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": other, "AttributeNames": ["RedrivePolicy", "DelaySeconds"]}),
+    )
+    .await;
+    assert_eq!(unchanged, json!({"Attributes": {"DelaySeconds": "1"}}));
+    let listed = ok(
+        &manager,
+        "ListDeadLetterSourceQueues",
+        json!({"QueueUrl": target}),
+    )
+    .await;
+    assert_eq!(listed, json!({"queueUrls": [source]}));
+    ok(&manager, "SetQueueAttributes", json!({"QueueUrl": target, "Attributes": {"RedriveAllowPolicy": "{\"redrivePermission\":\"denyAll\"}"}})).await;
+    let updated_policy =
+        json!({"deadLetterTargetArn": target_arn, "maxReceiveCount": 2}).to_string();
+    assert_eq!(
+        sqs(
+            &manager,
+            "SetQueueAttributes",
+            json!({"QueueUrl": source, "Attributes": {"RedrivePolicy": updated_policy}})
+        )
+        .await
+        .0,
+        400
+    );
+    let retained = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": source, "AttributeNames": ["RedrivePolicy"]}),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(retained["Attributes"]["RedrivePolicy"].as_str().unwrap())
+            .unwrap(),
+        serde_json::from_str::<Value>(&policy).unwrap()
+    );
+    assert_eq!(
+        create(
+            &manager,
+            &source_name,
+            json!({"Attributes": {"RedrivePolicy": policy}})
+        )
+        .await,
+        source
+    );
+    let listed = ok(
+        &manager,
+        "ListDeadLetterSourceQueues",
+        json!({"QueueUrl": target}),
+    )
+    .await;
+    assert_eq!(listed, json!({"queueUrls": [source]}));
+    ok(
+        &manager,
+        "SetQueueAttributes",
+        json!({"QueueUrl": source, "Attributes": {"RedrivePolicy": ""}}),
+    )
+    .await;
+    assert_eq!(
+        sqs(
+            &manager,
+            "SetQueueAttributes",
+            json!({"QueueUrl": source, "Attributes": {"RedrivePolicy": policy}})
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        ok(
+            &manager,
+            "ListDeadLetterSourceQueues",
+            json!({"QueueUrl": target})
+        )
+        .await,
+        json!({})
+    );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_allow_policy_validation_when_changed_then_invalid_or_foreign_sources_preserve_previous_attributes()
+ {
+    let store = TestStore::new().await;
+    let manager = manager(&store);
+    let target = create(
+        &manager,
+        &unique("allow_validation"),
+        json!({"Attributes": {"RedriveAllowPolicy": "{\"redrivePermission\":\"allowAll\"}"}}),
+    )
+    .await;
+    let explicit_default = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": target, "AttributeNames": ["RedriveAllowPolicy"]}),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            explicit_default["Attributes"]["RedriveAllowPolicy"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        json!({"redrivePermission": "allowAll"})
+    );
+    let good = json!({"redrivePermission": "byQueue", "sourceQueueArns": (0..10).map(|index| format!("arn:aws:sqs:us-east-1:000000000000:source{index}")).collect::<Vec<_>>()});
+    ok(
+        &manager,
+        "SetQueueAttributes",
+        json!({"QueueUrl": target, "Attributes": {"RedriveAllowPolicy": good.to_string()}}),
+    )
+    .await;
+    let invalid: Value = serde_json::from_str(include_str!(
+        "../fixtures/sqs_redrive_allow_policy_rejections.json"
+    ))
+    .unwrap();
+    for example in invalid.as_array().unwrap() {
+        let policy = example["policy"].to_string();
+        let (status, error) = sqs(
+            &manager,
+            "SetQueueAttributes",
+            json!({"QueueUrl": target, "Attributes": {
+                "RedriveAllowPolicy": policy, "DelaySeconds": "7"
+            }}),
+        )
+        .await;
+        assert_eq!(status, 400, "{}: {error}", example["case"]);
+        assert_eq!(error["__type"], example["type"], "{}", example["case"]);
+    }
+    let attributes = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": target, "AttributeNames": ["RedriveAllowPolicy", "DelaySeconds"]}),
+    )
+    .await;
+    assert_eq!(attributes["Attributes"]["DelaySeconds"], "0");
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            attributes["Attributes"]["RedriveAllowPolicy"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        good
+    );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_combined_self_assignment_and_deny_policy_when_set_then_neither_attribute_is_written()
+{
+    let store = TestStore::new().await;
+    let manager = manager(&store);
+    let source_name = unique("self_permission");
+    let source = create(&manager, &source_name, json!({})).await;
+    let source_arn =
+        queue_provider::QueueArn::of(&storage_types::MessagingIdentity::default(), &source_name)
+            .to_string();
+    let policy = json!({"deadLetterTargetArn": source_arn, "maxReceiveCount": 3}).to_string();
+    let (status, _) = sqs(&manager, "SetQueueAttributes", json!({"QueueUrl": source, "Attributes": {"RedrivePolicy": policy, "RedriveAllowPolicy": "{\"redrivePermission\":\"denyAll\"}"}})).await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        ok(
+            &manager,
+            "GetQueueAttributes",
+            json!({"QueueUrl": source, "AttributeNames": ["RedrivePolicy", "RedriveAllowPolicy"]})
+        )
+        .await,
+        json!({})
+    );
+    ok(
+        &manager,
+        "SetQueueAttributes",
+        json!({"QueueUrl": source, "Attributes": {"RedrivePolicy": policy}}),
+    )
+    .await;
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_persisted_destination_denial_when_restarted_and_recreated_then_messages_stay_until_allow_all_is_restored()
+ {
+    let store = TestStore::new_durable().await;
+    let manager = QueueManager::new(store.queue_operations.clone()).with_endpoint(QueueEndpoint {
+        public_base_url: BASE_URL.to_owned(),
+    });
+    let target_name = unique("allow_restart_target");
+    let target = create(&manager, &target_name, json!({})).await;
+    let attrs = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": target, "AttributeNames": ["QueueArn"]}),
+    )
+    .await;
+    let target_arn = attrs["Attributes"]["QueueArn"].as_str().unwrap().to_owned();
+    let policy = json!({"deadLetterTargetArn": target_arn, "maxReceiveCount": 1}).to_string();
+    let source = create(
+        &manager,
+        &unique("allow_restart_source"),
+        json!({"Attributes": {"RedrivePolicy": policy}}),
+    )
+    .await;
+    ok(
+        &manager,
+        "SendMessage",
+        json!({"QueueUrl": source, "MessageBody": "retained-source"}),
+    )
+    .await;
+    store.set_time(storage_types::TimestampMillis::now());
+    let first = receive_with_zero_visibility(&manager, &source).await;
+    assert_eq!(first["Messages"][0]["Body"], "retained-source");
+    let deny = "{\"redrivePermission\":\"denyAll\"}";
+    ok(
+        &manager,
+        "SetQueueAttributes",
+        json!({"QueueUrl": target, "Attributes": {"RedriveAllowPolicy": deny}}),
+    )
+    .await;
+    drop(manager);
+    let store = store.reopen().await;
+    let manager = QueueManager::new(store.queue_operations.clone()).with_endpoint(QueueEndpoint {
+        public_base_url: BASE_URL.to_owned(),
+    });
+    let persisted = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": target, "AttributeNames": ["RedriveAllowPolicy"]}),
+    )
+    .await;
+    assert_eq!(persisted["Attributes"]["RedriveAllowPolicy"], deny);
+    assert_eq!(
+        sqs(
+            &manager,
+            "CreateQueue",
+            json!({"QueueName": unique("restart_denied"), "Attributes": {"RedrivePolicy": policy}})
+        )
+        .await
+        .0,
+        400
+    );
+    ok(&manager, "DeleteQueue", json!({"QueueUrl": target})).await;
+    let missing_target = receive_with_zero_visibility(&manager, &source).await;
+    assert_eq!(missing_target["Messages"][0]["Body"], "retained-source");
+    store.advance_time(std::time::Duration::from_secs(60));
+    let target = create(
+        &manager,
+        &target_name,
+        json!({"Attributes": {"RedriveAllowPolicy": deny}}),
+    )
+    .await;
+    let listed = ok(
+        &manager,
+        "ListDeadLetterSourceQueues",
+        json!({"QueueUrl": target}),
+    )
+    .await;
+    assert_eq!(listed, json!({"queueUrls": [source]}));
+    assert_eq!(sqs(&manager, "CreateQueue", json!({"QueueName": unique("recreated_denied"), "Attributes": {"RedrivePolicy": policy}})).await.0, 400);
+    for _ in 0..4 {
+        let retained = receive_with_zero_visibility(&manager, &source).await;
+        assert_eq!(retained["Messages"][0]["Body"], "retained-source");
+        assert_eq!(
+            retained["Messages"][0]["MessageId"],
+            first["Messages"][0]["MessageId"]
+        );
+    }
+    assert_eq!(
+        receive_with_zero_visibility(&manager, &target).await,
+        json!({})
+    );
+    ok(&manager, "SetQueueAttributes", json!({"QueueUrl": target, "Attributes": {"RedriveAllowPolicy": "{\"redrivePermission\":\"allowAll\"}"}})).await;
+    assert_eq!(
+        receive_with_zero_visibility(&manager, &source).await,
+        json!({})
+    );
+    let moved = receive_with_zero_visibility(&manager, &target).await;
+    assert_eq!(moved["Messages"][0]["Body"], "retained-source");
+    assert_eq!(
+        moved["Messages"][0]["MessageId"],
+        first["Messages"][0]["MessageId"]
+    );
+    drop(manager);
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_allow_to_deny_racing_attachment_when_both_complete_then_source_policy_matches_the_accepted_result()
+ {
+    let store = TestStore::new().await;
+    let manager = manager(&store);
+    let target = create(&manager, &unique("racing_allow_target"), json!({})).await;
+    let attrs = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": target, "AttributeNames": ["QueueArn"]}),
+    )
+    .await;
+    let policy =
+        json!({"deadLetterTargetArn": attrs["Attributes"]["QueueArn"], "maxReceiveCount": 3})
+            .to_string();
+    let source_name = unique("racing_allow_source");
+    let (denied, attached) = tokio::join!(
+        sqs(
+            &manager,
+            "SetQueueAttributes",
+            json!({"QueueUrl": target, "Attributes": {"RedriveAllowPolicy": "{\"redrivePermission\":\"denyAll\"}"}})
+        ),
+        sqs(
+            &manager,
+            "CreateQueue",
+            json!({"QueueName": source_name, "Attributes": {"RedrivePolicy": policy}})
+        ),
+    );
+    assert_eq!(denied.0, 200);
+    let listed = ok(
+        &manager,
+        "ListDeadLetterSourceQueues",
+        json!({"QueueUrl": target}),
+    )
+    .await;
+    if attached.0 == 200 {
+        assert_eq!(listed, json!({"queueUrls": [attached.1["QueueUrl"]]}));
+        let stored = ok(
+            &manager,
+            "GetQueueAttributes",
+            json!({"QueueUrl": attached.1["QueueUrl"], "AttributeNames": ["RedrivePolicy"]}),
+        )
+        .await;
+        assert!(stored["Attributes"]["RedrivePolicy"].is_string());
+    } else {
+        assert_eq!(attached.0, 400, "{}", attached.1);
+        assert_eq!(listed, json!({}));
+        assert_missing_queue(
+            &sqs(&manager, "GetQueueUrl", json!({"QueueName": source_name})).await,
+        );
+    }
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_already_attached_sources_when_by_queue_permission_changes_then_only_listed_source_moves()
+ {
+    let store = TestStore::new().await;
+    let manager = QueueManager::new(store.queue_operations.clone()).with_endpoint(QueueEndpoint {
+        public_base_url: BASE_URL.to_owned(),
+    });
+    let target = create(&manager, &unique("by_queue_data_target"), json!({})).await;
+    let target_attrs = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": target, "AttributeNames": ["QueueArn"]}),
+    )
+    .await;
+    let policy = json!({"deadLetterTargetArn": target_attrs["Attributes"]["QueueArn"], "maxReceiveCount": 1}).to_string();
+    let allowed = create(
+        &manager,
+        &unique("by_queue_data_allowed"),
+        json!({"Attributes": {"RedrivePolicy": policy}}),
+    )
+    .await;
+    let denied = create(
+        &manager,
+        &unique("by_queue_data_denied"),
+        json!({"Attributes": {"RedrivePolicy": policy}}),
+    )
+    .await;
+    let source_attrs = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": allowed, "AttributeNames": ["QueueArn"]}),
+    )
+    .await;
+    let permission = json!({"redrivePermission": "byQueue", "sourceQueueArns": [source_attrs["Attributes"]["QueueArn"]]}).to_string();
+    ok(
+        &manager,
+        "SetQueueAttributes",
+        json!({"QueueUrl": target, "Attributes": {"RedriveAllowPolicy": permission}}),
+    )
+    .await;
+    for (url, body) in [(&allowed, "listed-body"), (&denied, "unlisted-body")] {
+        ok(
+            &manager,
+            "SendMessage",
+            json!({"QueueUrl": url, "MessageBody": body}),
+        )
+        .await;
+    }
+    store.set_time(storage_types::TimestampMillis::now());
+    assert_eq!(
+        receive_with_zero_visibility(&manager, &allowed).await["Messages"][0]["Body"],
+        "listed-body"
+    );
+    assert_eq!(
+        receive_with_zero_visibility(&manager, &allowed).await,
+        json!({})
+    );
+    for _ in 0..4 {
+        assert_eq!(
+            receive_with_zero_visibility(&manager, &denied).await["Messages"][0]["Body"],
+            "unlisted-body"
+        );
+    }
+    let moved = ok(
+        &manager,
+        "ReceiveMessage",
+        json!({"QueueUrl": target, "VisibilityTimeout": 30}),
+    )
+    .await;
+    assert_eq!(moved["Messages"].as_array().unwrap().len(), 1);
+    assert_eq!(moved["Messages"][0]["Body"], "listed-body");
+    let stored = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": denied, "AttributeNames": ["RedrivePolicy"]}),
+    )
+    .await;
+    assert!(stored["Attributes"]["RedrivePolicy"].is_string());
+    let listed = ok(
+        &manager,
+        "ListDeadLetterSourceQueues",
+        json!({"QueueUrl": target}),
+    )
+    .await;
+    assert_eq!(listed["queueUrls"].as_array().unwrap().len(), 2);
+    ok(&manager, "SetQueueAttributes", json!({"QueueUrl": target, "Attributes": {"RedriveAllowPolicy": "{\"redrivePermission\":\"allowAll\"}"}})).await;
+    assert_eq!(
+        receive_with_zero_visibility(&manager, &denied).await,
+        json!({})
+    );
+    assert_eq!(
+        receive_with_zero_visibility(&manager, &target).await["Messages"][0]["Body"],
+        "unlisted-body"
+    );
+    store.finish().await;
+}
+
+/// Destination permission rides the existing protected redrive read, including
+/// after a cutover; checking it does not add a native lookup to each receive.
+#[tokio::test]
+async fn given_wired_source_when_destination_permission_changes_then_receive_read_cost_is_unchanged()
+ {
+    let census = super::native_census_test_support::NativeCensus::new();
+    let store = TestStore::new_with_census(census.clone()).await;
+    let manager = manager(&store);
+    let target = create(&manager, &unique("cost_target"), json!({})).await;
+    let attrs = ok(
+        &manager,
+        "GetQueueAttributes",
+        json!({"QueueUrl": target, "AttributeNames": ["QueueArn"]}),
+    )
+    .await;
+    let policy =
+        json!({"deadLetterTargetArn": attrs["Attributes"]["QueueArn"], "maxReceiveCount": 100})
+            .to_string();
+    let source = create(
+        &manager,
+        &unique("cost_source"),
+        json!({"Attributes": {"RedrivePolicy": policy}}),
+    )
+    .await;
+    ok(
+        &manager,
+        "SendMessage",
+        json!({"QueueUrl": source, "MessageBody": "kept"}),
+    )
+    .await;
+    let request = json!({"QueueUrl": source, "VisibilityTimeout": 0});
+    for _ in 0..2 {
+        ok(&manager, "ReceiveMessage", request.clone()).await;
+    }
+    census.reset();
+    ok(&manager, "ReceiveMessage", request.clone()).await;
+    let allowed = census.snapshot();
+    ok(&manager, "SetQueueAttributes", json!({"QueueUrl": target, "Attributes": {"RedriveAllowPolicy": "{\"redrivePermission\":\"denyAll\"}"}})).await;
+    // Warm any catalog invalidation before comparing the same hinted path.
+    ok(&manager, "ReceiveMessage", request.clone()).await;
+    census.reset();
+    let received = ok(&manager, "ReceiveMessage", request).await;
+    assert_eq!(received["Messages"].as_array().unwrap().len(), 1);
+    let denied = census.snapshot();
+    eprintln!(
+        "redrive permission backend={} allow={allowed} deny={denied}",
+        TestStore::selected_backend()
+    );
+    assert_eq!(
+        (
+            allowed.waves,
+            allowed.statements,
+            allowed.keys,
+            allowed.ranges
+        ),
+        (denied.waves, denied.statements, denied.keys, denied.ranges)
+    );
+    if TestStore::selected_backend() == "postgres" {
+        assert!(denied.locks.for_share > 0, "{denied}");
+    }
+    drop(manager);
     store.finish().await;
 }

@@ -25,6 +25,7 @@ use crate::{
 /// One DB handle. Native writers share a queue because RocksDB's
 /// optimistic transactions do not protect range phantoms.
 pub struct RocksDbBackend {
+    execution_wake: Arc<storage_common::wake::WakeBoard>,
     work_limits: storage_types::BoundWorkLimits,
     database: Arc<OptimisticTransactionDB>,
     writer: Arc<RocksDbWriter>,
@@ -106,6 +107,9 @@ impl RocksDbBackend {
             }
         }));
         Ok(Self {
+            execution_wake: storage_common::wake::WakeBoard::local(
+                storage_types::WakeFamily::Execution,
+            ),
             work_limits: Default::default(),
             database,
             durability,
@@ -270,6 +274,13 @@ impl RocksDbBackend {
 }
 
 impl KvBackend for RocksDbBackend {
+    fn wake_board(
+        &self,
+        family: storage_types::WakeFamily,
+    ) -> Option<Arc<storage_common::wake::WakeBoard>> {
+        matches!(family, storage_types::WakeFamily::Execution).then(|| self.execution_wake.clone())
+    }
+
     fn attempt_deadlines(&self) -> storage_types::AttemptDeadlines {
         self.deadlines
     }
@@ -394,19 +405,31 @@ impl KvBackend for RocksDbBackend {
         }
     }
 
-    async fn with_versionstamped_attempt<R, F>(
+    async fn with_committed_attempt<R, F>(
         &self,
-        _request: AttemptRequest,
-        _operation: F,
-    ) -> StorageResult<(R, Option<[u8; 10]>)>
+        request: AttemptRequest,
+        operation: F,
+    ) -> StorageResult<(R, storage_types::NativeCommit)>
     where
         R: Send + 'static,
         F: for<'a> FnOnce(&'a mut Self::Attempt) -> BoxFuture<'a, StorageResult<R>>
             + Send
             + 'static,
     {
-        Err(StorageError::unsupported(
-            "RocksDB has no native commit versionstamp",
-        ))
+        self.with_attempt(request, move |attempt| {
+            Box::pin(async move {
+                attempt.native_snapshot_sequence().await?;
+                let value = operation(attempt).await?;
+                let versionstamp = Some(attempt.execution_stamp()?);
+                Ok((
+                    value,
+                    storage_types::NativeCommit {
+                        versionstamp,
+                        ..Default::default()
+                    },
+                ))
+            })
+        })
+        .await
     }
 }

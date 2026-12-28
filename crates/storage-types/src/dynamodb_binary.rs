@@ -54,6 +54,73 @@ pub fn parse_required_dynamo_binary(raw: Option<&str>, field: &str) -> StorageRe
         .map_err(|_| StorageError::internal(&format!("invalid {field} field binary payload")))
 }
 
+/// Base64 text that is equal for two validated binary values exactly when
+/// their decoded bytes are equal. Both accepted encodings use the standard
+/// alphabet and canonical trailing bits, so only the padding can differ.
+#[must_use]
+pub fn canonical_binary_text(value: &str) -> &str {
+    value.trim_end_matches('=')
+}
+
+/// Add the padding AWS returns to validated Base64 text that has none.
+/// Reports whether the text changed.
+pub(crate) fn pad_binary_text(value: &mut String) -> bool {
+    if value.ends_with('=') {
+        return false;
+    }
+    let padding = match value.len() % 4 {
+        2 => "==",
+        3 => "=",
+        _ => return false,
+    };
+    value.push_str(padding);
+    true
+}
+
+/// The decoded length of validated Base64 text.
+#[must_use]
+pub(crate) fn decoded_binary_len(value: &str) -> usize {
+    let digits = canonical_binary_text(value).len();
+    digits / 4 * 3 + digits % 4 * 3 / 4
+}
+
+/// The digit value of each Base64 byte, or `NOT_BASE64`.
+const BASE64_DIGITS: [u8; 256] = {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut digits = [NOT_BASE64; 256];
+    let mut index = 0;
+    while index < alphabet.len() {
+        digits[alphabet[index] as usize] = index as u8;
+        index += 1;
+    }
+    digits
+};
+const NOT_BASE64: u8 = 0x80;
+
+/// Whether [`decode_base64_string`] accepts the text, without decoding it.
+#[must_use]
+pub(crate) fn is_base64_text(value: &str) -> bool {
+    let digits = canonical_binary_text(value).as_bytes();
+    let padding = value.len() - digits.len();
+    let trailing_bits = match digits.len() % 4 {
+        0 => 0,
+        2 => 0b1111,
+        3 => 0b11,
+        _ => return false,
+    };
+    let full_padding = (4 - digits.len() % 4) % 4;
+    let last = digits
+        .last()
+        .map_or(0, |byte| BASE64_DIGITS[usize::from(*byte)]);
+    (padding == 0 || padding == full_padding)
+        && last & trailing_bits == 0
+        && digits
+            .iter()
+            .fold(0, |seen, byte| seen | BASE64_DIGITS[usize::from(*byte)])
+            & NOT_BASE64
+            == 0
+}
+
 fn serialize_inner<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
 where S: Serializer {
     let encoded = STANDARD.encode(bytes);

@@ -269,3 +269,10 @@ fn schema_key_values_yields_schema_order() {
         .collect::<Vec<_>>();
     assert_eq!(names, ["sk", "pk"]);
 }
+
+#[test]
+fn given_two_base64_spellings_when_key_values_are_matched_then_bytes_decide() {
+    let binary = |text: &str| AttributeValue::B(text.to_owned());
+    assert!(crate::key_attribute_values_match(&binary("YQ=="), &binary("YQ")).unwrap());
+    assert!(!crate::key_attribute_values_match(&binary("YQ=="), &binary("Yg")).unwrap());
+}

@@ -123,3 +123,73 @@ async fn given_gsi_and_ttl_when_table_recreated_then_old_controls_are_absent() {
         resume_unwind(panic);
     }
 }
+
+#[tokio::test]
+async fn given_index_retirement_when_table_name_is_recreated_then_reclaim_completes() {
+    let store = TestStore::new().await;
+    let outcome = AssertUnwindSafe(async {
+        let table = unique_table_name();
+        store
+            .operations
+            .create_table(
+                CreateTableRequest::try_from(json!({
+                    "TableName": table.as_ref(),
+                    "AttributeDefinitions": [
+                        {"AttributeName": "pk", "AttributeType": "S"},
+                        {"AttributeName": "gpk", "AttributeType": "S"}
+                    ],
+                    "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+                    "GlobalSecondaryIndexes": [{
+                        "IndexName": "ByGroup",
+                        "KeySchema": [{"AttributeName": "gpk", "KeyType": "HASH"}],
+                        "Projection": {"ProjectionType": "ALL"}
+                    }],
+                    "BillingMode": "PAY_PER_REQUEST"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        store
+            .operations
+            .update_table(
+                serde_json::from_value(json!({
+                    "TableName": table.as_ref(),
+                    "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "ByGroup"}}]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        store
+            .operations
+            .delete_table(DeleteTableRequest {
+                table_name: table.clone(),
+            })
+            .await
+            .unwrap();
+        store.advance_time(Duration::from_secs(30));
+        store
+            .operations
+            .create_table(hash_table_request(table.clone()))
+            .await
+            .unwrap();
+        store.advance_time(Duration::from_secs(24 * 60 * 60));
+        let mut reclaimed = false;
+        for _ in 0..200 {
+            if store.maintenance.reclaim_table_page().await.unwrap()
+                == storage_provider::TableReclaimStep::Complete
+            {
+                reclaimed = true;
+                break;
+            }
+        }
+        assert!(reclaimed);
+    })
+    .catch_unwind()
+    .await;
+    store.finish().await;
+    if let Err(panic) = outcome {
+        resume_unwind(panic);
+    }
+}

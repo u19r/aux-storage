@@ -13,7 +13,7 @@ use storage_types::{
 
 use super::{
     GsiBuildAdvance, GsiBuildRequest, GsiBuildTransaction, GsiCandidateRead, GsiPort,
-    GsiScanSource, GsiTargetAdmission, GsiTransition, OrdinaryGsiBuild, models::GsiBuildStart,
+    GsiScanSource, GsiTargetAdmission, GsiTransition, OrdinaryGsiBuild,
 };
 
 pub struct GsiAttempt<'a, P: GsiPort, S = OrdinaryGsiBuild> {
@@ -40,26 +40,20 @@ impl<P: GsiPort, S: GsiTargetAdmission<P>> GsiAttempt<'_, P, S> {
         request: &GsiBuildRequest,
         admission: S,
     ) -> StorageResult<GsiBuildAdvance> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(port);
-        let result = async {
-            let (identity, progress, progress_fence) = settlement
-                .as_mut()
+        infrastructure_provider::with_physical_record_attempt!(port, native, {
+            let (identity, progress, progress_fence) = native
                 .load_task_admission(MaintenanceKind::GsiBackfill)
                 .await?;
-            let start = GsiBuildStart::new(identity, progress, request);
             let mut attempt = GsiAttempt {
-                port: settlement.as_mut(),
+                port: native,
                 admission,
                 table: None,
                 ttl: None,
                 progress_fence,
                 primary_ttl_metadata: Vec::new(),
             };
-            start.advance(&mut attempt).await
-        }
-        .await;
-        settlement.complete(result)
+            super::admission::advance_gsi_build(&mut attempt, identity, progress, request).await
+        })
     }
 }
 
@@ -104,24 +98,47 @@ impl<P: GsiPort, S: GsiTargetAdmission<P>> GsiCandidateRead<Vec<u8>> for GsiAtte
 impl<P: GsiPort, S: GsiTargetAdmission<P>> GsiBuildTransaction for GsiAttempt<'_, P, S> {
     type Cursor = Vec<u8>;
 
-    async fn advance_native_gsi(
+    async fn start_gsi_build(
         &mut self,
         build: &GsiBuild<Vec<u8>>,
-        progress: super::NativeGsiProgress,
+        progress: super::GsiBuildProgress,
     ) -> StorageResult<Option<GsiBuildAdvance>> {
-        if P::NATIVE_INDEX
-            && !build.target.index_name.is_ttl_index()
-            && matches!(
-                build.state,
-                storage_backfill::GsiState::Filling(_) | storage_backfill::GsiState::Building(_)
-            )
+        let table = self.load_table(&build.target.table_name).await?;
+        build.target.validate_table(&table)?;
+        if table
+            .binding
+            .gsi(&build.target.index_name)
+            .is_some_and(|index| {
+                index.build == build.target.incarnation
+                    && index.phase == storage_types::GsiPhase::Allocating
+            })
         {
-            self.advance_native_index(build.clone(), progress)
-                .await
-                .map(Some)
-        } else {
-            Ok(None)
+            // Publish backfill start before a protected source page can hold
+            // primary row locks while waiting for the exclusive catalog lock.
+            let transition = GsiTransition {
+                expected_revision: progress.expected_revision,
+                next_progress: progress.next_progress,
+                expected: build.clone(),
+                projections: Default::default(),
+                primary_ttl_metadata: Vec::new(),
+                next_state: build.state.clone(),
+                ttl_activation: None,
+            };
+            let progress_write = crate::maintenance::ProgressWrite::new(
+                MaintenanceKind::GsiBackfill,
+                &self.progress_fence,
+                transition.expected_revision,
+                &transition.next_progress,
+            )?;
+            self.port
+                .store_gsi_transition(&table, transition, progress_write)
+                .await?;
+            return Ok(Some(GsiBuildAdvance {
+                result: storage_types::maintenance::StepResult::Advanced(()),
+                ttl_activation: None,
+            }));
         }
+        Ok(None)
     }
 
     async fn read_gsi_admission(
@@ -176,7 +193,7 @@ impl<P: GsiPort, S: GsiTargetAdmission<P>> GsiBuildTransaction for GsiAttempt<'_
                 limit,
             })
             .await?;
-        if P::NATIVE_INDEX && target.index_name.is_ttl_index() {
+        if P::NATIVE_TTL_INDEX && target.index_name.is_ttl_index() {
             let config = table.binding.ttl.as_ref().ok_or_else(|| {
                 storage_types::StorageError::internal("TTL fill policy is absent")
             })?;

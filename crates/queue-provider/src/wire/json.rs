@@ -1,7 +1,7 @@
 //! The SQS JSON protocol (`application/x-amz-json-1.0`).
 
 use http_error::HttpApiError;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 
 use super::{
     JSON_CONTENT_TYPE, JSON_TARGET_PREFIX, QueueAction, QueueRequest, QueueResponse,
@@ -14,6 +14,13 @@ pub(super) fn decode(
     body: &[u8],
     queue_url: Option<&str>,
 ) -> Result<QueueRequest, HttpApiError> {
+    if target.is_none() {
+        return Err(HttpApiError::aws_query_error(
+            "UnknownOperationException",
+            "",
+            400,
+        ));
+    }
     let name = target.and_then(|target| target.strip_prefix(JSON_TARGET_PREFIX));
     let action = name
         .and_then(QueueAction::from_name)
@@ -41,44 +48,41 @@ pub(super) fn decode(
 /// ignored (D3).
 struct JsonBody<'a>(&'a [u8]);
 
-impl RequestMembers for JsonBody<'_> {
-    /// A `null` member fails the direct decode; the body is then read as a
-    /// value without its `null` members (review L1).
-    fn into_request<T: DeserializeOwned>(self) -> Result<T, super::MembersError> {
+impl JsonBody<'_> {
+    fn parse<T: DeserializeOwned>(&self) -> Result<T, super::MembersError> {
         let mut body = serde_json::Deserializer::from_slice(self.0);
-        serde_path_to_error::deserialize(&mut body).or_else(|error| {
-            if !error.inner().to_string().starts_with("invalid type: null") {
-                return Err(error);
+        let request = serde_path_to_error::deserialize(&mut body)?;
+        body.end().map_err(|error| {
+            super::MembersError::new(serde_path_to_error::Track::new().path(), error)
+        })?;
+        Ok(request)
+    }
+}
+
+impl RequestMembers for JsonBody<'_> {
+    fn into_request<T: DeserializeOwned>(self) -> Result<T, super::MembersError> {
+        match self.parse() {
+            // Treat a null member like an omitted member.
+            Err(error) if error.inner().to_string().starts_with("invalid type: null") => {
+                self.parse::<serde_json::Value>()?.into_request()
             }
-            let mut body = serde_json::Deserializer::from_slice(self.0);
-            let members: serde_json::Value = serde_path_to_error::deserialize(&mut body)?;
-            members.into_request()
-        })
+            result => result,
+        }
     }
 }
 
 pub(super) fn encode_success(response: &QueueResponse) -> WireResponse {
     let body = match response {
-        QueueResponse::CreateQueue(result) => to_body(result),
-        QueueResponse::ListQueues(result) => to_body(result),
-        QueueResponse::GetQueueUrl(result) => to_body(result),
-        QueueResponse::GetQueueAttributes(result) => to_body(result),
-        QueueResponse::SendMessage(result) | QueueResponse::PublishMessage(result) => {
-            to_body(result)
+        QueueResponse::GetQueueAttributes(result) if result.attributes.is_empty() => b"{}".to_vec(),
+        QueueResponse::ReceiveMessage(result) if result.messages.is_empty() => b"{}".to_vec(),
+        QueueResponse::ListDeadLetterSourceQueues(result) => {
+            serde_json::to_vec(&DeadLetterSources {
+                queue_urls: &result.queue_urls,
+                next_token: &result.next_token,
+            })
+            .unwrap_or_default()
         }
-        QueueResponse::SendMessageBatch(result) => to_body(result),
-        QueueResponse::ReceiveMessage(result) => to_body(result),
-        QueueResponse::DeleteMessageBatch(result) => to_body(result),
-        QueueResponse::ChangeMessageVisibilityBatch(result) => to_body(result),
-        QueueResponse::ListDeadLetterSourceQueues(result) => to_body(result),
-        QueueResponse::ListQueueTags(result) => to_body(result),
-        QueueResponse::DeleteQueue
-        | QueueResponse::SetQueueAttributes
-        | QueueResponse::PurgeQueue
-        | QueueResponse::DeleteMessage
-        | QueueResponse::ChangeMessageVisibility
-        | QueueResponse::TagQueue
-        | QueueResponse::UntagQueue => b"{}".to_vec(),
+        _ => response.json_body(),
     };
     WireResponse {
         status: 200,
@@ -89,9 +93,30 @@ pub(super) fn encode_success(response: &QueueResponse) -> WireResponse {
 }
 
 pub(super) fn encode_error(error: &HttpApiError) -> WireResponse {
+    if error.error_type == "UnknownOperationException" {
+        let (content_type, body) = if error.status_code == 404 {
+            ("text/xml", b"<UnknownOperationException/>\n".to_vec())
+        } else {
+            (
+                JSON_CONTENT_TYPE,
+                br#"{"__type":"com.amazon.coral.service#UnknownOperationException"}"#.to_vec(),
+            )
+        };
+        return WireResponse {
+            status: error.status_code,
+            content_type,
+            headers: Vec::new(),
+            body,
+        };
+    }
+    let message_member = if error.error_type == "SerializationException" {
+        "Message"
+    } else {
+        "message"
+    };
     let body = serde_json::json!({
         "__type": sqs_json_error_type(&error.error_type),
-        "message": error.message,
+        message_member: error.message,
     });
     WireResponse {
         status: error.status_code,
@@ -101,8 +126,10 @@ pub(super) fn encode_error(error: &HttpApiError) -> WireResponse {
     }
 }
 
-/// Response types hold only strings, numbers, and maps, so serialization
-/// cannot fail.
-fn to_body(value: &impl Serialize) -> Vec<u8> {
-    serde_json::to_vec(value).unwrap_or_default()
+#[derive(serde::Serialize)]
+struct DeadLetterSources<'a> {
+    #[serde(rename = "queueUrls", skip_serializing_if = "Vec::is_empty")]
+    queue_urls: &'a Vec<String>,
+    #[serde(rename = "NextToken", skip_serializing_if = "Option::is_none")]
+    next_token: &'a Option<String>,
 }

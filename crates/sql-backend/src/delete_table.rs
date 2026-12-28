@@ -8,6 +8,12 @@ use storage_types::{BoundTableInfo, StorageError, StorageResult, storage_serde};
 use crate::{SqlAttempt, SqlLayout, SqlStatement, SqlValue, catalog::SqlCatalogAttempt};
 
 impl<A: SqlAttempt, L: SqlLayout> DeleteTableAttempt for SqlCatalogAttempt<'_, A, L> {
+    async fn load_closing_stream_source(
+        &mut self,
+    ) -> StorageResult<stream_provider::SystemStreamHistory> {
+        crate::stream_history::read_committed_history_tails(self.attempt, self.engine).await
+    }
+
     async fn load_external_cleanup_requirement(
         &mut self,
         table: &BoundTableInfo,
@@ -42,10 +48,7 @@ impl<A: SqlAttempt, L: SqlLayout> DeleteTableAttempt for SqlCatalogAttempt<'_, A
         table: &BoundTableInfo,
         phase: TableReclaimPhase,
     ) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let name = &table.info.table_name;
             let engine = catalog.engine;
             let targets = storage_provider::gsi_build_targets_from_catalog(table)?;
@@ -64,28 +67,22 @@ impl<A: SqlAttempt, L: SqlLayout> DeleteTableAttempt for SqlCatalogAttempt<'_, A
             let mut statements = Vec::new();
             let name_value = name.to_string();
             statements.push(SqlStatement::new(
-                format!(
-                    "DELETE FROM {relation_sys_gsi_builds} WHERE table_id = {}",
-                    engine.engine().placeholder(1),
-                    relation_sys_gsi_builds = engine.relation_name("sys_gsi_builds"),
+                crate::sql_template::sql_template!(engine,
+                    "DELETE FROM " ["sys_gsi_builds"], " WHERE table_id = " {1},
                 ),
                 vec![SqlValue::Blob(table.history_id.as_ref().to_vec())],
             ));
             statements.push(SqlStatement::new(
-                format!(
-                    "DELETE FROM {relation_sys_gsi_name_locks} WHERE table_id = {}",
-                    engine.engine().placeholder(1),
-                    relation_sys_gsi_name_locks = engine.relation_name("sys_gsi_name_locks"),
+                crate::sql_template::sql_template!(engine,
+                    "DELETE FROM " ["sys_gsi_name_locks"], " WHERE table_id = " {1},
                 ),
                 vec![SqlValue::Text(
                     uuid::Uuid::from_bytes(*table.history_id.as_ref()).to_string(),
                 )],
             ));
             statements.push(SqlStatement::new(
-                format!(
-                    "DELETE FROM {relation_table_jobs} WHERE table_id = {}",
-                    engine.engine().placeholder(1),
-                    relation_table_jobs = engine.relation_name("table_jobs"),
+                crate::sql_template::sql_template!(engine,
+                    "DELETE FROM " ["table_jobs"], " WHERE table_id = " {1},
                 ),
                 vec![SqlValue::Text(
                     uuid::Uuid::from_bytes(*table.history_id.as_ref()).to_string(),
@@ -93,21 +90,17 @@ impl<A: SqlAttempt, L: SqlLayout> DeleteTableAttempt for SqlCatalogAttempt<'_, A
             ));
             let scope = table_retention_scope_id(table.history_id);
             statements.push(SqlStatement::new(
-                format!(
-                    "DELETE FROM {relation_sys_stream_trim_state} WHERE scope_id = {}",
-                    engine.engine().placeholder(1),
-                    relation_sys_stream_trim_state = engine.relation_name("sys_stream_trim_state"),
+                crate::sql_template::sql_template!(engine,
+                    "DELETE FROM " ["sys_stream_trim_state"], " WHERE scope_id = " {1},
                 ),
                 vec![SqlValue::Text(scope)],
             ));
             let history = uuid::Uuid::from_bytes(*table.history_id.as_ref()).to_string();
             statements.push(SqlStatement::new(
-                format!(
-                    "UPDATE {relation_tables} SET table_status = 'DELETING', stream_enabled = \
-                     FALSE WHERE table_name = {} AND id = {} AND table_status <> 'DELETING'",
-                    engine.engine().placeholder(1),
-                    engine.engine().placeholder(2),
-                    relation_tables = engine.relation_name("tables"),
+                crate::sql_template::sql_template!(engine,
+                    "UPDATE " ["tables"],
+                    " SET table_status = 'DELETING', stream_enabled = FALSE WHERE table_name = " {1},
+                    " AND id = " {2}, " AND table_status <> 'DELETING'",
                 ),
                 vec![
                     SqlValue::Text(name_value.clone()),
@@ -121,12 +114,9 @@ impl<A: SqlAttempt, L: SqlLayout> DeleteTableAttempt for SqlCatalogAttempt<'_, A
                 gsi_targets: targets,
             };
             statements.push(SqlStatement::new(
-                format!(
-                    "INSERT INTO {relation_sys_table_reclaim} (history_id, payload) VALUES ({}, \
-                     {})",
-                    engine.engine().placeholder(1),
-                    engine.engine().placeholder(2),
-                    relation_sys_table_reclaim = engine.relation_name("sys_table_reclaim"),
+                crate::sql_template::sql_template!(engine,
+                    "INSERT INTO " ["sys_table_reclaim"],
+                    " (history_id, payload) VALUES (" {1}, ", " {2}, ")",
                 ),
                 vec![
                     SqlValue::Text(history),
@@ -144,8 +134,6 @@ impl<A: SqlAttempt, L: SqlLayout> DeleteTableAttempt for SqlCatalogAttempt<'_, A
                 ));
             }
             Ok(())
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }

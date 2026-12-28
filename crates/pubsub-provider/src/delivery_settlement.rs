@@ -35,15 +35,24 @@ use crate::{
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct RenderedQueueMessage {
+    pub message_group_id: Option<queue_provider::MessageGroupId>,
+    pub publication_bytes: usize,
     pub body: String,
     pub attributes: Option<HashMap<String, MessageAttributeValue>>,
 }
 
 /// What one local batch gave.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum LocalOutcome {
     /// One report for each item, in item order.
     Settled(Vec<SettleReport>),
+    /// The items settled one by one, and one of them failed. The reports are
+    /// those of the items that settled, in item order; the leases of the
+    /// others return their records.
+    Partial {
+        reports: Vec<SettleReport>,
+        error: PubsubError,
+    },
     /// The batch is over a bound, or the store rejected its size. Nothing
     /// was written and no record was settled; the caller splits the batch
     /// (finding 4).
@@ -51,12 +60,12 @@ pub enum LocalOutcome {
 }
 
 impl LocalOutcome {
-    /// The reports, or `None` for `TooLarge`.
+    /// The report of every item, or `None`.
     #[must_use]
     pub fn settled(self) -> Option<Vec<SettleReport>> {
         match self {
             Self::Settled(reports) => Some(reports),
-            Self::TooLarge => None,
+            Self::Partial { .. } | Self::TooLarge => None,
         }
     }
 }
@@ -93,6 +102,7 @@ pub struct SettleInput {
     /// The state that the claim wrote; the fence says whether it is still
     /// the stored state.
     pub claimed: DeliveryState,
+    pub http_policy: Option<crate::HttpDeliveryPolicy>,
     pub fence: DeliveryFence,
     pub message_id: PubsubMessageId,
     pub result: DeliveryAttemptResult,
@@ -116,7 +126,8 @@ pub struct LocalDeliveryItem {
 
 /// Deliveries to ONE queue on the same store (review E1), at most
 /// `LOCAL_BATCH_MAX_RECORDS` items and `LOCAL_BATCH_MAX_BODY_BYTES` of
-/// bodies (finding 4).
+/// bodies and attributes. A single larger envelope reaches the service-size
+/// rejection path rather than being retried as a full native transaction.
 #[derive(Clone)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct LocalDelivery {
@@ -129,8 +140,18 @@ pub struct LocalDelivery {
 impl LocalDelivery {
     #[must_use]
     pub fn is_within_bounds(&self) -> bool {
-        let bytes: usize = self.items.iter().map(|item| item.message.body.len()).sum();
-        self.items.len() <= LOCAL_BATCH_MAX_RECORDS && bytes <= LOCAL_BATCH_MAX_BODY_BYTES
+        let bytes: usize = self
+            .items
+            .iter()
+            .map(|item| {
+                queue_provider::message_payload_bytes(
+                    &item.message.body,
+                    item.message.attributes.as_ref(),
+                )
+            })
+            .sum();
+        self.items.len() <= LOCAL_BATCH_MAX_RECORDS
+            && (self.items.len() == 1 || bytes <= LOCAL_BATCH_MAX_BODY_BYTES)
     }
 }
 
@@ -141,6 +162,10 @@ pub async fn settle_delivery<P: PubsubPort>(
     port: &P,
     input: SettleInput,
 ) -> PubsubResult<SettleReport> {
+    let retry = input.http_policy.as_ref().and_then(|p| p.retry.as_ref());
+    if let Some(retry) = retry {
+        retry.validate()?;
+    }
     match settle_once(port, input.clone()).await {
         // The store refused the size of a dead-letter insert (W3S review):
         // the record settles as `DeadLetterRejected` without the message,
@@ -189,9 +214,13 @@ async fn settle_in_attempt<A: PubsubAttempt + QueueAttempt>(
         }
         DeliveryAttemptResult::Delivered => None,
     };
-    let decision = input
-        .claimed
-        .decide(input.result.clone(), current.as_ref(), now, input.jitter);
+    let decision = input.claimed.decide_with_http_policy(
+        input.result.clone(),
+        current.as_ref(),
+        now,
+        input.jitter,
+        input.http_policy.as_ref(),
+    );
     let dead_letter = DeadLetter {
         message: input.dead_letter.as_ref(),
         identity: &input.identity,
@@ -262,7 +291,7 @@ async fn apply<A: PubsubAttempt + QueueAttempt>(
 
 struct LocalInput {
     delivery: LocalDelivery,
-    messages: Vec<QueueMessage>,
+    ids: Vec<MessageId>,
     now: TimestampMillis,
 }
 
@@ -286,9 +315,11 @@ pub async fn deliver_to_local_queue<P: PubsubPort>(
     if !delivery.is_within_bounds() {
         return Ok(LocalOutcome::TooLarge);
     }
-    delivery
-        .items
-        .sort_by(|left, right| left.claimed.id.cmp(&right.claimed.id));
+    // Write in record id order and report in the caller's order.
+    let mut items: Vec<_> = delivery.items.into_iter().enumerate().collect();
+    items.sort_by(|(_, left), (_, right)| left.claimed.id.cmp(&right.claimed.id));
+    let order: Vec<usize>;
+    (order, delivery.items) = items.into_iter().unzip();
     if delivery
         .items
         .windows(2)
@@ -298,30 +329,17 @@ pub async fn deliver_to_local_queue<P: PubsubPort>(
     }
     let now = port.now();
     // One message ID for each item, stable across conflict retries.
-    let messages: Vec<QueueMessage> = delivery
-        .items
-        .iter()
-        .map(|item| queue_message(&item.message, MessageId::random(), now))
-        .collect();
-    let input = Arc::new(LocalInput {
-        delivery,
-        messages,
-        now,
-    });
+    let ids = delivery.items.iter().map(|_| MessageId::random()).collect();
+    let input = Arc::new(LocalInput { delivery, ids, now });
     let attempted = port
         .run(DELIVERY_SETTLE, Arc::clone(&input), |attempt, input, _| {
-            Box::pin(deliver_in_attempt(
-                attempt,
-                input.delivery.clone(),
-                input.messages.clone(),
-                input.now,
-            ))
+            Box::pin(deliver_in_attempt(attempt, input))
         })
         .await;
     match attempted {
         Ok(reports) => {
             reports.iter().for_each(count);
-            Ok(LocalOutcome::Settled(reports))
+            Ok(LocalOutcome::Settled(in_caller_order(&order, reports)))
         }
         Err(error) if is_capacity_rejection(&error) => Ok(LocalOutcome::TooLarge),
         Err(error) => {
@@ -332,21 +350,35 @@ pub async fn deliver_to_local_queue<P: PubsubPort>(
             };
             let mut reports = Vec::with_capacity(input.delivery.items.len());
             for item in &input.delivery.items {
-                reports.push(
-                    settle_delivery(port, local_failure(&input.delivery, item, failure)).await?,
-                );
+                match settle_delivery(port, local_failure(&input.delivery, item, failure)).await {
+                    Ok(report) => reports.push(report),
+                    Err(error) => {
+                        return Ok(LocalOutcome::Partial {
+                            reports: in_caller_order(&order, reports),
+                            error,
+                        });
+                    }
+                }
             }
-            Ok(LocalOutcome::Settled(reports))
+            Ok(LocalOutcome::Settled(in_caller_order(&order, reports)))
         }
     }
 }
 
+/// `order` gives the caller's position of each item, for the items that the
+/// reports cover and any after them.
+fn in_caller_order(order: &[usize], reports: Vec<SettleReport>) -> Vec<SettleReport> {
+    let mut placed: Vec<_> = order.iter().zip(reports).collect();
+    placed.sort_unstable_by_key(|(position, _)| **position);
+    placed.into_iter().map(|(_, report)| report).collect()
+}
+
 async fn deliver_in_attempt<A: PubsubAttempt + QueueAttempt>(
     attempt: &mut A,
-    delivery: LocalDelivery,
-    messages: Vec<QueueMessage>,
-    now: TimestampMillis,
+    input: &LocalInput,
 ) -> StorageResult<Vec<SettleReport>> {
+    let delivery = &input.delivery;
+    let now = input.now;
     let fences: Vec<DeliveryFence> = delivery
         .items
         .iter()
@@ -357,14 +389,13 @@ async fn deliver_in_attempt<A: PubsubAttempt + QueueAttempt>(
         .queue
         .is_in_region(&delivery.identity)
         .then(|| delivery.queue.queue_name());
-    let message_ids: Vec<MessageId> = messages.iter().map(|message| message.message_id).collect();
     // One wave: the fenced states (Conflict), the catalog row (Snapshot)
     // and, when the backend can, the absence of the new message ids.
     let observed = attempt
         .load_records(RecordReads {
             fences: &fences,
             queue_name,
-            message_ids: &message_ids,
+            message_ids: &input.ids,
         })
         .await?;
     let mut reports: Vec<Option<SettleReport>> = vec![None; observed.held.len()];
@@ -395,38 +426,17 @@ async fn deliver_in_attempt<A: PubsubAttempt + QueueAttempt>(
                 .map(|index| (index, DeliveryFailureCode::DestinationMissing)),
         ),
         Some(queue) => {
-            let url = queue.queue_url().to_owned();
-            let mut sendable = Vec::with_capacity(held_items.len());
-            let mut batch = Vec::with_capacity(held_items.len());
-            for index in held_items {
-                let mut message = messages[index].clone();
-                if message.validate_for_send().is_err() {
+            let messages = held_items
+                .iter()
+                .map(|&index| (input.ids[index], delivery.items[index].message.clone()));
+            let (url, inserted) = insert_notifications(queue, messages, now).await?;
+            for (index, sent) in held_items.into_iter().zip(inserted) {
+                if sent {
+                    let mut report = report_of(&delivery.items[index], SettleOutcome::Delivered);
+                    report.woken_queue = Some(url.clone());
+                    reports[index] = Some(report);
+                } else {
                     failures.push((index, DeliveryFailureCode::PayloadRejected));
-                    continue;
-                }
-                message.queue_url.clone_from(&url);
-                batch.push(message);
-                sendable.push(index);
-            }
-            let results = if batch.is_empty() {
-                Vec::new()
-            } else {
-                queue.send_messages(batch, true).await?
-            };
-            if results.len() != sendable.len() {
-                return Err(StorageError::internal(
-                    "queue batch send returned another count",
-                ));
-            }
-            for (index, result) in sendable.into_iter().zip(results) {
-                match result {
-                    Ok(_) => {
-                        let mut delivered =
-                            report_of(&delivery.items[index], SettleOutcome::Delivered);
-                        delivered.woken_queue = Some(url.clone());
-                        reports[index] = Some(delivered);
-                    }
-                    Err(_) => failures.push((index, DeliveryFailureCode::PayloadRejected)),
                 }
             }
         }
@@ -527,20 +537,15 @@ async fn move_to_dead_letter<A: QueueAttempt>(
     let Some(message) = dead_letter.message else {
         return Ok((SettleOutcome::Dropped(DropReason::DeadLetterRejected), None));
     };
-    let Some(queue) =
-        QueueOperation::load_by_name_for_messages(attempt, target.queue_name()).await?
-    else {
+    let Some(queue) = QueueOperation::load_for_messages(attempt, target.queue_name()).await? else {
         return Ok((SettleOutcome::Dropped(DropReason::DeadLetterMissing), None));
     };
-    let queue_url = queue.queue_url().to_owned();
-    let mut message = queue_message(message, MessageId::random(), now);
-    if message.validate_for_send().is_err() {
-        return Ok((SettleOutcome::Dropped(DropReason::DeadLetterRejected), None));
-    }
-    message.queue_url.clone_from(&queue_url);
-    match queue.send_messages(vec![message], true).await?.pop() {
-        Some(Ok(_)) => Ok((SettleOutcome::DeadLettered, Some(queue_url))),
-        _ => Ok((SettleOutcome::Dropped(DropReason::DeadLetterRejected), None)),
+    let messages = std::iter::once((MessageId::random(), message.clone()));
+    let (url, sent) = insert_notifications(queue, messages, now).await?;
+    if sent[0] {
+        Ok((SettleOutcome::DeadLettered, Some(url)))
+    } else {
+        Ok((SettleOutcome::Dropped(DropReason::DeadLetterRejected), None))
     }
 }
 
@@ -560,6 +565,7 @@ fn local_failure(
         _ => DeliveryAttemptResult::Permanent(failure),
     };
     SettleInput {
+        http_policy: None,
         claimed: item.claimed.clone(),
         fence: item.fence.clone(),
         message_id: item.message_id.clone(),
@@ -570,22 +576,50 @@ fn local_failure(
     }
 }
 
-fn queue_message(
-    message: &RenderedQueueMessage,
-    id: MessageId,
+/// Validate the SQS representation once, preserving input order so the
+/// caller can schedule, retry or dead-letter just the rejected messages.
+pub(crate) async fn insert_notifications<A: QueueAttempt>(
+    queue: QueueOperation<'_, A>,
+    messages: impl ExactSizeIterator<Item = (MessageId, RenderedQueueMessage)>,
     now: TimestampMillis,
-) -> QueueMessage {
-    QueueMessage {
-        receive_count: 0,
-        message_id: id,
-        queue_url: String::new(),
-        body: message.body.clone(),
-        message_attributes: message.attributes.clone(),
-        receipt_handle: None,
-        created_at: now,
-        visibility_timestamp: None,
-        trace_header: None,
+) -> StorageResult<(String, Vec<bool>)> {
+    let url = queue.queue_url().to_owned();
+    let mut inserted = vec![false; messages.len()];
+    let mut batch = Vec::with_capacity(messages.len());
+    let mut indexes = Vec::with_capacity(messages.len());
+    let mut accepted_payload_bytes = 0;
+    for (index, (message_id, rendered)) in messages.enumerate() {
+        let mut message = QueueMessage {
+            message_id,
+            queue_url: url.clone(),
+            body: rendered.body,
+            message_attributes: rendered.attributes,
+            message_group_id: rendered.message_group_id,
+            created_at: now,
+            visibility_timestamp: None,
+            trace_header: None,
+        };
+        if message.validate_for_send().is_ok() {
+            accepted_payload_bytes = accepted_payload_bytes.max(rendered.publication_bytes);
+            batch.push(message);
+            indexes.push(index);
+        }
     }
+    if !batch.is_empty() {
+        let origin = queue_provider::QueueSendOrigin::Subscription {
+            accepted_payload_bytes,
+        };
+        let results = queue.send_messages(batch, origin).await?;
+        if results.len() != indexes.len() {
+            return Err(StorageError::internal(
+                "queue batch send returned another count",
+            ));
+        }
+        for (index, result) in indexes.into_iter().zip(results) {
+            inserted[index] = result.is_ok();
+        }
+    }
+    Ok((url, inserted))
 }
 
 fn report(

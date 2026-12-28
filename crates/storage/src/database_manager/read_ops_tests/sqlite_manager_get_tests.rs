@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{mem::size_of_val, sync::Arc};
 
 use storage_types::{
     AttemptRequest, AttributeDefinition, AttributeValue, BillingMode, CreateTableRequest,
@@ -115,23 +115,30 @@ async fn given_manager_point_reads_when_cache_cold_and_warm_then_one_attempt_sup
         .expect("initialize store"),
     );
     let manager = super::super::construction_tests::database_manager_from_store(
-        crate::InitializedStore::native(store),
+        crate::InitializedStore::initialize_native(store),
     )
     .await
     .expect("manager over one initialized store");
     for temperature in ["cold", "warm"] {
         attempts.store(0, std::sync::atomic::Ordering::SeqCst);
-        let item = manager
-            .get_item(
-                table.clone(),
-                std::collections::HashMap::from([(
-                    "pk".to_owned(),
-                    AttributeValue::S("item#1".to_owned()),
-                )]),
-            )
-            .await
-            .expect("manager Get")
-            .expect("item exists");
+        let key = std::collections::HashMap::from([(
+            "pk".to_owned(),
+            AttributeValue::S("item#1".to_owned()),
+        )]);
+        let request = storage_types::GetItemRequest::new(table.clone(), key.clone());
+        let protocol_size = size_of_val(&manager.get_item_request(request));
+        let raw = manager.get_item(table.clone(), key.clone());
+        assert!(
+            size_of_val(&raw) <= protocol_size + 2 * size_of::<usize>(),
+            "a typed Get must not retain another key or request while awaiting the wire read"
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let decoded = manager.get_item_decode::<_, storage_types::AttributeMap>(table.clone(), key);
+        assert!(
+            size_of_val(&decoded) <= size_of_val(&raw) + size_of::<usize>(),
+            "decoding must not reserve a second copy of the read future"
+        );
+        let item = raw.await.expect("manager Get").expect("item exists");
         assert_eq!(
             item.to_attribute_map().expect("decode item").get("value"),
             Some(&AttributeValue::S("one".to_owned()))
@@ -141,6 +148,13 @@ async fn given_manager_point_reads_when_cache_cold_and_warm_then_one_attempt_sup
             1,
             "{temperature} Get must own one native attempt"
         );
+        attempts.store(0, std::sync::atomic::Ordering::SeqCst);
+        let decoded = decoded.await.expect("typed Get").expect("item exists");
+        assert_eq!(
+            decoded.get("value"),
+            Some(&AttributeValue::S("one".to_owned()))
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         attempts.store(0, std::sync::atomic::Ordering::SeqCst);
         // The guard is deliberately non-serializable, including in profiling
         // builds.

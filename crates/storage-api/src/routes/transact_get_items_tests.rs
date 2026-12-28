@@ -16,7 +16,7 @@ async fn setup_table(db: &DatabaseManager) {
     setup_named_table(db, "TransactGetTable").await;
 }
 
-async fn setup_named_table(db: &DatabaseManager, table_name: &str) {
+async fn setup_named_table(db: &DatabaseManager, table_name: &str) -> String {
     let request = CreateTableRequest::new(
         TableName::new(table_name),
         vec![AttributeDefinition {
@@ -30,6 +30,13 @@ async fn setup_named_table(db: &DatabaseManager, table_name: &str) {
         storage_types::BillingMode::PayPerRequest,
     );
     db.create_table(&request).await.expect("create table");
+    db.describe_table(storage_types::DescribeTableRequest {
+        table_name: request.table_name,
+    })
+    .await
+    .expect("describe created table")
+    .table
+    .table_arn
 }
 
 #[tokio::test]
@@ -99,7 +106,7 @@ async fn transact_get_items_returns_ordered_item_responses() {
 async fn transact_get_duplicate_detection_treats_table_name_and_arn_as_same_item() {
     for backend in default_conformance_backends() {
         let db = backend.create_transactional_db().await;
-        setup_table(&db).await;
+        let arn = setup_named_table(&db, "TransactGetTable").await;
 
         let err = transact_get_error(
             db,
@@ -113,7 +120,7 @@ async fn transact_get_duplicate_detection_treats_table_name_and_arn_as_same_item
                     },
                     {
                         "Get": {
-                            "TableName": "arn:aws:dynamodb:eu-central-1:123456789012:table/TransactGetTable",
+                            "TableName": arn,
                             "Key": { "pk": { "S": "item#1" } }
                         }
                     }
@@ -139,7 +146,7 @@ async fn transact_get_duplicate_detection_treats_table_name_and_arn_as_same_item
 async fn transact_get_consumed_capacity_groups_and_orders_like_dynamodb() {
     for backend in default_conformance_backends() {
         let db = backend.create_transactional_db().await;
-        setup_named_table(&db, "TransactGetCapacityA").await;
+        let table_a_arn = setup_named_table(&db, "TransactGetCapacityA").await;
         setup_named_table(&db, "TransactGetCapacityB").await;
         for (table_name, keys) in [
             ("TransactGetCapacityA", ["a1", "a2"]),
@@ -208,7 +215,6 @@ async fn transact_get_consumed_capacity_groups_and_orders_like_dynamodb() {
             backend.name
         );
 
-        let table_a_arn = "arn:aws:dynamodb:eu-central-1:123456789012:table/TransactGetCapacityA";
         let response = transact_get_response(
             db.clone(),
             json!({

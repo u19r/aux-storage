@@ -4,7 +4,7 @@ use storage_types::{
     ExclusiveStartKey, InvocationBindings, KeyAttributes, ReadSequenceConsistency,
     ReadSequenceInvocationPayload, ReadSequenceInvocationResult, ReadSequenceNode,
     ReadSequenceNodeOperation, ReadSequenceNodeResult, ReadSequenceValidationError, StorageError,
-    StorageResult, bind_operation,
+    StorageResult,
 };
 
 use crate::{
@@ -104,8 +104,8 @@ impl NodeExecution<'_> {
         let mut item_count = 0u32;
         let mut continuation = None;
         let invocation_count = self.bindings.len();
-        for (ordinal, binding) in self.bindings.into_iter().enumerate().skip(start) {
-            let mut operation = bind_operation(&self.node.operation, binding.resolved_inputs())?;
+        for (ordinal, mut binding) in self.bindings.into_iter().enumerate().skip(start) {
+            let mut operation = binding.bind_operation(&self.node.operation)?;
             if let ReadSequenceNodeOperation::Query(request) = &mut operation {
                 let remaining = self.item_limit.saturating_sub(item_count);
                 if remaining == 0 {

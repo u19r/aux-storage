@@ -332,18 +332,21 @@ impl DeliveryScheduler {
             let head = entry.head_due?;
             match entry.breaker {
                 // After `until` the destination is asked for a probe as soon
-                // as its head is due (W3S review finding 8).
+                // as its head is due (W3S review finding 8). Before that it
+                // is asked for a final attempt, once the head is both due
+                // and past its deadline.
                 Breaker::Open { until, .. } if until > now => {
-                    let deadline = entry.head_deadline.filter(|deadline| *deadline > now);
-                    Some(deadline.map_or(until, |deadline| deadline.min(until)))
+                    let final_attempt = entry
+                        .head_deadline
+                        .map(|deadline| deadline.max(head))
+                        .filter(|at| *at > now);
+                    Some(final_attempt.map_or(until, |at| at.min(until)))
                 }
                 _ => (head > now).then_some(head),
             }
         });
-        timers
-            .chain([self.sweep_due])
-            .filter(|wake| *wake > now)
-            .min()
+        // An overdue sweep is due now: a slow page must not wait for a timer.
+        timers.chain([self.sweep_due.max(now)]).min()
     }
 
     /// The page of the sweep when one is due.

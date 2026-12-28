@@ -9,11 +9,8 @@ use storage_types::{
 
 use super::sql_statements;
 use crate::{
-    SqlAttempt, SqlLayout, SqlStatement, SqlValue,
-    catalog::SqlCatalogAttempt,
-    gsi::register_gsi_builds,
-    item_schema::{projecting_key_columns, render_add_indexer_column, render_add_key_column},
-    stream_history::capture_high,
+    SqlAttempt, SqlLayout, SqlStatement, SqlValue, catalog::SqlCatalogAttempt,
+    gsi::register_gsi_builds, item_schema::render_add_indexer_column, stream_history::capture_high,
 };
 
 pub(super) struct GsiLayoutChange<'a> {
@@ -51,25 +48,36 @@ pub(super) async fn write_layout<A: SqlAttempt>(
 ) -> StorageResult<LayoutEffects> {
     let current = change.current;
     let plan = change.plan;
-    let mut alters = indexer_slot_columns(engine, &change);
+    let alters = indexer_slot_columns(engine, &change);
     let binding = match plan.lifecycle.as_ref() {
         Some(GsiLifecycleAction::Create(create)) => {
             let index: GlobalSecondaryIndex = create.clone().into();
             let incarnation = TargetIncarnation::from(*uuid::Uuid::now_v7().as_bytes());
             let frontier = capture_high(attempt, engine).await?;
-            let (binding, build) = GsiBuild::prepare_native(
-                current,
-                &plan.next_table,
-                GsiBuildTarget {
-                    history_id: current.history_id,
-                    table_name: current.info.table_name.clone(),
-                    index_name: index.index_name.clone(),
-                    incarnation,
-                },
-                frontier,
+            let target = GsiBuildTarget {
+                history_id: current.history_id,
+                table_name: current.info.table_name.clone(),
+                index_name: index.index_name.clone(),
+                incarnation,
+            };
+            let build = GsiBuild::<()>::new(target.clone(), frontier);
+            let phase = if index.index_name.is_ttl_index() {
+                storage_backfill::GsiBuildPhase::from(&build.state).into()
+            } else {
+                storage_types::GsiPhase::Allocating
+            };
+            let mut binding = current.binding.with_added_gsi(
+                &index,
+                &plan.next_table.attribute_definitions,
+                target.incarnation,
+                phase,
             )?;
             if !index.index_name.is_ttl_index() {
-                alters.extend(key_columns(engine, current, &binding, &index.index_name)?);
+                for added in std::sync::Arc::make_mut(&mut binding.gsis) {
+                    if added.name == index.index_name {
+                        added.columns.clear();
+                    }
+                }
             }
             register_gsi_builds(attempt, engine, vec![build]).await?;
             Some(binding)
@@ -96,28 +104,6 @@ fn indexer_slot_columns(engine: impl SqlLayout, change: &GsiLayoutChange<'_>) ->
 /// A new GSI gets a column for each key column that no other user GSI of the
 /// table has. The partial index and the fill of existing rows
 /// are W6F N3b.
-fn key_columns(
-    engine: impl SqlLayout,
-    current: &BoundTableInfo,
-    next: &TableBinding,
-    index: &IndexName,
-) -> StorageResult<Vec<SqlStatement>> {
-    let gsi = next
-        .gsi(index)
-        .ok_or_else(|| StorageError::internal("SQL added GSI is absent from its binding"))?;
-    Ok(gsi
-        .columns
-        .iter()
-        .filter(|column| !projecting_key_columns(&current.binding).any(|known| known == *column))
-        .map(|column| {
-            SqlStatement::new(
-                render_add_key_column(engine, column, current.history_id),
-                Vec::new(),
-            )
-        })
-        .collect())
-}
-
 async fn delete_index<A: SqlAttempt>(
     attempt: &mut A,
     engine: impl SqlLayout,
@@ -137,12 +123,10 @@ async fn delete_index<A: SqlAttempt>(
     }
     attempt
         .execute(SqlStatement::new(
-            format!(
-                "INSERT INTO {relation_sys_gsi_name_locks} (table_id, index_name, locked_until) \
-                 VALUES ({}) ON CONFLICT (table_id, index_name) DO UPDATE SET locked_until = \
-                 excluded.locked_until",
-                engine.engine().placeholders(3),
-                relation_sys_gsi_name_locks = engine.relation_name("sys_gsi_name_locks"),
+            crate::sql_template::sql_template!(engine,
+                "INSERT INTO " ["sys_gsi_name_locks"],
+                " (table_id, index_name, locked_until) VALUES (" {1}, ", " {2}, ", " {3},
+                ") ON CONFLICT (table_id, index_name) DO UPDATE SET locked_until = excluded.locked_until",
             ),
             vec![
                 SqlValue::Text(uuid::Uuid::from_bytes(*table.history_id.as_ref()).to_string()),
@@ -172,10 +156,7 @@ impl<A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'_, A, L> {
         if self.layout_ddl.is_empty() {
             return Ok(());
         }
-        let mut statements = Vec::new();
-        statements
-            .try_reserve_exact(self.layout_ddl.len() + 1)
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let mut statements = storage_types::try_vec_with_capacity(self.layout_ddl.len() + 1)?;
         #[cfg(feature = "postgres")]
         if self.engine.engine() == crate::SqlEngine::Postgres {
             statements.push(SqlStatement::new(

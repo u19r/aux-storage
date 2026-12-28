@@ -1,119 +1,138 @@
-//! W2 D8 (C3): the batch payload limit through both SQS protocols.
+//! Check SQS payload limits after HTTP decoding and before enqueueing.
 
-use std::sync::Arc;
-
-use axum::{
-    Router,
-    body::Body,
-    http::{Request, StatusCode},
-};
+use axum::http::StatusCode;
 use serde_json::json;
-use storage::DatabaseManager;
-use tower::ServiceExt;
 
-use crate::{AppState, router::server_router};
-
-async fn app() -> Router {
-    let database = Arc::new(DatabaseManager::new_for_test().await.unwrap());
-    let manager = Arc::new(
-        queue::QueueManager::new(
-            database
-                .messaging_store(storage::messaging::MessagingLane::Customer)
-                .map(|store| store.queue)
-                .unwrap(),
-        )
-        .with_endpoint(queue::QueueEndpoint {
-            public_base_url: "http://localhost/queue".into(),
-        }),
-    );
-    let state = Arc::new(AppState::new(database).with_messaging(Some(manager), None));
-    server_router(state, false)
-}
-
-async fn post(app: &Router, request: Request<Body>) -> (StatusCode, String) {
-    let response = app.clone().oneshot(request).await.unwrap();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, String::from_utf8(bytes.to_vec()).unwrap())
-}
-
-fn json_batch(queue_url: &str, second: usize) -> Request<Body> {
-    let body = json!({
-        "QueueUrl": queue_url,
-        "Entries": [
-            {"Id": "a", "MessageBody": "a".repeat(524_288)},
-            {"Id": "b", "MessageBody": "b".repeat(second)}
-        ]
-    });
-    Request::builder()
-        .method("POST")
-        .uri("/queue")
-        .header("content-type", "application/x-amz-json-1.0")
-        .header("x-amz-target", "AmazonSQS.SendMessageBatch")
-        .body(Body::from(body.to_string()))
-        .unwrap()
-}
-
-fn query_batch(queue_url: &str, second: usize) -> Request<Body> {
-    let body = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("Action", "SendMessageBatch")
-        .append_pair("QueueUrl", queue_url)
-        .append_pair("SendMessageBatchRequestEntry.1.Id", "a")
-        .append_pair(
-            "SendMessageBatchRequestEntry.1.MessageBody",
-            &"a".repeat(524_288),
-        )
-        .append_pair("SendMessageBatchRequestEntry.2.Id", "b")
-        .append_pair(
-            "SendMessageBatchRequestEntry.2.MessageBody",
-            &"b".repeat(second),
-        )
-        .finish();
-    Request::builder()
-        .method("POST")
-        .uri("/queue")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(Body::from(body))
-        .unwrap()
-}
+use super::test_support::QueueRoute;
 
 const TOO_LONG: &str =
     "Batch requests cannot be longer than 1048576 bytes. You have sent 1048577 bytes.";
 
+/// check_default_max_message_size_is_one_mib_boundary.py
+/// check_max_size_message_body_round_trip.py
+#[tokio::test]
+async fn given_single_message_at_size_limit_when_sent_then_only_exact_limit_round_trips() {
+    let route = QueueRoute::start().await;
+    let url = route.create_queue("single-limit", json!({})).await;
+    let attributes = route
+        .post_json_ok(
+            "GetQueueAttributes",
+            &json!({"QueueUrl": url, "AttributeNames": ["MaximumMessageSize"]}),
+        )
+        .await;
+    assert_eq!(attributes["Attributes"]["MaximumMessageSize"], "1048576");
+    let body = "x".repeat(1_048_576);
+    let sent = route
+        .post_json_ok(
+            "SendMessage",
+            &json!({"QueueUrl": url, "MessageBody": body}),
+        )
+        .await;
+    let refused = route
+        .post_json(
+            "SendMessage",
+            &json!({"QueueUrl": url, "MessageBody": format!("{body}x")}),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        refused.json()["message"],
+        "One or more parameters are invalid. Reason: Message must be shorter than 1048576 bytes."
+    );
+    let received = route
+        .post_json_ok(
+            "ReceiveMessage",
+            &json!({"QueueUrl": url, "MaxNumberOfMessages": 10}),
+        )
+        .await;
+    let messages = received["Messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0]["Body"] == body);
+    assert_eq!(messages[0]["MD5OfBody"], "b561f87202d04959e37588ee05cf5b10");
+    assert_eq!(messages[0]["MD5OfBody"], sent["MD5OfMessageBody"]);
+    let deleted = route
+        .post_json(
+            "DeleteMessage",
+            &json!({"QueueUrl": url, "ReceiptHandle": messages[0]["ReceiptHandle"]}),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK);
+}
+
+/// check_send_message_batch_total_at_one_mebibyte_accepted_one_byte_over_rejected.py
 #[tokio::test]
 async fn given_batch_of_1048577_bytes_when_sent_by_either_protocol_then_batch_request_too_long() {
-    let app = app().await;
-    let created = Request::builder()
-        .method("POST")
-        .uri("/queue")
-        .header("content-type", "application/x-amz-json-1.0")
-        .header("x-amz-target", "AmazonSQS.CreateQueue")
-        .body(Body::from(json!({"QueueName": "batch-limit"}).to_string()))
-        .unwrap();
-    let (status, body) = post(&app, created).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let queue_url = serde_json::from_str::<serde_json::Value>(&body).unwrap()["QueueUrl"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    let (status, body) = post(&app, json_batch(&queue_url, 524_288)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = post(&app, json_batch(&queue_url, 524_289)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(body["__type"], "com.amazonaws.sqs#BatchRequestTooLong");
-    assert_eq!(body["message"], TOO_LONG);
-
-    let (status, body) = post(&app, query_batch(&queue_url, 524_288)).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = post(&app, query_batch(&queue_url, 524_289)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        body.contains("<Code>AWS.SimpleQueueService.BatchRequestTooLong</Code>"),
-        "{body}"
-    );
-    assert!(body.contains(TOO_LONG), "{body}");
+    let route = QueueRoute::start().await;
+    let first = "a".repeat(524_288);
+    for query in [false, true] {
+        let queue_url = route
+            .create_queue(if query { "query-limit" } else { "json-limit" }, json!({}))
+            .await;
+        for second_size in [524_288, 524_289] {
+            let second = "b".repeat(second_size);
+            let response = if query {
+                route
+                    .post_form(
+                        "/queue",
+                        &[
+                            ("Action", "SendMessageBatch"),
+                            ("QueueUrl", &queue_url),
+                            ("SendMessageBatchRequestEntry.1.Id", "a"),
+                            ("SendMessageBatchRequestEntry.1.MessageBody", &first),
+                            ("SendMessageBatchRequestEntry.2.Id", "b"),
+                            ("SendMessageBatchRequestEntry.2.MessageBody", &second),
+                        ],
+                    )
+                    .await
+            } else {
+                route.post_json("SendMessageBatch", &json!({
+                    "QueueUrl": queue_url,
+                    "Entries": [{"Id": "a", "MessageBody": first}, {"Id": "b", "MessageBody": second}]
+                })).await
+            };
+            if second_size == 524_288 {
+                assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+                let successful = if query {
+                    response
+                        .xml_all(
+                            "SendMessageBatchResponse/SendMessageBatchResult/\
+                             SendMessageBatchResultEntry/Id",
+                        )
+                        .len()
+                } else {
+                    response.json()["Successful"].as_array().unwrap().len()
+                };
+                assert_eq!(successful, 2);
+            } else {
+                assert_eq!(response.status, StatusCode::BAD_REQUEST);
+                if query {
+                    assert_eq!(
+                        response.xml("ErrorResponse/Error/Code").as_deref(),
+                        Some("AWS.SimpleQueueService.BatchRequestTooLong")
+                    );
+                    assert!(response.body.contains(TOO_LONG), "{}", response.body);
+                } else {
+                    assert_eq!(
+                        response.json()["__type"],
+                        "com.amazonaws.sqs#BatchRequestTooLong"
+                    );
+                    assert_eq!(response.json()["message"], TOO_LONG);
+                }
+            }
+        }
+        let received = route
+            .post_json_ok(
+                "ReceiveMessage",
+                &json!({"QueueUrl": queue_url, "MaxNumberOfMessages": 10}),
+            )
+            .await;
+        let mut bodies: Vec<_> = received["Messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["Body"].as_str().unwrap())
+            .collect();
+        bodies.sort_unstable();
+        assert!(bodies == [first.as_str(), "b".repeat(524_288).as_str()]);
+    }
 }

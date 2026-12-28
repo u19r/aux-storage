@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use storage_types::{StoredTableInfo, TableName, TimeToLiveDescription};
 
+mod discard;
+mod inspection;
+#[cfg(test)]
+mod inspection_tests;
 mod restore;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -44,6 +48,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Preview removal of an offline incomplete inspection; --execute removes
+    /// it.
+    Discard {
+        #[arg(long)]
+        result: PathBuf,
+        #[arg(long)]
+        execute: bool,
+    },
     /// Observe identities from an externally stabilized source without writing
     /// it.
     InspectSource {
@@ -174,6 +186,7 @@ async fn main() -> std::process::ExitCode {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Discard { result, execute } => discard::run(&result, execute).await,
         Command::InspectSource {
             source_config,
             source_table,

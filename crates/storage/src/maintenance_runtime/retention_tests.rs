@@ -61,7 +61,7 @@ async fn given_pending_history_when_the_job_yields_then_cleanup_resumes_at_its_n
         Timestamp::from_millis(now.timestamp_millis()),
         MonotonicDeadline::ZERO,
     ));
-    let bundle = crate::InitializedStore::native(store.clone()).caller_maintenance();
+    let bundle = crate::InitializedStore::initialize_native(store.clone()).caller_maintenance();
     let catalog = MaintenanceJobCatalog::try_new(
         bundle.maintenance.unwrap(),
         DatabaseJobIntervals::default(),

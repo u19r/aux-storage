@@ -71,6 +71,7 @@ fn classify_abort(error: StorageError) -> Result<AttemptDecision, RawOrderedJobS
         StorageEnum::Attempt(storage_types::AttemptFailure::Conflict(_)) => {
             Ok(AttemptDecision::Retry)
         }
+        _ if error.is_transaction_conflict_cancellation() => Ok(AttemptDecision::Retry),
         _ => Err(RawOrderedJobStoreError::Backend(error)),
     }
 }

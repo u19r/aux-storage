@@ -16,102 +16,107 @@ use futures::future::BoxFuture;
 use storage_types::{StorageError, StorageResult};
 use tokio::sync::Notify;
 
+use crate::test_support::TestStore;
+
 /// The counts of one census window. SQL providers count statements; KV
 /// providers count point keys and ranges. Durable work and the FoundationDB
 /// conflict surface are deterministic counts, never times.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CensusCounts {
+pub struct CensusCounts {
     /// Round trips or worker hops, including `BEGIN`, `COMMIT` and
     /// `ROLLBACK` where they are their own round trip, and the implicit
     /// FoundationDB read version.
-    pub(crate) waves: u64,
-    pub(crate) statements: u64,
-    pub(crate) keys: u64,
-    pub(crate) ranges: u64,
-    pub(crate) rows_read: u64,
+    pub waves: u64,
+    pub statements: u64,
+    pub keys: u64,
+    pub ranges: u64,
+    pub primary_point_reads: u64,
+    pub mapped_ranges: u64,
+    pub mapped_children: u64,
+    pub rows_read: u64,
     /// SQL attempted row changes (including later-aborted writes); KV staged
     /// puts, deletes and range deletes. Committed durable work is separate.
-    pub(crate) rows_written: u64,
+    pub rows_written: u64,
     /// Native attempts begun, including metadata preparation and retries.
-    pub(crate) begins: u64,
+    pub begins: u64,
     /// Postgres waves whose only statement is the BEGIN batch (lazy BEGIN makes
     /// this 0).
-    pub(crate) lone_begins: u64,
+    pub lone_begins: u64,
     /// Acknowledged writing attempts: Turso `BEGIN IMMEDIATE` and Postgres
     /// `START TRANSACTION` without `READ ONLY`. Read-only catalog attempts
     /// (a cold cache) commit too but are not counted.
-    pub(crate) write_commits: u64,
-    /// Writing attempts begun (acknowledged or not), as `write_commits`
-    /// classifies them. Zero: every attempt was read-only.
-    pub(crate) write_begins: u64,
-    pub(crate) write_attempt: bool,
-    pub(crate) commits: u64,
-    pub(crate) rollbacks: u64,
-    pub(crate) barriers: u64,
+    pub write_commits: u64,
+    /// Writing attempts begun (acknowledged or not). SQL classifies BEGIN
+    /// statements; KV uses the native attempt mode.
+    pub write_begins: u64,
+    pub write_attempt: bool,
+    pub commits: u64,
+    pub rollbacks: u64,
+    pub barriers: u64,
     /// Postgres statements whose plan was not cached (one Parse round trip
     /// each, not counted in `waves`).
-    pub(crate) cold_prepares: u64,
+    pub cold_prepares: u64,
     /// Read-version waves requesting Cached; actual SDK cache reuse is unknown.
-    pub(crate) cached_read_versions: u64,
+    pub cached_read_versions: u64,
     /// SQL relations or KV key families that the operation reads (`r=`) and
     /// writes (`w=`): the proxy for random reads.
-    pub(crate) touched_read: BTreeSet<String>,
-    pub(crate) touched_written: BTreeSet<String>,
-    pub(crate) locks: SqlLocks,
-    pub(crate) conflicts: KvConflicts,
-    pub(crate) durable: DurableWork,
+    pub touched_read: BTreeSet<String>,
+    pub touched_written: BTreeSet<String>,
+    pub locks: SqlLocks,
+    pub conflicts: KvConflicts,
+    pub durable: DurableWork,
 }
 
 /// Postgres lock statements by kind, classified from the statement text
 /// that the driver sends (with its read protection suffix).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SqlLocks {
-    pub(crate) advisory_catalog_shared: u64,
-    pub(crate) advisory_catalog_exclusive: u64,
-    pub(crate) advisory_item: u64,
+pub struct SqlLocks {
+    pub advisory_catalog_shared: u64,
+    pub advisory_catalog_exclusive: u64,
+    pub advisory_item: u64,
     /// Other advisory locks (maintenance admission).
-    pub(crate) advisory_other: u64,
-    pub(crate) for_share: u64,
-    pub(crate) for_update: u64,
-    pub(crate) for_no_key_update: u64,
-    pub(crate) skip_locked: u64,
-    pub(crate) lock_table: u64,
+    pub advisory_other: u64,
+    pub for_share: u64,
+    pub for_update: u64,
+    pub for_no_key_update: u64,
+    pub skip_locked: u64,
+    pub lock_table: u64,
 }
 
 /// Keys and ranges that the attempts add to the conflict set: FoundationDB
 /// read and write conflicts; RocksDB written keys that the optimistic commit
 /// validates (its reads add none).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct KvConflicts {
-    pub(crate) read_keys: u64,
-    pub(crate) read_ranges: u64,
-    pub(crate) write_keys: u64,
-    pub(crate) write_ranges: u64,
+pub struct KvConflicts {
+    pub read_keys: u64,
+    pub read_ranges: u64,
+    pub write_keys: u64,
+    pub write_ranges: u64,
 }
 
 /// What the commits make durable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DurableWork {
+pub struct DurableWork {
     /// Postgres WAL records and bytes of the pool backends.
-    pub(crate) wal_records: u64,
-    pub(crate) wal_bytes: u64,
+    pub wal_records: u64,
+    pub wal_bytes: u64,
     /// Postgres full-page images; not shown: they appear in some runs only.
-    pub(crate) wal_full_pages: u64,
+    pub wal_full_pages: u64,
     /// SQLite WAL frames (pages) appended.
-    pub(crate) wal_frames: u64,
+    pub wal_frames: u64,
     /// Turso MVCC logical log bytes appended.
-    pub(crate) log_bytes: u64,
+    pub log_bytes: u64,
     /// RocksDB serialized write batch bytes.
-    pub(crate) write_batch_bytes: u64,
+    pub write_batch_bytes: u64,
     /// FoundationDB mutation bytes: physical key plus value of each set and
     /// atomic operation, key of each clear, begin plus end of a clear range.
     /// Includes staged work from aborted attempts, not only durable mutations.
-    pub(crate) mutation_bytes: u64,
+    pub mutation_bytes: u64,
 }
 
 impl CensusCounts {
     /// The measured durable work, for a diagnostic line.
-    pub(crate) fn durable_summary(&self) -> String {
+    pub fn durable_summary(&self) -> String {
         format!("{:?}", self.durable)
     }
 }
@@ -183,17 +188,9 @@ impl fmt::Display for CensusCounts {
 }
 
 /// The wave that a hold filter sees before the wave is sent.
-pub(crate) enum CensusWave<'a> {
+pub enum CensusWave<'a> {
     /// The statements of one SQL wave: text and the lock suffix that the
     /// driver appends.
-    #[cfg_attr(
-        not(any(feature = "sqlite", feature = "turso", feature = "postgres")),
-        expect(
-            dead_code,
-            reason = "only SQL providers construct SQL waves; test code matches the variant \
-                      unconditionally"
-        )
-    )]
     Sql(&'a [(&'a str, &'static str)]),
     #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
     Kv(kv_backend::KvWave),
@@ -201,7 +198,7 @@ pub(crate) enum CensusWave<'a> {
 
 impl CensusWave<'_> {
     /// Whether one statement of a SQL wave contains `text`.
-    pub(crate) fn sql_contains(&self, text: &str) -> bool {
+    pub fn sql_contains(&self, text: &str) -> bool {
         match self {
             Self::Sql(sql) => sql.iter().any(|(statement, _)| statement.contains(text)),
             #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
@@ -211,7 +208,7 @@ impl CensusWave<'_> {
 
     /// Whether the wave reads or writes data (not `BEGIN`, `COMMIT`,
     /// `ROLLBACK`, or a KV commit or abort).
-    pub(crate) fn is_data(&self) -> bool {
+    pub fn is_data(&self) -> bool {
         match self {
             Self::Sql(sql) => sql.iter().any(|(statement, _)| {
                 !["START", "BEGIN", "COMMIT", "ROLLBACK"]
@@ -227,34 +224,35 @@ impl CensusWave<'_> {
     }
 }
 
-pub(crate) type WaveFilter = fn(&CensusWave<'_>) -> bool;
+pub type WaveFilter = fn(&CensusWave<'_>) -> bool;
 
 /// One armed hold. The first wave that matches the filter waits in
 /// `before_wave` until `release`.
 #[derive(Default)]
-pub(crate) struct HeldWave {
+pub struct HeldWave {
     reached: Notify,
     release: Notify,
 }
 
 impl HeldWave {
     /// Waits until a matching wave is held (20 s budget).
-    pub(crate) async fn reached(&self) {
+    pub async fn reached(&self) {
         tokio::time::timeout(Duration::from_secs(20), self.reached.notified())
             .await
             .expect("no wave matched the hold filter");
     }
 
-    pub(crate) fn release(&self) {
+    pub fn release(&self) {
         self.release.notify_one();
     }
 }
 
 #[derive(Default)]
-pub(crate) struct NativeCensus {
+pub struct NativeCensus {
     counts: Mutex<CensusCounts>,
     native_events: Mutex<Option<(Vec<String>, bool)>>,
     entry_blob_bytes: Mutex<u64>,
+    queue_body_bytes: Mutex<u64>,
     chunk_key_reads: Mutex<u64>,
     returned_data: Mutex<(u64, u64)>,
     hold: Mutex<Option<(WaveFilter, Arc<HeldWave>)>>,
@@ -263,14 +261,18 @@ pub(crate) struct NativeCensus {
 }
 
 impl NativeCensus {
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    pub(crate) fn reset(&self) {
+    pub fn reset(&self) {
         *self.counts.lock().unwrap_or_else(PoisonError::into_inner) = CensusCounts::default();
         *self
             .entry_blob_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = 0;
+        *self
+            .queue_body_bytes
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = 0;
         *self
@@ -285,14 +287,14 @@ impl NativeCensus {
 
     /// Record only the next awaited operation. The cap bounds diagnostics,
     /// while overflow remains explicit rather than losing evidence silently.
-    pub(crate) fn start_native_trace(&self) {
+    pub fn start_native_trace(&self) {
         *self
             .native_events
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((Vec::new(), false));
     }
 
-    pub(crate) fn finish_native_trace(&self, label: &str) -> CensusCounts {
+    pub fn finish_native_trace(&self, label: &str) -> CensusCounts {
         let counts = self.snapshot();
         let trace = self
             .native_events
@@ -305,28 +307,35 @@ impl NativeCensus {
         counts
     }
 
-    pub(crate) fn returned_data(&self) -> (u64, u64) {
+    pub fn returned_data(&self) -> (u64, u64) {
         *self
             .returned_data
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn chunk_key_reads(&self) -> u64 {
+    pub fn chunk_key_reads(&self) -> u64 {
         *self
             .chunk_key_reads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn entry_blob_bytes(&self) -> u64 {
+    pub fn queue_body_bytes(&self) -> u64 {
+        *self
+            .queue_body_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn entry_blob_bytes(&self) -> u64 {
         *self
             .entry_blob_bytes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn snapshot(&self) -> CensusCounts {
+    pub fn snapshot(&self) -> CensusCounts {
         self.counts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -334,7 +343,7 @@ impl NativeCensus {
     }
 
     /// Arms a one-time hold for the first wave that `filter` accepts.
-    pub(crate) fn hold(&self, filter: WaveFilter) -> Arc<HeldWave> {
+    pub fn hold(&self, filter: WaveFilter) -> Arc<HeldWave> {
         let held = Arc::new(HeldWave::default());
         *self.hold.lock().unwrap_or_else(PoisonError::into_inner) =
             Some((filter, Arc::clone(&held)));
@@ -343,14 +352,14 @@ impl NativeCensus {
 
     #[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
     /// Starts (or restarts) recording the SQL statement texts of each wave.
-    pub(crate) fn record(&self) {
+    pub fn record(&self) {
         *self.recorded.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
     }
 
     #[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
     /// The statement texts recorded since `record`, without the read
     /// protection suffix that the driver appends.
-    pub(crate) fn recorded(&self) -> Vec<String> {
+    pub fn recorded(&self) -> Vec<String> {
         self.recorded
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -465,11 +474,20 @@ fn classify_statement(counts: &mut CensusCounts, sql: &str, lock_suffix: &str) {
     locks.for_no_key_update += present("FOR NO KEY UPDATE");
     locks.skip_locked += present("SKIP LOCKED");
     locks.lock_table += to_u64(text.matches("LOCK TABLE").count());
+    if sql.contains("sys_ordered_write") {
+        // The native function reads a leaf and changes that leaf plus its
+        // bounded ancestors; it is not a relation named ordered_write.
+        counts.touched_read.insert("ordered_edges".into());
+        counts.touched_written.insert("ordered_edges".into());
+    }
     let words = text
         .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>();
     for (index, word) in words.iter().enumerate() {
+        if *word == "sys_ordered_write" {
+            continue;
+        }
         let Some(label) = relation_label(word) else {
             continue;
         };
@@ -504,6 +522,42 @@ impl sql_backend::SqlFaultProbe for NativeCensus {
         call: sql_backend::SqlFaultCall<'_>,
         page: sql_backend::SqlQueryPage,
     ) -> sql_backend::SqlQueryPage {
+        if call.sql.contains("sys_ordered_write") {
+            // Nonterminal calls use ordinary query pages. Terminal counted
+            // writes bypass this hook and report their count in the adapter.
+            let changed = page
+                .rows
+                .iter()
+                .filter_map(|row| match row.value(sql_backend::ColumnIndex::new(0)) {
+                    Ok(sql_backend::SqlValue::Integer(changed)) if *changed >= 0 => {
+                        Some(*changed as u64)
+                    }
+                    _ => None,
+                })
+                .sum();
+            sql_backend::SqlFaultProbe::observe(
+                self,
+                sql_backend::SqlNativeEvent::RowsWritten { rows: changed },
+            );
+        }
+        if call
+            .sql
+            .starts_with("SELECT incarnation, message_id, due_at, lease_id, state_blob,")
+            && call.sql.contains("AS candidates")
+        {
+            let bytes = page
+                .rows
+                .iter()
+                .filter_map(|row| match row.value(sql_backend::ColumnIndex::new(5)) {
+                    Ok(sql_backend::SqlValue::Blob(bytes)) => Some(bytes.len() as u64),
+                    _ => None,
+                })
+                .sum::<u64>();
+            *self
+                .queue_body_bytes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) += bytes;
+        }
         if call.sql.starts_with(
             "SELECT table_id, shard_id, lineage_id, offset_order, offset_text, entry_blob",
         ) {
@@ -623,7 +677,10 @@ impl kv_backend::KvFaultProbe for NativeCensus {
             }
         }
         match event {
-            KvNativeEvent::AttemptRequested { .. } | KvNativeEvent::CommitFailed { .. } => {}
+            KvNativeEvent::AttemptRequested { mode, .. } => self.count(|counts| {
+                counts.write_begins += u64::from(mode != storage_types::AttemptMode::ReadOnly);
+            }),
+            KvNativeEvent::CommitFailed { .. } => {}
             KvNativeEvent::Begin => self.count(|counts| counts.begins += 1),
             KvNativeEvent::Commit => self.count(|counts| counts.commits += 1),
             KvNativeEvent::Abort => self.count(|counts| counts.rollbacks += 1),
@@ -637,6 +694,10 @@ impl kv_backend::KvFaultProbe for NativeCensus {
             KvNativeEvent::KeysRead { requested, found } => self.count(|counts| {
                 counts.keys += to_u64(requested);
                 counts.rows_read += to_u64(found);
+            }),
+            KvNativeEvent::MappedRangeRead { children, .. } => self.count(|counts| {
+                counts.mapped_ranges += 1;
+                counts.mapped_children += children as u64;
             }),
             KvNativeEvent::RangesRead { ranges, entries } => self.count(|counts| {
                 counts.ranges += to_u64(ranges);
@@ -692,6 +753,9 @@ impl kv_backend::KvFaultProbe for NativeCensus {
                 .unwrap_or_else(PoisonError::into_inner) += 1;
         }
         self.count(|counts| {
+            if matches!(access.kind, KvAccessKind::Read) && family == "item" {
+                counts.primary_point_reads += 1;
+            }
             counts.durable.mutation_bytes += to_u64(access.native_bytes);
             let conflicts = &mut counts.conflicts;
             let conflict = u64::from(access.conflict);
@@ -701,7 +765,9 @@ impl kv_backend::KvFaultProbe for NativeCensus {
                     conflicts.read_ranges += conflict
                 }
                 KvAccessKind::Write | KvAccessKind::Clear => conflicts.write_keys += conflict,
-                KvAccessKind::ClearRange => conflicts.write_ranges += conflict,
+                KvAccessKind::ClearRange | KvAccessKind::WriteRange => {
+                    conflicts.write_ranges += conflict
+                }
                 KvAccessKind::ReportedConflict => {}
             }
             match access.kind {
@@ -713,6 +779,7 @@ impl kv_backend::KvFaultProbe for NativeCensus {
                 }
                 KvAccessKind::ProtectKey
                 | KvAccessKind::ProtectRange
+                | KvAccessKind::WriteRange
                 | KvAccessKind::ReportedConflict => {}
             }
         });
@@ -724,4 +791,118 @@ impl kv_backend::KvFaultProbe for NativeCensus {
             Ok(())
         })
     }
+}
+
+/// Durable work that the census reads outside the drivers: the WAL
+/// statistics of the Postgres pool backends (the store tags them with its
+/// schema as `application_name`), and the size of the Turso logical log.
+pub enum DurableMeter {
+    None,
+    #[cfg(feature = "postgres")]
+    Postgres(tokio_postgres::Client),
+    #[cfg(feature = "turso")]
+    Turso(std::path::PathBuf),
+}
+
+impl DurableMeter {
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "turso")),
+        expect(unused_variables)
+    )]
+    pub async fn open(store: &TestStore, provider: &str) -> Self {
+        match provider {
+            #[cfg(feature = "postgres")]
+            "postgres" => {
+                let (client, connection) =
+                    tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls)
+                        .await
+                        .expect("census statistics connection");
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                Self::Postgres(client)
+            }
+            #[cfg(feature = "turso")]
+            "turso" => Self::Turso(
+                format!("{}-log", store.turso_path().expect("Turso database path")).into(),
+            ),
+            _ => Self::None,
+        }
+    }
+
+    /// Postgres: WAL records, full-page images and bytes; Turso: log bytes.
+    pub async fn read(&self) -> [u64; 3] {
+        match self {
+            Self::None => [0; 3],
+            #[cfg(feature = "postgres")]
+            Self::Postgres(client) => {
+                let row = client
+                    .query_one(
+                        "SELECT coalesce(sum(w.wal_records), 0)::bigint, coalesce(sum(w.wal_fpi), \
+                         0)::bigint, coalesce(sum(w.wal_bytes), 0)::bigint FROM pg_stat_activity \
+                         AS a CROSS JOIN LATERAL pg_stat_get_backend_wal(a.pid) AS w WHERE \
+                         a.application_name = current_setting('application_name') AND a.pid <> \
+                         pg_backend_pid()",
+                        &[],
+                    )
+                    .await
+                    .expect("backend WAL statistics");
+                [0, 1, 2].map(|column| u64::try_from(row.get::<_, i64>(column)).unwrap_or(0))
+            }
+            #[cfg(feature = "turso")]
+            Self::Turso(path) => [0, 0, std::fs::metadata(path).map_or(0, |file| file.len())],
+        }
+    }
+
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "turso")),
+        expect(unused_variables)
+    )]
+    pub fn apply(&self, before: [u64; 3], after: [u64; 3], counts: &mut CensusCounts) {
+        match self {
+            Self::None => {}
+            // Every attempt began `READ ONLY`, where Postgres rejects any data
+            // write: WAL in that window is page maintenance (on-access heap
+            // pruning, hint-bit full-page images after a checkpoint), not work
+            // of the operation, and it varies with the cluster horizon and
+            // checkpoint timing. Writes stay visible in `written=` and `w=`.
+            #[cfg(feature = "postgres")]
+            Self::Postgres(_) if counts.write_begins == 0 => {}
+            #[cfg(feature = "postgres")]
+            Self::Postgres(_) => {
+                counts.durable.wal_records = after[0].saturating_sub(before[0]);
+                counts.durable.wal_full_pages = after[1].saturating_sub(before[1]);
+                counts.durable.wal_bytes = after[2].saturating_sub(before[2]);
+            }
+            #[cfg(feature = "turso")]
+            Self::Turso(_) => counts.durable.log_bytes = after[2].saturating_sub(before[2]),
+        }
+    }
+}
+
+/// Runs one operation for the warm-up (`version` 0) and once measured
+/// (`version` 1), and returns the measured counts.
+pub async fn measure<F, Fut>(
+    census: &NativeCensus,
+    meter: &DurableMeter,
+    operation: F,
+) -> CensusCounts
+where
+    F: Fn(u8) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    operation(0).await;
+    census.reset();
+    let before = meter.read().await;
+    census.start_native_trace();
+    operation(1).await;
+    let mut counts = census.finish_native_trace("original_census");
+    println!(
+        "N9_CENSUS_TRANSFER returned={:?} chunk_keys={} cold_prepares={}",
+        census.returned_data(),
+        census.chunk_key_reads(),
+        counts.cold_prepares
+    );
+    meter.apply(before, meter.read().await, &mut counts);
+    counts
 }

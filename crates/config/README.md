@@ -23,7 +23,7 @@ parse args -> load JSON or defaults -> apply top-level flags -> apply --override
 Generate the canonical schema with:
 
 ```bash
-cargo run -p config --bin config -- --write-schema crates/config/config.schema.json
+just config-schema
 ```
 
 Config documents may reference it with `$schema`:
@@ -55,6 +55,14 @@ storage-api --config config.json \
 
 Repeat `--overrides` to avoid fragile shell quoting. Escape literal commas or
 equals in string values with `\,` and `\=`.
+
+## DynamoDB resource identity
+
+Set `dynamodb_identity` to an object with `partition`, `region` and a 12-digit `account_id`. For example, `{"partition":"aws-cn","region":"cn-north-1","account_id":"111122223333"}` gives new tables, their indexes and streams ARNs in that region and account. Paired regional connections take the region name from the local connection. Each table keeps its identity when the service restarts with different settings. Existing tables and deployments without this setting retain the historical default `arn:aws:dynamodb:us-east-1:123456789012:table/...`. Queue and topic identity use their existing configuration.
+
+## DynamoDB endpoint discovery
+
+Set `http.dynamodb_discovery_authority` to the public hostname and optional port that clients can reach, for example `dynamo.example.com`. The DynamoDB `DescribeEndpoints` response publishes this address with a 60-minute cache lifetime. Discovery is disabled when the setting is absent. The service accepts DynamoDB JSON requests at both its storage mount and the root path. A proxy serving the advertised host must forward root POST requests to that handler and support the scheme the SDK uses for the discovered address.
 
 ## Storage admission
 

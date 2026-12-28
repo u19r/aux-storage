@@ -10,7 +10,7 @@ use http_request::{HttpRequestDispatchStatus, HttpRequestError, Url, reqwest::Cl
 use metrics_facade::counter;
 use rand::{RngExt as _, rng};
 use serde::{Serialize, de::DeserializeOwned};
-use storage_common::{MAX_QUERY_LIMIT, record_read_cost, wire_items_payload_bytes};
+use storage_common::MAX_QUERY_LIMIT;
 use storage_provider::{
     MAX_RANGE_READ_EVALUATED_BYTES, RangeReadBudget, RangeReadPage, RemoteCredentialStrategy,
     RemoteStorageSettings,
@@ -199,12 +199,6 @@ impl RemoteStorageProvider {
         let budget = RangeReadBudget::try_new(max_items, MAX_RANGE_READ_EVALUATED_BYTES)?;
         let page = parsed.into_page(table_info.as_ref(), &request.index_name, budget)?;
         record_items_returned(items_returned);
-        record_read_cost(
-            "query_table",
-            "query",
-            1,
-            wire_items_payload_bytes(page.items.as_slice()),
-        );
         Ok(page)
     }
 
@@ -339,7 +333,7 @@ impl RemoteStorageProvider {
         self.redirect_policy = RemoteRedirectPolicy::ScheduledJobHttp;
     }
 
-    fn should_enforce_managed_table_controls(table_name: &TableName) -> bool {
+    pub(super) fn should_enforce_managed_table_controls(table_name: &TableName) -> bool {
         let name = table_name.as_ref();
         matches!(name, "ana" | "job" | "sys" | "rep")
             || (name.starts_with('n') && (name.len() == 24 || name == "nsystem"))
@@ -352,12 +346,14 @@ impl RemoteStorageProvider {
     pub(super) async fn enable_managed_table_controls(
         &self,
         table_name: &TableName,
+        table_id: &str,
     ) -> StorageResult<Option<String>> {
         if !Self::should_enforce_managed_table_controls(table_name) {
             return Ok(None);
         }
 
-        self.wait_for_table_active(table_name).await?;
+        self.wait_for_table_active(table_name, Some(table_id))
+            .await?;
         if let Err(err) = self.enable_point_in_time_recovery(table_name).await {
             if Self::is_unsupported_managed_table_control(&err) {
                 tracing::warn!(
@@ -371,7 +367,8 @@ impl RemoteStorageProvider {
             self.enable_deletion_protection(table_name),
             self.enable_time_to_live(table_name),
         )?;
-        self.wait_for_table_active(table_name).await?;
+        self.wait_for_table_active(table_name, Some(table_id))
+            .await?;
         Ok(update_table_response.table_description.latest_stream_arn)
     }
 
@@ -384,7 +381,11 @@ impl RemoteStorageProvider {
             .contains("not yet supported on the AuxFn storage compatibility surface")
     }
 
-    pub(super) async fn wait_for_table_active(&self, table_name: &TableName) -> StorageResult<()> {
+    pub(super) async fn wait_for_table_active(
+        &self,
+        table_name: &TableName,
+        expected_table_id: Option<&str>,
+    ) -> StorageResult<()> {
         let delay = Duration::from_millis(TABLE_ACTIVE_RETRY_DELAY_MS);
         for _ in 0..TABLE_ACTIVE_RETRY_ATTEMPTS {
             let request = DescribeTableRequest {
@@ -394,12 +395,19 @@ impl RemoteStorageProvider {
                 .invoke::<_, DescribeTableResponse>("DynamoDB_20120810.DescribeTable", &request)
                 .await
             {
+                Ok(response)
+                    if expected_table_id.is_some_and(|id| response.table.table_id != id) =>
+                {
+                    return Err(StorageError::internal(
+                        "created table was replaced before readiness was confirmed",
+                    ));
+                }
                 Ok(response) => match response.table.table_status {
                     TableStatus::Active => return Ok(()),
                     TableStatus::Creating | TableStatus::Updating => {}
                     status => {
                         return Err(StorageError::internal(&format!(
-                            "table {table_name} unexpected status while applying controls: \
+                            "table {table_name} unexpected status while waiting for ACTIVE: \
                              {status:?}"
                         )));
                     }
@@ -418,6 +426,41 @@ impl RemoteStorageProvider {
 
         Err(StorageError::internal(&format!(
             "table {table_name} did not become ACTIVE after {TABLE_ACTIVE_RETRY_ATTEMPTS} attempts"
+        )))
+    }
+
+    pub(super) async fn wait_for_table_absent(
+        &self,
+        table_name: &TableName,
+        table_id: &str,
+    ) -> StorageResult<()> {
+        let delay = Duration::from_millis(TABLE_ACTIVE_RETRY_DELAY_MS);
+        for _ in 0..TABLE_ACTIVE_RETRY_ATTEMPTS {
+            match self
+                .invoke::<_, DescribeTableResponse>(
+                    "DynamoDB_20120810.DescribeTable",
+                    &DescribeTableRequest {
+                        table_name: table_name.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(response) if response.table.table_id != table_id => return Ok(()),
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.to_enum(),
+                        StorageEnum::TableNotFound { .. } | StorageEnum::ResourceNotFound { .. }
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+            sleep(delay).await;
+        }
+        Err(StorageError::internal(&format!(
+            "table {table_name} remained after {TABLE_ACTIVE_RETRY_ATTEMPTS} deletion checks"
         )))
     }
 
@@ -487,7 +530,8 @@ impl RemoteStorageProvider {
             | StorageEnum::RequestLimitExceeded
             | StorageEnum::TransactionInProgress { .. }
             | StorageEnum::Validation { .. }
-            | StorageEnum::InternalServerError { .. } => true,
+            | StorageEnum::InternalServerError { .. }
+            | StorageEnum::Attempt(storage_types::AttemptFailure::Unavailable(_)) => true,
             StorageEnum::AwsService { code, .. } => match code.as_deref() {
                 Some(
                     "ContinuousBackupsUnavailableException"

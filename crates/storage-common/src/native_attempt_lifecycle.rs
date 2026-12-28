@@ -18,7 +18,6 @@ use storage_types::{
 use crate::{
     native_observer::NativeObserver,
     native_outcome::{NativeCommitError, classify_commit},
-    native_supervision::finish_or_detach,
 };
 
 /// Where one native attempt stands. It only moves forward:
@@ -257,15 +256,23 @@ impl LateSettle {
 /// completed wins over the timer, also at the bound. Past the bound `work`
 /// runs on detached, keeping what it owns until it ends, and the caller gets
 /// `late`'s error.
-pub async fn await_settle<R: Send + 'static>(
+pub fn await_settle<R: Send + 'static>(
     clock: &dyn Clock,
     deadline: AttemptDeadline,
     work: impl Future<Output = StorageResult<R>> + Send + 'static,
     late: LateSettle,
-) -> StorageResult<R> {
-    match finish_or_detach(deadline.settle().expired(clock), work).await {
-        Some(result) => result,
-        None => Err(late.error()),
+) -> impl Future<Output = StorageResult<R>> + Send + '_ {
+    // The work needs a stable address when detached. Pin it before building
+    // the waiter so the attempt never reserves inline space for it as well.
+    let work = Box::pin(work);
+    async move {
+        match select(work, std::pin::pin!(deadline.settle().expired(clock))).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), work)) => {
+                tokio::spawn(work);
+                Err(late.error())
+            }
+        }
     }
 }
 

@@ -253,10 +253,10 @@ where
             "GSI image differs from committed primary"
         );
     }
-    // Postgres stream serving may wait on pg_snapshot_xmin while unrelated
-    // schemas in the same database hold older native transactions. Poll real
-    // public pages after commit; an empty rollback observation is immediate.
-    let (table_stream, regional) = tokio::time::timeout(Duration::from_secs(5), async {
+    // An older Postgres transaction in any schema can delay both streams.
+    // Use the conformance fixture's readiness deadline and poll the public
+    // pages. Empty rollback observations must still be immediate.
+    let (table_stream, regional) = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let request = GetStreamRecordsRequest::table(name.clone(), None, Some(10));
             let table_stream = store
@@ -277,7 +277,8 @@ where
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await??;
+    .await
+    .map_err(|_| "committed item did not reach both the table and system streams")??;
     assert_eq!(
         expected_count,
         table_stream.records().len(),

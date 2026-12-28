@@ -38,10 +38,7 @@ impl<A: KvAttempt> PhysicalRecordAttempt for KvCatalogAttempt<'_, A> {
         namespace: &str,
         protection: ReadProtection,
     ) -> StorageResult<bool> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let range = crate::KvRange::try_for_prefix(
                 key_layout::encode_namespace_prefix(namespace)?,
                 std::num::NonZeroU32::MIN,
@@ -52,9 +49,7 @@ impl<A: KvAttempt> PhysicalRecordAttempt for KvCatalogAttempt<'_, A> {
                 .root_attempt()
                 .has_key_in_range(&range.begin, &range.end, protection)
                 .await
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 
     async fn find_record_generation(
@@ -63,15 +58,12 @@ impl<A: KvAttempt> PhysicalRecordAttempt for KvCatalogAttempt<'_, A> {
         minimum: u64,
         protection: ReadProtection,
     ) -> StorageResult<Option<u64>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let (begin, end) = key_layout::generation_bounds(resource_of, minimum)?;
             let Some(key) = catalog
                 .attempt
                 .root_attempt()
-                .first_key_in_range(&begin, &end, protection)
+                .first_key_in_range(&begin, &end, false, protection)
                 .await?
             else {
                 return Ok(None);
@@ -89,9 +81,7 @@ impl<A: KvAttempt> PhysicalRecordAttempt for KvCatalogAttempt<'_, A> {
                 .into());
             }
             Ok(Some(address.generation))
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 
     async fn load_records(
@@ -100,10 +90,7 @@ impl<A: KvAttempt> PhysicalRecordAttempt for KvCatalogAttempt<'_, A> {
         protection: ReadProtection,
         limits: InfrastructureLimits,
     ) -> StorageResult<Vec<Option<DurableRecord>>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let budget = observation_value_budget(keys.iter(), limits)?;
             let physical = prepare_keys(keys.iter())?;
             let maximum = limits
@@ -123,9 +110,7 @@ impl<A: KvAttempt> PhysicalRecordAttempt for KvCatalogAttempt<'_, A> {
                 )
                 .await?;
             codec::decode_records(keys.iter(), values, limits)
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 
     async fn scan_records(
@@ -133,10 +118,7 @@ impl<A: KvAttempt> PhysicalRecordAttempt for KvCatalogAttempt<'_, A> {
         request: RecordPageRequest,
         limits: InfrastructureLimits,
     ) -> StorageResult<RecordPage> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             request.validate(limits)?;
             let page = catalog
                 .attempt
@@ -152,24 +134,19 @@ impl<A: KvAttempt> PhysicalRecordAttempt for KvCatalogAttempt<'_, A> {
                 limits,
                 &request,
             )
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 
     async fn store_records(
         &mut self,
         batch: &RecordBatch<'_>,
     ) -> StorageResult<ConditionalWriteResult> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             if batch.as_ref().is_empty() {
                 return Ok(ConditionalWriteResult::Applied);
             }
             let keys = prepare_keys(batch.as_ref().iter().map(RecordChange::key))?;
-            let changes = prepare_changes(batch.as_ref())?;
+            let changes = batch.lower(encode_change)?;
             let prefix = NonZeroUsize::new(INFRASTRUCTURE_RECORD_HEADER_BYTES).ok_or(
                 InfrastructureResultKind::Encoding {
                     context: InfrastructureContext::Revision,
@@ -192,9 +169,7 @@ impl<A: KvAttempt> PhysicalRecordAttempt for KvCatalogAttempt<'_, A> {
             }
             catalog.attempt.root_attempt().stage(changes)?;
             Ok(ConditionalWriteResult::Applied)
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 }
 
@@ -253,25 +228,11 @@ fn observation_value_budget<'a>(
 fn prepare_keys<'a>(
     keys: impl ExactSizeIterator<Item = &'a DurableRecordKey>,
 ) -> StorageResult<Vec<Vec<u8>>> {
-    let mut physical = Vec::new();
-    physical
-        .try_reserve_exact(keys.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut physical = storage_types::try_vec_with_capacity(keys.len())?;
     for key in keys {
         physical.push(key_layout::encode_key(key)?);
     }
     Ok(physical)
-}
-
-fn prepare_changes(changes: &[RecordChange]) -> StorageResult<Vec<KvMutation>> {
-    let mut mutations = Vec::new();
-    mutations
-        .try_reserve_exact(changes.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-    for change in changes {
-        mutations.push(encode_change(change)?);
-    }
-    Ok(mutations)
 }
 
 fn encode_change(change: &RecordChange) -> StorageResult<KvMutation> {

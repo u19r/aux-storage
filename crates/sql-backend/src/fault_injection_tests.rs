@@ -50,21 +50,7 @@ impl SqlFaultProbe for CommitFailure {
 }
 
 #[cfg(any(feature = "sqlite", feature = "turso"))]
-pub(crate) async fn initialize_probe_table(backend: &impl SqlBackend) {
-    backend
-        .with_schema_attempt(|attempt| {
-            Box::pin(async move {
-                attempt
-                    .execute(SqlStatement::new(
-                        "CREATE TABLE native_commit_probe (value BIGINT NOT NULL)",
-                        vec![],
-                    ))
-                    .await
-            })
-        })
-        .await
-        .unwrap();
-}
+use crate::test_support::initialize_probe_table;
 
 async fn assert_native_boundary(backend: &impl SqlBackend, boundary: SqlCommitBoundary) {
     let result = backend

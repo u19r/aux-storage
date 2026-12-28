@@ -52,6 +52,20 @@ fn attribute_map_serializes_as_dynamodb_attribute_object() {
 }
 
 #[test]
+fn given_duplicate_json_name_when_reading_attribute_and_key_maps_then_name_error_precedes_value() {
+    let bytes = br#"{"pk":{"S":"first"},"pk":invalid}"#;
+    let attribute = serde_json::from_slice::<AttributeMap>(bytes)
+        .unwrap_err()
+        .to_string();
+    let key = serde_json::from_slice::<crate::KeyAttributes>(bytes)
+        .unwrap_err()
+        .to_string();
+
+    assert!(attribute.starts_with("duplicate DynamoDB attribute name at line "));
+    assert!(key.starts_with("duplicate DynamoDB key attribute name at line "));
+}
+
+#[test]
 fn attribute_map_converts_to_and_from_hashmap_at_api_boundaries() {
     let source = HashMap::from([
         ("id".to_string(), AttributeValue::S("order-1".to_string())),

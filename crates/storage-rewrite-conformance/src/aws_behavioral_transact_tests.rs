@@ -1,16 +1,20 @@
 //! AWS emulator behavioural suite ports.
 //!
 //! Transactions, idempotency tokens, cancellation reasons and concurrent item
-//! writes. Expected values are AWS's, copied from the scripts; where aux
-//! differs today the test is expected to fail and the runner reports it.
+//! writes. Assertions retain the supported requests, errors and state checks
+//! from the pinned AWS behavioral scripts.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::Ordering},
+};
 
 use serde_json::{Value, json};
 use storage_provider::DynamoOperations;
+use storage_rewrite_conformance::transaction_test_support::probed_store;
 use storage_types::{
     CreateTableRequest, DeleteItemRequest, GetItemRequest, PutItemRequest, StorageError,
-    TransactGetItemsRequest, TransactWriteItemsRequest, UpdateItemRequest, UpdateTableRequest,
+    TransactGetItemsRequest, UpdateItemRequest, UpdateTableRequest,
 };
 use tokio::sync::Barrier;
 
@@ -36,8 +40,11 @@ fn wire(error: StorageError) -> Wire {
 }
 
 macro_rules! call {
-    ($ops:expr, $method:ident, $request:ty, $json:expr) => {{
-        let request = match <$request>::try_from($json) {
+    ($ops:expr, $method:ident, $request:ty, $json:expr) => {
+        call!(@decoded $ops, $method, <$request>::try_from($json))
+    };
+    (@decoded $ops:expr, $method:ident, $decoded:expr) => {{
+        let request = match $decoded {
             Ok(request) => request,
             Err(message) => {
                 return Err((
@@ -55,10 +62,9 @@ macro_rules! call {
 
 async fn tx_write(ops: &Ops, request: Value) -> Result<Value, Wire> {
     call!(
-        ops,
+        @decoded ops,
         transact_write_items,
-        TransactWriteItemsRequest,
-        request
+        storage_types::decode_transact_write_items(&serde_json::to_vec(&request).unwrap())
     )
 }
 
@@ -100,6 +106,25 @@ async fn item(ops: &Ops, table: &str, key: Value) -> Value {
 
 async fn pk_item(ops: &Ops, table: &str, pk: &str) -> Value {
     item(ops, table, json!({"pk": {"S": pk}})).await
+}
+
+async fn assert_small_table_keys(ops: &Ops, table: &str, expected: BTreeSet<String>) {
+    let request = storage_types::ScanRequest::try_from(
+        json!({"TableName": table, "ConsistentRead": true, "ProjectionExpression": "pk"}),
+    )
+    .unwrap();
+    let response = serde_json::to_value(ops.scan(request).await.unwrap()).unwrap();
+    assert!(
+        response.get("LastEvaluatedKey").is_none(),
+        "small fixture must fit one page"
+    );
+    let items = response["Items"].as_array().unwrap();
+    assert_eq!(items.len(), expected.len());
+    let actual = items
+        .iter()
+        .map(|item| item["pk"]["S"].as_str().unwrap().to_owned())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, expected);
 }
 
 fn name_of(table: &impl AsRef<str>) -> String {
@@ -1855,8 +1880,6 @@ async fn given_malformed_put_condition_when_transaction_runs_then_message_is_put
 /// AWS behavioural:
 /// check_transact_write_items_first_fatal_defect_reported_depends_on_defect_class.
 /// py
-///
-/// The nesting text is the AWS one; aux's differs today.
 #[tokio::test]
 async fn given_two_defects_in_one_transaction_when_listed_in_either_order_then_defect_class_decides_which_is_reported()
  {
@@ -1902,14 +1925,20 @@ async fn given_two_defects_in_one_transaction_when_listed_in_either_order_then_d
     assert_validation(&error, NESTING_MESSAGE);
     assert!(pk_item(ops, &table, "deep33").await.is_null());
     assert_eq!(pk_item(ops, &table, "existing").await["v"], n(1));
+    assert_small_table_keys(
+        ops,
+        &table,
+        ["control".to_owned(), "existing".to_owned()]
+            .into_iter()
+            .collect(),
+    )
+    .await;
     store.finish().await;
 }
 
 /// AWS behavioural:
 /// check_transact_write_items_nesting_violation_is_top_level_validation_not_cancellation.
 /// py
-///
-/// aux's depth text differs from AWS's today.
 #[tokio::test]
 async fn given_33_level_item_or_set_value_when_transaction_runs_then_top_level_validation_and_nothing_lands()
  {
@@ -1953,8 +1982,6 @@ async fn given_33_level_item_or_set_value_when_transaction_runs_then_top_level_v
 
 /// AWS behavioural:
 /// check_transact_write_items_put_condition_value_nesting_depth_rejected.py
-///
-/// aux's depth text differs from AWS's today.
 #[tokio::test]
 async fn given_33_level_condition_value_when_put_transaction_runs_then_top_level_validation_and_32_level_commits()
  {
@@ -2082,8 +2109,6 @@ async fn given_update_setting_key_or_empty_gsi_key_when_transaction_runs_then_ke
 
 /// AWS behavioural:
 /// check_transact_write_items_index_key_type_mismatch_cancels_not_validates.py
-///
-/// aux's transaction text for the index key type mismatch differs today.
 #[tokio::test]
 async fn given_wrong_typed_gsi_key_when_put_transaction_runs_then_validation_error_cancels_it() {
     let store = TestStore::new().await;
@@ -2264,9 +2289,9 @@ async fn given_ten_350kb_puts_when_transaction_runs_then_all_commit_and_read_bac
 /// AWS behavioural:
 /// check_transact_write_items_put_and_update_accept_flat_409600_byte_item.py
 ///
-/// The scripts disagree on the over-limit Update (cancellation here, a
-/// top-level error in `..._update_grows_item_over_size_limit.py`); both are
-/// ported as written.
+/// The AWS case uses long generated keys. Its literal fits the assignment
+/// limit, so only the finished item exceeds the limit and cancels the
+/// transaction.
 #[tokio::test]
 async fn given_item_of_exactly_409600_bytes_when_put_or_update_transaction_runs_then_accepted_and_one_byte_more_cancels()
  {
@@ -2283,7 +2308,7 @@ async fn given_item_of_exactly_409600_bytes_when_put_or_update_transaction_runs_
     .unwrap();
     assert_eq!(item_of(ops, &table, &put).await, put);
 
-    let update_pk = "limit-update";
+    let update_pk = "sim2real-behav-update-unique-key";
     seed(ops, &table, json!({"pk": s(update_pk), "data": s("start")})).await;
     let grow = |length: usize| {
         json!({"TransactItems": [{"Update": {
@@ -2298,7 +2323,7 @@ async fn given_item_of_exactly_409600_bytes_when_put_or_update_transaction_runs_
         json!({"pk": s(update_pk), "data": s(&filler(401, exact))})
     );
 
-    let over_pk = "limit-over";
+    let over_pk = "sim2real-behav-over-unique-key";
     seed(ops, &table, json!({"pk": s(over_pk), "data": s("start")})).await;
     let error = tx_write(
         ops,
@@ -2327,6 +2352,1812 @@ async fn given_item_of_exactly_409600_bytes_when_put_or_update_transaction_runs_
 /// AWS behavioural: check_disabling_a_stream_that_does_not_exist_rejected.py
 ///
 /// aux accepts the disable silently today.
+/// AWS behavioral mixed GSI/LSI script: retain GSI insertion, movement and
+/// deletion.
+#[tokio::test]
+async fn given_transactional_indexed_items_when_put_update_delete_commit_then_gsi_partitions_show_exact_members()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = name_of(&unique_table_name());
+    ops.create_table(CreateTableRequest::try_from(json!({
+        "TableName": table, "BillingMode": "PAY_PER_REQUEST",
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"}, {"AttributeName": "gpk", "AttributeType": "S"}, {"AttributeName": "gsk", "AttributeType": "N"}],
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+        "GlobalSecondaryIndexes": [{"IndexName": "by-g", "KeySchema": [{"AttributeName": "gpk", "KeyType": "HASH"}, {"AttributeName": "gsk", "KeyType": "RANGE"}], "Projection": {"ProjectionType": "ALL"}}]
+    })).unwrap()).await.unwrap();
+    let a = json!({"pk": s("p"), "sk": s("a"), "gpk": s("g1"), "gsk": n(1), "lsk": n(10)});
+    let b = json!({"pk": s("p"), "sk": s("b"), "gpk": s("g1"), "gsk": n(2), "lsk": n(20)});
+    let c = json!({"pk": s("p"), "sk": s("c"), "gpk": s("g1"), "gsk": n(3), "lsk": n(5)});
+    tx_write(
+        ops,
+        json!({"TransactItems": [put_member(&table, a.clone()), put_member(&table, b.clone())]}),
+    )
+    .await
+    .unwrap();
+    let query = |gpk: &str| {
+        storage_types::QueryRequest::try_from(json!({"TableName": table, "IndexName": "by-g", "KeyConditionExpression": "gpk = :g", "ExpressionAttributeValues": {":g": s(gpk)}})).unwrap()
+    };
+    let expected = json!([a, b]);
+    for attempt in 0..100 {
+        let response = serde_json::to_value(ops.query(query("g1")).await.unwrap()).unwrap();
+        if response["Items"] == expected {
+            break;
+        }
+        assert!(attempt < 99, "initial GSI items: {response}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tx_write(ops, json!({"TransactItems": [
+        {"Update": {"TableName": table, "Key": {"pk": s("p"), "sk": s("a")}, "UpdateExpression": "SET gpk = :g, lsk = :l", "ExpressionAttributeValues": {":g": s("g2"), ":l": n(30)}}},
+        {"Delete": {"TableName": table, "Key": {"pk": s("p"), "sk": s("b")}}}, put_member(&table, c.clone())
+    ]})).await.unwrap();
+    let mut moved = a;
+    moved["gpk"] = s("g2");
+    moved["lsk"] = n(30);
+    for (gpk, expected) in [("g1", json!([c])), ("g2", json!([moved]))] {
+        for attempt in 0..100 {
+            let response = serde_json::to_value(ops.query(query(gpk)).await.unwrap()).unwrap();
+            if response["Items"] == expected {
+                break;
+            }
+            assert!(attempt < 99, "moved GSI items: {response}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+    assert_eq!(
+        item(ops, &table, json!({"pk": s("p"), "sk": s("a")})).await,
+        moved
+    );
+    assert!(
+        item(ops, &table, json!({"pk": s("p"), "sk": s("b")}))
+            .await
+            .is_null()
+    );
+    assert_eq!(
+        item(ops, &table, json!({"pk": s("p"), "sk": s("c")})).await,
+        c
+    );
+    store.finish().await;
+}
+
+/// AWS behavioral: a malformed key suppresses other per-item cancellation
+/// reasons.
+#[tokio::test]
+async fn given_transaction_schema_mismatch_when_other_actions_also_fail_then_only_bad_key_reason_remains()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let original = json!({"pk": s("typed"), "v": s("not-a-number")});
+    seed(ops, &table, original.clone()).await;
+    let condition = json!({"ConditionCheck": {"TableName": table, "Key": {"pk": s("absent-target")}, "ConditionExpression": "attribute_exists(pk)"}});
+    let runtime = json!({"Update": {"TableName": table, "Key": {"pk": s("typed")}, "UpdateExpression": "ADD v :inc", "ExpressionAttributeValues": {":inc": n(1)}}});
+    let mismatch = json!({"Delete": {"TableName": table, "Key": {"pk": n(1)}}});
+    for (index, (action, code, message)) in [
+        (condition.clone(), "ConditionalCheckFailed", CCF_MESSAGE),
+        (
+            runtime.clone(),
+            "ValidationError",
+            "An operand in the update expression has an incorrect data type",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = tx_write(ops, json!({"TransactItems": [action, put_member(&table, json!({"pk": s(&format!("baseline-{index}"))}))]})).await.unwrap_err();
+        assert_cancelled(&error, &[(code, Some(message)), ("None", None)]);
+        assert!(
+            pk_item(ops, &table, &format!("baseline-{index}"))
+                .await
+                .is_null()
+        );
+    }
+    for (actions, bad_index) in [
+        (vec![condition.clone(), mismatch.clone()], 1),
+        (vec![mismatch.clone(), condition], 0),
+        (vec![runtime, mismatch], 1),
+    ] {
+        let error = tx_write(ops, json!({"TransactItems": actions}))
+            .await
+            .unwrap_err();
+        let mut reasons = [("None", None); 2];
+        reasons[bad_index] = (
+            "ValidationError",
+            Some("The provided key element does not match the schema"),
+        );
+        assert_cancelled(&error, &reasons);
+        assert_eq!(
+            error.1["CancellationReasons"][1 - bad_index],
+            json!({"Code": "None"})
+        );
+    }
+    assert_eq!(pk_item(ops, &table, "typed").await, original);
+    assert!(pk_item(ops, &table, "absent-target").await.is_null());
+    tx_write(
+        ops,
+        json!({"TransactItems": [put_member(&table, json!({"pk": s("control")}))]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "control").await,
+        json!({"pk": s("control")})
+    );
+    assert_small_table_keys(
+        ops,
+        &table,
+        ["typed".to_owned(), "control".to_owned()]
+            .into_iter()
+            .collect(),
+    )
+    .await;
+    store.finish().await;
+}
+
+/// AWS behavioral: transactional placeholder-only actions succeed while
+/// ordinary PutItem rejects them.
+#[tokio::test]
+async fn given_placeholder_maps_without_expressions_when_single_or_transactional_then_only_transactions_accept_them()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    for (field, extra) in [
+        ("ExpressionAttributeNames", json!({"#n": "color"})),
+        ("ExpressionAttributeValues", json!({":v": s("red")})),
+    ] {
+        let mut request = json!({"TableName": table, "Item": {"pk": s("single")}});
+        request[field] = extra.clone();
+        let error = put_item(ops, request).await.unwrap_err();
+        assert_validation(
+            &error,
+            &format!(
+                "1 validation error detected: {field} can only be specified when using expressions"
+            ),
+        );
+        assert!(pk_item(ops, &table, "single").await.is_null());
+        let original = json!({"pk": s(field), "color": s("blue")});
+        let mut action = json!({"TableName": table, "Item": original});
+        action[field] = extra.clone();
+        tx_write(ops, json!({"TransactItems": [{"Put": action}]}))
+            .await
+            .unwrap();
+        assert_eq!(pk_item(ops, &table, field).await, original);
+        let mut action = json!({"TableName": table, "Key": {"pk": s(field)}});
+        action[field] = extra;
+        tx_write(ops, json!({"TransactItems": [{"Delete": action}]}))
+            .await
+            .unwrap();
+        assert!(pk_item(ops, &table, field).await.is_null());
+    }
+    let full = json!({"pk": s("read"), "color": s("green"), "size": n(3)});
+    seed(ops, &table, full.clone()).await;
+    let response = tx_get(ops, json!({"TransactItems": [{"Get": {"TableName": table, "Key": {"pk": s("read")}, "ExpressionAttributeNames": {"#n": "color"}}}]})).await.unwrap();
+    assert_eq!(response["Responses"], json!([{"Item": full}]));
+    store.finish().await;
+}
+
+/// AWS behavioral: distinct Deletes, absent Deletes, duplicate targets and
+/// multi-action members.
+#[tokio::test]
+async fn given_transactional_deletes_when_targets_are_distinct_or_duplicated_then_only_valid_operations_apply()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let survivor = json!({"pk": s("survivor"), "v": n(1)});
+    seed(ops, &table, survivor.clone()).await;
+    for key in ["a", "b", "c"] {
+        seed(ops, &table, json!({"pk": s(key)})).await;
+        assert_eq!(pk_item(ops, &table, key).await, json!({"pk": s(key)}));
+    }
+    let deletes =
+        ["a", "b", "c"].map(|pk| json!({"Delete": {"TableName": table, "Key": {"pk": s(pk)}}}));
+    tx_write(ops, json!({"TransactItems": deletes}))
+        .await
+        .unwrap();
+    for key in ["a", "b", "c"] {
+        assert!(pk_item(ops, &table, key).await.is_null());
+    }
+    assert_eq!(pk_item(ops, &table, "survivor").await, survivor);
+    seed(ops, &table, json!({"pk": s("existing")})).await;
+    assert!(pk_item(ops, &table, "ghost").await.is_null());
+    assert_eq!(
+        pk_item(ops, &table, "existing").await,
+        json!({"pk": s("existing")})
+    );
+    let response = tx_write(
+        ops,
+        json!({"TransactItems": [
+            {"Delete": {"TableName": table, "Key": {"pk": s("ghost")}}},
+            {"Delete": {"TableName": table, "Key": {"pk": s("existing")}}}
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response, json!({}));
+    assert!(pk_item(ops, &table, "ghost").await.is_null());
+    assert!(pk_item(ops, &table, "existing").await.is_null());
+    assert_eq!(pk_item(ops, &table, "survivor").await, survivor);
+    let error = tx_write(ops, json!({"TransactItems": [put_member(&table, json!({"pk": s("duplicate")})), put_member(&table, json!({"pk": s("duplicate")}))]})).await.unwrap_err();
+    assert_validation(
+        &error,
+        "Transaction request cannot include multiple operations on one item",
+    );
+    assert!(pk_item(ops, &table, "duplicate").await.is_null());
+    let error = tx_write(ops, json!({"TransactItems": [put_member(&table, json!({"pk": s("a")})), {"Put": {"TableName": table, "Item": {"pk": s("b")}, "ConditionExpression": "attribute_not_exists(pk)", "ExpressionAttributeValues": {":unused": s("x")}}}]})).await.unwrap_err();
+    assert_validation(
+        &error,
+        "Value provided in ExpressionAttributeValues unused in expressions: keys: {:unused}",
+    );
+    assert!(pk_item(ops, &table, "a").await.is_null());
+    assert!(pk_item(ops, &table, "b").await.is_null());
+    let error = tx_write(ops, json!({"TransactItems": [{"Update": {"TableName": table, "Key": {"pk": s("multi")}, "UpdateExpression": "SET v = :v", "ExpressionAttributeValues": {":v": s("x")}}, "Delete": {"TableName": table, "Key": {"pk": s("multi")}}}]})).await.unwrap_err();
+    assert_validation(
+        &error,
+        "TransactItems can only contain one of Check, Put, Update or Delete",
+    );
+    assert!(pk_item(ops, &table, "multi").await.is_null());
+    assert_eq!(pk_item(ops, &table, "survivor").await, survivor);
+    assert_small_table_keys(ops, &table, ["survivor".to_owned()].into_iter().collect()).await;
+    store.finish().await;
+}
+
+/// AWS behavioral: token replay skips non-idempotent ADD and create-once
+/// conditions, including concurrent submissions.
+#[tokio::test]
+async fn given_transaction_tokens_when_replayed_or_submitted_concurrently_then_every_item_is_applied_once()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let increment = |token: &str| json!({"ClientRequestToken": token, "TransactItems": [{"Update": {"TableName": table, "Key": {"pk": s("ctr")}, "UpdateExpression": "ADD n :one", "ExpressionAttributeValues": {":one": n(1)}}}]});
+    tx_write(ops, increment("increment")).await.unwrap();
+    assert_eq!(pk_item(ops, &table, "ctr").await["n"], n(1));
+    for _ in 0..3 {
+        tx_write(ops, increment("increment")).await.unwrap();
+        assert_eq!(pk_item(ops, &table, "ctr").await["n"], n(1));
+    }
+    tx_write(ops, increment("increment-fresh")).await.unwrap();
+    assert_eq!(pk_item(ops, &table, "ctr").await["n"], n(2));
+    let once = |token: &str| json!({"ClientRequestToken": token, "TransactItems": [{"Put": {"TableName": table, "Item": {"pk": s("once"), "payload": s("first")}, "ConditionExpression": "attribute_not_exists(pk)"}}]});
+    for _ in 0..2 {
+        tx_write(ops, once("once")).await.unwrap();
+        assert_eq!(
+            pk_item(ops, &table, "once").await,
+            json!({"pk": s("once"), "payload": s("first")})
+        );
+    }
+    let error = tx_write(ops, once("once-fresh")).await.unwrap_err();
+    assert_cancelled(&error, &[("ConditionalCheckFailed", Some(CCF_MESSAGE))]);
+    for round in 0..4 {
+        let token = format!("race-{round}");
+        let actions = (0..12).map(|index| json!({"Update": {"TableName": table, "Key": {"pk": s(&format!("round-{round}#{index}"))}, "UpdateExpression": "ADD applied :one", "ExpressionAttributeValues": {":one": n(1)}}})).collect::<Vec<_>>();
+        let request = json!({"ClientRequestToken": token, "TransactItems": actions});
+        let outcomes = race(6, |_| {
+            let ops = Arc::clone(ops);
+            let request = request.clone();
+            async move { tx_write(&ops, request).await }
+        })
+        .await;
+        assert!(!winners(&outcomes).is_empty());
+        for (_, error) in losers(&outcomes) {
+            assert_eq!(error.0, 400);
+            assert_eq!(
+                error.1["__type"],
+                "com.amazonaws.dynamodb.v20120810#TransactionInProgressException"
+            );
+        }
+        for index in 0..12 {
+            assert_eq!(
+                pk_item(ops, &table, &format!("round-{round}#{index}")).await,
+                json!({"pk": s(&format!("round-{round}#{index}")), "applied": n(1)})
+            );
+        }
+    }
+    store.finish().await;
+}
+
+/// AWS behavioral: mixed condition functions cancel together and then apply
+/// every action.
+#[tokio::test]
+async fn given_mixed_transaction_condition_functions_when_one_or_three_fail_then_all_items_wait_for_valid_conditions()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let originals = [
+        json!({"pk": s("cc-target"), "roles": {"SS": ["admin"]}, "status": s("active")}),
+        json!({"pk": s("put-target"), "kind": s("legacy"), "blob": {"B": "eHl6LWJpbmFyeQ=="}}),
+        json!({"pk": s("delete-target"), "code": s("abc-123"), "roles": {"SS": ["admin"]}}),
+        json!({"pk": s("update-target"), "flags": {"SS": ["x", "y"]}, "kind": s("doc"), "notes": {"L": [s("a"), s("b"), s("c")]}, "code": s("xyz-code")}),
+    ];
+    for original in &originals {
+        seed(ops, &table, original.clone()).await;
+    }
+    let replacement = json!({"pk": s("put-target"), "kind": s("legacy-v2")});
+    let mixed = |floor: usize| {
+        json!({"TransactItems": [
+            {"ConditionCheck": {"TableName": table, "Key": {"pk": s("cc-target")}, "ConditionExpression": "contains(#r, :v)", "ExpressionAttributeNames": {"#r": "roles"}, "ExpressionAttributeValues": {":v": s("admin")}}},
+            {"Put": {"TableName": table, "Item": replacement, "ConditionExpression": "attribute_type(#k, :t)", "ExpressionAttributeNames": {"#k": "kind"}, "ExpressionAttributeValues": {":t": s("S")}}},
+            {"Delete": {"TableName": table, "Key": {"pk": s("delete-target")}, "ConditionExpression": "begins_with(#c, :p)", "ExpressionAttributeNames": {"#c": "code"}, "ExpressionAttributeValues": {":p": s("abc")}}},
+            {"Update": {"TableName": table, "Key": {"pk": s("update-target")}, "UpdateExpression": "SET #s = :s", "ConditionExpression": "contains(#f, :v) AND attribute_type(#k, :t) AND size(#n) > :cnt", "ExpressionAttributeNames": {"#f": "flags", "#k": "kind", "#n": "notes", "#s": "status"}, "ExpressionAttributeValues": {":v": s("x"), ":t": s("S"), ":cnt": n(floor), ":s": s("touched")}}}
+        ]})
+    };
+    let error = tx_write(ops, mixed(5)).await.unwrap_err();
+    assert_cancelled(
+        &error,
+        &[
+            ("None", None),
+            ("None", None),
+            ("None", None),
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+        ],
+    );
+    for original in &originals {
+        assert_eq!(
+            pk_item(ops, &table, original["pk"]["S"].as_str().unwrap()).await,
+            *original
+        );
+    }
+    tx_write(ops, mixed(2)).await.unwrap();
+    assert_eq!(pk_item(ops, &table, "cc-target").await, originals[0]);
+    assert_eq!(pk_item(ops, &table, "put-target").await, replacement);
+    assert!(pk_item(ops, &table, "delete-target").await.is_null());
+    let mut updated = originals[3].clone();
+    updated["status"] = s("touched");
+    assert_eq!(pk_item(ops, &table, "update-target").await, updated);
+    for original in &originals {
+        seed(ops, &table, original.clone()).await;
+    }
+    let replacement = json!({"pk": s("put-target"), "blob": {"B": "bmV3LWJpbmFyeQ=="}});
+    let binary = |valid: bool| {
+        json!({"TransactItems": [
+            {"Put": {"TableName": table, "Item": replacement, "ConditionExpression": "begins_with(#b, :p)", "ExpressionAttributeNames": {"#b": "blob"}, "ExpressionAttributeValues": {":p": {"B": if valid {"eHl6"} else {"YWJj"}}}}},
+            {"Delete": {"TableName": table, "Key": {"pk": s("delete-target")}, "ConditionExpression": "contains(#r, :v)", "ExpressionAttributeNames": {"#r": "roles"}, "ExpressionAttributeValues": {":v": s(if valid {"admin"} else {"owner"})}}},
+            {"Update": {"TableName": table, "Key": {"pk": s("update-target")}, "UpdateExpression": "SET #s = :s", "ConditionExpression": "begins_with(#c, :p)", "ExpressionAttributeNames": {"#c": "code", "#s": "status"}, "ExpressionAttributeValues": {":p": s(if valid {"xyz"} else {"abc"}), ":s": s("touched")}}},
+            {"ConditionCheck": {"TableName": table, "Key": {"pk": s("cc-target")}, "ConditionExpression": "attribute_exists(#s)", "ExpressionAttributeNames": {"#s": "status"}}}
+        ]})
+    };
+    let error = tx_write(ops, binary(false)).await.unwrap_err();
+    assert_cancelled(
+        &error,
+        &[
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+            ("None", None),
+        ],
+    );
+    for original in &originals {
+        assert_eq!(
+            pk_item(ops, &table, original["pk"]["S"].as_str().unwrap()).await,
+            *original
+        );
+    }
+    tx_write(ops, binary(true)).await.unwrap();
+    assert_eq!(pk_item(ops, &table, "put-target").await, replacement);
+    assert!(pk_item(ops, &table, "delete-target").await.is_null());
+    assert_eq!(pk_item(ops, &table, "update-target").await, updated);
+    assert_eq!(pk_item(ops, &table, "cc-target").await, originals[0]);
+    store.finish().await;
+}
+
+/// AWS behavioral: reserved names on nested map/list paths remain usable
+/// through aliases.
+#[tokio::test]
+async fn given_transactional_nested_aliases_when_functions_match_then_all_writes_apply_and_failed_check_rolls_back()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let originals = [
+        json!({"pk": s("cc"), "m": {"M": {"status": s("active"), "name": s("alpha-widget-beta")}}}),
+        json!({"pk": s("put"), "m": {"M": {"name": s("beta-item")}}}),
+        json!({"pk": s("del"), "l": {"L": [{"M": {"status": s("done")}}, s("tail")]}}),
+        json!({"pk": s("upd"), "m": {"M": {"tags": {"L": [s("a"), s("b")]}, "year": n(2020)}}}),
+    ];
+    for original in &originals {
+        seed(ops, &table, original.clone()).await;
+    }
+    let replacement = json!({"pk": s("put"), "m": {"M": {"name": s("gamma-item")}}, "seq": n(1)});
+    tx_write(ops, json!({"TransactItems": [
+        {"ConditionCheck": {"TableName": table, "Key": {"pk": s("cc")}, "ConditionExpression": "attribute_exists(#m.#status) AND #m.#status = :active AND contains(#m.#name, :needle)", "ExpressionAttributeNames": {"#m": "m", "#status": "status", "#name": "name"}, "ExpressionAttributeValues": {":active": s("active"), ":needle": s("widget")}}},
+        {"Put": {"TableName": table, "Item": replacement, "ConditionExpression": "attribute_type(#m.#name, :s) AND begins_with(#m.#name, :b)", "ExpressionAttributeNames": {"#m": "m", "#name": "name"}, "ExpressionAttributeValues": {":s": s("S"), ":b": s("beta")}}},
+        {"Delete": {"TableName": table, "Key": {"pk": s("del")}, "ConditionExpression": "#l[0].#status = :done AND attribute_not_exists(#l[0].#missing)", "ExpressionAttributeNames": {"#l": "l", "#status": "status", "#missing": "missing"}, "ExpressionAttributeValues": {":done": s("done")}}},
+        {"Update": {"TableName": table, "Key": {"pk": s("upd")}, "UpdateExpression": "SET #m.#year = :newyear", "ConditionExpression": "size(#m.#tags) = :two AND #m.#year = :oldyear", "ExpressionAttributeNames": {"#m": "m", "#year": "year", "#tags": "tags"}, "ExpressionAttributeValues": {":two": n(2), ":oldyear": n(2020), ":newyear": n(2021)}}}
+    ]})).await.unwrap();
+    assert_eq!(pk_item(ops, &table, "cc").await, originals[0]);
+    assert_eq!(pk_item(ops, &table, "put").await, replacement);
+    assert!(pk_item(ops, &table, "del").await.is_null());
+    let mut updated = originals[3].clone();
+    updated["m"]["M"]["year"] = n(2021);
+    assert_eq!(pk_item(ops, &table, "upd").await, updated);
+    let error = tx_write(ops, json!({"TransactItems": [
+        {"ConditionCheck": {"TableName": table, "Key": {"pk": s("cc")}, "ConditionExpression": "#m.#status = :wrong", "ExpressionAttributeNames": {"#m": "m", "#status": "status"}, "ExpressionAttributeValues": {":wrong": s("inactive")}}}, put_member(&table, json!({"pk": s("side")}))
+    ]})).await.unwrap_err();
+    assert_cancelled(
+        &error,
+        &[
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+            ("None", None),
+        ],
+    );
+    assert!(pk_item(ops, &table, "side").await.is_null());
+    assert_eq!(pk_item(ops, &table, "cc").await, originals[0]);
+    let error = tx_write(ops, json!({"TransactItems": [
+        put_member(&table, json!({"pk": s("side"), "v": s("1")})),
+        {"ConditionCheck": {"TableName": table, "Key": {"pk": s("cc")}, "ConditionExpression": "m.status = :v", "ExpressionAttributeValues": {":v": s("active")}}}
+    ]})).await.unwrap_err();
+    assert_validation(
+        &error,
+        "Invalid ConditionExpression: Attribute name is a reserved keyword; reserved keyword: \
+         status",
+    );
+    assert!(pk_item(ops, &table, "side").await.is_null());
+    assert_eq!(pk_item(ops, &table, "cc").await, originals[0]);
+    tx_write(ops, json!({"TransactItems": [
+        put_member(&table, json!({"pk": s("side"), "v": s("1")})),
+        {"ConditionCheck": {"TableName": table, "Key": {"pk": s("cc")}, "ConditionExpression": "#m.#status = :v", "ExpressionAttributeNames": {"#m": "m", "#status": "status"}, "ExpressionAttributeValues": {":v": s("active")}}}
+    ]})).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "side").await,
+        json!({"pk": s("side"), "v": s("1")})
+    );
+    assert_eq!(pk_item(ops, &table, "cc").await, originals[0]);
+    store.finish().await;
+}
+
+/// AWS behavioral: malformed expressions are request errors for every
+/// transactional action.
+#[tokio::test]
+async fn given_transactional_expression_defects_when_any_action_parses_then_no_sibling_or_target_changes()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let original = json!({"pk": s("seed"), "status": s("active"), "foo": s("orig")});
+    seed(ops, &table, original.clone()).await;
+    for kind in ["Update", "ConditionCheck", "Put", "Delete"] {
+        let mut action =
+            json!({"TableName": table, "ExpressionAttributeValues": {":v": s("active")}});
+        if kind == "Put" {
+            action["Item"] = json!({"pk": s("put")});
+        } else {
+            action["Key"] = json!({"pk": s("seed")});
+        }
+        let expression_kind = if kind == "Update" {
+            "Update"
+        } else {
+            "Condition"
+        };
+        action[format!("{expression_kind}Expression")] = json!(if kind == "Update" {
+            "SET status = :v"
+        } else {
+            "status = :v"
+        });
+        let error = tx_write(ops, json!({"TransactItems": [put_member(&table, json!({"pk": s("side")})), {kind: action}]})).await.unwrap_err();
+        assert_validation(
+            &error,
+            &format!(
+                "Invalid {expression_kind}Expression: Attribute name is a reserved keyword; \
+                 reserved keyword: status"
+            ),
+        );
+        assert!(pk_item(ops, &table, "side").await.is_null());
+        assert!(pk_item(ops, &table, "put").await.is_null());
+        assert_eq!(pk_item(ops, &table, "seed").await, original);
+    }
+    let cases = [
+        (
+            json!({"Update": {"TableName": table, "Key": {"pk": s("seed")}, "UpdateExpression": "SET foo ="}}),
+            "Invalid UpdateExpression: Syntax error; token: \"<EOF>\", near: \"=\"",
+        ),
+        (
+            json!({"ConditionCheck": {"TableName": table, "Key": {"pk": s("seed")}, "ConditionExpression": "((pk = :k))", "ExpressionAttributeValues": {":k": s("seed")}}}),
+            "Invalid ConditionExpression: The expression has redundant parentheses;",
+        ),
+        (
+            json!({"ConditionCheck": {"TableName": table, "Key": {"pk": s("seed")}, "ConditionExpression": "attribute_exists(profile.COMMENT)"}}),
+            "Invalid ConditionExpression: Attribute name is a reserved keyword; reserved keyword: \
+             COMMENT",
+        ),
+        (
+            json!({"Update": {"TableName": table, "Key": {"pk": s("seed")}, "UpdateExpression": "SET foo = :v", "ExpressionAttributeValues": {":v": s("new"), ":unused": n(1)}}}),
+            "Value provided in ExpressionAttributeValues unused in expressions: keys: {:unused}",
+        ),
+    ];
+    for (action, expected) in cases {
+        let error = tx_write(
+            ops,
+            json!({"TransactItems": [put_member(&table, json!({"pk": s("side")})), action]}),
+        )
+        .await
+        .unwrap_err();
+        assert_validation(&error, expected);
+        assert!(pk_item(ops, &table, "side").await.is_null());
+        assert_eq!(pk_item(ops, &table, "seed").await, original);
+    }
+    tx_write(ops, json!({"TransactItems": [{"Update": {"TableName": table, "Key": {"pk": s("seed")}, "UpdateExpression": "SET #s = :d", "ConditionExpression": "#s = :v", "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": {":v": s("active"), ":d": s("done")}}}]})).await.unwrap();
+    let mut updated = original;
+    updated["status"] = s("done");
+    assert_eq!(pk_item(ops, &table, "seed").await, updated);
+    store.finish().await;
+}
+
+/// AWS behavioral: oversized transaction hash keys cancel all action kinds and
+/// valid siblings.
+#[tokio::test]
+async fn given_transaction_hash_keys_when_over_native_limit_then_each_action_cancels_and_limit_control_survives()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let original = json!({"pk": s(&"a".repeat(2048)), "v": s("at-limit")});
+    tx_write(
+        ops,
+        json!({"TransactItems": [put_member(&table, original.clone())]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        item(ops, &table, json!({"pk": original["pk"]})).await,
+        original
+    );
+    let key = json!({"pk": s(&"a".repeat(2049))});
+    for kind in ["Put", "Delete", "Update", "ConditionCheck", "Get"] {
+        let mut action = json!({"TableName": table});
+        if kind == "Put" {
+            action["Item"] = json!({"pk": key["pk"], "v": s("x")});
+        } else {
+            action["Key"] = key.clone();
+        }
+        if kind == "Update" {
+            action["UpdateExpression"] = json!("SET v = :v");
+            action["ExpressionAttributeValues"] = json!({":v": s("x")});
+        }
+        if kind == "ConditionCheck" {
+            action["ConditionExpression"] = json!("attribute_not_exists(pk)");
+        }
+        let request = json!({"TransactItems": [{kind: action}]});
+        let error = if kind == "Get" {
+            tx_get(ops, request).await.unwrap_err()
+        } else {
+            tx_write(ops, request).await.unwrap_err()
+        };
+        assert_cancelled(
+            &error,
+            &[(
+                "ValidationError",
+                Some(
+                    "One or more parameter values were invalid: Size of hashkey has exceeded the \
+                     maximum size limit of2048 bytes",
+                ),
+            )],
+        );
+    }
+    let error = tx_write(ops, json!({"TransactItems": [put_member(&table, json!({"pk": s("sibling")})), put_member(&table, json!({"pk": key["pk"], "v": s("x")}))]})).await.unwrap_err();
+    assert_cancelled(
+        &error,
+        &[
+            ("None", None),
+            (
+                "ValidationError",
+                Some(
+                    "One or more parameter values were invalid: Size of hashkey has exceeded the \
+                     maximum size limit of2048 bytes",
+                ),
+            ),
+        ],
+    );
+    assert!(pk_item(ops, &table, "sibling").await.is_null());
+    assert_eq!(
+        item(ops, &table, json!({"pk": original["pk"]})).await,
+        original
+    );
+    assert_small_table_keys(ops, &table, ["a".repeat(2048)].into_iter().collect()).await;
+    store.finish().await;
+}
+
+/// AWS behavioral mixed capacity scripts: retain complete reads and cross-table
+/// writes independently of billing.
+#[tokio::test]
+async fn given_capacity_options_when_transactions_read_or_write_then_items_and_missing_slots_are_unchanged()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let present = json!({"pk": s("present"), "v": s("small")});
+    seed(ops, &table, present.clone()).await;
+    let present_get = json!({"Get": {"TableName": table, "Key": {"pk": s("present")}}});
+    let missing_get = json!({"Get": {"TableName": table, "Key": {"pk": s("missing")}}});
+    for (members, mode, expected) in [
+        (vec![missing_get.clone()], "TOTAL", json!([{}])),
+        (
+            vec![present_get.clone(), missing_get],
+            "TOTAL",
+            json!([{"Item": present}, {}]),
+        ),
+        (vec![present_get], "INDEXES", json!([{"Item": present}])),
+    ] {
+        let response = tx_get(
+            ops,
+            json!({"TransactItems": members, "ReturnConsumedCapacity": mode}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["Responses"], expected);
+    }
+    let mut expected_reads = Vec::new();
+    let mut keys = Vec::new();
+    for index in 0..4 {
+        let pk = format!("K#{index:02}");
+        let stored = json!({"pk": s(&pk), "v": n(index), "payload": s(&"z".repeat(900))});
+        seed(ops, &table, stored.clone()).await;
+        expected_reads.push(stored);
+        keys.push(json!({"pk": s(&pk)}));
+    }
+    for consistent in [false, true] {
+        let request = storage_types::BatchGetItemRequest::try_from(json!({"RequestItems": {&table: {"Keys": keys, "ConsistentRead": consistent}}, "ReturnConsumedCapacity": "TOTAL"})).unwrap();
+        let response = serde_json::to_value(ops.batch_get_item(request).await.unwrap()).unwrap();
+        assert!(
+            response["UnprocessedKeys"]
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty)
+        );
+        let mut actual = response["Responses"][&table].as_array().unwrap().clone();
+        actual.sort_by(|a, b| a["pk"]["S"].as_str().cmp(&b["pk"]["S"].as_str()));
+        assert_eq!(actual, expected_reads);
+    }
+    let reads = keys
+        .iter()
+        .map(|key| json!({"Get": {"TableName": table, "Key": key}}))
+        .collect::<Vec<_>>();
+    let response = tx_get(
+        ops,
+        json!({"TransactItems": reads, "ReturnConsumedCapacity": "TOTAL"}),
+    )
+    .await
+    .unwrap();
+    let actual = response["Responses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|response| response["Item"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected_reads);
+    let check_table = new_table(&store).await;
+    let plain_table = new_table(&store).await;
+    let condition_table = new_table(&store).await;
+    let checked = json!({"pk": s("watched"), "status": s("ok")});
+    seed(ops, &check_table, checked.clone()).await;
+    let written = json!({"pk": s("row"), "v": s("x")});
+    tx_write(ops, json!({"ReturnConsumedCapacity": "INDEXES", "TransactItems": [
+        {"ConditionCheck": {"TableName": check_table, "Key": {"pk": s("watched")}, "ConditionExpression": "#s = :ok", "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": {":ok": s("ok")}}},
+        put_member(&plain_table, written.clone()),
+        {"Put": {"TableName": condition_table, "Item": written, "ConditionExpression": "attribute_not_exists(pk)"}}
+    ]})).await.unwrap();
+    assert_eq!(pk_item(ops, &plain_table, "row").await, written);
+    assert_eq!(pk_item(ops, &condition_table, "row").await, written);
+    assert_eq!(pk_item(ops, &check_table, "watched").await, checked);
+    let original = json!({"pk": s("conflict"), "version": n(1), "payload": s("original")});
+    seed(ops, &table, original.clone()).await;
+    let error = tx_write(ops, json!({"ReturnConsumedCapacity": "INDEXES", "ReturnItemCollectionMetrics": "SIZE", "TransactItems": [
+        {"ConditionCheck": {"TableName": table, "Key": {"pk": s("conflict")}, "ConditionExpression": "version = :stale", "ExpressionAttributeValues": {":stale": n(99)}, "ReturnValuesOnConditionCheckFailure": "ALL_OLD"}},
+        put_member(&table, json!({"pk": s("other")}))
+    ]})).await.unwrap_err();
+    assert_cancelled(
+        &error,
+        &[
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+            ("None", None),
+        ],
+    );
+    assert_eq!(error.1["CancellationReasons"][0]["Item"], original);
+    assert_eq!(error.1["CancellationReasons"][1], json!({"Code": "None"}));
+    assert!(error.1.get("ConsumedCapacity").is_none());
+    assert!(error.1.get("ItemCollectionMetrics").is_none());
+    assert_eq!(pk_item(ops, &table, "conflict").await, original);
+    assert!(pk_item(ops, &table, "other").await.is_null());
+    tx_write(ops, json!({"ReturnConsumedCapacity": "INDEXES", "ReturnItemCollectionMetrics": "SIZE", "TransactItems": [put_member(&table, json!({"pk": s("free"), "alt": s("a3")}))]})).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "free").await,
+        json!({"pk": s("free"), "alt": s("a3")})
+    );
+    store.finish().await;
+}
+
+/// AWS behavioral: multiple runtime failures follow each action when the
+/// request is reordered.
+#[tokio::test]
+async fn given_multiple_transaction_failures_when_actions_swap_then_reason_messages_follow_their_items()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let tagged = json!({"pk": s("tagged"), "tags": {"SS": ["red", "blue"]}});
+    seed(ops, &table, tagged.clone()).await;
+    let check = json!({"ConditionCheck": {"TableName": table, "Key": {"pk": s("missing")}, "ConditionExpression": "attribute_exists(pk)"}});
+    let wrong_delete = json!({"Update": {"TableName": table, "Key": {"pk": s("tagged")}, "UpdateExpression": "DELETE tags :v", "ExpressionAttributeValues": {":v": {"NS": ["1", "2"]}}}});
+    let type_error = "An operand in the update expression has an incorrect data type";
+    for reverse in [false, true] {
+        let actions = if reverse {
+            vec![check.clone(), wrong_delete.clone()]
+        } else {
+            vec![wrong_delete.clone(), check.clone()]
+        };
+        let error = tx_write(ops, json!({"TransactItems": actions}))
+            .await
+            .unwrap_err();
+        let mut expected = vec![
+            ("ValidationError", Some(type_error)),
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+        ];
+        if reverse {
+            expected.reverse();
+        }
+        assert_cancelled(&error, &expected);
+        crate::test_support::assert_conformance_body(
+            &pk_item(ops, &table, "tagged").await,
+            &tagged,
+            "transaction set remains unchanged",
+        );
+    }
+    seed(ops, &table, json!({"pk": s("missing")})).await;
+    let mut correct_delete = wrong_delete;
+    correct_delete["Update"]["ExpressionAttributeValues"][":v"] = json!({"SS": ["red"]});
+    tx_write(ops, json!({"TransactItems": [correct_delete, check]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "tagged").await,
+        json!({"pk": s("tagged"), "tags": {"SS": ["blue"]}})
+    );
+    let document =
+        json!({"pk": s("document"), "items": {"L": [{"M": {"child": n(1)}}, s("not-a-map")]}});
+    seed(ops, &table, document.clone()).await;
+    seed(
+        ops,
+        &table,
+        json!({"pk": s("locked"), "status": s("LOCKED")}),
+    )
+    .await;
+    let request = |valid: bool| {
+        json!({"TransactItems": [
+            {"ConditionCheck": {"TableName": table, "Key": {"pk": s("locked")}, "ConditionExpression": "#s = :expected", "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": {":expected": s(if valid {"LOCKED"} else {"UNLOCKED"})}}},
+            {"Update": {"TableName": table, "Key": {"pk": s("document")}, "UpdateExpression": if valid {"SET #i[0].#c = :v"} else {"SET #i[1].#c = :v"}, "ExpressionAttributeNames": {"#i": "items", "#c": "child"}, "ExpressionAttributeValues": {":v": if valid {n(2)} else {s("x")}}}}
+        ]})
+    };
+    let error = tx_write(ops, request(false)).await.unwrap_err();
+    assert_cancelled(
+        &error,
+        &[
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+            (
+                "ValidationError",
+                Some("The document path provided in the update expression is invalid for update"),
+            ),
+        ],
+    );
+    assert_eq!(pk_item(ops, &table, "document").await, document);
+    tx_write(ops, request(true)).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "document").await,
+        json!({"pk": s("document"), "items": {"L": [{"M": {"child": n(2)}}, s("not-a-map")]}})
+    );
+    let counter = json!({"pk": s("counter"), "n": s("not-a-number")});
+    let deletable = json!({"pk": s("deletable"), "v": s("keep")});
+    seed(ops, &table, counter.clone()).await;
+    seed(ops, &table, deletable.clone()).await;
+    let check = json!({"ConditionCheck": {"TableName": table, "Key": {"pk": s("locked")}, "ConditionExpression": "#s = :s", "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": {":s": s("UNLOCKED")}}});
+    let arithmetic = json!({"Update": {"TableName": table, "Key": {"pk": s("counter")}, "UpdateExpression": "SET n = n + :one", "ExpressionAttributeValues": {":one": n(1)}}});
+    let error = tx_write(ops, json!({"TransactItems": [check, arithmetic, put_member(&table, json!({"pk": s("harmless")}))]})).await.unwrap_err();
+    assert_cancelled(
+        &error,
+        &[
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+            ("ValidationError", Some(type_error)),
+            ("None", None),
+        ],
+    );
+    assert_eq!(error.1["CancellationReasons"][2], json!({"Code": "None"}));
+    assert_eq!(pk_item(ops, &table, "counter").await, counter);
+    assert!(pk_item(ops, &table, "harmless").await.is_null());
+    let error = tx_write(ops, json!({"TransactItems": [{"Delete": {"TableName": table, "Key": {"pk": s("deletable")}}}, arithmetic, check]})).await.unwrap_err();
+    assert_cancelled(
+        &error,
+        &[
+            ("None", None),
+            ("ValidationError", Some(type_error)),
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+        ],
+    );
+    assert_eq!(pk_item(ops, &table, "counter").await, counter);
+    assert_eq!(pk_item(ops, &table, "deletable").await, deletable);
+    seed(ops, &table, json!({"pk": s("numeric"), "n": n(5)})).await;
+    tx_write(ops, json!({"TransactItems": [
+        {"ConditionCheck": {"TableName": table, "Key": {"pk": s("locked")}, "ConditionExpression": "#s = :s", "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": {":s": s("LOCKED")}}},
+        {"Update": {"TableName": table, "Key": {"pk": s("numeric")}, "UpdateExpression": "SET n = n + :one", "ExpressionAttributeValues": {":one": n(1)}}}, put_member(&table, json!({"pk": s("harmless")}))
+    ]})).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "numeric").await,
+        json!({"pk": s("numeric"), "n": n(6)})
+    );
+    assert_eq!(
+        pk_item(ops, &table, "harmless").await,
+        json!({"pk": s("harmless")})
+    );
+    store.finish().await;
+}
+
+/// AWS behavioral: unknown type names and unused aliases fail before conditions
+/// or writes are evaluated.
+#[tokio::test]
+async fn given_transactional_checks_when_type_name_or_alias_is_invalid_then_top_level_error_preserves_state()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let original = json!({"pk": s("doc"), "s": s("text"), "color": s("red")});
+    seed(ops, &table, original.clone()).await;
+    for name in ["X", "s", "N", "S"] {
+        let outcome = tx_write(ops, json!({"TransactItems": [
+            put_member(&table, json!({"pk": s("sibling"), "v": n(1)})),
+            {"ConditionCheck": {"TableName": table, "Key": {"pk": s("doc")}, "ConditionExpression": "attribute_type(s, :t)", "ExpressionAttributeValues": {":t": s(name)}}}
+        ]})).await;
+        if matches!(name, "X" | "s") {
+            let error = outcome.unwrap_err();
+            assert_eq!(error.0, 400);
+            assert_eq!(error.1["__type"], COERAL_VALIDATION);
+            assert!(error.1.get("CancellationReasons").is_none());
+            let prefix = format!(
+                "Invalid ConditionExpression: Invalid attribute type name found; type: {name}, \
+                 valid types: {{"
+            );
+            let types = message(&error)
+                .strip_prefix(&prefix)
+                .unwrap()
+                .strip_suffix('}')
+                .unwrap()
+                .split(',')
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                types,
+                ["S", "SS", "N", "NS", "B", "BS", "BOOL", "NULL", "L", "M"]
+                    .into_iter()
+                    .collect()
+            );
+            assert!(pk_item(ops, &table, "sibling").await.is_null());
+        } else if name == "N" {
+            let error = outcome.unwrap_err();
+            assert_cancelled(
+                &error,
+                &[
+                    ("None", None),
+                    ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+                ],
+            );
+            assert_eq!(
+                error.1["CancellationReasons"],
+                json!([{"Code": "None"}, {"Code": "ConditionalCheckFailed", "Message": CCF_MESSAGE}])
+            );
+            assert!(pk_item(ops, &table, "sibling").await.is_null());
+        } else {
+            outcome.unwrap();
+            assert_eq!(
+                pk_item(ops, &table, "sibling").await,
+                json!({"pk": s("sibling"), "v": n(1)})
+            );
+        }
+    }
+    let unused = "Value provided in ExpressionAttributeNames unused in expressions: keys: {#n}";
+    let error = tx_write(ops, json!({"TransactItems": [
+        {"ConditionCheck": {"TableName": table, "Key": {"pk": s("doc")}, "ConditionExpression": "attribute_exists(pk)", "ExpressionAttributeNames": {"#n": "color"}}},
+        put_member(&table, json!({"pk": s("new"), "v": s("1")}))
+    ]})).await.unwrap_err();
+    assert_validation(&error, unused);
+    assert!(pk_item(ops, &table, "new").await.is_null());
+    let error = tx_get(ops, json!({"TransactItems": [{"Get": {"TableName": table, "Key": {"pk": s("doc")}, "ProjectionExpression": "pk", "ExpressionAttributeNames": {"#n": "color"}}}]})).await.unwrap_err();
+    assert_validation(&error, unused);
+    let response = tx_get(ops, json!({"TransactItems": [{"Get": {"TableName": table, "Key": {"pk": s("doc")}, "ProjectionExpression": "#n", "ExpressionAttributeNames": {"#n": "color"}}}]})).await.unwrap();
+    assert_eq!(
+        response["Responses"],
+        json!([{"Item": {"color": s("red")}}])
+    );
+    tx_write(ops, json!({"TransactItems": [
+        {"ConditionCheck": {"TableName": table, "Key": {"pk": s("doc")}, "ConditionExpression": "attribute_exists(#n)", "ExpressionAttributeNames": {"#n": "color"}}},
+        put_member(&table, json!({"pk": s("new"), "v": s("1")}))
+    ]})).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "new").await,
+        json!({"pk": s("new"), "v": s("1")})
+    );
+    assert_eq!(pk_item(ops, &table, "doc").await, original);
+    let missing = unique_table_name();
+    tx_write(
+        ops,
+        json!({"TransactItems": [put_member(&table, json!({"pk": s("control")}))]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "control").await,
+        json!({"pk": s("control")})
+    );
+    let error = tx_write(ops, json!({"TransactItems": [put_member(missing.as_ref(), json!({"pk": s("x")})), put_member(&table, json!({"pk": s("missing-table-sibling")}))]})).await.unwrap_err();
+    assert_error(
+        &error,
+        "ResourceNotFoundException",
+        "Requested resource not found",
+    );
+    assert!(error.1.get("CancellationReasons").is_none());
+    assert!(
+        pk_item(ops, &table, "missing-table-sibling")
+            .await
+            .is_null()
+    );
+    store.finish().await;
+}
+
+/// AWS behavioral: 100 writes commit, 101 writes reject before mutation, and
+/// final-slot cancellation rolls back 99 puts.
+#[tokio::test]
+async fn given_transaction_sizes_when_at_or_above_hundred_then_bounds_and_last_slot_are_atomic() {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let puts = |prefix: &str, count: usize| {
+        (0..count)
+            .map(|index| {
+                put_member(
+                    &table,
+                    json!({"pk": s(&format!("{prefix}-{index}")), "n": n(index)}),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    tx_write(ops, json!({"TransactItems": puts("atlimit", 100)}))
+        .await
+        .unwrap();
+    for index in 0..100 {
+        assert_eq!(
+            pk_item(ops, &table, &format!("atlimit-{index}")).await,
+            json!({"pk": s(&format!("atlimit-{index}")), "n": n(index)})
+        );
+    }
+    let error = tx_write(ops, json!({"TransactItems": puts("overlimit", 101)}))
+        .await
+        .unwrap_err();
+    assert_validation(
+        &error,
+        "1 validation error detected: Value at 'TransactItems' failed to satisfy constraint: \
+         Member must have length less than or equal to 100",
+    );
+    for index in 0..101 {
+        assert!(
+            pk_item(ops, &table, &format!("overlimit-{index}"))
+                .await
+                .is_null()
+        );
+    }
+    seed(ops, &table, json!({"pk": s("guard"), "rev": n(1)})).await;
+    let mut actions = puts("lastcheck", 99);
+    actions.push(json!({"ConditionCheck": {"TableName": table, "Key": {"pk": s("guard")}, "ConditionExpression": "rev = :v", "ExpressionAttributeValues": {":v": n(2)}}}));
+    let error = tx_write(ops, json!({"TransactItems": actions}))
+        .await
+        .unwrap_err();
+    let mut reasons = vec![("None", None); 99];
+    reasons.push(("ConditionalCheckFailed", Some(CCF_MESSAGE)));
+    assert_cancelled(&error, &reasons);
+    for reason in error.1["CancellationReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(99)
+    {
+        assert!(reason.get("Message").is_none());
+    }
+    for index in 0..99 {
+        assert!(
+            pk_item(ops, &table, &format!("lastcheck-{index}"))
+                .await
+                .is_null()
+        );
+    }
+    assert_eq!(
+        pk_item(ops, &table, "guard").await,
+        json!({"pk": s("guard"), "rev": n(1)})
+    );
+    actions[99]["ConditionCheck"]["ExpressionAttributeValues"][":v"] = n(1);
+    tx_write(ops, json!({"TransactItems": actions}))
+        .await
+        .unwrap();
+    for index in 0..99 {
+        assert_eq!(
+            pk_item(ops, &table, &format!("lastcheck-{index}")).await,
+            json!({"pk": s(&format!("lastcheck-{index}")), "n": n(index)})
+        );
+    }
+    assert_eq!(
+        pk_item(ops, &table, "guard").await,
+        json!({"pk": s("guard"), "rev": n(1)})
+    );
+    let expected = (0..100)
+        .map(|index| format!("atlimit-{index}"))
+        .chain((0..99).map(|index| format!("lastcheck-{index}")))
+        .chain(["guard".to_owned()])
+        .collect();
+    assert_small_table_keys(ops, &table, expected).await;
+    store.finish().await;
+}
+
+/// AWS behavioral: if_not_exists and list_append seed and then reuse one absent
+/// item.
+#[tokio::test]
+async fn given_absent_transactional_update_when_counter_and_list_append_repeat_then_values_and_siblings_accumulate()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    assert!(pk_item(ops, &table, "doc").await.is_null());
+    for (index, tail) in ["a", "b"].iter().enumerate() {
+        let marker = format!("marker-{index}");
+        tx_write(ops, json!({"TransactItems": [
+            put_member(&table, json!({"pk": s(&marker)})),
+            {"Update": {"TableName": table, "Key": {"pk": s("doc")}, "UpdateExpression": "SET c = if_not_exists(c, :zero) + :one, h = list_append(if_not_exists(h, :empty), :tail)", "ExpressionAttributeValues": {":zero": n(0), ":one": n(1), ":empty": {"L": []}, ":tail": {"L": [s(tail)]}}}}
+        ]})).await.unwrap();
+        let history = if index == 0 {
+            vec![s("a")]
+        } else {
+            vec![s("a"), s("b")]
+        };
+        assert_eq!(
+            pk_item(ops, &table, "doc").await,
+            json!({"pk": s("doc"), "c": n(index + 1), "h": {"L": history}})
+        );
+        assert_eq!(
+            pk_item(ops, &table, &marker).await,
+            json!({"pk": s(&marker)})
+        );
+    }
+    store.finish().await;
+}
+
+/// AWS behavioral: condition functions compare stored types, exact list
+/// members, and existing paths.
+#[tokio::test]
+async fn given_transactional_checks_when_function_or_document_path_does_not_match_then_siblings_wait_for_valid_control()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let cases = [
+        (
+            json!({"pk": s("number-item"), "v": n(5), "sv": s("hello")}),
+            "begins_with(v, :p)",
+            "begins_with(sv, :p)",
+            json!({}),
+            json!({}),
+            json!({":p": s("5")}),
+            json!({":p": s("he")}),
+        ),
+        (
+            json!({"pk": s("list-item"), "tags": {"L": [s("hello"), s("world")]}}),
+            "contains(tags, :p)",
+            "contains(tags, :p)",
+            json!({}),
+            json!({}),
+            json!({":p": s("ell")}),
+            json!({":p": s("hello")}),
+        ),
+        (
+            json!({"pk": s("holder"), "roles": {"SS": ["admin", "viewer"]}}),
+            "contains(#r, :v)",
+            "contains(#r, :v)",
+            json!({"#r": "roles"}),
+            json!({"#r": "roles"}),
+            json!({":v": s("owner")}),
+            json!({":v": s("admin")}),
+        ),
+        (
+            json!({"pk": s("owner-list"), "tags": {"L": [s("red"), s("blue")]}, "profile": {"M": {"name": s("Jane Doe")}}}),
+            "#t[5] = :v",
+            "#t[0] = :v AND attribute_exists(#p.#n)",
+            json!({"#t": "tags"}),
+            json!({"#t": "tags", "#p": "profile", "#n": "name"}),
+            json!({":v": s("red")}),
+            json!({":v": s("red")}),
+        ),
+        (
+            json!({"pk": s("owner-map"), "tags": {"L": [s("red"), s("blue")]}, "profile": {"M": {"name": s("Jane Doe")}}}),
+            "attribute_exists(#p.#c)",
+            "#t[0] = :v AND attribute_exists(#p.#n)",
+            json!({"#p": "profile", "#c": "contact"}),
+            json!({"#t": "tags", "#p": "profile", "#n": "name"}),
+            json!({}),
+            json!({":v": s("red")}),
+        ),
+    ];
+    for (index, (original, invalid, valid, bad_names, good_names, bad_values, good_values)) in
+        cases.iter().enumerate()
+    {
+        seed(ops, &table, original.clone()).await;
+        let marker = format!("companion-{index}");
+        let companion = json!({"pk": s(&marker)});
+        for should_commit in [false, true] {
+            let mut check = json!({"TableName": table, "Key": {"pk": original["pk"]}, "ConditionExpression": if should_commit {valid} else {invalid}, "ReturnValuesOnConditionCheckFailure": "ALL_OLD"});
+            let names = if should_commit { good_names } else { bad_names };
+            let values = if should_commit {
+                good_values
+            } else {
+                bad_values
+            };
+            if !names.as_object().unwrap().is_empty() {
+                check["ExpressionAttributeNames"] = names.clone();
+            }
+            if !values.as_object().unwrap().is_empty() {
+                check["ExpressionAttributeValues"] = values.clone();
+            }
+            let outcome = tx_write(ops, json!({"TransactItems": [{"ConditionCheck": check}, put_member(&table, companion.clone())]})).await;
+            if should_commit {
+                outcome.unwrap();
+                assert_eq!(pk_item(ops, &table, &marker).await, companion);
+            } else {
+                let error = outcome.unwrap_err();
+                assert_cancelled(
+                    &error,
+                    &[
+                        ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+                        ("None", None),
+                    ],
+                );
+                assert_eq!(error.1["CancellationReasons"][0]["Item"], *original);
+                assert_eq!(error.1["CancellationReasons"][1], json!({"Code": "None"}));
+                assert!(pk_item(ops, &table, &marker).await.is_null());
+            }
+            assert_eq!(
+                pk_item(ops, &table, original["pk"]["S"].as_str().unwrap()).await,
+                *original
+            );
+        }
+    }
+    store.finish().await;
+}
+
+/// AWS behavioral: simultaneous failures retain maps, lists and sets, and omit
+/// a missing item's old image.
+#[tokio::test]
+async fn given_four_action_failures_when_all_old_is_requested_then_complete_typed_items_and_missing_delete_are_returned()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let originals = [
+        json!({"pk": s("cc-target"), "status": s("LOCKED"), "attrs": {"M": {"owner": s("ops"), "retries": n(3)}}}),
+        json!({"pk": s("put-target"), "tags": {"L": [s("a"), s("b"), n(7)]}}),
+        json!({"pk": s("update-target"), "version": n(41), "owners": {"SS": ["alice", "bob"]}}),
+    ];
+    for original in &originals {
+        seed(ops, &table, original.clone()).await;
+    }
+    let request = |valid: bool| {
+        json!({"TransactItems": [
+            {"ConditionCheck": {"TableName": table, "Key": {"pk": s("cc-target")}, "ConditionExpression": "#s = :expected", "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": {":expected": s(if valid { "LOCKED" } else { "UNLOCKED" })}, "ReturnValuesOnConditionCheckFailure": "ALL_OLD"}},
+            {"Put": {"TableName": table, "Item": {"pk": s("put-target"), "tags": {"L": [s("replaced")]}}, "ConditionExpression": if valid { "attribute_exists(pk)" } else { "attribute_not_exists(pk)" }, "ReturnValuesOnConditionCheckFailure": "ALL_OLD"}},
+            {"Update": {"TableName": table, "Key": {"pk": s("update-target")}, "UpdateExpression": "SET version = version + :one", "ConditionExpression": "version = :v", "ExpressionAttributeValues": {":one": n(1), ":v": n(if valid {41} else {99})}, "ReturnValuesOnConditionCheckFailure": "ALL_OLD"}},
+            {"Delete": {"TableName": table, "Key": {"pk": s("delete-target-never-created")}, "ConditionExpression": if valid { "attribute_not_exists(pk)" } else { "attribute_exists(pk)" }, "ReturnValuesOnConditionCheckFailure": "ALL_OLD"}}
+        ]})
+    };
+    let error = tx_write(ops, request(false)).await.unwrap_err();
+    assert_cancelled(&error, &[("ConditionalCheckFailed", Some(CCF_MESSAGE)); 4]);
+    for (index, original) in originals.iter().enumerate() {
+        assert_eq!(&error.1["CancellationReasons"][index]["Item"], original);
+        assert_eq!(
+            pk_item(ops, &table, original["pk"]["S"].as_str().unwrap()).await,
+            *original
+        );
+    }
+    assert!(error.1["CancellationReasons"][3].get("Item").is_none());
+    assert!(
+        pk_item(ops, &table, "delete-target-never-created")
+            .await
+            .is_null()
+    );
+    tx_write(ops, request(true)).await.unwrap();
+    assert_eq!(pk_item(ops, &table, "cc-target").await, originals[0]);
+    assert_eq!(
+        pk_item(ops, &table, "put-target").await,
+        json!({"pk": s("put-target"), "tags": {"L": [s("replaced")]}})
+    );
+    let mut updated = originals[2].clone();
+    updated["version"] = n(42);
+    assert_eq!(pk_item(ops, &table, "update-target").await, updated);
+    assert!(
+        pk_item(ops, &table, "delete-target-never-created")
+            .await
+            .is_null()
+    );
+    store.finish().await;
+}
+
+/// AWS behavioral: stored operand types and paths cancel only after the
+/// condition passes.
+#[tokio::test]
+async fn given_transactional_updates_when_stored_types_or_paths_are_invalid_then_reasons_and_state_match()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let wrong_type = "An operand in the update expression has an incorrect data type";
+    let invalid_path = "The document path provided in the update expression is invalid for update";
+    let stored = json!({"pk": s("doc"), "s": s("text"), "n": n(5), "h": {"L": [s("a")]}});
+    seed(ops, &table, stored.clone()).await;
+    for (expression, values) in [
+        ("ADD s :one", json!({":one": n(1)})),
+        ("SET s = s - :one", json!({":one": n(1)})),
+        (
+            "SET n = list_append(n, :tail)",
+            json!({":tail": {"L": [s("b")]}}),
+        ),
+    ] {
+        let error = tx_write(ops, json!({"TransactItems": [
+            put_member(&table, json!({"pk": s("sibling"), "v": n(1)})),
+            {"Update": {"TableName": table, "Key": {"pk": s("doc")}, "UpdateExpression": expression, "ExpressionAttributeValues": values}}
+        ]})).await.unwrap_err();
+        assert_cancelled(
+            &error,
+            &[("None", None), ("ValidationError", Some(wrong_type))],
+        );
+        assert_eq!(
+            error.1["CancellationReasons"],
+            json!([{"Code": "None"}, {"Code": "ValidationError", "Message": wrong_type}])
+        );
+        assert!(pk_item(ops, &table, "sibling").await.is_null());
+        assert_eq!(pk_item(ops, &table, "doc").await, stored);
+    }
+    tx_write(ops, json!({"TransactItems": [
+        put_member(&table, json!({"pk": s("sibling"), "v": n(1)})),
+        {"Update": {"TableName": table, "Key": {"pk": s("doc")}, "UpdateExpression": "ADD n :one SET h = list_append(h, :tail)", "ExpressionAttributeValues": {":one": n(1), ":tail": {"L": [s("b")]}}}}
+    ]})).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "sibling").await,
+        json!({"pk": s("sibling"), "v": n(1)})
+    );
+    assert_eq!(
+        pk_item(ops, &table, "doc").await,
+        json!({"pk": s("doc"), "s": s("text"), "n": n(6), "h": {"L": [s("a"), s("b")]}})
+    );
+    let stored = json!({"pk": s("paths"), "m": {"M": {"x": n(1)}}, "l": {"L": [n(1)]}});
+    seed(ops, &table, stored.clone()).await;
+    for expression in ["SET m.x.y = :v", "SET l.x = :v", "SET l[0].child = :v"] {
+        let error = tx_write(ops, json!({"TransactItems": [
+            put_member(&table, json!({"pk": s("path-sibling"), "v": n(1)})),
+            {"Update": {"TableName": table, "Key": {"pk": s("paths")}, "UpdateExpression": expression, "ExpressionAttributeValues": {":v": n(2)}, "ReturnValuesOnConditionCheckFailure": "ALL_OLD"}}
+        ]})).await.unwrap_err();
+        assert_cancelled(
+            &error,
+            &[("None", None), ("ValidationError", Some(invalid_path))],
+        );
+        assert_eq!(
+            error.1["CancellationReasons"],
+            json!([{"Code": "None"}, {"Code": "ValidationError", "Message": invalid_path}])
+        );
+        assert!(pk_item(ops, &table, "path-sibling").await.is_null());
+        assert_eq!(pk_item(ops, &table, "paths").await, stored);
+    }
+    tx_write(ops, json!({"TransactItems": [
+        put_member(&table, json!({"pk": s("path-sibling"), "v": n(1)})),
+        {"Update": {"TableName": table, "Key": {"pk": s("paths")}, "UpdateExpression": "SET m.y = :v, l[0] = :v", "ExpressionAttributeValues": {":v": n(2)}}}
+    ]})).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "paths").await,
+        json!({"pk": s("paths"), "m": {"M": {"x": n(1), "y": n(2)}}, "l": {"L": [n(2)]}})
+    );
+    assert_eq!(
+        pk_item(ops, &table, "path-sibling").await,
+        json!({"pk": s("path-sibling"), "v": n(1)})
+    );
+    let original = json!({"pk": s("counter"), "n": s("not-a-number"), "status": s("ON")});
+    seed(ops, &table, original.clone()).await;
+    for (expected, sibling, all_old) in [
+        ("OFF", false, true),
+        ("ON", false, false),
+        ("OFF", true, false),
+    ] {
+        let mut update = json!({"TableName": table, "Key": {"pk": s("counter")}, "UpdateExpression": "SET n = n + :one", "ConditionExpression": "#s = :expected", "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": {":one": n(1), ":expected": s(expected)}});
+        if all_old {
+            update["ReturnValuesOnConditionCheckFailure"] = json!("ALL_OLD");
+        }
+        let mut actions = vec![json!({"Update": update})];
+        if sibling {
+            actions.push(put_member(&table, json!({"pk": s("condition-sibling")})));
+        }
+        let error = tx_write(ops, json!({"TransactItems": actions}))
+            .await
+            .unwrap_err();
+        let mut reasons = vec![if expected == "ON" {
+            ("ValidationError", Some(wrong_type))
+        } else {
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE))
+        }];
+        if sibling {
+            reasons.push(("None", None));
+        }
+        assert_cancelled(&error, &reasons);
+        if all_old {
+            assert_eq!(error.1["CancellationReasons"][0]["Item"], original);
+        }
+        assert_eq!(pk_item(ops, &table, "counter").await, original);
+        assert!(pk_item(ops, &table, "condition-sibling").await.is_null());
+    }
+    seed(
+        ops,
+        &table,
+        json!({"pk": s("numeric"), "n": n(5), "status": s("ON")}),
+    )
+    .await;
+    tx_write(ops, json!({"TransactItems": [{"Update": {"TableName": table, "Key": {"pk": s("numeric")}, "UpdateExpression": "SET n = n + :one", "ConditionExpression": "#s = :expected", "ExpressionAttributeNames": {"#s": "status"}, "ExpressionAttributeValues": {":one": n(1), ":expected": s("ON")}}}]})).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "numeric").await,
+        json!({"pk": s("numeric"), "n": n(6), "status": s("ON")})
+    );
+    store.finish().await;
+}
+
+/// AWS behavioral: absent ConditionCheck does not create its target; duplicate
+/// action targets fail before writes.
+#[tokio::test]
+async fn given_condition_checks_when_absent_or_repeated_target_then_checks_do_not_create_or_partially_write()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let check = |pk: &str| json!({"ConditionCheck": {"TableName": table, "Key": {"pk": s(pk)}, "ConditionExpression": "attribute_not_exists(pk)"}});
+    tx_write(ops, json!({"TransactItems": [check("ghost"), put_member(&table, json!({"pk": s("after-ghost"), "v": s("ok")}))]})).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "after-ghost").await,
+        json!({"pk": s("after-ghost"), "v": s("ok")})
+    );
+    assert!(pk_item(ops, &table, "ghost").await.is_null());
+    let error = tx_write(ops, json!({"TransactItems": [check("after-ghost"), put_member(&table, json!({"pk": s("after-present")}))]})).await.unwrap_err();
+    assert_cancelled(
+        &error,
+        &[
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+            ("None", None),
+        ],
+    );
+    assert!(pk_item(ops, &table, "after-present").await.is_null());
+    seed(ops, &table, json!({"pk": s("order"), "version": n(1)})).await;
+    let update = |version: u32| json!({"Update": {"TableName": table, "Key": {"pk": s("order")}, "UpdateExpression": "SET version = :next", "ConditionExpression": "version = :v", "ExpressionAttributeValues": {":v": n(version), ":next": n(version + 1)}}});
+    let error = tx_write(ops, json!({"TransactItems": [
+        {"ConditionCheck": {"TableName": table, "Key": {"pk": s("order")}, "ConditionExpression": "version = :v", "ExpressionAttributeValues": {":v": n(1)}}},
+        update(1), put_member(&table, json!({"pk": s("marker-split")}))
+    ]})).await.unwrap_err();
+    assert_validation(
+        &error,
+        "Transaction request cannot include multiple operations on one item",
+    );
+    assert_eq!(
+        pk_item(ops, &table, "order").await,
+        json!({"pk": s("order"), "version": n(1)})
+    );
+    assert!(pk_item(ops, &table, "marker-split").await.is_null());
+    tx_write(ops, json!({"TransactItems": [update(1), put_member(&table, json!({"pk": s("marker-folded")}))]})).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "order").await,
+        json!({"pk": s("order"), "version": n(2)})
+    );
+    assert_eq!(
+        pk_item(ops, &table, "marker-folded").await,
+        json!({"pk": s("marker-folded")})
+    );
+    let error = tx_write(
+        ops,
+        json!({"TransactItems": [update(1), put_member(&table, json!({"pk": s("marker-stale")}))]}),
+    )
+    .await
+    .unwrap_err();
+    assert_cancelled(
+        &error,
+        &[
+            ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+            ("None", None),
+        ],
+    );
+    assert_eq!(
+        pk_item(ops, &table, "order").await,
+        json!({"pk": s("order"), "version": n(2)})
+    );
+    assert!(pk_item(ops, &table, "marker-stale").await.is_null());
+    store.finish().await;
+}
+
+/// AWS behavioral: mixed-table reads retain missing response slots and exact
+/// projection fields.
+#[tokio::test]
+async fn given_transactional_gets_when_empty_or_mixed_tables_then_validation_and_response_order_match()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let a = new_table(&store).await;
+    let b = new_table(&store).await;
+    let error = tx_get(ops, json!({"TransactItems": []})).await.unwrap_err();
+    assert_validation(
+        &error,
+        "1 validation error detected: Value at 'TransactItems' failed to satisfy constraint: \
+         Member must have length greater than or equal to 1",
+    );
+    seed(ops, &a, json!({"pk": s("same"), "src": s("a"), "v": n(10)})).await;
+    seed(ops, &b, json!({"pk": s("same"), "src": s("b"), "v": n(20)})).await;
+    let response = tx_get(
+        ops,
+        json!({"TransactItems": [
+            {"Get": {"TableName": a, "Key": {"pk": s("same")}}},
+            {"Get": {"TableName": b, "Key": {"pk": s("same")}}},
+            {"Get": {"TableName": a, "Key": {"pk": s("missing")}}}
+        ]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response["Responses"],
+        json!([
+            {"Item": {"pk": s("same"), "src": s("a"), "v": n(10)}},
+            {"Item": {"pk": s("same"), "src": s("b"), "v": n(20)}}, {}
+        ])
+    );
+    let response = tx_get(ops, json!({"TransactItems": [{"Get": {"TableName": a, "Key": {"pk": s("same")}, "ProjectionExpression": "src, v"}}]})).await.unwrap();
+    assert_eq!(
+        response["Responses"],
+        json!([{"Item": {"src": s("a"), "v": n(10)}}])
+    );
+    let numeric = name_of(&unique_table_name());
+    ops.create_table(CreateTableRequest::try_from(json!({"TableName": numeric, "BillingMode": "PAY_PER_REQUEST", "AttributeDefinitions": [{"AttributeName": "slot", "AttributeType": "N"}], "KeySchema": [{"AttributeName": "slot", "KeyType": "HASH"}]})).unwrap()).await.unwrap();
+    let mut gets = Vec::new();
+    let mut expected = Vec::new();
+    for index in 0..100 {
+        let label = if index == 50 {
+            "fifty".to_owned()
+        } else {
+            format!("label-{index}")
+        };
+        let stored = json!({"slot": n(index), "label": s(&label)});
+        seed(ops, &numeric, stored.clone()).await;
+        gets.push(json!({"Get": {"TableName": numeric, "Key": {"slot": n(index)}}}));
+        expected.push(json!({"Item": stored}));
+    }
+    let single = tx_get(
+        ops,
+        json!({"TransactItems": [{"Get": {"TableName": numeric, "Key": {"slot": n(50)}}}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        single["Responses"],
+        json!([{"Item": {"slot": n(50), "label": s("fifty")}}])
+    );
+    gets.reverse();
+    expected.reverse();
+    let ordered = tx_get(ops, json!({"TransactItems": gets})).await.unwrap();
+    assert_eq!(ordered["Responses"], json!(expected));
+    let error = tx_get(ops, json!({"TransactItems": (0..101).map(|index| json!({"Get": {"TableName": numeric, "Key": {"slot": n(index)}}})).collect::<Vec<_>>()})).await.unwrap_err();
+    assert_validation(
+        &error,
+        "1 validation error detected: Value at 'TransactItems' failed to satisfy constraint: \
+         Member must have length less than or equal to 100",
+    );
+    store.finish().await;
+}
+
+/// AWS behavioral: expression name boundaries on transactional Get, Check, Put
+/// and Update.
+#[tokio::test]
+async fn given_transactional_expression_names_when_length_crosses_limit_then_rejection_preserves_items()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let longest = "q".repeat(65_535);
+    let over = "q".repeat(65_536);
+    let original = json!({"pk": s("anchor"), &longest: s("present"), "colour": s("teal")});
+    seed(ops, &table, original.clone()).await;
+    for (name, expected) in [
+        (longest.as_str(), None),
+        (
+            over.as_str(),
+            Some("Attribute name is too large, must be less than 65536 bytes for key #n"),
+        ),
+        (
+            "",
+            Some(
+                "ExpressionAttributeNames contains invalid value: Empty attribute name for key #n",
+            ),
+        ),
+        ("colour", None),
+    ] {
+        let get = tx_get(ops, json!({"TransactItems": [{"Get": {"TableName": table, "Key": {"pk": s("anchor")}, "ProjectionExpression": "#n", "ExpressionAttributeNames": {"#n": name}}}]})).await;
+        if let Some(expected) = expected {
+            assert_validation(&get.unwrap_err(), expected);
+        } else {
+            assert_eq!(
+                get.unwrap()["Responses"],
+                json!([{"Item": {name: original[name]}}])
+            );
+        }
+        let marker = if name == longest {
+            "at-limit"
+        } else if name == over {
+            "over-limit"
+        } else if name.is_empty() {
+            "empty-name"
+        } else {
+            "short-name"
+        };
+        let check = tx_write(ops, json!({"TransactItems": [
+            {"ConditionCheck": {"TableName": table, "Key": {"pk": s("anchor")}, "ConditionExpression": "attribute_exists(#n)", "ExpressionAttributeNames": {"#n": name}}},
+            put_member(&table, json!({"pk": s(marker), "v": s("written")}))
+        ]})).await;
+        if let Some(expected) = expected {
+            assert_validation(&check.unwrap_err(), expected);
+            assert!(pk_item(ops, &table, marker).await.is_null());
+        } else {
+            check.unwrap();
+            assert_eq!(
+                pk_item(ops, &table, marker).await,
+                json!({"pk": s(marker), "v": s("written")})
+            );
+        }
+    }
+    assert_eq!(pk_item(ops, &table, "anchor").await, original);
+    let replacement = json!({"pk": s("anchor"), "phase": s("replaced")});
+    let put = |name: &str, condition: &str| json!({"TransactItems": [{"Put": {"TableName": table, "Item": replacement, "ConditionExpression": condition, "ExpressionAttributeNames": {"#n": name}}}]});
+    let error = tx_write(ops, put(&over, "attribute_not_exists(#n)"))
+        .await
+        .unwrap_err();
+    assert_validation(
+        &error,
+        "Attribute name is too large, must be less than 65536 bytes for key #n",
+    );
+    assert_eq!(pk_item(ops, &table, "anchor").await, original);
+    tx_write(ops, put(&longest, "attribute_exists(#n)"))
+        .await
+        .unwrap();
+    assert_eq!(pk_item(ops, &table, "anchor").await, replacement);
+    let update = |name: &str| json!({"TransactItems": [{"Update": {"TableName": table, "Key": {"pk": s("anchor")}, "UpdateExpression": "SET #n = :v", "ExpressionAttributeNames": {"#n": name}, "ExpressionAttributeValues": {":v": n(42)}}}]});
+    let error = tx_write(ops, update(&over)).await.unwrap_err();
+    assert_validation(
+        &error,
+        "Attribute name is too large, must be less than 65536 bytes for key #n",
+    );
+    assert_eq!(pk_item(ops, &table, "anchor").await, replacement);
+    tx_write(ops, update(&longest)).await.unwrap();
+    let mut updated = replacement;
+    updated[&longest] = n(42);
+    assert_eq!(pk_item(ops, &table, "anchor").await, updated);
+    store.finish().await;
+}
+
+/// AWS behavioral: nested map names in items and condition values share the
+/// byte limit.
+#[tokio::test]
+async fn given_transactional_map_keys_when_length_exceeds_limit_then_no_member_is_written() {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let longest = "w".repeat(65_535);
+    let over = "w".repeat(65_536);
+    let original =
+        json!({"pk": s("target"), "doc": {"M": {&longest: s("alpha")}}, "version": n(1)});
+    tx_write(
+        ops,
+        json!({"TransactItems": [put_member(&table, original.clone())]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pk_item(ops, &table, "target").await, original);
+    let replacement = json!({"pk": s("target"), "label": s("matched"), "version": n(2)});
+    let guarded = |name: &str, value: &str| json!({"Put": {"TableName": table, "Item": replacement, "ConditionExpression": "#d = :expected", "ExpressionAttributeNames": {"#d": "doc"}, "ExpressionAttributeValues": {":expected": {"M": {name: s(value)}}}}});
+    let error = tx_write(ops, json!({"TransactItems": [guarded(&longest, "beta")]}))
+        .await
+        .unwrap_err();
+    assert_cancelled(&error, &[("ConditionalCheckFailed", Some(CCF_MESSAGE))]);
+    tx_write(ops, json!({"TransactItems": [guarded(&longest, "alpha")]}))
+        .await
+        .unwrap();
+    assert_eq!(pk_item(ops, &table, "target").await, replacement);
+    for bad_action in [
+        guarded(&over, "alpha"),
+        put_member(
+            &table,
+            json!({"pk": s("over-limit"), "doc": {"M": {&over: s("too long")}}}),
+        ),
+    ] {
+        let error = tx_write(ops, json!({"TransactItems": [put_member(&table, json!({"pk": s("bystander")})), bad_action]})).await.unwrap_err();
+        assert_validation(
+            &error,
+            "Attribute name is too large, must be less than 65536 bytes",
+        );
+        assert!(pk_item(ops, &table, "bystander").await.is_null());
+        assert!(pk_item(ops, &table, "over-limit").await.is_null());
+        assert_eq!(pk_item(ops, &table, "target").await, replacement);
+    }
+    store.finish().await;
+}
+
+/// AWS behavioral: per-item ALL_OLD opt-in across all four action kinds.
+#[tokio::test]
+async fn given_four_failed_conditions_when_old_values_are_requested_per_slot_then_only_opted_in_items_return()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let originals = ["A", "B", "C", "D"].map(|pk| json!({"pk": s(pk), "ver": n(1), "tag": s(pk)}));
+    for original in &originals {
+        seed(ops, &table, original.clone()).await;
+    }
+    for old_mode in 0..3 {
+        let mut actions = vec![put_member(&table, json!({"pk": s("E"), "tag": s("echo")}))];
+        for (index, kind) in ["ConditionCheck", "Update", "Delete", "Put"]
+            .iter()
+            .enumerate()
+        {
+            let mut action = json!({"TableName": table,
+                "ConditionExpression": "ver = :stale", "ExpressionAttributeValues": {":stale": n(99)}});
+            if *kind == "Put" {
+                action["Item"] = json!({"pk": s("D"), "ver": n(2), "tag": s("clobbered")});
+            } else {
+                action["Key"] = json!({"pk": originals[index]["pk"]});
+            }
+            if *kind == "Update" {
+                action["UpdateExpression"] = json!("SET tag = :new");
+                action["ExpressionAttributeValues"][":new"] = s("clobbered");
+            }
+            if old_mode == 2 || (old_mode == 1 && index % 2 == 0) {
+                action["ReturnValuesOnConditionCheckFailure"] = json!("ALL_OLD");
+            }
+            actions.push(json!({*kind: action}));
+        }
+        let error = tx_write(ops, json!({"TransactItems": actions}))
+            .await
+            .unwrap_err();
+        assert_cancelled(
+            &error,
+            &[
+                ("None", None),
+                ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+                ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+                ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+                ("ConditionalCheckFailed", Some(CCF_MESSAGE)),
+            ],
+        );
+        let reasons = error.1["CancellationReasons"].as_array().unwrap();
+        assert_eq!(reasons[0], json!({"Code": "None"}));
+        for (index, original) in originals.iter().enumerate() {
+            if old_mode == 2 || (old_mode == 1 && index % 2 == 0) {
+                assert_eq!(&reasons[index + 1]["Item"], original);
+            } else {
+                assert!(reasons[index + 1].get("Item").is_none());
+            }
+            assert_eq!(
+                pk_item(ops, &table, original["pk"]["S"].as_str().unwrap()).await,
+                *original
+            );
+        }
+        assert!(pk_item(ops, &table, "E").await.is_null());
+    }
+    tx_write(ops, json!({"TransactItems": [
+        put_member(&table, json!({"pk": s("E"), "tag": s("echo")})),
+        {"ConditionCheck": {"TableName": table, "Key": {"pk": s("A")}, "ConditionExpression": "ver = :v", "ExpressionAttributeValues": {":v": n(1)}}},
+        {"Update": {"TableName": table, "Key": {"pk": s("B")}, "UpdateExpression": "SET tag = :new", "ConditionExpression": "ver = :v", "ExpressionAttributeValues": {":v": n(1), ":new": s("updated")}}},
+        {"Delete": {"TableName": table, "Key": {"pk": s("C")}, "ConditionExpression": "ver = :v", "ExpressionAttributeValues": {":v": n(1)}}},
+        {"Put": {"TableName": table, "Item": {"pk": s("D"), "ver": n(2), "tag": s("updated")}, "ConditionExpression": "ver = :v", "ExpressionAttributeValues": {":v": n(1)}}}
+    ]})).await.unwrap();
+    assert_eq!(
+        pk_item(ops, &table, "E").await,
+        json!({"pk": s("E"), "tag": s("echo")})
+    );
+    assert_eq!(pk_item(ops, &table, "A").await, originals[0]);
+    assert_eq!(
+        pk_item(ops, &table, "B").await,
+        json!({"pk": s("B"), "ver": n(1), "tag": s("updated")})
+    );
+    assert!(pk_item(ops, &table, "C").await.is_null());
+    assert_eq!(
+        pk_item(ops, &table, "D").await,
+        json!({"pk": s("D"), "ver": n(2), "tag": s("updated")})
+    );
+    store.finish().await;
+}
+
+/// AWS behavioral: 100 mixed actions across two tables, and the final-slot
+/// cancellation.
+#[tokio::test]
+async fn given_hundred_mixed_actions_when_final_check_fails_then_no_writes_apply_and_valid_control_commits_all()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let ledger = new_table(&store).await;
+    let journal = new_table(&store).await;
+    let mut actions = Vec::new();
+    for index in 0..25 {
+        let credit = format!("credit-{index:02}");
+        let close = format!("close-{index:02}");
+        let audit = format!("audit-{index:02}");
+        seed(ops, &ledger, json!({"pk": s(&credit), "balance": n(40)})).await;
+        seed(ops, &ledger, json!({"pk": s(&close), "balance": n(0)})).await;
+        seed(ops, &ledger, json!({"pk": s(&audit), "state": s("frozen")})).await;
+        actions.push(json!({"Update": {"TableName": ledger, "Key": {"pk": s(&credit)}, "UpdateExpression": "SET balance = balance + :amount", "ConditionExpression": "attribute_exists(pk)", "ExpressionAttributeValues": {":amount": n(index + 1)}}}));
+        actions.push(json!({"Delete": {"TableName": ledger, "Key": {"pk": s(&close)}, "ConditionExpression": "balance = :zero", "ExpressionAttributeValues": {":zero": n(0)}}}));
+        actions.push(put_member(
+            &journal,
+            json!({"pk": s(&format!("entry-{index:02}")), "closes": s(&close)}),
+        ));
+        actions.push(json!({"ConditionCheck": {"TableName": ledger, "Key": {"pk": s(&audit)}, "ConditionExpression": "#st = :frozen", "ExpressionAttributeNames": {"#st": "state"}, "ExpressionAttributeValues": {":frozen": s("frozen")}}}));
+    }
+    assert_eq!(actions.len(), 100);
+    actions[99]["ConditionCheck"]["ExpressionAttributeValues"][":frozen"] = s("changed");
+    let error = tx_write(ops, json!({"TransactItems": actions}))
+        .await
+        .unwrap_err();
+    let mut reasons = vec![("None", None); 99];
+    reasons.push(("ConditionalCheckFailed", Some(CCF_MESSAGE)));
+    assert_cancelled(&error, &reasons);
+    for index in 0..25 {
+        assert_eq!(
+            pk_item(ops, &ledger, &format!("credit-{index:02}")).await,
+            json!({"pk": s(&format!("credit-{index:02}")), "balance": n(40)})
+        );
+        assert_eq!(
+            pk_item(ops, &ledger, &format!("close-{index:02}")).await,
+            json!({"pk": s(&format!("close-{index:02}")), "balance": n(0)})
+        );
+        assert!(
+            pk_item(ops, &journal, &format!("entry-{index:02}"))
+                .await
+                .is_null()
+        );
+    }
+    actions[99]["ConditionCheck"]["ExpressionAttributeValues"][":frozen"] = s("frozen");
+    tx_write(ops, json!({"TransactItems": actions}))
+        .await
+        .unwrap();
+    for index in 0..25 {
+        assert_eq!(
+            pk_item(ops, &ledger, &format!("credit-{index:02}")).await,
+            json!({"pk": s(&format!("credit-{index:02}")), "balance": n(41 + index)})
+        );
+        assert!(
+            pk_item(ops, &ledger, &format!("close-{index:02}"))
+                .await
+                .is_null()
+        );
+        assert_eq!(
+            pk_item(ops, &ledger, &format!("audit-{index:02}")).await,
+            json!({"pk": s(&format!("audit-{index:02}")), "state": s("frozen")})
+        );
+        assert_eq!(
+            pk_item(ops, &journal, &format!("entry-{index:02}")).await,
+            json!({"pk": s(&format!("entry-{index:02}")), "closes": s(&format!("close-{index:02}"))})
+        );
+    }
+    assert_small_table_keys(
+        ops,
+        &ledger,
+        (0..25)
+            .flat_map(|index| [format!("credit-{index:02}"), format!("audit-{index:02}")])
+            .collect(),
+    )
+    .await;
+    assert_small_table_keys(
+        ops,
+        &journal,
+        (0..25).map(|index| format!("entry-{index:02}")).collect(),
+    )
+    .await;
+    store.finish().await;
+}
+
 #[tokio::test]
 async fn given_table_without_stream_when_update_table_disables_stream_then_validation_exception() {
     let store = TestStore::new().await;
@@ -2344,5 +4175,524 @@ async fn given_table_without_stream_when_update_table_disables_stream_then_valid
         &error,
         &format!("Table has no stream to disable: TableName: {table}"),
     );
+    store.finish().await;
+}
+
+/// check_transact_write_items_update_shares_update_items_floor_bound_ceiling_at_a_short_key.py
+/// check_transact_write_items_update_grows_item_over_size_limit.py
+/// check_transact_write_items_update_over_size_limit_new_and_existing_item_both_regions.py
+/// check_update_item_size_ceiling_counts_key_and_untouched_attribute_bytes.py
+/// check_transact_write_items_put_over_item_size_limit.py
+#[tokio::test]
+async fn given_short_key_when_literal_exceeds_update_ceiling_then_whole_request_fails_before_mutation()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let message = "Item size to update has exceeded the maximum allowed size";
+    for transaction in [false, true] {
+        for (id, existing) in [("fresh", false), ("existing", true)] {
+            let ceiling = ITEM_LIMIT_BYTES - "pk".len() - id.len() - "data".len();
+            if existing {
+                seed(ops, &table, json!({"pk":s(id),"data":s("old")})).await;
+            }
+            let request = |len| {
+                json!({"TableName":table,"Key":{"pk":s(id)},"UpdateExpression":"SET #d = :v",
+                "ExpressionAttributeNames":{"#d":"data"},"ExpressionAttributeValues":{":v":s(&"x".repeat(len))}})
+            };
+            let err = if transaction {
+                let write = |len| json!({"TransactItems":[{"Update":request(len)},{"Put":{"TableName":table,"Item":{"pk":s("sibling")}}}]});
+                // An oversized finished item cancels the transaction; an
+                // oversized operand refuses the whole request.
+                let cancelled = tx_write(ops, write(ceiling + 1)).await.unwrap_err();
+                let cancelled = serde_json::to_string(&cancelled).unwrap();
+                assert!(cancelled.contains("#TransactionCanceledException"));
+                assert!(cancelled.contains(message));
+                tx_write(ops, write(ITEM_LIMIT_BYTES - "data".len() + 1))
+                    .await
+                    .unwrap_err()
+            } else {
+                update_item(ops, request(ceiling + 1)).await.unwrap_err()
+            };
+            assert_validation(&err, message);
+            assert_eq!(
+                pk_item(ops, &table, id).await,
+                if existing {
+                    json!({"pk":s(id),"data":s("old")})
+                } else {
+                    Value::Null
+                }
+            );
+            assert_eq!(pk_item(ops, &table, "sibling").await, Value::Null);
+            if transaction {
+                tx_write(ops, json!({"TransactItems":[{"Update":request(ceiling)}]}))
+                    .await
+                    .unwrap();
+            } else {
+                update_item(ops, request(ceiling)).await.unwrap();
+            }
+            assert_eq!(
+                pk_item(ops, &table, id).await["data"]["S"]
+                    .as_str()
+                    .unwrap()
+                    .len(),
+                ceiling
+            );
+            delete_item(ops, json!({"TableName":table,"Key":{"pk":s(id)}}))
+                .await
+                .unwrap();
+        }
+    }
+    let oversized = data_item(
+        "over-limit",
+        ITEM_LIMIT_BYTES + 1 - data_item_size("over-limit", 0),
+        12,
+    );
+    let err = tx_write(ops, json!({"TransactItems":[put_member(&table,oversized)]}))
+        .await
+        .unwrap_err();
+    assert_validation(&err, "Item size has exceeded the maximum allowed size");
+    assert_eq!(pk_item(ops, &table, "over-limit").await, Value::Null);
+    store.finish().await;
+}
+
+/// check_update_item_set_remove_fixed_action_cost_ceiling.py
+/// check_update_item_set_size_ceiling_bisected_and_stable.py
+/// check_update_item_size_ceiling_counts_key_and_untouched_attribute_bytes.py
+#[tokio::test]
+async fn given_multiple_update_actions_when_one_byte_over_limit_then_previous_item_survives() {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    for key_name in [
+        "k",
+        "partition_key_attribute_name_that_contributes_to_the_final_item_size",
+    ] {
+        let table = make_table(&store, key_name, None, false).await;
+        let key = json!({(key_name):s("0")});
+        for (expression, extra_values, result_names_and_values) in [
+            ("SET v = :v", json!({}), 1),
+            ("SET v1 = :one, v2 = :v", json!({":one":s("z")}), 5),
+            ("SET v = :v REMOVE w", json!({}), 1),
+            ("SET v = :v REMOVE ww", json!({}), 1),
+        ] {
+            for untouched_length in [0, 19, 20] {
+                let mut before = key.clone();
+                let mut retained_bytes = key_name.len() + 1;
+                if untouched_length > 0 {
+                    before["u"] = s(&"z".repeat(untouched_length));
+                    retained_bytes += 1 + untouched_length;
+                }
+                if expression.ends_with("REMOVE w") {
+                    before["w"] = s("present");
+                }
+                seed(ops, &table, before.clone()).await;
+                let ceiling = ITEM_LIMIT_BYTES - result_names_and_values - retained_bytes;
+                let request = |size| {
+                    let mut values = extra_values.clone();
+                    values[":v"] = s(&"x".repeat(size));
+                    json!({"TableName":table,"Key":key,"UpdateExpression":expression,"ExpressionAttributeValues":values})
+                };
+                update_item(ops, request(ceiling)).await.unwrap();
+                let saved = item(ops, &table, key.clone()).await;
+                let target = if expression.contains("v2") { "v2" } else { "v" };
+                assert_eq!(saved[target]["S"].as_str().unwrap().len(), ceiling);
+                assert_eq!(saved["u"], before["u"]);
+                assert!(saved.get("w").is_none());
+                let err = update_item(ops, request(ceiling + 1)).await.unwrap_err();
+                assert_validation(
+                    &err,
+                    "Item size to update has exceeded the maximum allowed size",
+                );
+                assert_eq!(item(ops, &table, key.clone()).await, saved);
+            }
+        }
+    }
+    store.finish().await;
+}
+
+/// check_update_item_addition_and_if_not_exists_overhead_ignores_growth_and_path_absence.py
+#[tokio::test]
+async fn given_update_with_numeric_assignment_when_precision_grows_then_the_string_has_less_room() {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let key = json!({"pk":s("00000001")});
+    let mut ceilings = Vec::new();
+    for (clause, additional_values, existing) in [
+        ("#n = :x", json!({":x":{"N":"98"}}), json!({"n":{"N":"0"}})),
+        ("#n = :x", json!({":x":{"N":"198"}}), json!({"n":{"N":"0"}})),
+        (
+            "#n = :x + :y",
+            json!({":x":{"N":"49"},":y":{"N":"49"}}),
+            json!({"n":{"N":"0"}}),
+        ),
+        (
+            "#n = :x + :y",
+            json!({":x":{"N":"99"},":y":{"N":"99"}}),
+            json!({"n":{"N":"0"}}),
+        ),
+        (
+            "#n = if_not_exists(#n,:x)",
+            json!({":x":s("a")}),
+            json!({"n":s("a")}),
+        ),
+        ("#n = if_not_exists(#n,:x)", json!({":x":s("a")}), json!({})),
+    ] {
+        let request = |size| {
+            let mut values = additional_values.clone();
+            values[":v"] = s(&"x".repeat(size));
+            json!({"TableName":table,"Key":key,"UpdateExpression":format!("SET v = :v, {clause}"),
+                "ExpressionAttributeNames":{"#n":"n"},"ExpressionAttributeValues":values})
+        };
+        let mut base = key.clone();
+        base.as_object_mut()
+            .unwrap()
+            .extend(existing.as_object().unwrap().clone());
+        let (mut low, mut high) = (ITEM_LIMIT_BYTES - 256, ITEM_LIMIT_BYTES);
+        while high - low > 1 {
+            let size = (high + low) / 2;
+            seed(ops, &table, base.clone()).await;
+            match update_item(ops, request(size)).await {
+                Ok(_) => low = size,
+                Err(err) => {
+                    assert_validation(
+                        &err,
+                        "Item size to update has exceeded the maximum allowed size",
+                    );
+                    high = size;
+                }
+            }
+        }
+        seed(ops, &table, base.clone()).await;
+        update_item(ops, request(low)).await.unwrap();
+        let saved = item(ops, &table, key.clone()).await;
+        assert_eq!(saved["v"]["S"].as_str().unwrap().len(), low);
+        if additional_values[":y"]["N"] == "99" {
+            assert_eq!(saved["n"], json!({"N":"198"}));
+        }
+        seed(ops, &table, base.clone()).await;
+        let err = update_item(ops, request(high)).await.unwrap_err();
+        assert_validation(
+            &err,
+            "Item size to update has exceeded the maximum allowed size",
+        );
+        assert_eq!(item(ops, &table, key.clone()).await, base);
+        ceilings.push(low);
+    }
+    assert!(ceilings[0] > ceilings[1]);
+    assert_eq!(ceilings[2], ceilings[3] + 1);
+    assert_eq!(ceilings[4], ceilings[5]);
+    store.finish().await;
+}
+
+/// check_concurrent_add_returns_exact_permutation_of_counter_values.py
+/// check_concurrent_add_put_interleave_final_counter_matches_last_add.py
+#[tokio::test]
+async fn given_racing_adds_and_replacements_when_writes_complete_then_responses_explain_the_stored_counter()
+ {
+    let store = TestStore::new().await;
+    let table = new_table(&store).await;
+    let ops = &store.operations;
+    for interleave in [false, true] {
+        let pk = if interleave { "resets" } else { "increments" };
+        put_item(
+            ops,
+            json!({"TableName":table,"Item":{"pk":s(pk),"a":n(0),"b":s("init")}}),
+        )
+        .await
+        .unwrap();
+        let replies=race(20,|i|{
+            let ops=ops.clone();
+            let table=table.clone();
+            async move {
+                if interleave && i%2==1 {
+                    put_item(&ops,json!({"TableName":table,"Item":{"pk":s(pk),"a":n(0),"b":s("put")}})).await
+                } else {
+                    update_item(&ops,json!({"TableName":table,"Key":{"pk":s(pk)},"UpdateExpression":"ADD a :one","ExpressionAttributeValues":{":one":n(1)},"ReturnValues":"UPDATED_NEW"})).await
+                }
+            }
+        }).await;
+        let mut returned = Vec::new();
+        for (index, reply) in replies.into_iter().enumerate() {
+            let body = reply.unwrap();
+            if !interleave || index % 2 == 0 {
+                returned.push(
+                    body["Attributes"]["a"]["N"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap(),
+                );
+            }
+        }
+        let item = pk_item(ops, &table, pk).await;
+        let stored = item["a"]["N"].as_str().unwrap().parse::<usize>().unwrap();
+        assert_eq!(item.as_object().unwrap().len(), 3);
+        assert_eq!(item["pk"], s(pk));
+        if interleave {
+            assert_eq!(returned.len(), 10);
+            assert_eq!(item["b"], s("put"));
+            assert!(stored <= 10);
+            assert!(stored == 0 || returned.contains(&stored));
+        } else {
+            returned.sort_unstable();
+            assert_eq!(returned, (1..=20).collect::<Vec<_>>());
+            assert_eq!(stored, 20);
+        }
+    }
+    store.finish().await;
+}
+
+/// check_concurrent_conditional_put_distinct_writers_winner_matches_read.py
+/// check_concurrent_put_item_last_writer_wins_without_condition.py
+#[tokio::test]
+async fn given_distinct_writers_when_puts_race_then_a_consistent_read_identifies_the_winning_payload()
+ {
+    let store = TestStore::new().await;
+    let table = new_table(&store).await;
+    let ops = &store.operations;
+    for conditional in [true, false] {
+        let key = if conditional { "new" } else { "overwrite" };
+        let outcomes = race(if conditional { 20 } else { 10 }, |i| {
+            let mut request =
+                json!({"TableName":table,"Item":{"pk":s(key),"writer":s(&format!("worker{i}"))}});
+            if conditional {
+                request["ConditionExpression"] = json!("attribute_not_exists(pk)");
+            }
+            let ops = ops.clone();
+            async move { put_item(&ops, request).await }
+        })
+        .await;
+        let successful = winners(&outcomes);
+        if conditional {
+            assert_eq!(successful.len(), 1);
+            for (_, error) in losers(&outcomes) {
+                assert_ccf(error);
+            }
+        } else {
+            assert_eq!(successful.len(), outcomes.len());
+        }
+        let final_item = pk_item(ops, &table, key).await;
+        assert!(
+            successful
+                .iter()
+                .any(|i| final_item == json!({"pk":s(key),"writer":s(&format!("worker{i}"))}))
+        );
+        assert_eq!(pk_item(ops, &table, key).await, final_item);
+    }
+    store.finish().await;
+}
+
+/// check_transact_delete_unknown_return_values_on_condition_check_failure_rejected.py
+#[tokio::test]
+async fn given_a_transactional_delete_when_return_mode_or_condition_changes_then_the_old_item_and_final_absence_match()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let key = json!({"pk":s("order-7")});
+    let original = json!({"pk":s("order-7"),"qty":n(3),"state":s("open")});
+    seed(ops, &table, original.clone()).await;
+    let request = |state: &str, mode: &str| {
+        json!({"TransactItems":[{"Delete":{
+            "TableName":table,"Key":key,"ConditionExpression":"#s = :s",
+            "ExpressionAttributeNames":{"#s":"state"},"ExpressionAttributeValues":{":s":s(state)},
+            "ReturnValuesOnConditionCheckFailure":mode
+        }}]})
+    };
+    let error = tx_write(ops, request("open", "ALL_NEW")).await.unwrap_err();
+    assert_validation(
+        &error,
+        "1 validation error detected: Value 'ALL_NEW' at \
+         'transactItems.1.member.delete.returnValuesOnConditionCheckFailure' failed to satisfy \
+         constraint: Member must satisfy enum value set: [ALL_OLD, NONE]",
+    );
+    assert_eq!(item(ops, &table, key.clone()).await, original);
+    let error = tx_write(ops, request("closed", "ALL_OLD"))
+        .await
+        .unwrap_err();
+    assert_cancelled(&error, &[("ConditionalCheckFailed", Some(CCF_MESSAGE))]);
+    assert_eq!(error.1["CancellationReasons"][0]["Item"], original);
+    tx_write(ops, request("open", "ALL_OLD")).await.unwrap();
+    assert!(item(ops, &table, key).await.is_null());
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_invalid_members_when_transaction_runs_then_the_first_is_named_and_duplicates_come_last()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let valid = put_member(&table, json!({"pk": s("k1")}));
+    let keyless = put_member(&table, json!({"other": s("x")}));
+    let extra_key = json!({"Delete": {"TableName": table,
+        "Key": {"pk": s("k3"), "extra": s("x")}}});
+    for (members, reasons) in [
+        (
+            [valid.clone(), keyless.clone(), keyless.clone()],
+            ["None", "ValidationError", "None"],
+        ),
+        (
+            [valid.clone(), keyless, extra_key.clone()],
+            ["None", "ValidationError", "None"],
+        ),
+        (
+            [valid.clone(), valid, extra_key],
+            ["None", "None", "ValidationError"],
+        ),
+    ] {
+        let error = tx_write(ops, json!({"TransactItems": members}))
+            .await
+            .unwrap_err();
+        assert_cancelled(&error, &reasons.map(|code| (code, None)));
+        assert!(pk_item(ops, &table, "k1").await.is_null());
+    }
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_every_attempt_conflicting_when_transactions_run_then_members_name_the_conflict() {
+    let (store, probe) = probed_store().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let write = json!({"TransactItems": [
+        put_member(&table, json!({"pk": s("a")})),
+        put_member(&table, json!({"pk": s("b")})),
+    ]});
+    let get = json!({"TransactItems": [{"Get": {"TableName": table, "Key": {"pk": s("a")}}}]});
+    let conflict = (
+        "TransactionConflict",
+        Some("Transaction is ongoing for the item"),
+    );
+
+    probe.fail_commits.store(true, Ordering::SeqCst);
+    let error = tx_write(ops, write.clone()).await.unwrap_err();
+    assert_cancelled(&error, &[conflict, conflict]);
+    let read = tx_get(ops, get).await;
+    if cfg!(any(feature = "rocksdb", feature = "foundationdb")) {
+        // A key-value read has no commit that could conflict.
+        read.expect("snapshot read");
+    } else {
+        assert_cancelled(&read.unwrap_err(), &[conflict]);
+    }
+    // A single-item write keeps its own exception.
+    let error = put_item(ops, json!({"TableName": table, "Item": {"pk": s("a")}}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.1["__type"],
+        "com.amazonaws.dynamodb.v20120810#TransactionConflictException"
+    );
+    probe.fail_commits.store(false, Ordering::SeqCst);
+    assert!(pk_item(ops, &table, "a").await.is_null());
+
+    // A lost answer is not a conflict: the outcome stays unknown.
+    probe.lose_next_answer.store(true, Ordering::SeqCst);
+    let error = tx_write(ops, write).await.unwrap_err();
+    assert!(
+        error.1.get("CancellationReasons").is_none(),
+        "{:?}",
+        error.1
+    );
+    assert_eq!(pk_item(ops, &table, "b").await, json!({"pk": s("b")}));
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_large_stored_items_when_deleted_or_checked_in_one_transaction_then_only_the_request_size_counts()
+ {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let keys = (0..11u64)
+        .map(|i| {
+            let pk = format!("big-{i:02}");
+            (json!({"pk": s(&pk)}), data_item(&pk, 390 * 1024, 500 + i))
+        })
+        .collect::<Vec<_>>();
+    for (_, item) in &keys {
+        seed(ops, &table, item.clone()).await;
+    }
+    let checks = keys
+        .iter()
+        .map(|(key, _)| {
+            json!({"ConditionCheck": {"TableName": table, "Key": key,
+                "ConditionExpression": "attribute_exists(pk)"}})
+        })
+        .collect::<Vec<_>>();
+    tx_write(ops, json!({"TransactItems": checks}))
+        .await
+        .expect("stored sizes are not charged to checks");
+    let deletes = keys
+        .iter()
+        .map(|(key, _)| json!({"Delete": {"TableName": table, "Key": key}}))
+        .collect::<Vec<_>>();
+    tx_write(ops, json!({"TransactItems": deletes}))
+        .await
+        .expect("stored sizes are not charged to deletes");
+    assert!(item(ops, &table, keys[0].0.clone()).await.is_null());
+
+    // Small updates of large items succeed: resolved sizes are not charged.
+    for (_, item) in &keys {
+        seed(ops, &table, item.clone()).await;
+    }
+    let small = keys
+        .iter()
+        .map(|(key, _)| {
+            json!({"Update": {"TableName": table, "Key": key,
+                "UpdateExpression": "SET touched = :t",
+                "ExpressionAttributeValues": {":t": n(1)}}})
+        })
+        .collect::<Vec<_>>();
+    tx_write(ops, json!({"TransactItems": small}))
+        .await
+        .expect("resolved update sizes are not charged");
+
+    // Expression values are carried by the request and count toward 4 MB.
+    let updates = keys
+        .iter()
+        .map(|(key, item)| {
+            json!({"Update": {"TableName": table, "Key": key,
+                "UpdateExpression": "SET #d = :d",
+                "ExpressionAttributeNames": {"#d": "data"},
+                "ExpressionAttributeValues": {":d": item["data"]}}})
+        })
+        .collect::<Vec<_>>();
+    let aggregate = 11 * (390 * 1024 + "pk".len() + "big-00".len());
+    let error = tx_write(ops, json!({"TransactItems": updates}))
+        .await
+        .unwrap_err();
+    assert_validation(
+        &error,
+        &format!("Transaction payload size cannot exceed 4MB. Payload Size: {aggregate}"),
+    );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_large_items_when_transact_get_projects_them_then_only_returned_bytes_count() {
+    let store = TestStore::new().await;
+    let ops = &store.operations;
+    let table = new_table(&store).await;
+    let keys = (0..11u64)
+        .map(|i| format!("big-{i:02}"))
+        .collect::<Vec<_>>();
+    for (i, pk) in keys.iter().enumerate() {
+        seed(ops, &table, data_item(pk, 390 * 1024, 600 + i as u64)).await;
+    }
+    let gets = keys
+        .iter()
+        .map(|pk| {
+            json!({"Get": {"TableName": table, "Key": {"pk": s(pk)},
+                "ProjectionExpression": "pk"}})
+        })
+        .collect::<Vec<_>>();
+    let response = tx_get(ops, json!({"TransactItems": gets}))
+        .await
+        .expect("the projected response is tiny");
+    for (response, pk) in response["Responses"].as_array().unwrap().iter().zip(&keys) {
+        assert_eq!(response["Item"], json!({"pk": s(pk)}));
+    }
     store.finish().await;
 }

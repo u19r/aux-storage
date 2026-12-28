@@ -2,19 +2,50 @@
 
 use std::{future::Future, num::NonZeroU32, sync::Arc};
 
-use futures::future::BoxFuture;
-use storage_types::{
-    AttemptPlan, AttemptRequest, AttemptTry, Clock, ReadProtection, StorageResult, TimestampMillis,
-};
+use storage_types::{Clock, ReadProtection, StorageResult, TimestampMillis};
 
 use crate::{
-    MessageId, QueueCatalogPage, QueueCatalogRecord, QueueCatalogRequest, QueueCleanupPage,
-    QueueCleanupRequest, QueueDueBatch, QueueDueMark, QueueDueRequest, QueueIncarnation,
-    QueueMessageCounts, QueueMessageRecord, QueueMessageState, QueueWakeBoard, QueueWakeSlot,
-    ReceiptHandle,
+    MessageId, QueueCatalogRecord, QueueDueBatch, QueueDueMark, QueueDueRequest, QueueIncarnation,
+    QueueMessageRecord, QueueMessageState, WakeBoard, WakeSlot,
 };
 
+#[doc(hidden)]
+#[macro_export]
+macro_rules! queue_catalog_methods {
+    ([$($emit:tt)+] $fields:tt) => {
+        $($emit)+! {
+            $fields
+
+            /// The rows of `names` in input order.
+            fn read_queues_by_name(&mut self,
+                names: Vec<String>,
+                protection: ::storage_types::ReadProtection,
+            ) -> ::storage_types::Exact<Option<$crate::QueueCatalogRecord>>
+                => direct queue_catalog(native, protection, names);
+
+            fn read_queue_page(&mut self, request: &$crate::QueueCatalogRequest)
+                -> $crate::QueueCatalogPage
+                => direct queue_catalog(native, request);
+
+            fn read_message_cleanup_page(&mut self, request: &$crate::QueueCleanupRequest, protection: ::storage_types::ReadProtection)
+                -> $crate::QueueCleanupPage
+                => direct queue_message(native, request, protection);
+        }
+    };
+}
+
+macro_rules! declare_queue_catalog_methods {
+    (() $(
+        $(#[$doc:meta])* fn $name:ident($($args:tt)*) -> $output:ty
+            => direct $module:ident($($native_arg:tt)*);
+    )*) => {$(
+        $(#[$doc])*
+        fn $name($($args)*) -> impl Future<Output = StorageResult<$output>> + Send;
+    )*};
+}
+
 pub trait QueueAttempt: Send {
+    queue_catalog_methods!([declare_queue_catalog_methods]());
     /// Message operations read the catalog with `Snapshot`: the incarnation
     /// is their fence. Catalog changes read it with `Conflict`.
     fn read_queue_by_name(
@@ -35,18 +66,6 @@ pub trait QueueAttempt: Send {
         self.read_queue_by_name(name, ReadProtection::Snapshot)
     }
 
-    /// The rows of `names` in input order.
-    fn read_queues_by_name(
-        &mut self,
-        names: Vec<String>,
-        protection: ReadProtection,
-    ) -> impl Future<Output = StorageResult<storage_types::Exact<Option<QueueCatalogRecord>>>> + Send;
-
-    fn read_queue_page(
-        &mut self,
-        request: &QueueCatalogRequest,
-    ) -> impl Future<Output = StorageResult<QueueCatalogPage>> + Send;
-
     fn write_queue_record(
         &mut self,
         record: QueueCatalogRecord,
@@ -58,29 +77,60 @@ pub trait QueueAttempt: Send {
         record: QueueCatalogRecord,
     ) -> impl Future<Output = StorageResult<()>> + Send;
 
+    fn read_queue_name_cooldown(
+        &mut self,
+        name: &str,
+    ) -> impl Future<Output = StorageResult<Option<crate::QueueNameCooldown>>> + Send;
+    fn read_queue_name_cooldown_page(
+        &mut self,
+        limit: NonZeroU32,
+    ) -> impl Future<Output = StorageResult<Vec<crate::QueueNameCooldown>>> + Send;
+    fn write_queue_name_cooldown(
+        &mut self,
+        cooldown: crate::QueueNameCooldown,
+    ) -> impl Future<Output = StorageResult<()>> + Send;
+    fn delete_queue_name_cooldowns(
+        &mut self,
+        cooldowns: Vec<crate::QueueNameCooldown>,
+    ) -> impl Future<Output = StorageResult<()>> + Send;
+
+    fn read_queue_retention_changes(
+        &mut self,
+        incarnation: QueueIncarnation,
+        after_versions: Vec<u64>,
+    ) -> impl Future<
+        Output = StorageResult<storage_types::Exact<Option<crate::QueueRetentionChange>>>,
+    > + Send;
+    fn store_queue_retention_change(
+        &mut self,
+        change: crate::QueueRetentionChange,
+    ) -> impl Future<Output = StorageResult<()>> + Send;
+
+    fn read_expired_queue_retention_changes(
+        &mut self,
+        before: TimestampMillis,
+        limit: NonZeroU32,
+    ) -> impl Future<Output = StorageResult<Vec<crate::QueueRetentionChange>>> + Send;
+    fn delete_queue_retention_changes(
+        &mut self,
+        changes: Vec<crate::QueueRetentionChange>,
+    ) -> impl Future<Output = StorageResult<()>> + Send;
+
     /// Read the rows that `request` selects with claim protection, in
     /// `(visible_at, id)` order or in any order after a lock re-check, plus
     /// the observations that `request` turns into `drained` and `next_due`.
     fn read_due_messages(
         &mut self,
-        request: &QueueDueRequest,
+        request: &QueueDueRequest<'_>,
     ) -> impl Future<Output = StorageResult<QueueDueBatch>> + Send;
 
-    /// The first `limit` visibility marks of this incarnation in
-    /// `(visible_at, id)` order, read without a conflict dependency.
+    /// The earliest raw time within each lease class. The caller applies
+    /// clock skew only to leased messages before taking the minimum.
     fn read_due_head(
         &mut self,
         incarnation: QueueIncarnation,
-        limit: NonZeroU32,
+        has_message_groups: bool,
     ) -> impl Future<Output = StorageResult<Vec<QueueDueMark>>> + Send;
-
-    /// States of the messages that hold `receipts`, in input order. No body is
-    /// read.
-    fn read_messages_by_receipt(
-        &mut self,
-        incarnation: QueueIncarnation,
-        receipts: Vec<ReceiptHandle>,
-    ) -> impl Future<Output = StorageResult<storage_types::Exact<Option<QueueMessageState>>>> + Send;
 
     /// Protected point reads of state and body (publication identity), in
     /// input order, explicit missing rows; one read call.
@@ -90,7 +140,7 @@ pub trait QueueAttempt: Send {
         ids: Vec<MessageId>,
     ) -> impl Future<Output = StorageResult<storage_types::Exact<Option<QueueMessageRecord>>>> + Send;
 
-    /// Protected point reads of states only, in input order.
+    /// Protected state reads in input order. Never fetch separate bodies.
     fn read_message_states_by_id(
         &mut self,
         incarnation: QueueIncarnation,
@@ -107,11 +157,11 @@ pub trait QueueAttempt: Send {
 
     /// `(new, previous)`: replaces each state. `previous` must be a state that
     /// this attempt read with conflict protection (`read_due_messages`,
-    /// `read_messages_by_receipt`, `read_messages_by_id`,
+    /// `read_messages_by_id`,
     /// `read_message_states_by_id`, `read_message_cleanup_page`); a backend may
     /// write without reading again (KV) or compare in its statement (SQL). A
-    /// batch must not repeat a message (a transaction conflict). The body is
-    /// not read or written.
+    /// batch must not repeat a message. Keep inline bytes unchanged and
+    /// leave separate bodies untouched.
     fn write_message_states(
         &mut self,
         changes: Vec<(QueueMessageState, QueueMessageState)>,
@@ -127,22 +177,26 @@ pub trait QueueAttempt: Send {
 
     /// Count each of the regions `visible_at <= captured_at` and
     /// `visible_at > captured_at` up to `scan_limit` entries.
-    fn count_queue_messages(
+    fn read_queue_count_records(
         &mut self,
         incarnation: QueueIncarnation,
+        has_message_groups: bool,
         captured_at: TimestampMillis,
-        scan_limit: NonZeroU32,
-    ) -> impl Future<Output = StorageResult<QueueMessageCounts>> + Send;
+        scan_limit: crate::QueueCountLimits,
+    ) -> impl Future<Output = StorageResult<Vec<crate::QueueMessageCountRecord>>> + Send;
 
-    fn read_message_cleanup_page(
+    /// Read the addressed states in order. Claim omits rows held by another
+    /// transaction.
+    fn read_cleanup_states(
         &mut self,
-        request: &QueueCleanupRequest,
-    ) -> impl Future<Output = StorageResult<QueueCleanupPage>> + Send;
+        addresses: Vec<crate::QueueCleanupCursor>,
+        protection: ReadProtection,
+    ) -> impl Future<Output = StorageResult<storage_types::Exact<Option<QueueMessageState>>>> + Send;
 
     /// Stage a wake of `slot` for this attempt; no I/O. A store shared by
     /// processes writes it natively in this attempt (FoundationDB); every
     /// store publishes the staged slots to its board after commit.
-    fn stage_queue_wake(&mut self, slot: QueueWakeSlot) -> StorageResult<()>;
+    fn stage_queue_wake(&mut self, slot: WakeSlot) -> StorageResult<()>;
 }
 
 /// One customer queue operation owns one native attempt.
@@ -156,57 +210,15 @@ pub trait QueuePort: Clock + storage_types::AttemptDeadlineSource + Send + Sync 
         crate::constants::DEFAULT_MAX_CLOCK_SKEW_MILLIS
     }
 
+    /// The clock of this store, for a time that an operation reads inside its
+    /// attempt. It gives the same time as `Clock::now`.
+    fn shared_clock(&self) -> Arc<dyn Clock>;
+
     /// The wake board of this store in this process. `None`: waiting
     /// receives probe every probe interval.
-    fn queue_wake_board(&self) -> Option<Arc<QueueWakeBoard>> {
+    fn queue_wake_board(&self) -> Option<Arc<WakeBoard>> {
         None
     }
 
-    /// One native attempt under this store value's admission lane.
-    fn with_attempt<R, F>(
-        &self,
-        request: AttemptRequest,
-        step: F,
-    ) -> impl Future<Output = StorageResult<R>> + Send
-    where
-        R: Send + 'static,
-        F: for<'native, 'borrow> FnOnce(
-                &'borrow mut Self::Attempt<'native>,
-            ) -> BoxFuture<'borrow, StorageResult<R>>
-            + Send
-            + 'static;
-
-    /// Retry known aborts with a fresh try; return an unknown outcome
-    /// unchanged. Never overridden.
-    fn run<I, R, S>(
-        &self,
-        plan: AttemptPlan,
-        input: Arc<I>,
-        step: S,
-    ) -> impl Future<Output = StorageResult<R>> + Send
-    where
-        I: Send + Sync + 'static,
-        R: Send + 'static,
-        S: for<'native, 'borrow> Fn(
-                &'borrow mut Self::Attempt<'native>,
-                &'borrow I,
-                AttemptTry,
-            ) -> BoxFuture<'borrow, StorageResult<R>>
-            + Copy
-            + Send
-            + Sync
-            + 'static,
-    {
-        storage_common::retry::retry_tries(
-            self,
-            self.attempt_deadlines(),
-            plan,
-            move |attempt_request, attempt_try| {
-                let input = Arc::clone(&input);
-                self.with_attempt(attempt_request, move |attempt| {
-                    Box::pin(async move { step(attempt, &input, attempt_try).await })
-                })
-            },
-        )
-    }
+    storage_common::domain_attempt_methods!();
 }

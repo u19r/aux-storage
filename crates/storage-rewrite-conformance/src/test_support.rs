@@ -71,19 +71,20 @@ impl Clock for TestClock {
 
 /// Hold a retry after native rollback and before its next attempt.
 #[derive(Default)]
-pub(crate) struct RetryPause {
-    pub(crate) arrived: tokio::sync::Notify,
-    pub(crate) released: tokio::sync::Notify,
+pub struct RetryPause {
+    pub arrived: tokio::sync::Notify,
+    pub released: tokio::sync::Notify,
 }
 
-pub(crate) struct ConformanceFixtures(OnceLock<HashMap<String, &'static str>>);
+#[derive(Default)]
+pub struct ConformanceFixtures(OnceLock<HashMap<String, &'static str>>);
 
 impl ConformanceFixtures {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self(OnceLock::new())
     }
 
-    pub(crate) fn case(&self, contents: &'static str, source: &str) -> serde_json::Value {
+    pub fn case(&self, contents: &'static str, source: &str) -> serde_json::Value {
         let cases = self.0.get_or_init(|| {
             contents
                 .lines()
@@ -102,7 +103,7 @@ impl ConformanceFixtures {
     }
 }
 
-pub(crate) fn assert_dynamo_error_response_exact(
+pub fn assert_dynamo_error_response_exact(
     error: StorageError,
     expected_status: axum::http::StatusCode,
     expected_body: &str,
@@ -115,7 +116,7 @@ pub(crate) fn assert_dynamo_error_response_exact(
 
 /// Match the conformance runner's comparison of Dynamo sets, whose wire order
 /// is not defined.
-pub(crate) fn assert_conformance_body(
+pub fn assert_conformance_body(
     actual: &serde_json::Value,
     expected: &serde_json::Value,
     source: &str,
@@ -127,7 +128,7 @@ pub(crate) fn assert_conformance_body(
     assert_eq!(actual, expected, "{source}");
 }
 
-pub(crate) fn normalize_attribute_sets(value: &mut serde_json::Value) {
+pub fn normalize_attribute_sets(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             for set_key in ["SS", "NS", "BS"] {
@@ -148,7 +149,7 @@ pub(crate) fn normalize_attribute_sets(value: &mut serde_json::Value) {
     }
 }
 
-pub(crate) fn hash_table_request(table: TableName) -> CreateTableRequest {
+pub fn hash_table_request(table: TableName) -> CreateTableRequest {
     CreateTableRequest::new(
         table,
         vec![AttributeDefinition {
@@ -163,7 +164,7 @@ pub(crate) fn hash_table_request(table: TableName) -> CreateTableRequest {
     )
 }
 
-pub(crate) fn unique_table_name() -> TableName {
+pub fn unique_table_name() -> TableName {
     TableName::new(&format!("test_{}", uuid::Uuid::new_v4().simple()))
 }
 
@@ -177,7 +178,19 @@ fn isolated_postgres_dsn(dsn: &str, schema: &str) -> String {
     }
 }
 
-pub(crate) type BoundedQueueCounts = Arc<
+pub type QueueCountRefresh = Arc<
+    dyn Fn(
+            Option<queue_provider::QueueCountCheckpoint>,
+            std::num::NonZeroU32,
+            std::num::NonZeroU32,
+        ) -> futures::future::BoxFuture<
+            'static,
+            queue_provider::QueueResult<Option<queue_provider::QueueCountCheckpoint>>,
+        > + Send
+        + Sync,
+>;
+
+pub type BoundedQueueCounts = Arc<
     dyn Fn(
             String,
             std::num::NonZeroU32,
@@ -188,7 +201,7 @@ pub(crate) type BoundedQueueCounts = Arc<
         + Sync,
 >;
 
-pub(crate) type CanonicalHistoryRead = Arc<
+pub type CanonicalHistoryRead = Arc<
     dyn Fn(
             Vec<stream_provider::TableHistoryIndexRead>,
         ) -> futures::future::BoxFuture<
@@ -199,7 +212,7 @@ pub(crate) type CanonicalHistoryRead = Arc<
 >;
 
 #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
-pub(crate) type NativeGsiRead = Arc<
+pub type NativeGsiRead = Arc<
     dyn Fn(
             TableName,
             Vec<storage_backfill::GsiProjectionKey>,
@@ -213,6 +226,56 @@ pub(crate) type NativeGsiRead = Arc<
         > + Send
         + Sync,
 >;
+
+/// Read the two records written by a GSI build page after its census window.
+#[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
+pub type NativeGsiBuildSizes = Arc<
+    dyn Fn() -> futures::future::BoxFuture<'static, storage_types::StorageResult<(usize, usize)>>
+        + Send
+        + Sync,
+>;
+
+#[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
+fn native_gsi_build_sizes<B: kv_backend::KvBackend + 'static>(
+    store: kv_backend::KvStore<B>,
+) -> NativeGsiBuildSizes {
+    use storage_provider::maintenance::{GsiPort as _, MaintenancePort as _};
+    let store = Arc::new(store);
+    Arc::new(move || {
+        let store = Arc::clone(&store);
+        Box::pin(async move {
+            storage_provider::DynamoPort::with_attempt(
+                store.as_ref(),
+                storage_types::AttemptPlan::new(
+                    storage_types::AttemptMode::ReadWrite,
+                    storage_types::DeadlineClass::PointRead,
+                )
+                .start(storage_types::AttemptDeadlineSource::attempt_deadlines(
+                    store.as_ref(),
+                )),
+                move |attempt| {
+                    Box::pin(async move {
+                        let [build, _] = attempt.scan_gsi_candidates(None).await?;
+                        let build =
+                            build.ok_or_else(|| StorageError::internal("missing GSI build"))?;
+                        let (_, progress) = attempt
+                            .load_task_record::<Option<storage_backfill::GsiBuildTarget>>(
+                                storage_types::maintenance::MaintenanceKind::GsiBackfill,
+                            )
+                            .await?;
+                        let progress = progress
+                            .ok_or_else(|| StorageError::internal("missing GSI progress"))?;
+                        Ok((
+                            storage_types::storage_serde::to_bytes(&build)?.len(),
+                            storage_types::storage_serde::to_bytes(&progress)?.len(),
+                        ))
+                    })
+                },
+            )
+            .await
+        })
+    })
+}
 
 #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
 fn native_gsi_read<B: kv_backend::KvBackend + 'static>(
@@ -293,7 +356,17 @@ fn native_gsi_read<B: kv_backend::KvBackend + 'static>(
     })
 }
 
-pub(crate) type CatalogGsiPhase = Arc<
+pub type CatalogTableRead = Arc<
+    dyn Fn(
+            TableName,
+        ) -> futures::future::BoxFuture<
+            'static,
+            storage_types::StorageResult<Arc<storage_types::BoundTableInfo>>,
+        > + Send
+        + Sync,
+>;
+
+pub type CatalogGsiPhase = Arc<
     dyn Fn(
             TableName,
         ) -> futures::future::BoxFuture<
@@ -305,7 +378,7 @@ pub(crate) type CatalogGsiPhase = Arc<
 
 /// One page of the regional markers of a table (table, after, limit) with each
 /// marker key decoded to its key attributes.
-pub(crate) type RegionalMarkerRead = Arc<
+pub type RegionalMarkerRead = Arc<
     dyn Fn(
             TableName,
             Option<Vec<u8>>,
@@ -320,27 +393,38 @@ pub(crate) type RegionalMarkerRead = Arc<
         + Sync,
 >;
 
-pub(crate) struct TestStore {
-    pub(crate) catalog_gsi_phase: CatalogGsiPhase,
-    pub(crate) regional_markers: RegionalMarkerRead,
+type DetachTable = Arc<
+    dyn Fn(TableName) -> futures::future::BoxFuture<'static, storage_types::StorageResult<()>>
+        + Send
+        + Sync,
+>;
+
+pub struct TestStore {
+    pub detach_table_without_lifecycle: DetachTable,
+    pub catalog_table: CatalogTableRead,
+    pub catalog_gsi_phase: CatalogGsiPhase,
+    pub regional_markers: RegionalMarkerRead,
     #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
-    pub(crate) native_gsi_read: Option<NativeGsiRead>,
-    pub(crate) operations: Arc<dyn DynamoOperations>,
-    pub(crate) canonical_history_read: CanonicalHistoryRead,
-    pub(crate) independent_operations: Option<Arc<dyn DynamoOperations>>,
-    pub(crate) scheduled_job_store: bg_job_store::ScheduledJobStore,
+    pub native_gsi_read: Option<NativeGsiRead>,
+    #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
+    pub native_gsi_build_sizes: Option<NativeGsiBuildSizes>,
+    pub operations: Arc<dyn DynamoOperations>,
+    pub canonical_history_read: CanonicalHistoryRead,
+    pub independent_operations: Option<Arc<dyn DynamoOperations>>,
+    pub scheduled_job_store: bg_job_store::ScheduledJobStore,
     /// Scheduled maintenance steps and maintenance commands of this store.
-    pub(crate) maintenance: Arc<dyn MaintenanceOperations>,
-    pub(crate) stream_operations: Arc<dyn StorageStreamOperations>,
-    pub(crate) queue_operations: Arc<dyn QueueOperations>,
+    pub maintenance: Arc<dyn MaintenanceOperations>,
+    pub stream_operations: Arc<dyn StorageStreamOperations>,
+    pub queue_operations: Arc<dyn QueueOperations>,
     /// `GetQueueAttributes` counts with an explicit region bound.
-    pub(crate) bounded_queue_counts: BoundedQueueCounts,
-    pub(crate) pubsub_provider: Arc<dyn pubsub_provider::PubsubProvider>,
-    pub(crate) regional_bindings: Arc<dyn storage_provider::RegionalBindingOperations>,
-    pub(crate) regional_receive: Arc<dyn storage_provider::RegionalReceiveOperations>,
-    pub(crate) regional_send: Arc<dyn storage_provider::RegionalSendOperations>,
-    pub(crate) regional_pairing: Arc<dyn storage_provider::RegionalPairingOperations>,
-    pub(crate) regional_unpair: Arc<dyn storage_provider::RegionalUnpairOperations>,
+    pub bounded_queue_counts: BoundedQueueCounts,
+    pub queue_count_refresh: QueueCountRefresh,
+    pub pubsub_provider: Arc<dyn pubsub_provider::PubsubProvider>,
+    pub regional_bindings: Arc<dyn storage_provider::RegionalBindingOperations>,
+    pub regional_receive: Arc<dyn storage_provider::RegionalReceiveOperations>,
+    pub regional_send: Arc<dyn storage_provider::RegionalSendOperations>,
+    pub regional_pairing: Arc<dyn storage_provider::RegionalPairingOperations>,
+    pub regional_unpair: Arc<dyn storage_provider::RegionalUnpairOperations>,
     clock: Arc<TestClock>,
     _directory: Option<tempfile::TempDir>,
     location: DatabaseLocation,
@@ -364,7 +448,7 @@ enum DatabaseLocation {
 }
 
 #[cfg(any(feature = "postgres", feature = "foundationdb"))]
-pub(crate) fn required_backend_setting(
+pub fn required_backend_setting(
     name: &str,
     value: Option<&str>,
     example: &str,
@@ -397,14 +481,14 @@ struct FaultProbes {
 }
 
 impl TestStore {
-    pub(crate) fn pause_next_retry(&self) -> Arc<RetryPause> {
+    pub fn pause_next_retry(&self) -> Arc<RetryPause> {
         let pause = Arc::new(RetryPause::default());
         *self.clock.retry_pause.lock().unwrap() = Some(Arc::clone(&pause));
         pause
     }
 
     #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
-    pub(crate) async fn new_kv_with_fault_probe(probe: Arc<dyn kv_backend::KvFaultProbe>) -> Self {
+    pub async fn new_kv_with_fault_probe(probe: Arc<dyn kv_backend::KvFaultProbe>) -> Self {
         Self::new_with_fault_probes(FaultProbes {
             kv: Some(probe),
             ..FaultProbes::default()
@@ -413,9 +497,7 @@ impl TestStore {
     }
 
     #[cfg(any(feature = "sqlite", feature = "postgres", feature = "turso"))]
-    pub(crate) async fn new_sql_with_fault_probe(
-        probe: Arc<dyn sql_backend::SqlFaultProbe>,
-    ) -> Self {
+    pub async fn new_sql_with_fault_probe(probe: Arc<dyn sql_backend::SqlFaultProbe>) -> Self {
         Self::new_with_fault_probes(FaultProbes {
             sql: Some(probe),
             ..FaultProbes::default()
@@ -424,7 +506,7 @@ impl TestStore {
     }
 
     #[cfg(any(feature = "sqlite", feature = "postgres", feature = "turso"))]
-    pub(crate) async fn new_durable_sql_with_fault_probe(
+    pub async fn new_durable_sql_with_fault_probe(
         probe: Arc<dyn sql_backend::SqlFaultProbe>,
     ) -> Self {
         Self::open_new(
@@ -440,7 +522,7 @@ impl TestStore {
     }
 
     #[cfg(feature = "foundationdb")]
-    pub(crate) fn foundationdb_process_scope(&self) -> (String, String) {
+    pub fn foundationdb_process_scope(&self) -> (String, String) {
         match &self.location {
             DatabaseLocation::FoundationDb {
                 cluster_file,
@@ -457,7 +539,7 @@ impl TestStore {
     }
 
     #[cfg(feature = "foundationdb")]
-    pub(crate) async fn open_foundationdb_process_scope(
+    pub async fn open_foundationdb_process_scope(
         cluster_file: String,
         prefix: String,
         probe: Arc<dyn kv_backend::KvFaultProbe>,
@@ -480,7 +562,7 @@ impl TestStore {
 
     /// The SQLite database file of this store, if it is a SQLite store.
     #[cfg(feature = "sqlite")]
-    pub(crate) fn sqlite_path(&self) -> Option<&str> {
+    pub fn sqlite_path(&self) -> Option<&str> {
         match &self.location {
             DatabaseLocation::Sqlite { path } => Some(path),
             #[cfg(any(
@@ -495,7 +577,7 @@ impl TestStore {
 
     /// The Turso database file of this store, if it is a Turso store.
     #[cfg(feature = "turso")]
-    pub(crate) fn turso_path(&self) -> Option<&str> {
+    pub fn turso_path(&self) -> Option<&str> {
         match &self.location {
             DatabaseLocation::Turso { path } => Some(path),
             #[cfg(any(
@@ -511,7 +593,7 @@ impl TestStore {
     #[cfg(feature = "postgres")]
     /// Run `sql` on a fresh connection to this store's Postgres database.
     #[cfg(feature = "postgres")]
-    pub(crate) async fn execute_postgres(&self, sql: &str) {
+    pub async fn execute_postgres(&self, sql: &str) {
         let (client, connection) =
             tokio_postgres::connect(&self.postgres_dsn(), tokio_postgres::NoTls)
                 .await
@@ -523,7 +605,7 @@ impl TestStore {
     }
 
     #[cfg(feature = "postgres")]
-    pub(crate) fn postgres_dsn(&self) -> String {
+    pub fn postgres_dsn(&self) -> String {
         match &self.location {
             #[cfg(feature = "postgres")]
             DatabaseLocation::Postgres { dsn, schema } => isolated_postgres_dsn(dsn, schema),
@@ -535,7 +617,7 @@ impl TestStore {
     /// Wait for this fixture's committed history to fall below PostgreSQL's
     /// cluster-wide readable bound. The observer never allocates a transaction
     /// ID.
-    pub(crate) async fn wait_until_changes_are_readable(&self) {
+    pub async fn wait_until_changes_are_readable(&self) {
         #[cfg(feature = "postgres")]
         if matches!(&self.location, DatabaseLocation::Postgres { .. }) {
             let (client, connection) =
@@ -564,7 +646,7 @@ impl TestStore {
         }
     }
 
-    pub(crate) async fn wait_until_user_item_is_readable(&self, item: storage_types::StreamItemId) {
+    pub async fn wait_until_user_item_is_readable(&self, item: storage_types::StreamItemId) {
         #[cfg(feature = "postgres")]
         if matches!(&self.location, DatabaseLocation::Postgres { .. }) {
             let (client, connection) =
@@ -643,10 +725,41 @@ impl TestStore {
             storage_provider::RegionalPairingAttempt,
     {
         let store = Arc::new(store);
-        let phase_store = Arc::clone(&store);
-        let catalog_gsi_phase: CatalogGsiPhase = Arc::new(move |name| {
+        let retirement_store = Arc::clone(&store);
+        let detach_table_without_lifecycle: DetachTable = Arc::new(move |name| {
+            use storage_provider::{CatalogAttempt as _, DeleteTableAttempt as _};
+            let store = Arc::clone(&retirement_store);
+            Box::pin(async move {
+                storage_provider::DynamoPort::with_attempt(
+                    store.as_ref(),
+                    storage_types::AttemptPlan::new(
+                        storage_types::AttemptMode::ReadWrite,
+                        storage_types::DeadlineClass::SchemaChange,
+                    )
+                    .start(
+                        storage_types::AttemptDeadlineSource::attempt_deadlines(store.as_ref()),
+                    ),
+                    move |attempt| {
+                        Box::pin(async move {
+                            attempt.lock_catalog_for_change(&name).await?;
+                            let stamp = attempt.read_catalog_stamp(&name).await?.unwrap();
+                            let table = attempt.read_table_at_stamp(&name, stamp).await?;
+                            attempt
+                                .delete_table_layout(
+                                    &table,
+                                    storage_provider::TableReclaimPhase::MetadataCleanup,
+                                )
+                                .await
+                        })
+                    },
+                )
+                .await
+            })
+        });
+        let catalog_store = Arc::clone(&store);
+        let catalog_table: CatalogTableRead = Arc::new(move |name: TableName| {
             use storage_provider::CatalogAttempt as _;
-            let store = Arc::clone(&phase_store);
+            let store = Arc::clone(&catalog_store);
             Box::pin(async move {
                 storage_provider::DynamoPort::with_attempt(
                     store.as_ref(),
@@ -660,16 +773,23 @@ impl TestStore {
                     move |attempt| {
                         Box::pin(async move {
                             let stamp = attempt.read_catalog_stamp(&name).await?.unwrap();
-                            let table = attempt.read_table_at_stamp(&name, stamp).await?;
-                            Ok(table
-                                .binding
-                                .gsi(&storage_types::IndexName::new("by_g"))
-                                .unwrap()
-                                .phase)
+                            attempt.read_table_at_stamp(&name, stamp).await
                         })
                     },
                 )
                 .await
+            })
+        });
+        let phase_table = Arc::clone(&catalog_table);
+        let catalog_gsi_phase: CatalogGsiPhase = Arc::new(move |name| {
+            let read_table = Arc::clone(&phase_table);
+            Box::pin(async move {
+                let table = read_table(name).await?;
+                Ok(table
+                    .binding
+                    .gsi(&storage_types::IndexName::new("by_g"))
+                    .unwrap()
+                    .phase)
             })
         });
         let markers_store = Arc::clone(&store);
@@ -712,6 +832,19 @@ impl TestStore {
                 .await
             })
         });
+        let refresh_store = Arc::clone(&store);
+        let queue_count_refresh: QueueCountRefresh = Arc::new(move |cursor, limit, threshold| {
+            let store = Arc::clone(&refresh_store);
+            Box::pin(async move {
+                queue_provider::refresh_queue_counts_with_bound(
+                    store.as_ref(),
+                    cursor,
+                    limit,
+                    threshold,
+                )
+                .await
+            })
+        });
         let counts_store = Arc::clone(&store);
         let bounded_queue_counts: BoundedQueueCounts = Arc::new(move |url, scan_limit| {
             let store = Arc::clone(&counts_store);
@@ -744,9 +877,14 @@ impl TestStore {
             })
         });
         Self {
+            detach_table_without_lifecycle,
+            catalog_table,
             independent_operations: None,
             #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
             native_gsi_read: None,
+            #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
+            native_gsi_build_sizes: None,
+            queue_count_refresh,
             bounded_queue_counts,
             canonical_history_read,
             catalog_gsi_phase,
@@ -768,15 +906,15 @@ impl TestStore {
         }
     }
 
-    pub(crate) fn use_system_time(&self) {
+    pub fn use_system_time(&self) {
         self.clock.system_time.store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn advance_time(&self, duration: Duration) -> TimestampMillis {
+    pub fn advance_time(&self, duration: Duration) -> TimestampMillis {
         self.clock.advance(duration)
     }
 
-    pub(crate) fn set_time(&self, time: TimestampMillis) {
+    pub fn set_time(&self, time: TimestampMillis) {
         assert!(
             !self.clock.system_time.load(Ordering::SeqCst),
             "cannot set wall time"
@@ -786,11 +924,11 @@ impl TestStore {
             .store(time.timestamp_millis(), Ordering::SeqCst);
     }
 
-    pub(crate) fn now(&self) -> TimestampMillis {
+    pub fn now(&self) -> TimestampMillis {
         self.clock.now()
     }
 
-    pub(crate) async fn create_conformance_table(&self, kind: &str, table: TableName) {
+    pub async fn create_conformance_table(&self, kind: &str, table: TableName) {
         match kind {
             "basic_pk" => self.create_hash_table(table).await,
             "basic_pk_sk" => {
@@ -850,7 +988,7 @@ impl TestStore {
         }
     }
 
-    pub(crate) async fn create_hash_table(&self, table: TableName) {
+    pub async fn create_hash_table(&self, table: TableName) {
         self.operations
             .create_table(hash_table_request(table))
             .await
@@ -862,17 +1000,13 @@ impl TestStore {
             });
     }
 
-    pub(crate) async fn create_standard_table(&self) -> TableName {
+    pub async fn create_standard_table(&self) -> TableName {
         let table = unique_table_name();
         self.create_hash_table(table.clone()).await;
         table
     }
 
-    pub(crate) async fn create_hash_range_table(
-        &self,
-        table: TableName,
-        key_type: KeyAttributeType,
-    ) {
+    pub async fn create_hash_range_table(&self, table: TableName, key_type: KeyAttributeType) {
         let request = CreateTableRequest::new(
             table,
             [
@@ -910,8 +1044,10 @@ impl TestStore {
             });
     }
 
-    pub(crate) async fn finish(self) {
+    pub async fn finish(self) {
         let Self {
+            detach_table_without_lifecycle,
+            catalog_table,
             operations,
             canonical_history_read,
             catalog_gsi_phase,
@@ -919,10 +1055,13 @@ impl TestStore {
             independent_operations,
             #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
             native_gsi_read,
+            #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
+            native_gsi_build_sizes,
             scheduled_job_store,
             maintenance,
             stream_operations,
             queue_operations,
+            queue_count_refresh,
             bounded_queue_counts,
             pubsub_provider,
             regional_bindings,
@@ -934,14 +1073,19 @@ impl TestStore {
             _directory,
             location,
         } = self;
+        drop(detach_table_without_lifecycle);
         drop(independent_operations);
         #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
         drop(native_gsi_read);
+        #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
+        drop(native_gsi_build_sizes);
         drop(operations);
+        drop(catalog_table);
         drop(canonical_history_read);
         drop(catalog_gsi_phase);
         drop(regional_markers);
         drop(bounded_queue_counts);
+        drop(queue_count_refresh);
         drop(scheduled_job_store);
         drop(maintenance);
         drop(stream_operations);
@@ -1000,7 +1144,7 @@ impl TestStore {
     }
 
     #[cfg(feature = "sqlite")]
-    pub(crate) async fn open_sqlite_file(path: &std::path::Path) -> Self {
+    pub async fn open_sqlite_file(path: &std::path::Path) -> Self {
         Self::open_location(
             DatabaseLocation::Sqlite {
                 path: path.to_str().unwrap().to_owned(),
@@ -1016,7 +1160,7 @@ impl TestStore {
     /// A SQLite store whose schema was created with replication off: no
     /// regional relation exists.
     #[cfg(feature = "sqlite")]
-    pub(crate) async fn open_sqlite_regional_off(path: &std::path::Path) -> Self {
+    pub async fn open_sqlite_regional_off(path: &std::path::Path) -> Self {
         let clock = Arc::new(TestClock::new());
         let backend = sql_backend::sqlite::SqliteBackend::initialize(
             path.to_str().unwrap(),
@@ -1040,12 +1184,25 @@ impl TestStore {
         Self::from_store(store, jobs, clock, None, location)
     }
 
-    pub(crate) async fn reopen(mut self) -> Self {
+    pub async fn reopen(mut self) -> Self {
         #[cfg(feature = "sqlite")]
         assert!(
             !matches!(&self.location, DatabaseLocation::Sqlite { path } if path == ":memory:"),
             "reopen requires a durable fixture"
         );
+        // A claim may return before its WAL sync. This fixture performs a
+        // graceful restart: a durable read waits for those writes before
+        // store drop, so an active sync cannot retain the RocksDB file lock.
+        #[cfg(feature = "rocksdb")]
+        if matches!(&self.location, DatabaseLocation::RocksDb { .. }) {
+            self.operations
+                .list_tables(storage_types::ListTablesRequest {
+                    exclusive_start_table_name: None,
+                    limit: Some(1),
+                })
+                .await
+                .expect("settle relaxed writes before reopening RocksDB");
+        }
         let location = self.location.clone();
         let directory = self._directory.take();
         let clock = self.clock.clone();
@@ -1053,16 +1210,16 @@ impl TestStore {
         Self::open_location(location, directory, clock, FaultProbes::default(), 0).await
     }
 
-    pub(crate) async fn new_durable() -> Self {
+    pub async fn new_durable() -> Self {
         Self::open_new(FaultProbes::default(), true, None, 0).await
     }
 
-    pub(crate) async fn new() -> Self {
+    pub async fn new() -> Self {
         Self::new_with_fault_probes(FaultProbes::default()).await
     }
 
     /// One probe for whichever family `STORAGE_TEST_BACKEND` selects.
-    pub(crate) async fn new_with_native_probes(
+    pub async fn new_with_native_probes(
         #[cfg(any(feature = "sqlite", feature = "postgres", feature = "turso"))] sql: Arc<
             dyn sql_backend::SqlFaultProbe,
         >,
@@ -1082,7 +1239,7 @@ impl TestStore {
 
     /// As `new_with_native_probes`; `attempt_deadlines` replaces the fixture
     /// budgets when given.
-    pub(crate) async fn new_with_native_probes_and_deadlines(
+    pub async fn new_with_native_probes_and_deadlines(
         #[cfg(any(feature = "sqlite", feature = "postgres", feature = "turso"))] sql: Arc<
             dyn sql_backend::SqlFaultProbe,
         >,
@@ -1108,7 +1265,7 @@ impl TestStore {
     /// Opt into cached ordinary writes through the production initialize path.
     /// Each nextest test owns its process, so this is the first nonzero network
     /// selection.
-    pub(crate) async fn new_with_cached_write_probes(
+    pub async fn new_with_cached_write_probes(
         #[cfg(any(feature = "sqlite", feature = "postgres", feature = "turso"))] sql: Arc<
             dyn sql_backend::SqlFaultProbe,
         >,
@@ -1137,7 +1294,7 @@ impl TestStore {
 
     /// A store whose native drivers report every event to `census`. SQLite
     /// uses a file, so its durability barriers run as in production.
-    pub(crate) async fn new_with_census(
+    pub async fn new_with_census(
         census: Arc<crate::native_census_test_support::NativeCensus>,
     ) -> Self {
         let kv_family = matches!(
@@ -1163,7 +1320,7 @@ impl TestStore {
     /// A second store over the same database: another process of a shared
     /// database provider (Postgres, FoundationDB). Drop it before `finish`
     /// of the first store, never `finish` it.
-    pub(crate) async fn open_same_database(&self) -> Self {
+    pub async fn open_same_database(&self) -> Self {
         Self::open_location(
             self.location.clone(),
             None,
@@ -1175,7 +1332,7 @@ impl TestStore {
     }
 
     /// As `open_same_database`, with the native drivers reporting to `census`.
-    pub(crate) async fn open_same_database_with_census(
+    pub async fn open_same_database_with_census(
         &self,
         census: Arc<crate::native_census_test_support::NativeCensus>,
     ) -> Self {
@@ -1201,7 +1358,7 @@ impl TestStore {
     }
 
     /// The provider that `STORAGE_TEST_BACKEND` selects, or the default.
-    pub(crate) fn selected_backend() -> String {
+    pub fn selected_backend() -> String {
         std::env::var("STORAGE_TEST_BACKEND").unwrap_or_else(|_| {
             if cfg!(feature = "sqlite") {
                 "sqlite"
@@ -1223,7 +1380,7 @@ impl TestStore {
     }
 
     #[cfg(feature = "postgres")]
-    pub(crate) async fn new_postgres() -> Self {
+    pub async fn new_postgres() -> Self {
         Self::open_new(FaultProbes::default(), false, Some("postgres"), 0).await
     }
 
@@ -1446,12 +1603,14 @@ impl TestStore {
                 .with_clock(clock.clone());
                 let jobs = store.scheduled_job_store(Default::default()).unwrap();
                 let native_gsi_read = native_gsi_read(store.clone());
+                let native_gsi_build_sizes = native_gsi_build_sizes(store.clone());
                 let independent = store
                     .clone()
                     .with_metadata_cache_ttl(std::time::Duration::from_secs(60));
                 let mut fixture = Self::from_store(store, jobs, clock, directory, location);
                 fixture.independent_operations = Some(Arc::new(independent));
                 fixture.native_gsi_read = Some(native_gsi_read);
+                fixture.native_gsi_build_sizes = Some(native_gsi_build_sizes);
                 fixture
             }
             #[cfg(feature = "postgres")]
@@ -1525,12 +1684,14 @@ impl TestStore {
                 .with_clock(clock.clone());
                 let jobs = store.scheduled_job_store(Default::default()).unwrap();
                 let native_gsi_read = native_gsi_read(store.clone());
+                let native_gsi_build_sizes = native_gsi_build_sizes(store.clone());
                 let independent = store
                     .clone()
                     .with_metadata_cache_ttl(std::time::Duration::from_secs(60));
                 let mut fixture = Self::from_store(store, jobs, clock, directory, location);
                 fixture.independent_operations = Some(Arc::new(independent));
                 fixture.native_gsi_read = Some(native_gsi_read);
+                fixture.native_gsi_build_sizes = Some(native_gsi_build_sizes);
                 fixture
             }
         }

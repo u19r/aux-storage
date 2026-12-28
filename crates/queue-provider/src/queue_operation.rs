@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use storage_types::{ReadProtection, StorageResult, TimestampMillis};
 
-use crate::{QueueAttempt, QueueCatalogRecord, QueueIncarnation};
+use crate::{QueueAttempt, QueueCatalogRecord, QueueIncarnation, QueueSlot as _};
 
 /// The protected catalog observation retains its original native attempt.
 /// External source authority must be established by the caller above this
@@ -27,26 +27,10 @@ impl<'native, A: QueueAttempt> QueueOperation<'native, A> {
     /// The backend may answer from a catalog hint (W7 P7).
     pub async fn load_for_messages(
         attempt: &'native mut A,
-        queue_url: &str,
+        name_or_url: &str,
     ) -> StorageResult<Option<Self>> {
         let Some(record) = attempt
-            .read_queue_for_messages(crate::queue_catalog::queue_name_of(queue_url))
-            .await?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(Self { attempt, record }))
-    }
-
-    /// A message operation of another domain on the same store (an SNS
-    /// delivery, W3 design 5.2) knows the queue by name from its ARN. The
-    /// catalog read has no lock, as in `load_for_messages`.
-    pub async fn load_by_name_for_messages(
-        attempt: &'native mut A,
-        queue_name: &str,
-    ) -> StorageResult<Option<Self>> {
-        let Some(record) = attempt
-            .read_queue_by_name(queue_name, ReadProtection::Snapshot)
+            .read_queue_for_messages(crate::queue_catalog::queue_name_of(name_or_url))
             .await?
         else {
             return Ok(None);
@@ -86,7 +70,7 @@ impl<'native, A: QueueAttempt> QueueOperation<'native, A> {
     }
 
     pub async fn delete(self) -> StorageResult<()> {
-        let slot = crate::QueueWakeSlot::of_queue(&self.record.queue.queue_name);
+        let slot = crate::WakeSlot::of_queue(&self.record.queue.queue_name);
         self.attempt.stage_queue_wake(slot)?;
         self.attempt.delete_queue_record(self.record).await
     }
@@ -95,7 +79,10 @@ impl<'native, A: QueueAttempt> QueueOperation<'native, A> {
     pub async fn purge(mut self, next: QueueIncarnation) -> StorageResult<()> {
         let previous = self.record.incarnation;
         self.record.incarnation = next;
-        let slot = crate::QueueWakeSlot::of_queue(&self.record.queue.queue_name);
+        self.record.completed_count = None;
+        self.record.retention_version = 0;
+        self.record.has_message_groups = false;
+        let slot = crate::WakeSlot::of_queue(&self.record.queue.queue_name);
         self.attempt.stage_queue_wake(slot)?;
         self.attempt
             .write_queue_record(self.record, Some(previous))
@@ -107,6 +94,7 @@ impl<'native, A: QueueAttempt> QueueOperation<'native, A> {
         attributes: HashMap<String, String>,
         updated_at: TimestampMillis,
     ) -> StorageResult<()> {
+        let previous_retention = crate::queue_send::retention_seconds(&self.record.queue)?;
         self.record.queue.updated_at = updated_at;
         let incarnation = self.record.incarnation;
         // SQS updates only the supplied attributes on the protected
@@ -121,8 +109,30 @@ impl<'native, A: QueueAttempt> QueueOperation<'native, A> {
                 self.record.queue.attributes.insert(name, value);
             }
         }
+        let next_retention = crate::queue_send::retention_seconds(&self.record.queue)?;
+        if previous_retention != next_retention {
+            self.record.completed_count = None;
+            self.record.retention_version = self
+                .record
+                .retention_version
+                .checked_add(1)
+                .filter(|version| *version <= i64::MAX as u64)
+                .ok_or_else(|| {
+                    storage_types::StorageError::internal("queue retention version exhausted")
+                })?;
+            let expired_through =
+                updated_at - i64::from((*previous_retention).min(*next_retention)) * 1_000;
+            self.attempt
+                .store_queue_retention_change(crate::QueueRetentionChange {
+                    incarnation,
+                    version: self.record.retention_version,
+                    changed_at: updated_at,
+                    expired_through,
+                })
+                .await?;
+        }
         crate::queue_catalog::queue_settings_size(&self.record.queue)?;
-        let slot = crate::QueueWakeSlot::of_queue(&self.record.queue.queue_name);
+        let slot = crate::WakeSlot::of_queue(&self.record.queue.queue_name);
         self.attempt.stage_queue_wake(slot)?;
         self.attempt
             .write_queue_record(self.record, Some(incarnation))

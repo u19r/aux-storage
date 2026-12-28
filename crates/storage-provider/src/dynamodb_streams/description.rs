@@ -5,7 +5,10 @@ use storage_types::{
 };
 
 use super::{DynamoStreamRead, iterator::validate_streams_page_limit, read::stream_not_found};
-use crate::{maintenance::StreamRetentionPort, table_history_read::TableHistoryReadState};
+use crate::{
+    maintenance::StreamRetentionPort, public_stream_history::encode_sequence,
+    table_history_read::TableHistoryReadState,
+};
 
 pub struct DescribeDynamoStream {
     request: DescribeStreamRequest,
@@ -48,25 +51,32 @@ impl DynamoStreamRead for DescribeDynamoStream {
         &self,
         attempt: &mut A,
         table: &BoundTableInfo,
+        stream: &crate::PublicStreamHistory,
         _now: storage_types::TimestampMillis,
     ) -> StorageResult<Self::Response> {
         let view = table
             .info
             .stream_specification
             .as_ref()
-            .and_then(|spec| spec.stream_view_type.clone())
+            .and_then(storage_types::StreamSpecification::effective_view)
             .ok_or_else(stream_not_found)?;
-        let state = TableHistoryReadState::load(attempt, table).await?;
+        let state = TableHistoryReadState::load_public(attempt, table, stream).await?;
         let (shards, last_evaluated_shard_id) = describe_shards(&self.request, &state)?;
         let identity = table.stream_identity().ok_or_else(stream_not_found)?;
+        let enabled_at = identity.enabled_at;
         let stream_label = stream_identity(&table.info.table_name, identity).1;
         Ok(DescribeStreamResponse {
             stream_description: StreamDescription {
                 stream_arn: self.request.stream_arn.clone(),
                 stream_label,
-                stream_status: "ENABLED".into(),
+                stream_status: if stream.closed.is_some() {
+                    "DISABLED"
+                } else {
+                    "ENABLED"
+                }
+                .into(),
                 stream_view_type: view,
-                creation_request_date_time: identity.enabled_at.into(),
+                creation_request_date_time: enabled_at.into(),
                 table_name: table.info.table_name.clone(),
                 key_schema: table.info.key_schema.clone(),
                 shards,
@@ -126,16 +136,15 @@ fn describe_lane(
         shard_id: lane.lane.public_shard_id()?,
         parent_shard_id: parent,
         sequence_number_range: SequenceNumberRange {
-            starting_sequence_number: storage_types::TableStreamSequence::try_from(
-                lane.origin.offset(),
-            )?
-            .to_string(),
+            starting_sequence_number: encode_sequence(
+                storage_types::TableStreamSequence::try_from(lane.origin.offset())?,
+            ),
             ending_sequence_number: lane
                 .lineage
                 .sealed()
                 .then(|| {
                     storage_types::TableStreamSequence::try_from(lane.through.offset())
-                        .map(|sequence| sequence.to_string())
+                        .map(encode_sequence)
                 })
                 .transpose()?,
         },

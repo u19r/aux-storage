@@ -1,8 +1,8 @@
 //! SQL text and bindings for stream rows and per-stream sequence authority.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use storage_types::{StorageError, StorageResult, StreamName, storage_serde};
-use stream_provider::{StreamItem, StreamRowValue};
+use storage_types::{StorageError, StorageResult, StreamName};
+use stream_provider::StreamRowValue;
 
 use crate::{SqlLayout, SqlStatement, SqlValue};
 
@@ -15,100 +15,29 @@ pub(super) fn delete_table_appends(
     history: storage_types::TableHistoryId,
 ) -> Vec<SqlStatement> {
     let stream = history.append_stream_name();
-    let scopes = [
-        (
-            "sys_dynamo_stream_items",
-            "stream_name",
-            "item_id",
-            SqlValue::Blob(stream.as_ref().to_vec()),
-        ),
-        (
-            "sys_user_stream_cursors",
-            "stream_name",
-            "cursor_name",
-            SqlValue::Blob(stream.as_ref().to_vec()),
-        ),
-        (
-            "sys_stream_append_receipts",
-            "table_id",
-            "operation_id",
-            SqlValue::Text(uuid::Uuid::from_bytes(*history.as_ref()).to_string()),
-        ),
-    ];
-    let mut statements = scopes
-        .into_iter()
-        .map(|(relation, scope, row, value)| {
-            delete_scope_page(engine, relation, (scope, row), value)
-        })
-        .collect::<Vec<_>>();
-    statements.push(delete_sequence(engine, &user_sequence_name(&stream)));
-    statements
-}
-
-fn delete_scope_page(
-    engine: impl SqlLayout,
-    relation: &str,
-    columns: (&str, &str),
-    value: SqlValue,
-) -> SqlStatement {
-    let (scope, row) = columns;
-    // The subquery selects the same scope. Binding once also avoids copying
-    // native values solely to express the bounded deletion.
-    SqlStatement::new(
-        format!(
-            "DELETE FROM {relation} WHERE ({scope}, {row}) IN (SELECT {scope}, {row} FROM \
-             {relation} WHERE {scope} = {parameter} ORDER BY {row} LIMIT 64)",
-            relation = engine.relation_name(relation),
-            parameter = engine.engine().placeholder(1),
-        ),
-        vec![value],
-    )
-}
-
-pub(super) fn read_append_receipt(
-    engine: impl SqlLayout,
-    key: stream_provider::TableAppendReceiptKey,
-) -> SqlStatement {
-    SqlStatement::new(
-        format!(
-            "SELECT receipt_blob FROM {} WHERE table_id = {} AND operation_id = {}",
-            engine.relation_name("sys_stream_append_receipts"),
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-        ),
-        vec![
-            SqlValue::Text(uuid::Uuid::from_bytes(*key.history_id.as_ref()).to_string()),
-            SqlValue::Blob(key.operation.bytes().to_vec()),
-        ],
-    )
-}
-
-pub(super) fn store_append_receipt(
-    engine: impl SqlLayout,
-    receipt: &stream_provider::StreamAppendReceipt,
-) -> StorageResult<SqlStatement> {
-    Ok(SqlStatement::new(
-        format!(
-            "INSERT INTO {} (table_id, operation_id, receipt_blob) VALUES ({})",
-            engine.relation_name("sys_stream_append_receipts"),
-            engine.engine().placeholders(3),
-        ),
-        vec![
-            SqlValue::Text(uuid::Uuid::from_bytes(*receipt.history_id.as_ref()).to_string()),
-            SqlValue::Blob(receipt.operation.bytes().to_vec()),
-            SqlValue::Blob(storage_serde::to_bytes(receipt)?),
-        ],
-    ))
+    let delete_rows = |relation, row| {
+        SqlStatement::new(
+            format!(
+                "DELETE FROM {relation} WHERE (stream_name, {row}) IN (SELECT stream_name, {row} \
+                 FROM {relation} WHERE stream_name = {parameter} ORDER BY {row} LIMIT 64)",
+                relation = engine.relation_name(relation),
+                parameter = engine.engine().placeholder(1),
+            ),
+            vec![SqlValue::Blob(stream.as_ref().to_vec())],
+        )
+    };
+    vec![
+        delete_rows("sys_dynamo_stream_items", "item_id"),
+        delete_rows("sys_user_stream_cursors", "cursor_name"),
+        delete_sequence(engine, &user_sequence_name(&stream)),
+    ]
 }
 
 pub(crate) fn initialize_sequence(engine: impl SqlLayout, name: &str) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "INSERT INTO {relation_sys_dynamo_stream_sequence} (name, next_id) VALUES ({}, 1) ON \
-             CONFLICT(name) DO NOTHING",
-            engine.engine().placeholder(1),
-            relation_sys_dynamo_stream_sequence =
-                engine.relation_name("sys_dynamo_stream_sequence"),
+        crate::sql_template::sql_template!(engine,
+            "INSERT INTO " ["sys_dynamo_stream_sequence"], " (name, next_id) VALUES (" {1},
+            ", 1) ON CONFLICT(name) DO NOTHING",
         ),
         vec![SqlValue::Text(name.to_owned())],
     )
@@ -116,11 +45,8 @@ pub(crate) fn initialize_sequence(engine: impl SqlLayout, name: &str) -> SqlStat
 
 pub(crate) fn delete_sequence(engine: impl SqlLayout, name: &str) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "DELETE FROM {relation_sys_dynamo_stream_sequence} WHERE name = {}",
-            engine.engine().placeholder(1),
-            relation_sys_dynamo_stream_sequence =
-                engine.relation_name("sys_dynamo_stream_sequence"),
+        crate::sql_template::sql_template!(engine,
+            "DELETE FROM " ["sys_dynamo_stream_sequence"], " WHERE name = " {1},
         ),
         vec![SqlValue::Text(name.to_owned())],
     )
@@ -151,40 +77,50 @@ pub(super) fn postgres_append_user_item(
         crate::sql_template::sql_template!(
             engine,
             "INSERT INTO "["sys_dynamo_stream_items"],
-            " (stream_name, item_id, row_blob, created_at) VALUES ($1, decode('58494431', 'hex') \
-             || int8send(pg_current_xact_id()::text::bigint + (SELECT transaction_offset FROM \
-             sys_system_stream_scope WHERE scope_key = 'system')), $2, $3) RETURNING item_id"
+            " (stream_name, item_id, row_blob, created_at, expires_at) VALUES ($1, \
+             decode('58494431', 'hex') || int8send(pg_current_xact_id()::text::bigint + (SELECT \
+             transaction_offset FROM sys_system_stream_scope WHERE scope_key = 'system')), $2, \
+             $3, $4) RETURNING item_id"
         )
         .to_owned(),
         vec![
             SqlValue::Blob(stream.as_ref().to_vec()),
             SqlValue::Blob(row.to_bytes()?),
             SqlValue::Integer(row.created_at().timestamp_millis()),
+            row.expires_at().map_or(SqlValue::Null, |expiry| {
+                SqlValue::Integer(expiry.timestamp_millis())
+            }),
         ],
     ))
 }
 
-pub(crate) fn item(engine: impl SqlLayout, row: StreamItem) -> StorageResult<SqlStatement> {
+pub(crate) fn item(
+    engine: impl SqlLayout,
+    id: storage_types::StreamItemId,
+    row: StreamRowValue,
+) -> StorageResult<SqlStatement> {
     let name = row
-        .stream_name
-        .as_ref()
+        .stream_name()
         .ok_or_else(|| StorageError::internal("user stream row has no stream name"))?;
     let name = name.as_ref().to_vec();
-    let id = row.id.as_bytes().to_vec();
-    let created_at = row.created_at.timestamp_millis();
-    let payload = StreamRowValue::from(row).to_bytes()?;
+    let id = id.as_bytes().to_vec();
+    let created_at = row.created_at().timestamp_millis();
+    let expires_at = row.expires_at().map_or(SqlValue::Null, |expiry| {
+        SqlValue::Integer(expiry.timestamp_millis())
+    });
+    let payload = row.to_bytes()?;
     let binds = vec![
         SqlValue::Blob(name),
         SqlValue::Blob(id),
         SqlValue::Blob(payload),
         SqlValue::Integer(created_at),
+        expires_at,
     ];
     Ok(SqlStatement::new(
-        format!(
-            "INSERT INTO {relation_sys_dynamo_stream_items} (stream_name, item_id, row_blob, \
-             created_at) VALUES ({})",
-            engine.engine().placeholders(4),
-            relation_sys_dynamo_stream_items = engine.relation_name("sys_dynamo_stream_items"),
+        crate::sql_template::sql_template!(engine,
+            "INSERT INTO " ["sys_dynamo_stream_items"],
+            " (stream_name, item_id, row_blob, created_at, expires_at) VALUES (" {1}, ", " {2},
+            ", " {3}, ", " {4}, ", " {5}, ")",
         ),
         binds,
     ))
@@ -245,15 +181,16 @@ fn native_entry_parts(
         &storage_types::SystemStreamScope,
     ),
     (event_number, transaction_offset): (u16, i64),
-) -> StorageResult<(String, Vec<SqlValue>)> {
+) -> StorageResult<(std::borrow::Cow<'static, str>, Vec<SqlValue>)> {
     Ok((
-        format!(
+        crate::sql_template::sql_template!(
+            engine,
             "WITH stream_position AS MATERIALIZED (SELECT ((pg_current_xact_id()::text::bigint + \
-             $7::bigint) * 65536 + $4::bigint) AS stream_offset) INSERT INTO {} (table_id, \
-             shard_id, lineage_id, offset_order, offset_text, entry_blob, created_at) SELECT $1, \
-             $2, $3, int8send(stream_offset), lpad(stream_offset::text, 20, '0') || '-ns', $5, $6 \
-             FROM stream_position",
-            engine.relation_name("sys_stream_entries"),
+             $7::bigint) * 65536 + $4::bigint) AS stream_offset) INSERT INTO "
+                ["sys_stream_entries"],
+            " (table_id, shard_id, lineage_id, offset_order, offset_text, entry_blob, created_at) \
+             SELECT $1, $2, $3, int8send(stream_offset), lpad(stream_offset::text, 20, '0') || \
+             '-ns', $5, $6 FROM stream_position",
         ),
         vec![
             SqlValue::Blob(table.history_id.as_ref().to_vec()),
@@ -311,17 +248,16 @@ fn entry_parts(
         &stream_provider::StreamEntryInput<'_>,
         &storage_types::SystemStreamScope,
     ),
-) -> StorageResult<(String, Vec<SqlValue>)> {
+) -> StorageResult<(std::borrow::Cow<'static, str>, Vec<SqlValue>)> {
     let order = position
         .offset()
         .order()
         .map_err(|_| StorageError::internal("Invalid stream entry position"))?;
     Ok((
-        format!(
-            "INSERT INTO {} (table_id, shard_id, lineage_id, offset_order, offset_text, \
-             entry_blob, created_at) VALUES ({})",
-            engine.relation_name("sys_stream_entries"),
-            engine.engine().placeholders(7)
+        crate::sql_template::sql_template!(engine,
+            "INSERT INTO " ["sys_stream_entries"],
+            " (table_id, shard_id, lineage_id, offset_order, offset_text, entry_blob, created_at) VALUES (" {1},
+            ", " {2}, ", " {3}, ", " {4}, ", " {5}, ", " {6}, ", " {7}, ")",
         ),
         vec![
             SqlValue::Blob(table.history_id.as_ref().to_vec()),
@@ -346,15 +282,17 @@ pub(super) fn schema(engine: impl SqlLayout) -> [SqlStatement; 5] {
     let suffix = engine.engine().table_suffix();
     [
         format!(
-            "CREATE TABLE IF NOT EXISTS {} (table_id {text} NOT NULL, operation_id {blob} NOT \
-             NULL, receipt_blob {blob} NOT NULL, PRIMARY KEY (table_id, operation_id)){suffix}",
-            engine.relation_name("sys_stream_append_receipts")
-        ),
-        format!(
             "CREATE TABLE IF NOT EXISTS {relation_sys_dynamo_stream_items} (stream_name {blob} \
              NOT NULL, item_id {blob} NOT NULL, row_blob {blob} NOT NULL, created_at {int} NOT \
-             NULL, PRIMARY KEY (stream_name, item_id)){suffix}",
+             NULL, expires_at {int}, PRIMARY KEY (stream_name, item_id)){suffix}",
             relation_sys_dynamo_stream_items = engine.relation_name("sys_dynamo_stream_items"),
+        )
+        .into(),
+        crate::sql_template::sql_template!(
+            engine,
+            "CREATE INDEX IF NOT EXISTS "["idx_user_stream_expiry"],
+            " ON "["sys_dynamo_stream_items"],
+            " (expires_at, stream_name, item_id) WHERE expires_at IS NOT NULL",
         ),
         format!(
             "CREATE TABLE IF NOT EXISTS {} (table_id {blob} NOT NULL, shard_id {text} NOT NULL, \
@@ -362,19 +300,21 @@ pub(super) fn schema(engine: impl SqlLayout) -> [SqlStatement; 5] {
              NULL, entry_blob {blob} NOT NULL, created_at {int} NOT NULL, PRIMARY KEY (table_id, \
              shard_id, lineage_id, offset_order, offset_text)){suffix}",
             engine.relation_name("sys_stream_entries")
-        ),
-        format!(
-            "CREATE UNIQUE INDEX IF NOT EXISTS {} ON {} (shard_id, lineage_id, offset_order, \
-             offset_text)",
-            engine.relation_name("idx_stream_entries_feed"),
-            engine.relation_name("sys_stream_entries")
+        )
+        .into(),
+        crate::sql_template::sql_template!(
+            engine,
+            "CREATE UNIQUE INDEX IF NOT EXISTS "["idx_stream_entries_feed"],
+            " ON "["sys_stream_entries"],
+            " (shard_id, lineage_id, offset_order, offset_text)",
         ),
         format!(
             "CREATE TABLE IF NOT EXISTS {relation_sys_dynamo_stream_sequence} (name {text} \
              PRIMARY KEY, next_id {int} NOT NULL CHECK (next_id > 0)){suffix}",
             relation_sys_dynamo_stream_sequence =
                 engine.relation_name("sys_dynamo_stream_sequence"),
-        ),
+        )
+        .into(),
     ]
     .map(|sql| SqlStatement::new(sql, vec![]))
 }
@@ -390,15 +330,10 @@ pub(crate) fn delete_entry(
         .order()
         .map_err(|_| StorageError::internal("Invalid stream entry position"))?;
     Ok(SqlStatement::new(
-        format!(
-            "DELETE FROM {} WHERE table_id = {} AND shard_id = {} AND lineage_id = {} AND \
-             offset_order = {} AND offset_text = {}",
-            engine.relation_name("sys_stream_entries"),
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            engine.engine().placeholder(3),
-            engine.engine().placeholder(4),
-            engine.engine().placeholder(5)
+        crate::sql_template::sql_template!(engine,
+            "DELETE FROM " ["sys_stream_entries"], " WHERE table_id = " {1},
+            " AND shard_id = " {2}, " AND lineage_id = " {3}, " AND offset_order = " {4},
+            " AND offset_text = " {5},
         ),
         vec![
             SqlValue::Blob(history_id.as_ref().to_vec()),
@@ -408,4 +343,21 @@ pub(crate) fn delete_entry(
             SqlValue::Text(position.offset().as_str().to_owned()),
         ],
     ))
+}
+
+pub(super) fn delete_expired_user_rows(
+    engine: impl SqlLayout,
+    now: storage_types::TimestampMillis,
+) -> SqlStatement {
+    let relation = engine.relation_name("sys_dynamo_stream_items");
+    SqlStatement::new(
+        format!(
+            "DELETE FROM {relation} WHERE (stream_name, item_id) IN (SELECT stream_name, item_id \
+             FROM {relation} WHERE expires_at <= {parameter} ORDER BY expires_at, stream_name, \
+             item_id LIMIT {limit})",
+            parameter = engine.engine().placeholder(1),
+            limit = stream_provider::USER_STREAM_CLEANUP_LIMIT,
+        ),
+        vec![SqlValue::Integer(now.timestamp_millis())],
+    )
 }

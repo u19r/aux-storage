@@ -55,6 +55,7 @@ impl<B: KvBackend + 'static> RecoverySource<B> {
             backend: Arc::new(backend),
             metadata_cache: Arc::new(TableMetadataCache::new()),
             clock: Arc::new(SystemClock),
+            dynamodb_identity: None,
             queue_wake: None,
             queue_catalog_hints: Arc::default(),
             admission: storage_common::native_admission::AttemptAdmission::Caller,

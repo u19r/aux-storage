@@ -10,6 +10,48 @@ use storage_types::{
 
 use crate::{DatabaseManager, database_manager::ROUTED_DEFAULT_CONNECTION_ID};
 
+macro_rules! bootstrap_table {
+    ($name:expr, [$($attr:literal),+], [$(($index:literal, $hash:literal, $range:literal)),+]) => {{
+        let mut request = CreateTableRequest::new(
+            $name,
+            vec![$(AttributeDefinition {
+                attribute_name: $attr.to_string(),
+                attribute_type: KeyAttributeType::S,
+            }),+],
+            vec![
+                KeySchemaElement {
+                    attribute_name: "pk".to_string(),
+                    key_type: KeyType::Hash,
+                },
+                KeySchemaElement {
+                    attribute_name: "sk".to_string(),
+                    key_type: KeyType::Range,
+                },
+            ],
+            storage_types::BillingMode::PayPerRequest,
+        );
+        request.global_secondary_indexes = Some(vec![$(CreateGlobalSecondaryIndex {
+            index_name: IndexName::new($index),
+            key_schema: vec![
+                KeySchemaElement {
+                    attribute_name: $hash.to_string(),
+                    key_type: KeyType::Hash,
+                },
+                KeySchemaElement {
+                    attribute_name: $range.to_string(),
+                    key_type: KeyType::Range,
+                },
+            ],
+            projection: Projection {
+                projection_type: Some(storage_types::ProjectionType::All),
+                non_key_attributes: None,
+            },
+            provisioned_throughput: None,
+        }),+]);
+        request
+    }};
+}
+
 pub struct Tables;
 impl Tables {
     #[must_use]
@@ -33,7 +75,7 @@ impl Tables {
 
     #[must_use]
     pub fn namespace(namespace: &TableNamespace) -> TableName {
-        TableName::new(&format!("n{}", namespace.storage_key()))
+        TableName::new(&format_args!("n{}", namespace.storage_key()))
     }
 
     #[must_use]
@@ -106,105 +148,20 @@ async fn ensure_system_table_configuration(
     Ok(())
 }
 
-fn sys_namespaces_table_request(table_name: TableName) -> Result<CreateTableRequest, StorageError> {
-    let mut request = CreateTableRequest::new(
+pub(crate) fn sys_namespaces_table_request(
+    table_name: TableName,
+) -> Result<CreateTableRequest, StorageError> {
+    let mut request = bootstrap_table!(
         table_name,
-        vec![
-            AttributeDefinition {
-                attribute_name: "pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "sk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi1pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi2pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi3pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi3sk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-        ],
-        vec![
-            KeySchemaElement {
-                attribute_name: "pk".to_string(),
-                key_type: KeyType::Hash,
-            },
-            KeySchemaElement {
-                attribute_name: "sk".to_string(),
-                key_type: KeyType::Range,
-            },
-        ],
-        storage_types::BillingMode::PayPerRequest,
+        ["pk", "sk", "g1p", "g1s", "g2p", "g3p", "g3s"],
+        [
+            ("gsi1", "g1p", "g1s"),
+            // Sparse ST preload index (items with g2p="ST#1").
+            ("gsi2", "g2p", "sk"),
+            // Cutover scheduling index ordered by effective timestamp.
+            ("gsi3", "g3p", "g3s")
+        ]
     );
-    request.global_secondary_indexes = Some(vec![
-        CreateGlobalSecondaryIndex {
-            index_name: IndexName::new("gsi1"),
-            key_schema: vec![
-                KeySchemaElement {
-                    attribute_name: "gsi1pk".to_string(),
-                    key_type: KeyType::Hash,
-                },
-                KeySchemaElement {
-                    attribute_name: "sk".to_string(),
-                    key_type: KeyType::Range,
-                },
-            ],
-            projection: Projection {
-                projection_type: Some(storage_types::ProjectionType::All),
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-        },
-        CreateGlobalSecondaryIndex {
-            // sparse ST preload index (items with gsi2pk="ST#1")
-            index_name: IndexName::new("gsi2"),
-            key_schema: vec![
-                KeySchemaElement {
-                    attribute_name: "gsi2pk".to_string(),
-                    key_type: KeyType::Hash,
-                },
-                KeySchemaElement {
-                    attribute_name: "sk".to_string(),
-                    key_type: KeyType::Range,
-                },
-            ],
-            projection: Projection {
-                projection_type: Some(storage_types::ProjectionType::All),
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-        },
-        CreateGlobalSecondaryIndex {
-            // cutover scheduling index (window scan by effective timestamp)
-            index_name: IndexName::new("gsi3"),
-            key_schema: vec![
-                KeySchemaElement {
-                    attribute_name: "gsi3pk".to_string(),
-                    key_type: KeyType::Hash,
-                },
-                KeySchemaElement {
-                    attribute_name: "gsi3sk".to_string(),
-                    key_type: KeyType::Range,
-                },
-            ],
-            projection: Projection {
-                projection_type: Some(storage_types::ProjectionType::All),
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-        },
-    ]);
     request.max_indexers = MaxIndexers::try_new(2)?;
     Ok(request)
 }
@@ -217,81 +174,11 @@ fn system_table_stream_specification() -> StreamSpecification {
 }
 
 fn sys_analytics_table_request() -> CreateTableRequest {
-    let mut analytics_request = CreateTableRequest::new(
+    bootstrap_table!(
         Tables::sys_analytics(),
-        vec![
-            AttributeDefinition {
-                attribute_name: "pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "sk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi1pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi2pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi2sk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-        ],
-        vec![
-            KeySchemaElement {
-                attribute_name: "pk".to_string(),
-                key_type: KeyType::Hash,
-            },
-            KeySchemaElement {
-                attribute_name: "sk".to_string(),
-                key_type: KeyType::Range,
-            },
-        ],
-        storage_types::BillingMode::PayPerRequest,
-    );
-    analytics_request.global_secondary_indexes = Some(vec![
-        CreateGlobalSecondaryIndex {
-            index_name: IndexName::new("gsi1"),
-            key_schema: vec![
-                KeySchemaElement {
-                    attribute_name: "gsi1pk".to_string(),
-                    key_type: KeyType::Hash,
-                },
-                KeySchemaElement {
-                    attribute_name: "sk".to_string(),
-                    key_type: KeyType::Range,
-                },
-            ],
-            projection: Projection {
-                projection_type: Some(storage_types::ProjectionType::All),
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-        },
-        CreateGlobalSecondaryIndex {
-            index_name: IndexName::new("gsi2"),
-            key_schema: vec![
-                KeySchemaElement {
-                    attribute_name: "gsi2pk".to_string(),
-                    key_type: KeyType::Hash,
-                },
-                KeySchemaElement {
-                    attribute_name: "gsi2sk".to_string(),
-                    key_type: KeyType::Range,
-                },
-            ],
-            projection: Projection {
-                projection_type: Some(storage_types::ProjectionType::All),
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-        },
-    ]);
-    analytics_request
+        ["pk", "sk", "g1p", "g2p", "g2s"],
+        [("gsi1", "g1p", "sk"), ("gsi2", "g2p", "g2s")]
+    )
 }
 
 async fn create_namespace_table_named(
@@ -304,167 +191,19 @@ async fn create_namespace_table_named(
 }
 
 fn namespace_table_request(table_name: TableName) -> Result<CreateTableRequest, StorageError> {
-    let mut request = CreateTableRequest::new(
+    let mut request = bootstrap_table!(
         table_name,
-        vec![
-            AttributeDefinition {
-                attribute_name: "pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "sk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi1pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi1sk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi2pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi2sk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi3pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi3sk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi4pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi4sk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi5pk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
-            AttributeDefinition {
-                attribute_name: "gsi5sk".to_string(),
-                attribute_type: KeyAttributeType::S,
-            },
+        [
+            "pk", "sk", "g1p", "g1s", "g2p", "g2s", "g3p", "g3s", "g4p", "g4s", "g5p", "g5s"
         ],
-        vec![
-            KeySchemaElement {
-                attribute_name: "pk".to_string(),
-                key_type: KeyType::Hash,
-            },
-            KeySchemaElement {
-                attribute_name: "sk".to_string(),
-                key_type: KeyType::Range,
-            },
-        ],
-        storage_types::BillingMode::PayPerRequest,
+        [
+            ("gsi1", "g1p", "g1s"),
+            ("gsi2", "g2p", "g2s"),
+            ("gsi3", "g3p", "g3s"),
+            ("gsi4", "g4p", "g4s"),
+            ("gsi5", "g5p", "g5s")
+        ]
     );
-    request.global_secondary_indexes = Some(vec![
-        CreateGlobalSecondaryIndex {
-            // generic gsi1
-            index_name: IndexName::new("gsi1"),
-            key_schema: vec![
-                KeySchemaElement {
-                    attribute_name: "gsi1pk".to_string(),
-                    key_type: KeyType::Hash,
-                },
-                KeySchemaElement {
-                    attribute_name: "gsi1sk".to_string(),
-                    key_type: KeyType::Range,
-                },
-            ],
-            projection: Projection {
-                projection_type: Some(storage_types::ProjectionType::All),
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-        },
-        CreateGlobalSecondaryIndex {
-            // generic gsi2
-            index_name: IndexName::new("gsi2"),
-            key_schema: vec![
-                KeySchemaElement {
-                    attribute_name: "gsi2pk".to_string(),
-                    key_type: KeyType::Hash,
-                },
-                KeySchemaElement {
-                    attribute_name: "gsi2sk".to_string(),
-                    key_type: KeyType::Range,
-                },
-            ],
-            projection: Projection {
-                projection_type: Some(storage_types::ProjectionType::All),
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-        },
-        CreateGlobalSecondaryIndex {
-            // generic gsi3
-            index_name: IndexName::new("gsi3"),
-            key_schema: vec![
-                KeySchemaElement {
-                    attribute_name: "gsi3pk".to_string(),
-                    key_type: KeyType::Hash,
-                },
-                KeySchemaElement {
-                    attribute_name: "gsi3sk".to_string(),
-                    key_type: KeyType::Range,
-                },
-            ],
-            projection: Projection {
-                projection_type: Some(storage_types::ProjectionType::All),
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-        },
-        CreateGlobalSecondaryIndex {
-            // users by primary org
-            index_name: IndexName::new("gsi4"),
-            key_schema: vec![
-                KeySchemaElement {
-                    attribute_name: "gsi4pk".to_string(),
-                    key_type: KeyType::Hash,
-                },
-                KeySchemaElement {
-                    attribute_name: "gsi4sk".to_string(),
-                    key_type: KeyType::Range,
-                },
-            ],
-            projection: Projection {
-                projection_type: Some(storage_types::ProjectionType::All),
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-        },
-        CreateGlobalSecondaryIndex {
-            // generic gsi5
-            index_name: IndexName::new("gsi5"),
-            key_schema: vec![
-                KeySchemaElement {
-                    attribute_name: "gsi5pk".to_string(),
-                    key_type: KeyType::Hash,
-                },
-                KeySchemaElement {
-                    attribute_name: "gsi5sk".to_string(),
-                    key_type: KeyType::Range,
-                },
-            ],
-            projection: Projection {
-                projection_type: Some(storage_types::ProjectionType::All),
-                non_key_attributes: None,
-            },
-            provisioned_throughput: None,
-        },
-    ]);
     request.max_indexers = MaxIndexers::try_new(2)?;
     Ok(request)
 }

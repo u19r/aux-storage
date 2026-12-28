@@ -65,13 +65,16 @@ impl PubsubPort for Recording {
             + Send
             + 'static,
     {
-        self.requests.lock().unwrap().push((
-            request.mode,
-            request.class(),
-            request.work,
-            request.durability,
-        ));
-        PubsubPort::with_attempt(self.store.as_ref(), request, step)
+        {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push((
+                request.mode,
+                request.class(),
+                request.work,
+                request.durability,
+            ));
+        }
+        async move { PubsubPort::with_attempt(self.store.as_ref(), request, step).await }
     }
 }
 
@@ -86,12 +89,6 @@ const CATALOG_POINT_READ: Facts = (
     AttemptMode::ReadOnly,
     DeadlineClass::PointRead,
     NativeWork::PointRead,
-    AttemptDurability::Durable,
-);
-const TOPIC_ATTRIBUTES_READ: Facts = (
-    AttemptMode::ReadOnly,
-    DeadlineClass::PointRead,
-    NativeWork::RangeRead,
     AttemptDurability::Durable,
 );
 const CATALOG_RANGE_READ: Facts = (
@@ -120,7 +117,7 @@ const PUBLISH_DUE_PROBE: Facts = (
 );
 
 #[tokio::test]
-async fn given_each_provider_method_when_called_then_attempts_and_request_classes_are_unchanged() {
+async fn given_each_provider_method_when_called_then_each_uses_its_declared_attempt_class() {
     let driver = SqliteBackend::initialize(":memory:", storage_types::AttemptDeadlines::default())
         .await
         .unwrap();
@@ -147,10 +144,6 @@ async fn given_each_provider_method_when_called_then_attempts_and_request_classe
     .unwrap();
     let identity = MessagingIdentity::default();
     let endpoint = "arn:aws:sqs:us-east-1:000000000000:attempts";
-
-    // 1
-    port.initialize().await.unwrap();
-    assert_eq!(port.take(), vec![], "initialize");
 
     // 2
     let topic = port
@@ -192,7 +185,7 @@ async fn given_each_provider_method_when_called_then_attempts_and_request_classe
     .unwrap();
     assert_eq!(
         port.take(),
-        vec![TOPIC_ATTRIBUTES_READ],
+        vec![CATALOG_POINT_READ],
         "get_topic_attributes"
     );
 
@@ -235,15 +228,18 @@ async fn given_each_provider_method_when_called_then_attempts_and_request_classe
     // 9
     let subscription = port
         .create_subscription(
-            Subscription::try_new(
-                SubscribeRequest {
-                    topic_arn: topic.topic_arn.clone(),
-                    protocol: SubscriptionProtocol::Queue,
-                    endpoint: endpoint.into(),
-                    attributes: HashMap::new(),
-                    extra_json: serde_json::Value::Null,
-                },
-                &identity,
+            pubsub_provider::SubscriptionAcceptanceInput::capture(
+                Subscription::try_new(
+                    SubscribeRequest {
+                        topic_arn: topic.topic_arn.clone(),
+                        protocol: SubscriptionProtocol::Queue,
+                        endpoint: endpoint.into(),
+                        attributes: HashMap::new(),
+                        extra_json: serde_json::Value::Null,
+                    },
+                    &identity,
+                )
+                .unwrap(),
             )
             .unwrap(),
         )
@@ -341,10 +337,15 @@ async fn given_each_provider_method_when_called_then_attempts_and_request_classe
         ),
         "{confirm:?}"
     );
-    assert_eq!(port.take(), vec![CATALOG_WRITE], "confirm_subscription");
+    assert_eq!(
+        port.take(),
+        vec![],
+        "malformed confirm_subscription has no native attempt"
+    );
 
     // 16
     let publish = |message: &str| PublishRequest {
+        message_group_id: None,
         topic_arn: topic.topic_arn.clone(),
         message: message.into(),
         subject: None,
@@ -381,9 +382,21 @@ async fn given_each_provider_method_when_called_then_attempts_and_request_classe
     assert_eq!(report.chunks, 1);
     assert_eq!(
         port.take(),
-        vec![CHUNK_ITEMS, CHUNK_ITEMS],
+        vec![CHUNK_ITEMS],
         "materialize_publish_intents"
     );
+
+    // A drained materialization page is followed by the destination
+    // sweep, without a second empty write attempt.
+    let port = Arc::new(port);
+    let manager = crate::PubsubManager::new(port.clone());
+    manager.publish(publish("second")).await.unwrap();
+    assert_eq!(port.take(), vec![PUBLISH_WRITE]);
+    assert_eq!(manager.process_due_deliveries(1).await.unwrap(), 1);
+    let attempts = port.take();
+    assert_eq!(attempts[0], CHUNK_ITEMS);
+    assert_eq!(attempts[1].0, AttemptMode::ReadOnly);
+    assert_eq!(attempts[1].2, NativeWork::RangeRead);
 
     // 20
     port.delete_subscription(&subscription.subscription_arn)

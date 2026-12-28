@@ -29,25 +29,19 @@ pub mod native_outcome;
 pub mod native_supervision;
 mod newtypes;
 mod pagination;
-pub mod partition;
 pub mod point_results;
 mod projection;
 pub mod retry;
 pub mod telemetry;
 pub mod ttl;
+pub mod wake;
 pub mod writer_occupancy;
 
 pub use billing::{
     WriteCostTally, attr_map_payload_bytes, record_read_cost, record_write_cost,
     serializable_payload_bytes, storage_payload_bytes, wire_items_payload_bytes,
 };
-pub use constants::{
-    DEFAULT_ORDERED_LOG_PARTITION_COUNT, DEFAULT_PARTITION_TARGET_BYTES_PER_SECOND,
-    DEFAULT_PARTITION_TARGET_CONFLICTS_PER_WINDOW, DEFAULT_PARTITION_TARGET_OLDEST_VISIBLE_AGE_MS,
-    DEFAULT_PARTITION_TARGET_WRITES_PER_SECOND, MAX_QUERY_LIMIT, MAX_SCAN_LIMIT,
-    MAX_TTL_SWEEP_PAGE_LIMIT, PARTITION_LOAD_SAMPLE_RATE, PARTITION_PUBLISHER_MAX_BYTES,
-    PARTITION_SAMPLE_MAX_AGE_MS, PARTITION_SAMPLE_PAGE_LIMIT,
-};
+pub use constants::{MAX_QUERY_LIMIT, MAX_SCAN_LIMIT, MAX_TTL_SWEEP_PAGE_LIMIT};
 pub use errors::ensure;
 pub use gsi::{GsiLifecycleAction, GsiTableUpdatePlan};
 pub use jobs::{DatabaseJobIntervals, StorageJob};

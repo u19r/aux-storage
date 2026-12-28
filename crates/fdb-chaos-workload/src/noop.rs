@@ -115,7 +115,7 @@ impl RustWorkload for InvalidWorkload {
             details![
                 "Layer" => "aux-storage",
                 "RequestedWorkload" => &self.requested_name,
-                "SupportedWorkloads" => "noop,kv_smoke,table_atomicity,queue_visibility,pubsub_delivery,partition_family,read_sequence_dag",
+                "SupportedWorkloads" => "noop,execution_flow,kv_smoke,table_atomicity,table_recreate,queue_claim,queue_visibility,queue_wake,queue_dead_letter,pubsub_delivery,user_stream,read_sequence_dag",
             ],
         );
     }

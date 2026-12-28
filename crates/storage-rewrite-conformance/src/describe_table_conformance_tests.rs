@@ -30,6 +30,16 @@ pub(crate) async fn run_table_steps(store: &TestStore, case: &Value) {
         let label = format!("{source} step {position}");
         let request = step["request"].clone();
         let outcome = match step["operation"].as_str().expect("step operation") {
+            "AdvanceGsiBuild" => {
+                // Reproduce the background transition between the captured AWS
+                // requests.
+                store
+                    .maintenance
+                    .advance_gsi_build(super::gsi_workflow_tests::build_request(1))
+                    .await
+                    .unwrap();
+                continue;
+            }
             "CreateTable" => match CreateTableRequest::try_from(request) {
                 Ok(request) => response_body(
                     observe(async {

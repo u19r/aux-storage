@@ -74,14 +74,12 @@ fn candidate_range(after: Option<&GsiBuildTarget>) -> StorageResult<KvRange> {
         begin.extend_from_slice(after.incarnation.as_ref());
         begin.push(0);
     }
-    Ok(KvRange {
-        entry_bounds: None,
+    Ok(KvRange::forward(
         begin,
-        end: vec![GSI_RUNNABLE_FAMILY + 1],
-        reverse: false,
-        limit: NonZeroU32::MIN,
-        max_bytes: PAGE_READ_BYTES,
-    })
+        vec![GSI_RUNNABLE_FAMILY + 1],
+        NonZeroU32::MIN,
+        PAGE_READ_BYTES,
+    ))
 }
 
 fn decode_candidate(key: &[u8], bytes: &[u8]) -> StorageResult<GsiBuild<Vec<u8>>> {
@@ -96,7 +94,8 @@ fn decode_candidate(key: &[u8], bytes: &[u8]) -> StorageResult<GsiBuild<Vec<u8>>
             .try_into()
             .map_err(|_| StorageError::internal("Invalid KV GSI table identity"))?,
     );
-    if build.target.history_id != table_id.into() || build.target.incarnation.as_ref() != &key[1..]
+    if crate::catalog::table_id_from_history(build.target.history_id)? != table_id
+        || build.target.incarnation.as_ref() != &key[1..]
     {
         return Err(StorageError::internal(
             "KV GSI build identity does not match its key",

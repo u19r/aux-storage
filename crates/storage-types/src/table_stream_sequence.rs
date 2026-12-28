@@ -10,6 +10,24 @@ use crate::{StorageError, StorageResult, StreamItemId, SystemStreamOffset};
 pub struct TableStreamSequence(StreamItemId);
 
 impl TableStreamSequence {
+    /// Numeric form of the 96-bit native position, before public stream
+    /// framing.
+    pub fn number(self) -> u128 {
+        let mut bytes = [0; 16];
+        bytes[4..].copy_from_slice(self.0.as_bytes());
+        u128::from_be_bytes(bytes)
+    }
+
+    pub fn from_number(value: u128) -> StorageResult<Self> {
+        let bytes = value.to_be_bytes();
+        if bytes[..4] != [0; 4] {
+            return Err(invalid_sequence());
+        }
+        let mut native = [0; 12];
+        native.copy_from_slice(&bytes[4..]);
+        Ok(Self(native.into()))
+    }
+
     pub fn native_key(self) -> StreamItemId {
         self.0
     }
@@ -39,9 +57,7 @@ impl TryFrom<&SystemStreamOffset> for TableStreamSequence {
 
 impl fmt::Display for TableStreamSequence {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut bytes = [0; 16];
-        bytes[4..].copy_from_slice(self.0.as_bytes());
-        write!(formatter, "{:040}", u128::from_be_bytes(bytes))
+        write!(formatter, "{:040}", self.number())
     }
 }
 
@@ -52,16 +68,7 @@ impl FromStr for TableStreamSequence {
         if !(21..=40).contains(&value.len()) || !value.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(invalid_sequence());
         }
-        let bytes = value
-            .parse::<u128>()
-            .map_err(|_| invalid_sequence())?
-            .to_be_bytes();
-        if bytes[..4] != [0; 4] {
-            return Err(invalid_sequence());
-        }
-        let mut native = [0; 12];
-        native.copy_from_slice(&bytes[4..]);
-        Ok(Self(native.into()))
+        Self::from_number(value.parse::<u128>().map_err(|_| invalid_sequence())?)
     }
 }
 

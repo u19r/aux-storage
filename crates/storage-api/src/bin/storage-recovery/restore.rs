@@ -3,14 +3,13 @@
 use std::{
     collections::HashSet,
     fs,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     time::{Duration, Instant},
 };
 
 use kv_backend::{
     RecoverySource,
-    foundationdb::{FoundationDbBackend, FoundationDbOptions},
+    foundationdb::{FoundationDbBackend, InspectionProof, InspectionRecord},
 };
 use sha2::{Digest, Sha256};
 use storage::{DatabaseManager, DatabaseManagerRuntimeOptions};
@@ -19,7 +18,11 @@ use storage_types::{
     StoredWireItem, TableName, TimeToLiveStatus,
 };
 
-use super::{ArchivePage, MAX_MANIFEST_BYTES, Manifest, Result, digest, recovery_error};
+use super::{
+    ArchivePage, MAX_MANIFEST_BYTES, Manifest, Result, digest,
+    inspection::{self, Phase, Progress, open_backend, write_progress},
+    recovery_error,
+};
 
 pub(super) async fn run(
     archive: &Path,
@@ -62,76 +65,67 @@ pub(super) async fn run(
     let table_name = TableName::new(destination_name);
     let request = create_request(&manifest, table_name.clone())
         .map_err(|_| recovery_error("destination table schema validation failed"))?;
-    let config = config::load(config_path).map_err(|_| {
-        recovery_error("destination configuration could not be loaded or is invalid")
-    })?;
-    if config.root.features.storage_connections.is_some()
-        || !config.root.features.regional_connections.is_empty()
-    {
-        return Err(recovery_error(
-            "inspection requires a single unpaired FoundationDB connection",
-        ));
-    }
+    let (config, destination_config_sha256) = inspection::load_destination(config_path)?;
     let backends = &config.root.features.backends;
-    if backends.sqlite.is_some()
-        || backends.postgres.is_some()
-        || backends.turso.is_some()
-        || backends.rocksdb.is_some()
-        || backends.remote.is_some()
-    {
-        return Err(recovery_error(
-            "inspection requires only a FoundationDB backend",
-        ));
-    }
     let settings = backends
         .foundationdb
         .as_ref()
         .ok_or_else(|| recovery_error("FoundationDB backend is required"))?;
-    if settings.cache_read_version_ms != 0 {
-        return Err(recovery_error("recovery requires cache_read_version_ms=0"));
-    }
-    if settings
-        .subspace_prefix
-        .as_deref()
-        .is_none_or(str::is_empty)
-    {
-        return Err(recovery_error(
-            "inspection requires an explicit dedicated subspace_prefix",
-        ));
-    }
     let probe = open_backend(settings).await?;
     if !probe
         .is_empty_subspace()
         .await
         .map_err(|_| recovery_error("inspection namespace emptiness check failed"))?
     {
-        return Err(recovery_error("inspection namespace is not empty"));
+        let observed = probe
+            .observe_inspection()
+            .await
+            .map_err(|_| recovery_error("inspection namespace observation failed"))?;
+        return Err(recovery_error(
+            if observed.record.is_some_and(|record| !record.complete) {
+                "inspection namespace contains an incomplete restore; preserve its result, stop \
+                 the restore, and preview storage-recovery discard --result <directory>"
+            } else {
+                "inspection namespace is not empty"
+            },
+        ));
     }
     if !execute {
         println!("archive and empty inspection namespace validated; no destination initialized");
         return Ok(());
     }
     let result = result.ok_or_else(|| recovery_error("--result is required with --execute"))?;
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(result)
-        .map_err(|_| recovery_error("result directory could not be created"))?;
-    let destination_config_sha256 = digest(
-        &fs::read(config_path)
-            .map_err(|_| recovery_error("destination configuration could not be read"))?,
-    );
-    let mut progress = serde_json::json!({
-        "schema_version": 1,
-        "manifest_sha256": expected_manifest,
-        "destination_config_sha256": destination_config_sha256,
-        "destination_table": destination_name,
-        "isolation_evidence": isolation_evidence,
-        "source_ttl": manifest.table.ttl,
-        "phase": "bootstrap",
-        "completed_pages": 0,
-    });
+    let _lock = inspection::create_result(result)?;
+    let proof = InspectionProof {
+        inspection_id: uuid::Uuid::new_v4(),
+        result_directory: fs::canonicalize(result)
+            .map_err(|_| recovery_error("result directory path could not be resolved"))?,
+        destination_config_sha256,
+        manifest_sha256: expected_manifest.to_owned(),
+        destination_table: destination_name.to_owned(),
+    };
+    let mut progress = Progress {
+        schema_version: 2,
+        inspection: proof.clone(),
+        destination_config: fs::canonicalize(config_path)
+            .map_err(|_| recovery_error("destination configuration path could not be resolved"))?,
+        isolation_evidence: isolation_evidence.to_owned(),
+        source_ttl: manifest.table.ttl.clone(),
+        phase: Phase::Bootstrap,
+        completed_pages: 0,
+        destination_database_id: None,
+    };
     write_progress(result, &progress)?;
-    drop(probe);
+    probe.reserve_inspection(&proof).await.map_err(|_| {
+        recovery_error(
+            "inspection reservation failed; preserve the result and inspect before retrying",
+        )
+    })?;
+    let mut reservation = InspectionRecord {
+        proof,
+        database_id: None,
+        complete: false,
+    };
     let storage_config = storage::startup::storage_config_from_backends(backends)
         .map_err(|_| recovery_error("destination configuration is unsupported"))?;
     let manager = DatabaseManager::new_with_config_and_runtime_options(
@@ -151,16 +145,21 @@ pub(super) async fn run(
             "inspection namespace has the source database identity",
         ));
     }
-    progress["destination_database_id"] = uuid::Uuid::from_bytes(reader.database_id())
-        .to_string()
-        .into();
-    progress["phase"] = "creating_table".into();
+    probe
+        .bind_inspection_identity(&reservation, reader.database_id())
+        .await
+        .map_err(|_| {
+            recovery_error("inspection identity could not be bound; preserve the result")
+        })?;
+    reservation.database_id = Some(reader.database_id());
+    progress.destination_database_id = Some(uuid::Uuid::from_bytes(reader.database_id()));
+    progress.phase = Phase::CreatingTable;
     write_progress(result, &progress)?;
     manager
         .create_table(&request)
         .await
         .map_err(|_| recovery_error("destination table creation failed"))?;
-    progress["phase"] = "copying".into();
+    progress.phase = Phase::Copying;
     write_progress(result, &progress)?;
     for (page_number, page) in manifest.pages.iter().enumerate() {
         for (row_number, value) in read_page(archive, page, page_number)?
@@ -176,10 +175,10 @@ pub(super) async fn run(
                 .await
                 .map_err(|_| row_error(page_number, row_number, "destination write"))?;
         }
-        progress["completed_pages"] = (page_number as u64 + 1).into();
+        progress.completed_pages = page_number as u64 + 1;
         write_progress(result, &progress)?;
     }
-    progress["phase"] = "verifying".into();
+    progress.phase = Phase::Verifying;
     write_progress(result, &progress)?;
     verify_rows(archive, &manifest, &reader).await?;
     verify_schema(&manager, &request)
@@ -199,49 +198,21 @@ pub(super) async fn run(
         .shutdown_background_services()
         .await
         .map_err(|_| recovery_error("destination background services could not be stopped"))?;
-    progress["phase"] = "complete".into();
-    write_progress(result, &progress)?;
+    probe.complete_inspection(&reservation).await.map_err(|_| {
+        recovery_error(
+            "inspection completion was not acknowledged; preserve the result and inspect before \
+             another action",
+        )
+    })?;
+    progress.phase = Phase::Complete;
+    write_progress(result, &progress).map_err(|_| {
+        recovery_error(
+            "inspection completed on the server, but local result progress could not be \
+             published; preserve the result",
+        )
+    })?;
     println!("inspection table restored; application routing and cutover were not changed");
     Ok(())
-}
-
-fn write_progress(directory: &Path, progress: &serde_json::Value) -> Result<()> {
-    let temporary = directory.join("progress.pending");
-    let current = directory.join("progress.json");
-    let bytes = serde_json::to_vec_pretty(progress)
-        .map_err(|_| recovery_error("result record encoding failed"))?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temporary)
-        .map_err(|_| recovery_error("result record could not be opened"))?;
-    std::io::Write::write_all(&mut file, &bytes)
-        .map_err(|_| recovery_error("result record could not be written"))?;
-    file.sync_all()
-        .map_err(|_| recovery_error("result record could not be synchronized"))?;
-    fs::rename(temporary, current)
-        .map_err(|_| recovery_error("result record could not be published"))?;
-    fs::File::open(directory)
-        .and_then(|file| file.sync_all())
-        .map_err(|_| recovery_error("result directory could not be synchronized"))?;
-    Ok(())
-}
-
-async fn open_backend(settings: &config::FoundationdbBackendConfig) -> Result<FoundationDbBackend> {
-    FoundationDbBackend::initialize(FoundationDbOptions {
-        cluster_file: settings.cluster_file.as_deref(),
-        subspace_prefix: settings.subspace_prefix.as_deref().map(str::as_bytes),
-        tenant_name: settings.tenant_name.as_deref().map(str::as_bytes),
-        cache_read_version_ms: 0,
-        reply_byte_limit: settings.reply_byte_limit,
-        transaction_byte_limit: settings.transaction_byte_limit,
-        report_conflicting_keys: false,
-        attempt_deadlines: Default::default(),
-    })
-    .await
-    .map_err(|_| recovery_error("destination FoundationDB connection failed"))
 }
 
 fn validate_archive(archive: &Path, manifest: &Manifest, destination: &str) -> Result<()> {
@@ -689,6 +660,7 @@ fn projected_index_item(
                         .flatten()
                         .map(String::as_str),
                 )
+                .chain([storage_types::single_table_entity::TABLE_STAMP_ATTR])
                 .collect::<HashSet<_>>();
             item.retain(|name, _| names.contains(name.as_str()));
         }

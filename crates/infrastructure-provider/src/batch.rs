@@ -107,6 +107,18 @@ impl<'a> RecordBatch<'a> {
         Ok(())
     }
 
+    /// Lower one admitted batch in order without growing its output.
+    pub fn lower<T>(
+        &self,
+        mut encode: impl FnMut(&RecordChange) -> StorageResult<T>,
+    ) -> StorageResult<Vec<T>> {
+        let mut commands = storage_types::try_vec_with_capacity(self.changes.len())?;
+        for change in self.changes {
+            commands.push(encode(change)?);
+        }
+        Ok(commands)
+    }
+
     pub fn limits(&self) -> InfrastructureLimits {
         self.limits
     }

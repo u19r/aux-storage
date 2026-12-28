@@ -185,24 +185,21 @@ impl SqlAttempt for TursoAttempt {
         protection: ReadProtection,
         max_bytes: NonZeroUsize,
     ) -> StorageResult<SqlQueryPage> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            statement.charge_work(&self.settlement)?;
-            protection.validate(self.mode)?;
-            statements::query(
-                &self.connection,
-                statement,
-                max_bytes,
-                self.fault_probe.as_deref(),
-            )
-            .await
-        }
-        .await;
-        let result = result.and_then(|page| {
+        storage_types::with_native_call!(self.settlement, async {
+            let page = {
+                statement.charge_work(&self.settlement)?;
+                protection.validate(self.mode)?;
+                statements::query(
+                    &self.connection,
+                    statement,
+                    max_bytes,
+                    self.fault_probe.as_deref(),
+                )
+                .await
+            }?;
             page.charge_work(&self.settlement)?;
             Ok(page)
-        });
-        call.complete(result)
+        })
     }
 
     async fn query_batch_protected(
@@ -210,67 +207,50 @@ impl SqlAttempt for TursoAttempt {
         queries: Vec<(SqlStatement, ReadProtection)>,
         max_bytes: NonZeroUsize,
     ) -> StorageResult<Vec<SqlQueryPage>> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            self.settlement.charge_calls(queries.len())?;
-            for (statement, _) in &queries {
-                statement.charge_work(&self.settlement)?;
-            }
-            for (_, protection) in &queries {
-                protection.validate(self.mode)?;
-            }
-            statements::query_batch(
-                &self.connection,
-                queries,
-                max_bytes,
-                self.fault_probe.as_deref(),
-            )
-            .await
-        }
-        .await;
-        let result = result.and_then(|pages| {
-            for page in &pages {
-                page.charge_work(&self.settlement)?;
-            }
+        storage_types::with_native_call!(self.settlement, async {
+            let pages = {
+                SqlStatement::charge_batch_work(
+                    &self.settlement,
+                    queries.iter().map(|(statement, _)| statement),
+                )?;
+                for (_, protection) in &queries {
+                    protection.validate(self.mode)?;
+                }
+                statements::query_batch(
+                    &self.connection,
+                    queries,
+                    max_bytes,
+                    self.fault_probe.as_deref(),
+                )
+                .await
+            }?;
+            SqlQueryPage::charge_batch_work(&pages, &self.settlement)?;
             Ok(pages)
-        });
-        call.complete(result)
+        })
     }
 
     async fn execute(&mut self, statement: SqlStatement) -> StorageResult<u64> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            statement.charge_work(&self.settlement)?;
-            self.mode.require_write()?;
-            statements::execute(&self.connection, statement, self.fault_probe.as_deref()).await
-        }
-        .await;
-        let result = result.and_then(|count| {
+        storage_types::with_native_call!(self.settlement, async {
+            let count = {
+                statement.charge_work(&self.settlement)?;
+                self.mode.require_write()?;
+                statements::execute(&self.connection, statement, self.fault_probe.as_deref()).await
+            }?;
             self.settlement.charge_data(std::mem::size_of::<u64>())?;
             Ok(count)
-        });
-        call.complete(result)
+        })
     }
 
     async fn execute_batch(&mut self, writes: Vec<SqlStatement>) -> StorageResult<Vec<u64>> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            self.settlement.charge_calls(writes.len())?;
-            for statement in &writes {
-                statement.charge_work(&self.settlement)?;
-            }
-            self.mode.require_write()?;
-            statements::execute_batch(&self.connection, writes, self.fault_probe.as_deref()).await
-        }
-        .await;
-        let result = result.and_then(|counts| {
-            let bytes = counts
-                .len()
-                .checked_mul(std::mem::size_of::<u64>())
-                .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-            self.settlement.charge_data(bytes)?;
+        storage_types::with_native_call!(self.settlement, async {
+            let counts = {
+                SqlStatement::charge_batch_work(&self.settlement, writes.iter())?;
+                self.mode.require_write()?;
+                statements::execute_batch(&self.connection, writes, self.fault_probe.as_deref())
+                    .await
+            }?;
+            SqlStatement::charge_write_counts(&self.settlement, counts.len())?;
             Ok(counts)
-        });
-        call.complete(result)
+        })
     }
 }

@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
-use super::graph::build_graph_plan;
+use super::graph::{ReadSequenceGraphPlan, build_graph_plan};
 use crate::{
     ReadSequenceNode, ReadSequenceValidationError, ReturnConsumedCapacity,
     constants::{
@@ -20,7 +19,8 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReadSequenceConsistency {
     #[default]
@@ -55,7 +55,8 @@ impl Default for ReadSequenceValidationCapabilities {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct ReadSequenceRequest {
@@ -105,33 +106,19 @@ impl ReadSequenceRequest {
         &self,
         capabilities: ReadSequenceValidationCapabilities,
     ) -> Result<(), ReadSequenceValidationError> {
-        self.validate_limits_and_capacity()?;
-        build_graph_plan(self, capabilities).map(|_| ())
+        self.validated_graph(capabilities).map(|_| ())
     }
 
-    pub(crate) fn validate_limits_and_capacity(&self) -> Result<(), ReadSequenceValidationError> {
+    /// Validate the request and build graph metadata without copying its nodes.
+    pub fn validated_graph(
+        &self,
+        capabilities: ReadSequenceValidationCapabilities,
+    ) -> Result<ReadSequenceGraphPlan, ReadSequenceValidationError> {
         validate_request_item_limits(self)?;
         validate_sequence_node_limit(self)?;
         validate_request_selector_limits(self)?;
         validate_total_read_limit(self)?;
-        Ok(())
-    }
-}
-
-impl TryFrom<serde_json::Value> for ReadSequenceRequest {
-    type Error = String;
-
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let (request, invalid_capacity) =
-            crate::return_consumed_capacity::deserialize_request_value::<Self>(value)
-                .map_err(|error| error.to_string())?;
-        if let Some(value) = invalid_capacity {
-            return Err(
-                ReadSequenceValidationError::InvalidReturnConsumedCapacity { value }.to_string(),
-            );
-        }
-        request.validate().map_err(|error| error.to_string())?;
-        Ok(request)
+        build_graph_plan(self, capabilities)
     }
 }
 
@@ -277,11 +264,13 @@ where F: FnOnce(u32, u32) -> ReadSequenceValidationError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(transparent)]
 pub struct ReadSequenceSelector(pub String);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReadSequenceOnMissing {
     #[default]

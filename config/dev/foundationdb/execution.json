@@ -1,0 +1,37 @@
+{
+  "$schema": "../../../crates/config/config.schema.json",
+  "description": "Durable execution benchmark on a dedicated single-server FoundationDB cluster.",
+  "features": {
+    "backends": {
+      "sqlite": null,
+      "foundationdb": {
+        "cluster_file": "fdb.cluster",
+        "subspace_prefix": "bench/"
+      }
+    },
+    "storage_admission": {
+      "initial_sustainable_throughput_rps": 40800,
+      "initial_latency_estimate_ms": 25,
+      "queue_capacity": 1024
+    }
+  },
+  "http": {
+    "bind_addr": "127.0.0.1:18081"
+  },
+  "execution": {
+    "enabled": true,
+    "default_namespace": "default",
+    "ingress": {
+      "listener": {
+        "bind_addr": "127.0.0.1:8080",
+        "transport": "tcp"
+      }
+    },
+    "admin": {
+      "listener": {
+        "bind_addr": "127.0.0.1:9070",
+        "transport": "tcp"
+      }
+    }
+  }
+}

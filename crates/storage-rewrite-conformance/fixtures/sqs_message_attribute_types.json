@@ -1,0 +1,18 @@
+{
+  "accepted": [
+    {"body": "negative-decimal", "attributes": {"N": {"DataType": "Number", "StringValue": "-12.5"}}},
+    {"body": "zeroes", "attributes": {"N": {"DataType": "Number.float", "StringValue": "0005.00"}}, "expected": {"N": {"DataType": "Number.float", "StringValue": "5"}}},
+    {"body": "exponent", "attributes": {"N": {"DataType": "Number", "StringValue": "1e3"}}, "expected": {"N": {"DataType": "Number", "StringValue": "1000"}}},
+    {"body": "custom-number", "attributes": {"N": {"DataType": "Number.float", "StringValue": "0.000001"}}},
+    {"body": "custom-binary", "attributes": {"N": {"DataType": "Binary.png", "BinaryValue": "iVBORw=="}}},
+    {"body": "long-type", "attributes": {"N": {"DataType": "String.sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss", "StringValue": "v"}}}
+  ],
+  "refused": [
+    {"attributes": {"N": {"DataType": "Number", "StringValue": "abc"}}, "message": "Can't cast the value of message (user) attribute 'N' to a number."},
+    {"attributes": {"N": {"DataType": "Number", "StringValue": " 1"}}, "message": "Can't cast the value of message (user) attribute 'N' to a number."},
+    {"attributes": {"N": {"DataType": "Number", "StringValue": "444444444444444444444444444444444444444"}}, "message": "Message (user) attribute 'N' number value [444444444444444444444444444444444444444] must contain fewer than 38 precision digits."},
+    {"attributes": {"N": {"DataType": "Strin", "StringValue": "1"}}, "message": "The type of message (user) attribute 'N' is invalid. You must use only the following supported type prefixes: Binary, Number, String."},
+    {"attributes": {"N": {"DataType": "Number.", "StringValue": "1"}}, "message": "The type of message (user) attribute 'N' is invalid. You must use only the following supported type prefixes: Binary, Number, String."},
+    {"attributes": {"N": {"DataType": "String.ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss", "StringValue": "v"}}, "message": "Message (user) attribute type must be shorter than 256 bytes."}
+  ]
+}

@@ -108,10 +108,7 @@ pub(crate) async fn resolve_value_prefixes<A: KvAttempt + ?Sized>(
 
 fn copy_prefix(value: &[u8], prefix_bytes: NonZeroUsize) -> StorageResult<Vec<u8>> {
     let prefix = &value[..value.len().min(prefix_bytes.get())];
-    let mut copied = Vec::new();
-    copied
-        .try_reserve_exact(prefix.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut copied = storage_types::try_vec_with_capacity(prefix.len())?;
     copied.extend_from_slice(prefix);
     Ok(copied)
 }
@@ -120,17 +117,11 @@ fn prepare_prefix_chunks(
     keys: &[Vec<u8>],
     pending: &[(usize, usize)],
 ) -> StorageResult<Vec<Vec<u8>>> {
-    let mut addresses = Vec::new();
-    addresses
-        .try_reserve_exact(pending.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut addresses = storage_types::try_vec_with_capacity(pending.len())?;
     for (index, _) in pending {
         addresses.push(ChunkAddress::prepare(keys[*index].as_slice())?);
     }
-    let mut chunks = Vec::new();
-    chunks
-        .try_reserve_exact(addresses.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut chunks = storage_types::try_vec_with_capacity(addresses.len())?;
     for address in addresses {
         chunks.push(address.chunk_key(0)?);
     }

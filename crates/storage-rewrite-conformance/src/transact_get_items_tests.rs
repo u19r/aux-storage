@@ -147,7 +147,7 @@ async fn given_arn_and_plain_table_names_when_transact_get_runs_then_capacity_mo
     let store = TestStore::new().await;
     let outcome = AssertUnwindSafe(async {
         let table = store.create_standard_table().await;
-        let arn = format!("arn:aws:dynamodb:eu-central-1:123456789012:table/{table}");
+        let arn = format!("arn:aws:dynamodb:us-east-1:123456789012:table/{table}");
         let item = json!({"pk": {"S": "present"}, "value": {"S": "kept"}});
         store
             .operations
@@ -265,7 +265,7 @@ async fn given_two_present_items_when_arn_and_plain_transact_get_runs_then_items
     let store = TestStore::new().await;
     let outcome = AssertUnwindSafe(async {
         let table = store.create_standard_table().await;
-        let arn = format!("arn:aws:dynamodb:eu-central-1:123456789012:table/{table}");
+        let arn = format!("arn:aws:dynamodb:us-east-1:123456789012:table/{table}");
         let items = [json!({"pk": {"S": "first"}, "status": {"S": "active"}}),
             json!({"pk": {"S": "second"}, "status": {"S": "standby"}})];
         for item in &items {
@@ -287,4 +287,38 @@ async fn given_two_present_items_when_arn_and_plain_transact_get_runs_then_items
     if let Err(panic) = outcome {
         resume_unwind(panic);
     }
+}
+
+/// A Get key names the key attributes and nothing else.
+#[tokio::test]
+async fn given_an_extra_key_attribute_when_transact_get_runs_then_it_is_cancelled() {
+    let store = TestStore::new().await;
+    let table = store.create_standard_table().await;
+    let put = PutItemRequest::try_from(json!({
+        "TableName": table,
+        "Item": {"pk": {"S": "row"}, "color": {"S": "blue"}}
+    }))
+    .unwrap();
+    store.operations.put_item(put).await.unwrap();
+    let request = TransactGetItemsRequest::try_from(json!({"TransactItems": [{"Get": {
+        "TableName": table,
+        "Key": {"pk": {"S": "row"}, "color": {"S": "blue"}}
+    }}]}))
+    .unwrap();
+
+    let error = store
+        .operations
+        .transact_get_items(request)
+        .await
+        .expect_err("extra key attribute");
+
+    let (_, axum::Json(body)): (_, axum::Json<http_error::ErrorResponse>) =
+        http_error::HttpApiError::from(error).into();
+    let body = serde_json::to_string(&body).unwrap();
+    assert!(body.contains("ValidationError"), "{body}");
+    assert!(
+        body.contains("The provided key element does not match the schema"),
+        "{body}"
+    );
+    store.finish().await;
 }

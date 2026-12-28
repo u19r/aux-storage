@@ -15,8 +15,8 @@ use storage_common::{DatabaseJobIntervals, StorageJob};
 use storage_provider::{
     StreamDurationTrimConfig, TableReclaimHandler,
     maintenance::{
-        ExpirationHandler, GsiBuildHandler, PartitionReconciliationHandler, RetentionHandler,
-        TransactReceiptTrimHandler,
+        ExpirationHandler, GsiBuildHandler, RetentionHandler, TransactReceiptTrimHandler,
+        UserStreamCleanupHandler,
     },
 };
 use storage_types::{StorageError, StorageResult};
@@ -29,6 +29,32 @@ use crate::{
 pub(super) struct MaintenanceJobCatalog;
 
 impl MaintenanceJobCatalog {
+    pub(super) fn try_new_table_lifecycle(
+        operations: Arc<dyn storage_provider::MaintenanceOperations>,
+        intervals: DatabaseJobIntervals,
+        seed_now: Timestamp,
+    ) -> StorageResult<JobCatalog> {
+        let mut catalog = JobCatalog::new();
+        let registration = MaintenanceJobRegistration {
+            intervals,
+            schema_version: NonZeroU16::new(MAINTENANCE_JOB_SCHEMA_VERSION)
+                .ok_or_else(|| StorageError::validation("maintenance job schema version"))?,
+            seed_now,
+        };
+        registration.register_job(&mut catalog, StorageJob::TableLifecycle, |interval| {
+            Ok(storage_provider::table_lifecycle::LifecycleHandler(
+                operations, interval,
+            ))
+        })?;
+        let manifest = scheduled_bg_jobs::CatalogManifest::try_new(
+            scheduled_bg_jobs::CatalogRevision::from(std::num::NonZeroU64::MIN),
+            vec![StorageJob::TableLifecycle.job_id()],
+            Vec::new(),
+        )
+        .map_err(|_| StorageError::validation("invalid table lifecycle manifest"))?;
+        Ok(catalog.with_manifest(manifest))
+    }
+
     pub(super) fn try_new(
         repositories: MaintenanceRepositories,
         intervals: DatabaseJobIntervals,
@@ -46,6 +72,12 @@ impl MaintenanceJobCatalog {
             schema_version,
             seed_now,
         };
+        registration.register_job(&mut catalog, StorageJob::TableStatistics, |interval| {
+            Ok(storage_provider::table_statistics::StatisticsHandler(
+                Arc::clone(&repositories.operations),
+                interval,
+            ))
+        })?;
         registration.register_job(&mut catalog, StorageJob::TransactReceiptTrim, |interval| {
             TransactReceiptTrimHandler::try_new(Arc::clone(&repositories.operations), interval)
         })?;
@@ -57,13 +89,9 @@ impl MaintenanceJobCatalog {
         registration.register_job(&mut catalog, StorageJob::GsiBackfill, |interval| {
             GsiBuildHandler::try_new(Arc::clone(&repositories.operations), interval, page_limit)
         })?;
-        if let Some(repository) = repositories.partition_reconciliation_repository {
-            registration.register_job(
-                &mut catalog,
-                StorageJob::PartitionReconciliation,
-                |interval| PartitionReconciliationHandler::try_new(repository, interval),
-            )?;
-        }
+        registration.register_job(&mut catalog, StorageJob::UserStreamCleanup, |interval| {
+            UserStreamCleanupHandler::try_new(repositories.user_streams, interval)
+        })?;
         if let Some(repository) = repositories.queue_message_cleanup_repository {
             let page_limit = NonZeroU32::new(QUEUE_MESSAGE_CLEANUP_PAGE_LIMIT)
                 .ok_or_else(|| StorageError::internal("queue cleanup page limit is zero"))?;
@@ -125,6 +153,7 @@ impl MaintenanceJobCatalog {
             .transpose()?;
         let mut seed_ids = StorageJob::ALL
             .into_iter()
+            .filter(|job| *job != StorageJob::TableLifecycle)
             .map(StorageJob::job_id)
             .collect::<Vec<_>>();
         let (revision, schedules) = if let Some(contribution) = catalog.manifest() {

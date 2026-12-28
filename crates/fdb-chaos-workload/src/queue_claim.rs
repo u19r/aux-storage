@@ -33,39 +33,8 @@ pub(crate) async fn simulation_queue_manager(
     prefix: &'static [u8],
     clock: Option<&Arc<crate::simulation_clock::SimulationClock>>,
 ) -> Result<QueueManager, String> {
-    let clock = clock.ok_or("simulation phase clock is absent")?;
-    // Format initialization reads its key and stages only what is absent, so
-    // calling it again after an unknown commit is a fresh observation.
-    let mut unknown_detail = String::new();
-    for _ in 0..QUEUE_IDEMPOTENT_CALL_ATTEMPTS {
-        let driver = kv_backend::foundationdb::FoundationDbBackend::from_simulation(
-            Arc::clone(db),
-            Some(prefix),
-            None,
-            storage_types::ReadVersionPolicy::Fresh,
-            crate::simulation_clock::phase_clock(Some(clock))?,
-        );
-        match kv_backend::KvStore::initialize_format_with_clock(
-            driver,
-            storage_types::InitialStreamLineages::ONE,
-            clock.clone(),
-        )
-        .await
-        {
-            Ok(store) => {
-                let store = store.with_metadata_cache_ttl(SIMULATION_METADATA_CACHE_TTL);
-                return Ok(QueueManager::new(Arc::new(store)));
-            }
-            Err(error) if error.is_commit_unknown() => {
-                unknown_detail = storage_error_detail(&error);
-            }
-            Err(error) => return Err(storage_error_detail(&error)),
-        }
-    }
-    Err(format!(
-        "format initialization outcome unknown after {QUEUE_IDEMPOTENT_CALL_ATTEMPTS} attempts: \
-         {unknown_detail}"
-    ))
+    let store = simulation_store(db, prefix, clock).await?;
+    Ok(QueueManager::new(Arc::new(store)))
 }
 
 pub(crate) struct QueueClaimWorkload {
@@ -208,6 +177,7 @@ impl QueueClaimWorkload {
     fn merge(&mut self, log: NodeLog) {
         self.claim_count += log.claims.len() as u64;
         self.evidence.claims.extend(log.claims);
+        self.evidence.message_ids.extend(log.message_ids);
         self.evidence.releases.extend(log.releases);
         self.unknown_receive_count += log.unknown_receive;
         self.aborted_receive_count += log.aborted_receive;
@@ -278,44 +248,255 @@ impl QueueClaimWorkload {
                 return;
             }
         };
-        for sequence in 0..self.message_count {
-            let body = format!("queue-claim-{sequence}");
+        if let Err(error) = self.reject_repeated_batch_id(&manager, &queue_url).await {
+            self.trace_error("reject_repeated_batch_id", error);
+            return;
+        }
+        match self.audit_layout(&db).await {
+            Ok(counts) if counts.is_empty() => {}
+            Ok(_) => {
+                self.trace_error(
+                    "empty_layout",
+                    "rejected batch wrote message data".to_owned(),
+                );
+                return;
+            }
+            Err(error) => {
+                self.trace_error("empty_layout", error);
+                return;
+            }
+        }
+        let mut sequence = 0;
+        while sequence < self.message_count {
+            // Retain single sends and use batches whose generated message IDs
+            // are adjacent, exercising coalesced insert-conflict ranges.
+            let count = if sequence % 11 == 0 { 1 } else { 10 };
+            let end = (sequence + count).min(self.message_count);
+            let bodies: Vec<_> = (sequence..end)
+                .map(|index| crate::queue_payload::message_body("queue-claim", index))
+                .collect();
             let mut resolved = false;
             for _ in 0..=QUEUE_MAX_AMBIGUOUS_SENDS {
-                let result = manager
-                    .send_message(SendMessageRequest {
-                        queue_url: queue_url.clone(),
-                        message_body: body.clone(),
-                        delay_seconds: Some(0),
-                        message_attributes: None,
-                        ..Default::default()
-                    })
-                    .await;
-                match QueueCall::from(result) {
-                    QueueCall::Done(_) => {
-                        self.sent_count += 1;
-                        self.evidence.acked_bodies.insert(body.clone());
+                match self.send_seed(&manager, &queue_url, &bodies).await {
+                    QueueCall::Done(ids) => {
+                        self.evidence
+                            .message_ids
+                            .extend(bodies.iter().cloned().zip(ids));
+                        self.sent_count += bodies.len() as u64;
+                        self.evidence.acked_bodies.extend(bodies.iter().cloned());
                         resolved = true;
                         break;
                     }
                     QueueCall::Unknown => {
-                        self.unknown_send_count += 1;
-                        self.evidence.unknown_bodies.insert(body.clone());
+                        self.unknown_send_count += bodies.len() as u64;
+                        self.evidence.unknown_bodies.extend(bodies.iter().cloned());
                         resolved = true;
                         break;
                     }
                     QueueCall::Aborted => {}
                     QueueCall::Failed(error) => {
-                        self.trace_error("send_message", error.to_string());
+                        self.trace_error("send_seed", error.to_string());
                         return;
                     }
                 }
             }
             if !resolved {
-                self.trace_error("send_message", "send aborted past cap".to_owned());
+                self.trace_error("send_seed", "send aborted past cap".to_owned());
                 return;
             }
+            sequence = end;
         }
+        match self.audit_layout(&db).await {
+            Ok(counts)
+                if counts.scheduled == 0
+                    && counts.ready >= self.evidence.acked_bodies.len()
+                    && counts.ready <= self.message_count as usize
+                    && (self.unknown_send_count != 0
+                        || (counts.bodies == self.message_count as usize * 2 / 3
+                            && counts.chunks == (self.message_count as usize / 3) * 3)) =>
+            {
+                if let Err(error) = self
+                    .audit_public_counts(&manager, &queue_url, counts.ready)
+                    .await
+                {
+                    self.trace_error("seed_counts", error);
+                }
+            }
+            Ok(_) => self.trace_error("seed_layout", "seed state count differs".to_owned()),
+            Err(error) => self.trace_error("seed_layout", error),
+        }
+    }
+
+    async fn reject_repeated_batch_id(
+        &self,
+        manager: &QueueManager,
+        queue_url: &str,
+    ) -> Result<(), String> {
+        let entries = ["first rejected body", "second rejected body"]
+            .into_iter()
+            .map(|body| queue::SendMessageBatchRequestEntry {
+                id: "repeated".to_owned(),
+                message_body: body.to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        match manager
+            .send_message_batch(queue::SendMessageBatchRequest {
+                queue_url: queue_url.to_owned(),
+                entries,
+            })
+            .await
+        {
+            Err(error)
+                if error.aws_query_error_type()
+                    == "AWS.SimpleQueueService.BatchEntryIdsNotDistinct" =>
+            {
+                Ok(())
+            }
+            _ => Err("repeated batch ID was not rejected with BatchEntryIdsNotDistinct".to_owned()),
+        }
+    }
+
+    async fn send_seed(
+        &self,
+        manager: &QueueManager,
+        queue_url: &str,
+        bodies: &[String],
+    ) -> QueueCall<Vec<String>> {
+        if bodies.len() == 1 {
+            return QueueCall::from(
+                manager
+                    .send_message(SendMessageRequest {
+                        queue_url: queue_url.to_owned(),
+                        message_body: bodies[0].clone(),
+                        delay_seconds: Some(0),
+                        ..Default::default()
+                    })
+                    .await
+                    .map(|response| vec![response.message_id.to_string()]),
+            );
+        }
+        let entries = bodies
+            .iter()
+            .enumerate()
+            .map(|(index, body)| queue::SendMessageBatchRequestEntry {
+                id: index.to_string(),
+                message_body: body.clone(),
+                delay_seconds: Some(0),
+                ..Default::default()
+            })
+            .collect();
+        match QueueCall::from(
+            manager
+                .send_message_batch(queue::SendMessageBatchRequest {
+                    queue_url: queue_url.to_owned(),
+                    entries,
+                })
+                .await,
+        ) {
+            QueueCall::Done(response) => {
+                let ids: BTreeSet<_> = response
+                    .successful
+                    .iter()
+                    .map(|entry| entry.id.as_str())
+                    .collect();
+                let message_ids: BTreeSet<_> = response
+                    .successful
+                    .iter()
+                    .map(|entry| entry.message_id)
+                    .collect();
+                if !response.failed.is_empty()
+                    || ids.len() != bodies.len()
+                    || message_ids.len() != bodies.len()
+                    || !(0..bodies.len()).all(|index| ids.contains(index.to_string().as_str()))
+                {
+                    return QueueCall::Failed(QueueError::StorageError(StorageError::internal(
+                        "valid seed batch returned missing, repeated or failed entries",
+                    )));
+                }
+                QueueCall::Done(
+                    (0..bodies.len())
+                        .map(|index| {
+                            response
+                                .successful
+                                .iter()
+                                .find(|entry| entry.id == index.to_string())
+                                .expect("batch entry IDs checked")
+                                .message_id
+                                .to_string()
+                        })
+                        .collect(),
+                )
+            }
+            QueueCall::Unknown => QueueCall::Unknown,
+            QueueCall::Aborted => QueueCall::Aborted,
+            QueueCall::Failed(error) => QueueCall::Failed(error),
+        }
+    }
+
+    async fn audit_layout(
+        &self,
+        db: &SimDatabase,
+    ) -> Result<kv_backend::QueueLayoutCounts, String> {
+        let driver = kv_backend::foundationdb::FoundationDbBackend::from_simulation(
+            Arc::clone(db),
+            Some(QUEUE_CLAIM_PREFIX),
+            None,
+            storage_types::ReadVersionPolicy::Fresh,
+            crate::simulation_clock::phase_clock(self.clock.as_ref())?,
+        );
+        use kv_backend::KvAttempt as _;
+        kv_backend::audit_queue_message_layout(async |range| {
+            read_audit(&driver, move |attempt| {
+                Box::pin(attempt.native_scan(range, storage_types::ReadProtection::Snapshot))
+            })
+            .await
+        })
+        .await
+        .map_err(|error| storage_error_detail(&error))
+    }
+
+    async fn audit_public_counts(
+        &self,
+        manager: &QueueManager,
+        queue_url: &str,
+        visible: usize,
+    ) -> Result<(), String> {
+        let expected = [
+            ("ApproximateNumberOfMessages", visible),
+            ("ApproximateNumberOfMessagesNotVisible", 0),
+            ("ApproximateNumberOfMessagesDelayed", 0),
+        ];
+        let clock = self
+            .clock
+            .as_ref()
+            .ok_or("simulation phase clock is absent")?;
+        let response = retry_idempotent_queue_call(clock.as_ref(), || {
+            manager.get_queue_attributes(queue::GetQueueAttributesRequest {
+                queue_url: queue_url.to_owned(),
+                attribute_names: Some(
+                    expected
+                        .iter()
+                        .map(|(name, _)| (*name).to_owned())
+                        .collect(),
+                ),
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        for (name, count) in expected {
+            if response
+                .attributes
+                .get(name)
+                .and_then(|value| value.parse::<usize>().ok())
+                != Some(count)
+            {
+                return Err(format!(
+                    "settled queue count differs: {name} expected {count}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     async fn start_phase(&mut self, db: SimDatabase) {
@@ -359,6 +540,9 @@ impl QueueClaimWorkload {
         for log in logs {
             self.merge(log);
         }
+        if let Err(error) = self.audit_layout(&db).await {
+            self.trace_error("claimed_layout", error);
+        }
     }
 
     async fn check_phase(&mut self, db: SimDatabase) {
@@ -388,8 +572,38 @@ impl QueueClaimWorkload {
             self.trace_error("check", error);
             return;
         }
+        let unknown_before_drain = self.unknown_receive_count;
         self.drain(&manager, &queue_url).await;
         if self.error_count > 0 {
+            return;
+        }
+        match self.audit_layout(&db).await {
+            Ok(counts)
+                if counts.scheduled > 0 && self.unknown_receive_count > unknown_before_drain =>
+            {
+                self.trace_incomplete(
+                    "drain_layout",
+                    "unknown drain receive may still hold a lease".to_owned(),
+                );
+            }
+            Ok(counts) if !self.incomplete && !counts.is_empty() => {
+                self.trace_error(
+                    "deleted_layout",
+                    "queue message rows, bodies, chunks or indexes remain after deletion"
+                        .to_owned(),
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.trace_error("drain_layout", error);
+                return;
+            }
+        }
+        if !self.incomplete
+            && let Err(error) = self.audit_public_counts(&manager, &queue_url, 0).await
+        {
+            self.trace_error("deleted_counts", error);
             return;
         }
         match audit_claims(
@@ -486,6 +700,9 @@ impl QueueClaimWorkload {
                     returned_at,
                 });
                 self.evidence.drained.insert(message.body.clone());
+                self.evidence
+                    .message_ids
+                    .push((message.body.clone(), message.message_id.clone()));
                 let receipt = message.receipt_handle.as_str();
                 let result = retry_idempotent_queue_call(clock.as_ref(), || {
                     manager.delete_message(DeleteMessageRequest {
@@ -652,31 +869,49 @@ pub(crate) async fn release(
 ) {
     let called_at = storage_types::Clock::now(clock).timestamp_millis();
     let receipt = ReceiptHandle::from(message.receipt_handle.as_str());
-    let result = match kind {
-        ReleaseKind::Delete => retry_idempotent_queue_call(clock, || {
-            manager.delete_message(DeleteMessageRequest {
-                queue_url: queue_url.to_owned(),
-                receipt_handle: receipt.clone(),
-            })
-        })
-        .await
-        .map(|_| ()),
-        ReleaseKind::Visibility => retry_idempotent_queue_call(clock, || {
-            manager.change_message_visibility(ChangeMessageVisibilityRequest {
-                queue_url: queue_url.to_owned(),
-                receipt_handle: receipt.clone(),
-                visibility_timeout: 0,
-            })
-        })
-        .await
-        .map(|_| ()),
+    // A retry may abort after an earlier unknown attempt committed. Keep
+    // that uncertainty for the whole call, including a stale-receipt reply.
+    let saw_unknown = std::sync::atomic::AtomicBool::new(false);
+    let result = retry_idempotent_queue_call(clock, || async {
+        let result = match kind {
+            ReleaseKind::Delete => manager
+                .delete_message(DeleteMessageRequest {
+                    queue_url: queue_url.to_owned(),
+                    receipt_handle: receipt.clone(),
+                })
+                .await
+                .map(|_| ()),
+            ReleaseKind::Visibility => manager
+                .change_message_visibility(ChangeMessageVisibilityRequest {
+                    queue_url: queue_url.to_owned(),
+                    receipt_handle: receipt.clone(),
+                    visibility_timeout: 0,
+                })
+                .await
+                .map(|_| ()),
+        };
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| matches!(queue_retry_kind(error), Some(QueueRetry::Ambiguous)))
+        {
+            saw_unknown.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    })
+    .await;
+    let unchanged = if saw_unknown.load(std::sync::atomic::Ordering::Relaxed) {
+        ReleaseOutcome::Undetermined
+    } else {
+        ReleaseOutcome::Unchanged
     };
     let returned_at = storage_types::Clock::now(clock).timestamp_millis();
     let outcome = match QueueCall::from(result) {
         QueueCall::Done(()) => ReleaseOutcome::Acked,
-        QueueCall::Unknown | QueueCall::Aborted => ReleaseOutcome::Undetermined,
+        QueueCall::Unknown => ReleaseOutcome::Undetermined,
+        QueueCall::Aborted => unchanged,
         QueueCall::Failed(QueueError::Validation { .. }) if kind == ReleaseKind::Visibility => {
-            ReleaseOutcome::Undetermined
+            unchanged
         }
         QueueCall::Failed(error) => {
             log.failures.push(format!("{kind:?}: {error}"));
@@ -738,6 +973,7 @@ impl RustWorkload for QueueClaimWorkload {
             metric_val_u64("aux_storage_queue_claim_abandon", self.abandon_count),
             metric_val_u64("aux_storage_queue_claim_drained", self.drained_count),
             metric_val_u64("aux_storage_queue_claim_empty_poll", self.empty_poll_count),
+            metric_val_u64("aux_storage_queue_claim_incomplete", self.incomplete_count),
             metric_val_u64("aux_storage_queue_claim_error", self.error_count),
         ]);
     }

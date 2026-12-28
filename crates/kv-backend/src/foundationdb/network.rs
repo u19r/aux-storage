@@ -1,7 +1,7 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use foundationdb::{api::FdbApiBuilder, options::NetworkOption};
-use storage_types::{StorageError, StorageResult};
+use foundationdb::{Database, api::FdbApiBuilder, options::NetworkOption};
+use storage_types::{StorageError, StorageResult, context::ErrorContext as _};
 
 use super::error::map_operation_error;
 
@@ -95,4 +95,60 @@ fn validate_policy(existing: NetworkPolicy, requested: NetworkPolicy) -> Storage
     Err(StorageError::validation(
         "FoundationDB cache_read_version_ms differs from the process network policy",
     ))
+}
+
+/// The multiversion client assigns consecutive opens to different workers.
+/// Keep each backend's opens together even when two backends start
+/// concurrently.
+pub(super) fn open_databases(
+    cluster_file: Option<&str>,
+) -> StorageResult<(Arc<Database>, Vec<Arc<Database>>)> {
+    let count = match std::env::var("FDB_NETWORK_OPTION_CLIENT_THREADS_PER_VERSION") {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=1024).contains(n)),
+        Err(std::env::VarError::NotPresent) => Some(1),
+        Err(std::env::VarError::NotUnicode(_)) => None,
+    }
+    .ok_or_else(|| StorageError::validation("invalid FoundationDB client thread count"))?;
+    let _opening = NETWORK_INIT
+        .lock()
+        .map_err(|_| StorageError::internal("FoundationDB network initialization lock poisoned"))?;
+    let open = || {
+        let database = match cluster_file {
+            Some(path) => Database::from_path(path),
+            None => Database::default(),
+        }
+        .map_err(map_operation_error)
+        .context("open FoundationDB database")?;
+        let database = Arc::new(database);
+        super::shutdown_observation::register_database(&database)?;
+        Ok::<_, StorageError>(database)
+    };
+    Ok((
+        open()?,
+        (1..count).map(|_| open()).collect::<StorageResult<_>>()?,
+    ))
+}
+
+/// Verify the active protocol's thread without exposing the connection record.
+pub(super) async fn client_thread(database: &Database) -> StorageResult<u64> {
+    let status = database
+        .get_client_status()
+        .await
+        .map_err(map_operation_error)?;
+    let status: serde_json::Value = serde_json::from_slice(&status)
+        .map_err(|_| StorageError::internal("invalid FoundationDB client status"))?;
+    status["AvailableClients"]
+        .as_array()
+        .and_then(|clients| {
+            clients
+                .iter()
+                .find(|c| c["ProtocolVersion"] == status["ProtocolVersion"])
+        })
+        .and_then(|client| client["ThreadIndex"].as_u64())
+        .ok_or_else(|| {
+            StorageError::internal("FoundationDB did not report an active client thread")
+        })
 }

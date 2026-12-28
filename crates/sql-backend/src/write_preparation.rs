@@ -2,11 +2,11 @@
 
 use std::borrow::Cow;
 
-use storage_provider::{AcceptedUpsert, BoundPutItem, LiveItemMetadata, UpsertImage};
+use storage_provider::{BoundPutItem, LiveItemMetadata, PreparedImages, UpsertImage};
 use storage_types::{
     AttributeName, AttributeValue, BoundTableInfo, KeyAttributeType, KeyAttributes,
-    KeySchemaElement, PlannedKeyColumn, StorageError, StorageResult, TableHistoryId,
-    planned_key_columns,
+    KeySchemaElement, PlannedKeyColumn, StorageError, StorageResult, planned_key_columns,
+    try_vec_with_capacity,
 };
 
 use crate::{
@@ -17,28 +17,20 @@ use crate::{
 
 #[derive(Default)]
 pub struct SqlPreparedWrites {
-    pub(crate) primary: Vec<PreparedPrimaryWrite>,
+    pub(crate) primary: PreparedImages<PreparedPrimaryWrite>,
 }
 
 impl SqlPreparedWrites {
     pub(crate) fn try_new(engine: impl SqlLayout, items: &[&BoundPutItem]) -> StorageResult<Self> {
-        let mut prepared = Self::default();
-        prepared
-            .primary
-            .try_reserve_exact(items.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let mut primary = PreparedImages::try_with_capacity(items.len())?;
         for item in items {
-            prepared
-                .primary
-                .push(PreparedPrimaryWrite::try_new(engine, (*item).into())?);
+            primary.push(item, PreparedPrimaryWrite::try_new(engine, (*item).into())?);
         }
-        Ok(prepared)
+        Ok(Self { primary })
     }
 }
 
 pub(crate) struct PreparedPrimaryWrite {
-    history_id: TableHistoryId,
-    key: KeyAttributes,
     relation: String,
     shape: UpsertShape,
     binds: Vec<SqlValue>,
@@ -48,27 +40,15 @@ pub(crate) struct PreparedPrimaryWrite {
 
 impl PreparedPrimaryWrite {
     pub(crate) fn try_new(engine: impl SqlLayout, item: UpsertImage<'_>) -> StorageResult<Self> {
-        let image = storage_types::MaterializedItemRecord::encode(
-            item.table.history_id,
-            item.new_item,
-            item.declaration,
-        )?;
-        let history_id = item.table.history_id;
-        let key = item.key.clone();
+        let image = item.encode_record()?;
         let (relation, shape, binds, metadata_bind) = encode_primary_upsert(engine, item)?;
         Ok(Self {
-            history_id,
-            key,
             relation,
             shape,
             binds,
             metadata_bind,
             image,
         })
-    }
-
-    pub(crate) fn matches(&self, item: &AcceptedUpsert) -> bool {
-        self.history_id == item.table.history_id && self.key == item.key
     }
 
     pub(crate) fn prepare(
@@ -132,10 +112,7 @@ fn encode_primary_upsert(
         .len()
         .checked_add(item.declaration.names().len())
         .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-    let mut fields = Vec::new();
-    fields
-        .try_reserve_exact(field_count)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut fields = storage_types::try_vec_with_capacity(field_count)?;
     fields.extend(
         columns
             .iter()
@@ -149,6 +126,19 @@ fn encode_primary_upsert(
         .ok_or(storage_types::AttemptFailure::CAPACITY)?;
     let mut row = InsertRow::try_new(engine, count)?;
     let attributes = item.new_item.project_attributes(&fields)?;
+    if engine.engine() == SqlEngine::Postgres {
+        let address = crate::primary_key_layout::primary_address(item.table, item.key)?;
+        row.push(
+            crate::primary_key_layout::PRIMARY_KEY_COLUMN.into(),
+            None,
+            SqlValue::Blob(address.identity),
+        );
+        row.push(
+            crate::primary_key_layout::PARTITION_KEY_COLUMN.into(),
+            None,
+            SqlValue::Blob(address.partition),
+        );
+    }
     row.append_item_keys(&item, columns, &attributes)?;
     let metadata_bind = row.binds.len();
     for column in [
@@ -160,7 +150,7 @@ fn encode_primary_upsert(
     }
     row.append_item_payload(&item, &attributes)?;
     let physical = engine.item_table_name(item.table.history_id);
-    let (relation, shape, binds) = row.finish(engine, &physical, &table.key_schema)?;
+    let (relation, shape, binds) = row.finish(physical, &table.key_schema)?;
     Ok((relation, shape, binds, metadata_bind))
 }
 
@@ -170,18 +160,20 @@ pub(crate) fn encode_primary_delete(
     key: &KeyAttributes,
 ) -> StorageResult<PreparedDeleteRow> {
     let key_elements = KeySchemaElement::ordered(&table.info.key_schema).collect::<Vec<_>>();
-    let mut columns = Vec::new();
-    let mut numeric_columns = Vec::new();
-    let mut binds = Vec::new();
-    columns
-        .try_reserve_exact(key_elements.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-    numeric_columns
-        .try_reserve_exact(key_elements.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-    binds
-        .try_reserve_exact(key_elements.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let capacity = key_elements
+        .len()
+        .checked_add(usize::from(engine.engine() == SqlEngine::Postgres))
+        .ok_or(storage_types::AttemptFailure::CAPACITY)?;
+    let mut columns = try_vec_with_capacity(capacity)?;
+    let mut numeric_columns = try_vec_with_capacity(capacity)?;
+    let mut binds = try_vec_with_capacity(capacity)?;
+    if engine.engine() == SqlEngine::Postgres {
+        columns.push(crate::primary_key_layout::PRIMARY_KEY_COLUMN.into());
+        numeric_columns.push(false);
+        binds.push(SqlValue::Blob(
+            crate::primary_key_layout::primary_address(table, key)?.identity,
+        ));
+    }
     for element in key_elements {
         let column = AttributeName::new(&element.attribute_name);
         columns.push(column.sanitized().to_owned());
@@ -208,28 +200,18 @@ pub(crate) fn encode_primary_delete(
 struct InsertRow<L: SqlLayout> {
     engine: L,
     columns: Vec<Cow<'static, str>>,
-    key_types: Vec<Option<KeyAttributeType>>,
+    numeric_columns: Vec<bool>,
     binds: Vec<SqlValue>,
 }
 
 impl<L: SqlLayout> InsertRow<L> {
     fn try_new(engine: L, count: usize) -> StorageResult<Self> {
-        let mut row = Self {
+        Ok(Self {
             engine,
-            columns: Vec::new(),
-            key_types: Vec::new(),
-            binds: Vec::new(),
-        };
-        row.columns
-            .try_reserve_exact(count)
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        row.key_types
-            .try_reserve_exact(count)
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        row.binds
-            .try_reserve_exact(count)
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        Ok(row)
+            columns: try_vec_with_capacity(count)?,
+            numeric_columns: try_vec_with_capacity(count)?,
+            binds: try_vec_with_capacity(count)?,
+        })
     }
 
     fn append_item_keys(
@@ -294,36 +276,39 @@ impl<L: SqlLayout> InsertRow<L> {
         value: SqlValue,
     ) {
         self.columns.push(name);
-        self.key_types.push(key_type);
+        self.numeric_columns.push(
+            self.engine.engine() == SqlEngine::Postgres && key_type == Some(KeyAttributeType::N),
+        );
         self.binds.push(value);
     }
 
     fn finish(
         self,
-        engine: L,
-        physical: &str,
+        physical: String,
         key_schema: &[KeySchemaElement],
     ) -> StorageResult<(String, UpsertShape, Vec<SqlValue>)> {
-        let conflict_columns = KeySchemaElement::ordered(key_schema)
+        let mut conflict_columns = KeySchemaElement::ordered(key_schema)
             .map(|key| {
                 AttributeName::new(&key.attribute_name)
                     .sanitized()
                     .to_owned()
             })
             .collect::<Vec<_>>();
-        let numeric_columns = self
-            .key_types
-            .iter()
-            .map(|key_type| {
-                engine.engine() == SqlEngine::Postgres && *key_type == Some(KeyAttributeType::N)
-            })
-            .collect::<Vec<_>>();
-        let columns = self
-            .columns
-            .into_iter()
-            .map(Cow::into_owned)
-            .collect::<Vec<_>>();
-        let shape = UpsertShape::try_new(columns, numeric_columns, conflict_columns)?;
-        Ok((physical.to_owned(), shape, self.binds))
+        if self.engine.engine() == SqlEngine::Postgres {
+            conflict_columns = vec![crate::primary_key_layout::PRIMARY_KEY_COLUMN.into()];
+        }
+        let mut shape = UpsertShape::try_new(self.columns, self.numeric_columns, conflict_columns)?;
+        if self.engine.engine() == SqlEngine::Postgres {
+            shape = shape.with_identity_columns(
+                KeySchemaElement::ordered(key_schema)
+                    .map(|field| {
+                        AttributeName::new(&field.attribute_name)
+                            .sanitized()
+                            .to_owned()
+                    })
+                    .collect(),
+            );
+        }
+        Ok((physical, shape, self.binds))
     }
 }

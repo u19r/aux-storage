@@ -71,7 +71,11 @@ impl TableAtomicityWorkload {
             }
         };
         let clock = self.clock.as_ref().expect("simulation phase clock");
-        match read_initial_table_binding(&store, self.table_name(), clock.as_ref()).await {
+        match crate::common::retry_read(|| {
+            read_initial_table_binding(&store, self.table_name(), clock.as_ref())
+        })
+        .await
+        {
             Ok(binding) => self.table_binding = Some(binding),
             Err(error) => {
                 self.trace_invariant_error("start", storage_error_detail(&error));
@@ -676,12 +680,13 @@ pub(crate) async fn submit_index<B: kv_backend::KvBackend + 'static>(
 /// A conflict or an expired operation deadline before commit submission
 /// leaves no effects; the bounded caller schedules fresh observations.
 fn is_known_abort(error: &storage_types::StorageError) -> bool {
-    matches!(
-        error.attempt_kind(),
-        Some(
-            storage_types::AttemptKind::Conflict
-                | storage_types::AttemptKind::Unavailable
-                | storage_types::AttemptKind::Deadline
+    error.is_transaction_conflict_cancellation()
+        || matches!(
+            error.attempt_kind(),
+            Some(
+                storage_types::AttemptKind::Conflict
+                    | storage_types::AttemptKind::Unavailable
+                    | storage_types::AttemptKind::Deadline
+            )
         )
-    )
 }

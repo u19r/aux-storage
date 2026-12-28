@@ -1,6 +1,5 @@
 //! Guarded schema effects that must run after the owning transaction commits.
 
-use storage_provider::maintenance::{NativeIndexAction, NativeIndexWork};
 use storage_types::{StorageResult, TableHistoryId};
 
 use crate::{SqlAttempt as _, SqlBackend, SqlEngine, SqlLayout, SqlStatement, SqlStore, SqlValue};
@@ -16,53 +15,6 @@ pub struct SqlDdl {
 }
 
 impl SqlDdl {
-    pub(crate) fn for_index(engine: impl SqlLayout, work: NativeIndexWork) -> StorageResult<Self> {
-        let name = engine.gsi_index_name(work.table.history_id, &work.index);
-        let exists = index_exists_clause(engine, &name);
-        let (sql, guard) = match work.action {
-            NativeIndexAction::Create => {
-                let sql = crate::item_schema::render_gsi_index(
-                    engine,
-                    &work.table.info,
-                    work.table.history_id,
-                    &work.index,
-                )?;
-                let sql = if engine.engine() == SqlEngine::Postgres {
-                    sql.replacen("CREATE INDEX ", "CREATE INDEX CONCURRENTLY ", 1)
-                } else {
-                    sql
-                };
-                let guard = SqlStatement::new(
-                    format!(
-                        "SELECT EXISTS (SELECT 1 FROM {} WHERE id = {} AND table_status <> \
-                         'DELETING' AND gsi_blob = {}) AND NOT ({exists})",
-                        engine.relation_name("tables"),
-                        engine.engine().placeholder(1),
-                        engine.engine().placeholder(2)
-                    ),
-                    vec![
-                        SqlValue::Text(
-                            uuid::Uuid::from_bytes(*work.table.history_id.as_ref()).to_string(),
-                        ),
-                        crate::catalog::encode_gsi_binding(&work.table.binding)?,
-                    ],
-                );
-                (sql, guard)
-            }
-            NativeIndexAction::Drop => {
-                return Ok(Self::drop_index(engine, work.table.history_id, &work.index));
-            }
-        };
-        Ok(Self {
-            #[cfg(feature = "postgres")]
-            object: name,
-            guard,
-            statement: SqlStatement::new(sql, vec![]),
-            #[cfg(feature = "postgres")]
-            lock_timeout: None,
-        })
-    }
-
     pub(crate) fn drop_index(
         engine: impl SqlLayout,
         history: TableHistoryId,

@@ -1,7 +1,6 @@
 use http_error::HttpApiError;
 use storage::DatabaseManager;
 use storage_types::TableName;
-use stream_provider::{StreamAppendOperationId, TableAppendReconciliation};
 
 use crate::types::Response;
 
@@ -10,43 +9,13 @@ pub(crate) async fn append_table_stream_record(
     payload: serde_json::Value,
 ) -> Result<Response, HttpApiError> {
     let (table, data) = read_table_append(&payload)?;
-    let operation = match payload.get("OperationId") {
-        Some(value) => read_append_operation(value)?,
-        None => StreamAppendOperationId::fresh(),
-    };
     let id = db
-        .append_table_stream_record_for_operation(operation, &table, data.as_bytes())
+        .append_table_stream_record(&table, data.as_bytes())
         .await
         .map_err(crate::errors::dynamodb_storage_error)?;
     Ok(Response::Raw(serde_json::json!({
-        "Message": "Table stream record appended", "StreamItemId": id.to_string(), "OperationId": operation.token()
+        "Message": "Table stream record appended", "StreamItemId": id.to_string()
     })))
-}
-
-pub(crate) async fn reconcile_table_stream_record(
-    db: &DatabaseManager,
-    payload: serde_json::Value,
-) -> Result<Response, HttpApiError> {
-    let (table, data) = read_table_append(&payload)?;
-    let operation = payload
-        .get("OperationId")
-        .ok_or_else(|| {
-            HttpApiError::validation_error("OperationId is required for append reconciliation")
-        })
-        .and_then(read_append_operation)?;
-    let result = db
-        .reconcile_table_stream_record(operation, table, data.as_bytes().to_vec())
-        .await
-        .map_err(crate::errors::dynamodb_storage_error)?;
-    let response = match result {
-        TableAppendReconciliation::Durable(id) => {
-            serde_json::json!({"Outcome": "Durable", "StreamItemId": id.to_string(), "OperationId": operation.token()})
-        }
-        TableAppendReconciliation::Unresolved => {
-            serde_json::json!({"Outcome": "Unresolved", "OperationId": operation.token()})
-        }
-    };
-    Ok(Response::Raw(response))
 }
 
 fn read_table_append(
@@ -74,15 +43,4 @@ fn read_table_append(
     let target = storage_types::TableHistoryTarget::try_from((TableName::new(table), id))
         .map_err(crate::errors::dynamodb_storage_error)?;
     Ok((target, data))
-}
-
-fn read_append_operation(
-    value: &serde_json::Value,
-) -> Result<StreamAppendOperationId, HttpApiError> {
-    let token = value.as_str().ok_or_else(|| {
-        HttpApiError::validation_error("OperationId must be an append operation UUID")
-    })?;
-    StreamAppendOperationId::parse(token).map_err(|_| {
-        HttpApiError::validation_error("OperationId must be a nonzero append operation UUID")
-    })
 }

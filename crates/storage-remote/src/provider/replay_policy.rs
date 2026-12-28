@@ -33,32 +33,31 @@ pub(super) enum AfterFailure {
     CommitUnknown,
 }
 
-impl ReplayPolicy {
-    /// The table. Writes (`PutItem`, `UpdateItem`, `DeleteItem`,
-    /// `BatchWriteItem`, `TransactWriteItems` with or without a token,
-    /// `CreateTable`, `DeleteTable`, `UpdateTable`, `UpdateTimeToLive`) and any
-    /// unlisted target are `SendOnce`.
-    pub(super) fn for_target(target: &str) -> Self {
-        match target {
-            "DynamoDB_20120810.BatchGetItem"
-            | "DynamoDB_20120810.DescribeTable"
-            | "DynamoDB_20120810.DescribeTimeToLive"
-            | "DynamoDB_20120810.GetItem"
-            | "DynamoDB_20120810.GetStreamRecords"
-            | "DynamoDB_20120810.ListTables"
-            | "DynamoDB_20120810.Query"
-            | "DynamoDB_20120810.QuerySourcePage"
-            | "DynamoDB_20120810.ReadSequence"
-            | "DynamoDB_20120810.Scan"
-            | "DynamoDB_20120810.TransactGetItems"
-            | "DynamoDB_20120810.UpdateContinuousBackups"
-            | "DynamoDBStreams_20120810.DescribeStream"
-            | "DynamoDBStreams_20120810.GetRecords"
-            | "DynamoDBStreams_20120810.GetShardIterator"
-            | "DynamoDBStreams_20120810.ListStreams" => Self::Repeatable,
-            _ => Self::SendOnce,
+macro_rules! classify_dynamo_replay {
+    ($(
+        $action:ident: $target:literal,
+        $remote:ident, $manager:ident, $request:ident, $response:ident,
+        $decoder:ident, $metric:literal, $replay:ident, $admission:ident;
+    )+) => {
+        /// The table. Writes (`PutItem`, `UpdateItem`, `DeleteItem`,
+        /// `BatchWriteItem`, `TransactWriteItems` with or without a token,
+        /// `CreateTable`, `DeleteTable`, `UpdateTable`, `UpdateTimeToLive`) and any
+        /// unlisted target are `SendOnce`.
+        pub(super) fn for_target(target: &str) -> Self {
+            match target {
+                $($target => Self::$replay,)+
+                "DynamoDB_20120810.GetStreamRecords"
+                | "DynamoDB_20120810.QuerySourcePage"
+                | "DynamoDB_20120810.UpdateContinuousBackups" => Self::Repeatable,
+                _ => Self::SendOnce,
+            }
         }
-    }
+
+    };
+}
+
+impl ReplayPolicy {
+    storage_types::dynamo_operation_contract!(classify_dynamo_replay);
 
     /// Classifies one failed attempt. `attempt` carries that attempt's own
     /// dispatch status, not the status of earlier attempts.
@@ -102,6 +101,9 @@ impl RemoteInvocationError {
             | StorageEnum::RawValidation { .. }
             | StorageEnum::Unsupported { .. }
             | StorageEnum::TableNotFound { .. }
+            | StorageEnum::TableIndexInProgress
+            | StorageEnum::TableBeingCreated { .. }
+            | StorageEnum::TableBeingDeleted { .. }
             | StorageEnum::TableAlreadyExists { .. }
             | StorageEnum::AccessDenied { .. }
             | StorageEnum::Authentication { .. }

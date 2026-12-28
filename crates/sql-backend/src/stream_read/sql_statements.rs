@@ -30,8 +30,8 @@ pub(super) fn read_history_table_states(
     [
         SqlStatement::new(
             format!(
-                "SELECT id, 0, table_name, key_schema FROM {} WHERE id IN ({placeholders}) AND \
-                 table_status <> 'DELETING'",
+                "SELECT id, 0, table_name FROM {} WHERE id IN ({placeholders}) AND table_status \
+                 <> 'DELETING'",
                 engine.relation_name("tables"),
             ),
             binds(),
@@ -44,18 +44,6 @@ pub(super) fn read_history_table_states(
             binds(),
         ),
     ]
-}
-
-pub(super) fn read_rows(
-    engine: impl SqlLayout,
-    stream: &storage_types::StreamName,
-    request: &StreamReadRequest,
-) -> SqlStatement {
-    let (mut predicates, binds) = row_predicates(engine, stream, request);
-    if engine.engine() == SqlEngine::Postgres {
-        predicates.push_str(POSTGRES_VISIBLE_USER_ROW);
-    }
-    row_statement(engine, request, predicates, binds)
 }
 
 pub(super) fn read_table_history_index(
@@ -106,77 +94,59 @@ fn table_history_statement(
 fn row_predicates(
     engine: impl SqlLayout,
     stream: &StreamName,
-    request: &StreamReadRequest,
+    start: Option<(&str, StreamItemId)>,
+    through: Option<StreamItemId>,
 ) -> (String, Vec<SqlValue>) {
     let mut predicates = format!("stream_name = {}", engine.engine().placeholder(1));
     let mut binds = vec![SqlValue::Blob(stream.as_ref().to_vec())];
-    if let Some(start) = request.exclusive_start {
-        let comparison = match request.direction {
-            ReadDirection::Forward => ">",
-            ReadDirection::Backward => "<",
-        };
+    for (comparison, id) in [start, through.map(|id| ("<=", id))].into_iter().flatten() {
         predicates.push_str(&format!(
             " AND item_id {comparison} {}",
-            engine.engine().placeholder(2)
+            engine.engine().placeholder(binds.len() + 1)
         ));
-        binds.push(SqlValue::Blob(start.as_bytes().to_vec()));
+        binds.push(SqlValue::Blob(id.as_bytes().to_vec()));
+    }
+    if through.is_none() && engine.engine() == SqlEngine::Postgres {
+        predicates.push_str(POSTGRES_VISIBLE_USER_ROW);
     }
     (predicates, binds)
 }
 
-fn row_statement(
+pub(super) fn read_rows(
     engine: impl SqlLayout,
+    stream: &StreamName,
     request: &StreamReadRequest,
-    predicates: String,
-    mut binds: Vec<SqlValue>,
+    through: Option<StreamItemId>,
 ) -> SqlStatement {
-    let order = match request.direction {
-        ReadDirection::Forward => "ASC",
-        ReadDirection::Backward => "DESC",
+    let (comparison, order) = match request.direction {
+        ReadDirection::Forward => (">", "ASC"),
+        ReadDirection::Backward => ("<", "DESC"),
     };
+    let start = request.exclusive_start.map(|id| (comparison, id));
+    let (predicates, mut binds) = row_predicates(engine, stream, start, through);
     let sql = format!(
-        "SELECT item_id, row_blob FROM {relation_sys_dynamo_stream_items} WHERE {predicates} \
-         ORDER BY item_id {order} LIMIT {}",
+        "SELECT item_id, row_blob FROM {} WHERE {predicates} ORDER BY item_id {order} LIMIT {}",
+        engine.relation_name("sys_dynamo_stream_items"),
         engine.engine().placeholder(binds.len() + 1),
-        relation_sys_dynamo_stream_items = engine.relation_name("sys_dynamo_stream_items"),
     );
     binds.push(SqlValue::Integer(i64::from(request.limit.get()) + 1));
     SqlStatement::new(sql, binds)
 }
 
-pub(super) fn read_item(
-    engine: impl SqlLayout,
-    stream: &storage_types::StreamName,
-    item_id: StreamItemId,
-) -> SqlStatement {
-    let sql = crate::sql_template::sql_template!(engine,
-        "SELECT item_id, row_blob FROM " ["sys_dynamo_stream_items"], " WHERE stream_name = " {1},
-        " AND item_id = " {2};
-        postgres_suffix(true,
-            " AND item_id < (decode('58494431', 'hex') || int8send(pg_snapshot_xmin(pg_current_snapshot())::text::bigint + (SELECT transaction_offset FROM sys_system_stream_scope WHERE scope_key = 'system')))")
-    );
-    SqlStatement::new(
-        sql,
-        vec![
-            SqlValue::Blob(stream.as_ref().to_vec()),
-            SqlValue::Blob(item_id.as_bytes().to_vec()),
-        ],
-    )
-}
-
-pub(super) fn read_rows_through(
+pub(super) fn read_position(
     engine: impl SqlLayout,
     stream: &StreamName,
-    request: &StreamReadRequest,
-    through: StreamItemId,
+    target: Option<StreamItemId>,
+    through: Option<StreamItemId>,
 ) -> SqlStatement {
-    let (mut predicates, mut binds) = row_predicates(engine, stream, request);
-    predicates.push_str(&format!(
-        " AND item_id <= {}",
-        engine.engine().placeholder(binds.len() + 1)
-    ));
-    binds.push(SqlValue::Blob(through.as_bytes().to_vec()));
-    row_statement(engine, request, predicates, binds)
+    let (predicates, binds) = row_predicates(engine, stream, target.map(|id| ("=", id)), through);
+    SqlStatement::new(
+        format!(
+            "SELECT item_id FROM {} WHERE {predicates} ORDER BY item_id DESC LIMIT 1",
+            engine.relation_name("sys_dynamo_stream_items"),
+        ),
+        binds,
+    )
 }
 
 pub(super) fn read_item_through(
@@ -209,16 +179,10 @@ pub(super) fn read_history(
         .order()
         .map_err(|_| StorageEnum::HistoryUnavailable)?;
     Ok(SqlStatement::new(
-        format!(
-            "SELECT table_id, shard_id, lineage_id, offset_order, offset_text, entry_blob FROM {} \
-             WHERE shard_id = {} AND lineage_id = {} AND offset_order > {} AND offset_order <= {} \
-             ORDER BY offset_order, offset_text LIMIT {}",
-            engine.relation_name("sys_stream_entries"),
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            engine.engine().placeholder(3),
-            engine.engine().placeholder(4),
-            engine.engine().placeholder(5)
+        crate::sql_template::sql_template!(engine,
+            "SELECT table_id, shard_id, lineage_id, offset_order, offset_text, entry_blob FROM " ["sys_stream_entries"],
+            " WHERE shard_id = " {1}, " AND lineage_id = " {2}, " AND offset_order > " {3},
+            " AND offset_order <= " {4}, " ORDER BY offset_order, offset_text LIMIT " {5},
         ),
         vec![
             SqlValue::Text(read.after.shard_id().as_str().to_owned()),

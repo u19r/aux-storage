@@ -76,7 +76,7 @@ async fn given_missing_item_when_batch_and_transaction_delete_it_then_cdc_waits_
             assert_eq!(after_batch.issued_checkpoint().token(), &checkpoint);
         }
 
-        let transaction = TransactWriteItemsRequest::try_from(json!({
+        let transaction = serde_json::from_value::<TransactWriteItemsRequest>(json!({
             "TransactItems": [{"Delete": {
                 "TableName": table.as_ref(),
                 "Key": {"pk": {"S": private_key}}

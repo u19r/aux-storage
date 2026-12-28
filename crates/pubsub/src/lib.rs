@@ -48,6 +48,9 @@ mod notification_tests;
 #[cfg(all(test, feature = "sqlite"))]
 mod delivery_runner_tests;
 
+#[cfg(all(test, feature = "sqlite"))]
+mod delivery_runner_fault_tests;
+
 #[cfg(test)]
 mod delivery_scheduler_tests;
 

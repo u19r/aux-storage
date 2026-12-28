@@ -154,6 +154,11 @@ module sql_write_window_model {
     s.durable == Set(0, 1, 2) and s.settlement == "committed" and s.returnedError == "postcommit-permanent" and not(s.response or s.publication)
   val delayedReply = s.executed == 4 and s.drained == 0
   val canceledDrained = s.phase == "done" and s.canceled and s.drained == 4 and not(s.response or s.publication)
+}
+
+// Keep scripted sequences out of the transition system compiled for TLC.
+module sql_write_window {
+  import sql_write_window_model(BROKEN = "none").*
   action runServer = execute(true).then(execute(true)).then(execute(true)).then(execute(true))
   action drainAll = drain.then(drain).then(drain).then(drain)
   action complete = dispatch.then(dispatch).then(dispatch).then(dispatch).then(runServer).then(drainAll).then(settle).then(callback)
@@ -176,7 +181,7 @@ module sql_write_window_model {
     .then(runServer).expect(delayedReply and inv).then(drainAll).then(settle).then(callback)
     .then(callAgain).expect(canceledDrained and s.settlements == 1 and not(s.extraIo) and inv)
 }
-module sql_write_window { import sql_write_window_model(BROKEN = "none").* }
+module sql_write_window_verify { import sql_write_window_model(BROKEN = "none").* }
 module sql_write_window_lateCount { import sql_write_window_model(BROKEN = "lateCount").* }
 module sql_write_window_skip { import sql_write_window_model(BROKEN = "skip").* }
 module sql_write_window_ignoreError { import sql_write_window_model(BROKEN = "ignoreError").* }

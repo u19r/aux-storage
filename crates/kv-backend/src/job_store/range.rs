@@ -1,10 +1,12 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
-use bytes::Bytes;
 use scheduled_bg_jobs::store::{
     RangeDirection, RangeEntry, RangePage, RangeRequest, StoreCapabilities, StoreKey,
 };
-use storage_provider::{RawOrderedJobStoreError, job_store::finish_range_page};
+use storage_provider::{
+    RawOrderedJobStoreError,
+    job_store::{decode_job_range_entry, finish_range_page, job_range_byte_budget},
+};
 use storage_types::StorageError;
 
 use super::{DATA_PREFIX, KvRawOrderedJobStore, data_key};
@@ -12,9 +14,9 @@ use crate::{KvAttempt, KvBackend, KvEntry, KvRange, ReadProtection, range::prefi
 
 pub(super) async fn read<B: KvBackend + 'static>(
     store: &KvRawOrderedJobStore<B>,
-    request: RangeRequest,
+    request: &RangeRequest,
 ) -> Result<RangePage, RawOrderedJobStoreError> {
-    let physical = physical_range(&request, store.capabilities)?;
+    let physical = physical_range(request, store.capabilities)?;
     let page = store
         .read(move |attempt| {
             Box::pin(async move { attempt.scan(physical, ReadProtection::Snapshot).await })
@@ -24,7 +26,7 @@ pub(super) async fn read<B: KvBackend + 'static>(
         .entries
         .into_iter()
         .map(|entry| decode_entry(entry, store.capabilities.max_value_bytes().get()));
-    finish_range_page(&request, rows, page.more)
+    finish_range_page(request, rows, page.more)
 }
 
 fn physical_range(
@@ -66,13 +68,11 @@ fn physical_range(
         .get()
         .checked_add(DATA_PREFIX.len())
         .ok_or_else(rejected)?;
-    let max_bytes = request
-        .byte_limit()
-        .get()
-        .checked_add(capabilities.max_value_bytes().get())
-        .and_then(|bytes| bytes.checked_add(key_bytes))
+    let max_bytes = job_range_byte_budget(request, capabilities)?
+        .checked_add(DATA_PREFIX.len())
         .and_then(|bytes| {
-            (DATA_PREFIX.len())
+            DATA_PREFIX
+                .len()
                 .checked_mul(limit as usize)
                 .and_then(|prefixes| bytes.checked_add(prefixes))
         })
@@ -106,15 +106,5 @@ fn decode_entry(
         .key
         .strip_prefix(DATA_PREFIX)
         .ok_or(RawOrderedJobStoreError::Corrupt("scheduled job range key"))?;
-    let key = StoreKey::try_from(key)
-        .map_err(|_| RawOrderedJobStoreError::Corrupt("scheduled job range key"))?;
-    if entry.value.len() > max_value_bytes {
-        return Err(RawOrderedJobStoreError::Corrupt(
-            "scheduled job range value bytes",
-        ));
-    }
-    Ok(RangeEntry {
-        key,
-        value: Bytes::from(entry.value),
-    })
+    decode_job_range_entry(key.to_vec(), entry.value, max_value_bytes)
 }

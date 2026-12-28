@@ -12,10 +12,7 @@ use std::{
 use futures::FutureExt as _;
 use serde_json::{Value, json};
 use storage_observability_test_support::observation::observe;
-use storage_types::{
-    AttributeMap, GetItemRequest, KeyAttributes, PutItemRequest, TableName,
-    TransactWriteItemsRequest,
-};
+use storage_types::{AttributeMap, GetItemRequest, KeyAttributes, PutItemRequest, TableName};
 
 use super::test_support::{ConformanceFixtures, TestStore, assert_conformance_body};
 
@@ -134,7 +131,7 @@ fn expected_updated_item(source: &str, request: &Value, before: &Value) -> Value
             "touched",
             serde_json::from_value(json!({"S": "yes"})).unwrap(),
         );
-        item.normalize_numbers_for_write();
+        item.normalize_for_write();
         return serde_json::to_value(item).unwrap();
     }
 
@@ -253,8 +250,12 @@ async fn assert_transact_write_case(store: &TestStore, case: &Value) {
         }
     }
 
-    let parsed =
-        observe(async { TransactWriteItemsRequest::try_from(case["request"].clone()) }).await;
+    // Decode as the DynamoDB route does; the provider validates the request.
+    let parsed = observe(async {
+        let body = serde_json::to_vec(&case["request"]).unwrap();
+        storage_types::decode_transact_write_items(&body)
+    })
+    .await;
     parsed.assert_no_warning_or_error();
     parsed.assert_database_calls_exact(&[]);
     let (status, body) = match parsed.result {
@@ -302,7 +303,7 @@ async fn assert_transact_write_case(store: &TestStore, case: &Value) {
             let table = TableName::new(precondition["request"]["TableName"].as_str().unwrap());
             let after = read_item(store, table, serde_json::from_value(key).unwrap()).await;
             let mut expected: AttributeMap = serde_json::from_value(item.clone()).unwrap();
-            expected.normalize_numbers_for_write();
+            expected.normalize_for_write();
             assert_conformance_body(&after, &serde_json::to_value(expected).unwrap(), source);
         }
         return;
@@ -324,11 +325,13 @@ async fn assert_transact_write_case(store: &TestStore, case: &Value) {
         let after = read_item(store, table, action_key(name, value)).await;
         let expected = if status == 400 || name == "ConditionCheck" {
             before[index].clone()
+        } else if let Some(expected_items) = case.get("stored_items") {
+            expected_items[index].clone()
         } else if name == "Delete" {
             Value::Null
         } else if name == "Put" {
             let mut item: AttributeMap = serde_json::from_value(value["Item"].clone()).unwrap();
-            item.normalize_numbers_for_write();
+            item.normalize_for_write();
             serde_json::to_value(item).unwrap()
         } else if name == "Update" {
             expected_updated_item(source, value, &before[index])
@@ -685,4 +688,28 @@ transact_write_case!(
 transact_write_case!(
     given_several_distinct_deletes_when_transaction_runs_then_all_items_removed_match_aws,
     "local/aws-behav/check_transact_write_items_several_deletes_of_distinct_items_all_apply.json"
+);
+
+// check_transact_write_null_arithmetic_and_number_delete_cancel_whole_transaction.py
+transact_write_case!(
+    given_null_arithmetic_when_transaction_updates_then_response_and_atomic_state_match_aws,
+    "local/aws-update-types/\
+     check_transact_write_null_arithmetic_and_number_delete_cancel_whole_transaction.json#\
+     null_arithmetic"
+);
+
+// check_transact_write_null_arithmetic_and_number_delete_cancel_whole_transaction.py
+transact_write_case!(
+    given_number_delete_when_transaction_updates_then_response_and_atomic_state_match_aws,
+    "local/aws-update-types/\
+     check_transact_write_null_arithmetic_and_number_delete_cancel_whole_transaction.json#\
+     number_delete"
+);
+
+// check_transact_write_null_arithmetic_and_number_delete_cancel_whole_transaction.py
+transact_write_case!(
+    given_correct_types_when_transaction_updates_then_response_and_atomic_state_match_aws,
+    "local/aws-update-types/\
+     check_transact_write_null_arithmetic_and_number_delete_cancel_whole_transaction.json#\
+     correct_types"
 );

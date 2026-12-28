@@ -50,7 +50,7 @@ impl TableKey {
         item: &impl AttributeValueLookup,
     ) -> Result<Self, ItemKeyError> {
         let (hash_key, range_key) = keys_for_schema(key_schema, item)?;
-        Ok(Self::new(table_name, hash_key, range_key))
+        Ok(Self::new(table_name, hash_key.clone(), range_key.cloned()))
     }
 
     pub fn validate_dynamodb_key(&self) -> Result<(), StorageError> {
@@ -63,13 +63,94 @@ impl TableKey {
     }
 }
 
+/// Ordered values of a secondary index. Partition values precede sort values;
+/// their positions correspond to the index schema within each key type.
 #[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+#[serde(try_from = "IndexKeyComponents")]
+pub struct IndexKeyValues {
+    partition: Vec<AttributeValue>,
+    sort: Vec<AttributeValue>,
+}
+
+#[derive(Deserialize)]
+struct IndexKeyComponents {
+    partition: Vec<AttributeValue>,
+    sort: Vec<AttributeValue>,
+}
+
+impl TryFrom<IndexKeyComponents> for IndexKeyValues {
+    type Error = ItemKeyError;
+
+    fn try_from(components: IndexKeyComponents) -> Result<Self, Self::Error> {
+        Self::try_new(components.partition, components.sort)
+    }
+}
+
+impl IndexKeyValues {
+    pub fn try_new(
+        partition: Vec<AttributeValue>,
+        sort: Vec<AttributeValue>,
+    ) -> Result<Self, ItemKeyError> {
+        if !(1..=4).contains(&partition.len()) || sort.len() > 4 {
+            return Err(ItemKeyEnum::Validation(
+                "Index keys require one to four partition and zero to four sort values".into(),
+            )
+            .into());
+        }
+        Ok(Self { partition, sort })
+    }
+
+    pub(super) fn from_single(hash: AttributeValue, range: Option<AttributeValue>) -> Self {
+        Self {
+            partition: vec![hash],
+            sort: range.into_iter().collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn partition(&self) -> &[AttributeValue] {
+        &self.partition
+    }
+
+    #[must_use]
+    pub fn sort(&self) -> &[AttributeValue] {
+        &self.sort
+    }
+
+    pub fn from_key_schema(
+        schema: &[KeySchemaElement],
+        item: &impl AttributeValueLookup,
+    ) -> Result<Self, ItemKeyError> {
+        let mut partition = Vec::new();
+        let mut sort = Vec::new();
+        for entry in crate::schema_key_values(schema, item) {
+            let (field, value) = entry.map_err(|missing| {
+                ItemKeyEnum::Validation(format!("Missing key attribute: {}", missing.name))
+            })?;
+            match field.key_type {
+                KeyType::Hash => partition.push(value.clone()),
+                KeyType::Range => sort.push(value.clone()),
+            }
+        }
+        Self::try_new(partition, sort)
+    }
+
+    fn token_bytes(&self) -> Result<Vec<u8>, ItemKeyError> {
+        let mut bytes = Vec::new();
+        for value in self.partition.iter().chain(&self.sort) {
+            ItemKey::append_length_prefixed_key(&mut bytes, scalar_key_str(value)?.as_bytes())?;
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct IndexKey {
     pub table_name: TableName,
     pub index_id: IndexName,
-    pub hash_key: AttributeValue,
-    pub range_key: Option<AttributeValue>,
+    pub values: IndexKeyValues,
     pub table_key: TableKey,
 }
 
@@ -85,8 +166,7 @@ impl IndexKey {
         Self {
             table_name,
             index_id,
-            hash_key,
-            range_key,
+            values: IndexKeyValues::from_single(hash_key, range_key),
             table_key,
         }
     }
@@ -98,37 +178,33 @@ impl IndexKey {
         index_key_schema: &[KeySchemaElement],
         item: &impl AttributeValueLookup,
     ) -> Result<Option<Self>, ItemKeyError> {
-        let Ok((hash_key, range_key)) = keys_for_schema(index_key_schema, item) else {
-            // If the index key schema is not satisfied, return None
+        let Ok(values) = IndexKeyValues::from_key_schema(index_key_schema, item) else {
             return Ok(None);
         };
-
         let table_key = TableKey::from_key_schema(table_name.clone(), table_key_schema, item)?;
-
-        Ok(Some(Self::new(
+        Ok(Some(Self {
             table_name,
-            index_id.clone(),
-            hash_key,
-            range_key,
+            index_id: index_id.clone(),
+            values,
             table_key,
-        )))
+        }))
     }
 
     /// NOTE: Not sorted! Use for page token only
     pub fn hash_range_key_part(&self) -> Result<Vec<u8>, ItemKeyError> {
-        let mut parts = hash_range_key_part_for_values(&self.hash_key, self.range_key.as_ref())?;
+        let mut parts = self.values.token_bytes()?;
         parts.extend(self.table_key.hash_range_key_part()?);
         Ok(parts)
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct IndexKeyPrefix {
     pub table_name: TableName,
     pub index_id: IndexName,
-    pub hash_key: AttributeValue,
-    pub range_key: Option<AttributeValue>,
+    pub(crate) values: IndexKeyValues,
+    pub(crate) sort_key_count: usize,
 }
 
 impl IndexKeyPrefix {
@@ -139,17 +215,37 @@ impl IndexKeyPrefix {
         hash_key: AttributeValue,
         range_key: Option<AttributeValue>,
     ) -> Self {
+        let sort_key_count = usize::from(range_key.is_some());
         Self {
             table_name,
             index_id,
-            hash_key,
-            range_key,
+            values: IndexKeyValues::from_single(hash_key, range_key),
+            sort_key_count,
         }
+    }
+
+    pub fn try_from_values(
+        table_name: TableName,
+        index_id: IndexName,
+        values: IndexKeyValues,
+        sort_key_count: usize,
+    ) -> Result<Self, ItemKeyError> {
+        if sort_key_count > 4 || sort_key_count < values.sort.len() {
+            return Err(
+                ItemKeyEnum::Validation("Index prefix exceeds the sort schema".into()).into(),
+            );
+        }
+        Ok(Self {
+            table_name,
+            index_id,
+            values,
+            sort_key_count,
+        })
     }
 
     /// NOTE: Not sorted! Use for page token only
     pub fn hash_range_key_part(&self) -> Result<Vec<u8>, ItemKeyError> {
-        hash_range_key_part_for_values(&self.hash_key, self.range_key.as_ref())
+        self.values.token_bytes()
     }
 }
 
@@ -257,8 +353,8 @@ impl ItemKey {
     pub fn hash_key(&self) -> &AttributeValue {
         match self {
             ItemKey::Table(key) => &key.hash_key,
-            ItemKey::Index(key) => &key.hash_key,
-            ItemKey::IndexPrefix(key) => &key.hash_key,
+            ItemKey::Index(key) => &key.values.partition[0],
+            ItemKey::IndexPrefix(key) => &key.values.partition[0],
         }
     }
 
@@ -266,8 +362,8 @@ impl ItemKey {
     pub fn range_key(&self) -> Option<&AttributeValue> {
         match self {
             ItemKey::Table(key) => key.range_key.as_ref(),
-            ItemKey::Index(key) => key.range_key.as_ref(),
-            ItemKey::IndexPrefix(key) => key.range_key.as_ref(),
+            ItemKey::Index(key) => key.values.sort.first(),
+            ItemKey::IndexPrefix(key) => key.values.sort.first(),
         }
     }
 
@@ -282,7 +378,7 @@ impl ItemKey {
     /// Recover Dynamo key fields for a page boundary from its table schema.
     /// GSI boundaries carry both index and table key fields.
     pub fn key_attributes(&self, table: &StoredTableInfo) -> Result<KeyAttributes, StorageError> {
-        if self.table_name() != &table.table_name {
+        if !table.matches_table_name(self.table_name()) {
             return Err(StorageError::internal("page key belongs to another table"));
         }
         let mut attributes = KeyAttributes::new();
@@ -311,12 +407,7 @@ impl ItemKey {
                     .ok_or_else(|| {
                         StorageError::internal("page index is absent from table metadata")
                     })?;
-                insert_schema_values(
-                    &mut attributes,
-                    &schema.key_schema,
-                    &key.hash_key,
-                    key.range_key.as_ref(),
-                );
+                insert_index_schema_values(&mut attributes, &schema.key_schema, &key.values);
             }
             Self::IndexPrefix(key) => {
                 let schema = table
@@ -328,12 +419,7 @@ impl ItemKey {
                     .ok_or_else(|| {
                         StorageError::internal("page index is absent from table metadata")
                     })?;
-                insert_schema_values(
-                    &mut attributes,
-                    &schema.key_schema,
-                    &key.hash_key,
-                    key.range_key.as_ref(),
-                );
+                insert_index_schema_values(&mut attributes, &schema.key_schema, &key.values);
             }
         }
         Ok(attributes)
@@ -366,98 +452,33 @@ impl ItemKey {
         let mut keys = KeyAttributes::new();
 
         if let Some(index_name) = index_name {
-            // For GSI, expect 2-4 parts: gsi_hash, optional gsi_range,
-            // table_hash, optional table_range
-            if decoded_parts.len() < 2 || decoded_parts.len() > 4 {
-                return Err(invalid_token());
-            }
-
             let index_key_schema = table_info
                 .global_secondary_indexes
                 .as_ref()
-                .and_then(|indexes| indexes.iter().find(|i| i.index_name == *index_name))
-                .map_or(&table_info.key_schema, |idx| &idx.key_schema);
-
-            // GSI hash key (first part)
-            let gsi_hash_schema = index_key_schema
-                .iter()
-                .find(|k| k.key_type == KeyType::Hash)
-                .ok_or_else(|| {
-                    ItemKeyEnum::Validation("Missing GSI hash key schema".to_string())
-                })?;
-            let gsi_hash_string = token_part_str(&decoded_parts[0])?;
-            insert_attribute_string_to_map(
-                &mut keys,
-                gsi_hash_string,
-                gsi_hash_schema,
-                &table_info.attribute_definitions,
-            );
-
-            let mut part_index = 1;
-
-            // GSI range key (second part, if present)
-            let gsi_range_schema = index_key_schema
-                .iter()
-                .find(|k| k.key_type == KeyType::Range);
-            if let Some(gsi_range_schema) = gsi_range_schema {
-                if part_index >= decoded_parts.len() {
-                    return Err(invalid_token());
-                }
-                let gsi_range_string = token_part_str(&decoded_parts[part_index])?;
-                insert_attribute_string_to_map(
-                    &mut keys,
-                    gsi_range_string,
-                    gsi_range_schema,
-                    &table_info.attribute_definitions,
-                );
-                part_index += 1;
-            }
-
-            // Table hash key (third part)
-            if part_index >= decoded_parts.len() {
+                .and_then(|indexes| indexes.iter().find(|index| index.index_name == *index_name))
+                .map(|index| index.key_schema.as_slice())
+                .ok_or_else(invalid_token)?;
+            let fields = KeySchemaElement::ordered(index_key_schema)
+                .chain(KeySchemaElement::ordered(&table_info.key_schema));
+            if decoded_parts.len() != index_key_schema.len() + table_info.key_schema.len() {
                 return Err(invalid_token());
             }
-            let table_hash_schema = table_info
-                .key_schema
-                .iter()
-                .find(|k| k.key_type == KeyType::Hash)
-                .ok_or_else(|| {
-                    ItemKeyEnum::Validation("Missing table hash key schema".to_string())
-                })?;
-            let table_hash_string = token_part_str(&decoded_parts[part_index])?;
-            insert_attribute_string_to_map(
-                &mut keys,
-                table_hash_string,
-                table_hash_schema,
-                &table_info.attribute_definitions,
-            );
-            part_index += 1;
-
-            // Table range key (fourth part, if present)
-            let table_range_schema = table_info
-                .key_schema
-                .iter()
-                .find(|k| k.key_type == KeyType::Range);
-            if let Some(table_range_schema) = table_range_schema {
-                if part_index >= decoded_parts.len() {
-                    return Err(invalid_token());
-                }
-                let table_range_string = token_part_str(&decoded_parts[part_index])?;
+            for (field, part) in fields.zip(&decoded_parts) {
+                let value = token_part_str(part)?;
                 insert_attribute_string_to_map(
                     &mut keys,
-                    table_range_string,
-                    table_range_schema,
+                    value,
+                    field,
                     &table_info.attribute_definitions,
                 );
             }
-
-            Ok(Self::from_key_schema_for_index(
+            Self::from_key_schema_for_index(
                 table_info.table_name.clone(),
                 &table_info.key_schema,
                 index_name,
                 index_key_schema,
                 &keys,
-            )?)
+            )
         } else {
             // For table, expect 1-2 parts: hash_key, optional range_key
             if decoded_parts.is_empty() || decoded_parts.len() > 2 {
@@ -529,36 +550,7 @@ impl ItemKey {
                 return Ok(None);
             };
 
-            // For GSI, encode up to 4 parts: gsi_hash, optional gsi_range,
-            // table_hash, optional table_range
-            let mut parts = Vec::new();
-
-            // Add GSI hash key
-            let gsi_hash_string = scalar_key_str(&key.hash_key)?;
-            let gsi_hash_bytes = gsi_hash_string.as_bytes();
-            Self::append_length_prefixed_key(&mut parts, gsi_hash_bytes)?;
-
-            // Add GSI range key if present
-            if let Some(gsi_range_key) = &key.range_key {
-                let gsi_range_string = scalar_key_str(gsi_range_key)?;
-                let gsi_range_bytes = gsi_range_string.as_bytes();
-                Self::append_length_prefixed_key(&mut parts, gsi_range_bytes)?;
-            }
-
-            // Add table hash key
-            let table_hash_string = scalar_key_str(&key.table_key.hash_key)?;
-            let table_hash_bytes = table_hash_string.as_bytes();
-            Self::append_length_prefixed_key(&mut parts, table_hash_bytes)?;
-
-            // Add table range key if present
-            if let Some(table_range_key) = &key.table_key.range_key {
-                let table_range_string = scalar_key_str(table_range_key)?;
-                let table_range_bytes = table_range_string.as_bytes();
-                Self::append_length_prefixed_key(&mut parts, table_range_bytes)?;
-            }
-
-            let base64_encoded = URL_SAFE.encode(&parts);
-            Ok(Some(base64_encoded))
+            Ok(Some(URL_SAFE.encode(key.hash_range_key_part()?)))
         } else {
             let Ok(key) =
                 TableKey::from_key_schema(TableName::new(""), &table_info.key_schema, last_item)
@@ -616,10 +608,10 @@ fn token_part_str(value: &[u8]) -> Result<&str, ItemKeyError> {
     std::str::from_utf8(value).map_err(|_| invalid_token())
 }
 
-pub(crate) fn keys_for_schema(
+pub(crate) fn keys_for_schema<'a>(
     key_schema: &[KeySchemaElement],
-    item: &impl AttributeValueLookup,
-) -> Result<(AttributeValue, Option<AttributeValue>), ItemKeyError> {
+    item: &'a impl AttributeValueLookup,
+) -> Result<(&'a AttributeValue, Option<&'a AttributeValue>), ItemKeyError> {
     let mut hash_key = None;
     let mut range_key = None;
     for entry in crate::schema_key_values(key_schema, item) {
@@ -627,8 +619,8 @@ pub(crate) fn keys_for_schema(
             ItemKeyEnum::Validation(format!("Missing key attribute: {}", missing.name))
         })?;
         match element.key_type {
-            KeyType::Hash => hash_key = Some(value.clone()),
-            KeyType::Range => range_key = Some(value.clone()),
+            KeyType::Hash => hash_key = Some(value),
+            KeyType::Range => range_key = Some(value),
         }
     }
     let hash_key =
@@ -693,4 +685,22 @@ pub(crate) fn insert_attribute_string_to_map(
 
 pub(crate) fn invalid_token() -> ItemKeyError {
     ItemKeyEnum::Deserialization("Invalid next page token".to_string()).into()
+}
+
+fn insert_index_schema_values(
+    attributes: &mut KeyAttributes,
+    schema: &[KeySchemaElement],
+    values: &IndexKeyValues,
+) {
+    let mut partition = values.partition.iter();
+    let mut sort = values.sort.iter();
+    for field in schema {
+        let value = match field.key_type {
+            KeyType::Hash => partition.next(),
+            KeyType::Range => sort.next(),
+        };
+        if let Some(value) = value {
+            attributes.insert(field.attribute_name.clone(), value.clone());
+        }
+    }
 }

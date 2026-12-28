@@ -108,7 +108,7 @@ async fn run_case(store: &TestStore, case: &Value) {
         let read = serde_json::to_value(read).unwrap();
         let mut normalized_expected: AttributeMap =
             serde_json::from_value(expected_item.clone()).unwrap();
-        normalized_expected.normalize_numbers_for_write();
+        normalized_expected.normalize_for_write();
         assert_eq!(
             read["Item"],
             serde_json::to_value(normalized_expected).unwrap(),

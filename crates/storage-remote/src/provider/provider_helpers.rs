@@ -15,9 +15,10 @@ use rand::{RngExt as _, rng};
 use serde::Serialize;
 use storage_provider::{GsiIndexReadiness, RemoteTimeoutOverrides};
 use storage_types::{
-    ExclusiveStartKey, GlobalSecondaryIndex, GlobalSecondaryIndexDescription, IndexName, ItemKey,
-    KeyAttributes, QueryTableRequest, StorageError, StorageResult, StoredTableInfo,
-    TableDescription, TableName, TimestampMillis, subset_expression_attribute_names_for_expression,
+    AttemptFailure, ExclusiveStartKey, GlobalSecondaryIndex, GlobalSecondaryIndexDescription,
+    IndexName, ItemKey, KeyAttributes, NativeUnavailable, QueryTableRequest, StorageError,
+    StorageResult, StoredTableInfo, TableDescription, TableName, TimestampMillis,
+    subset_expression_attribute_names_for_expression,
 };
 
 use crate::{
@@ -131,6 +132,11 @@ pub(crate) fn build_endpoints(urls: &[String], tls: bool) -> StorageResult<Vec<E
 
 pub(crate) fn to_table_info(table: TableDescription) -> StoredTableInfo {
     StoredTableInfo {
+        dynamodb_identity: storage_types::MessagingIdentity::from_dynamodb_table_arn(
+            &table.table_arn,
+        )
+        .filter(|identity| identity != storage_types::MessagingIdentity::dynamodb_default())
+        .map(std::sync::Arc::new),
         table_name: table.table_name,
         table_status: table.table_status,
         created_at: TimestampMillis::from(table.created_at),
@@ -412,13 +418,19 @@ pub(super) fn attempt_signing(err: &SigningError) -> AttemptError {
     AttemptError::new(signing_error_to_storage_error(err), false, None, None)
 }
 
+/// No answer arrived. A lost connection is unavailable; the replay table turns
+/// it into an unknown outcome for a write that may have reached the server.
 pub(super) fn attempt_transport(err: http_request::reqwest::Error) -> AttemptError {
-    let retryable = err.is_timeout() || err.is_connect() || err.is_request();
+    let is_lost = err.is_timeout() || err.is_connect() || err.is_request();
     let err = err.without_url();
-    let message = format!("remote transport error: {err}");
+    let error = if is_lost {
+        tracing::debug!(error = %err, "remote storage connection lost");
+        AttemptFailure::Unavailable(NativeUnavailable::ConnectionLost).into()
+    } else {
+        StorageError::internal(&format!("remote transport error: {err}"))
+    };
     let dispatch_status = http_request::HttpRequestError::from(err).dispatch_status();
-    AttemptError::new(StorageError::internal(&message), retryable, None, None)
-        .with_dispatch_status(dispatch_status)
+    AttemptError::new(error, is_lost, None, None).with_dispatch_status(dispatch_status)
 }
 
 pub(super) fn extract_operation(target: &str) -> &str {

@@ -47,7 +47,13 @@ pub async fn observe_commit_boundary(
 ) -> StorageResult<()> {
     crate::writer_occupancy::exempt_wait(observer.at_commit_boundary(boundary, mode))
         .await
-        .map_err(|_| match boundary {
+        .map_err(|error| match boundary {
+            // A caller may answer a capacity rejection with smaller work.
+            CommitBoundary::BeforeCommit
+                if error.attempt_kind() == Some(storage_types::AttemptKind::Capacity) =>
+            {
+                error
+            }
             CommitBoundary::BeforeCommit => StorageError::logical_conflict(
                 "native commit was rejected by its observer before submission",
             ),

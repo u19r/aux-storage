@@ -10,33 +10,26 @@ use crate::{
 
 impl<A: KvAttempt> StreamLabelClockAttempt for KvCatalogAttempt<'_, A> {
     async fn load_stream_label_clock(&mut self) -> StorageResult<Option<TimestampMillis>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             catalog
                 .attempt
                 .get(STREAM_LABEL_CLOCK_KEY, ReadProtection::Conflict)
                 .await?
                 .map(|bytes| decode_stamp(&bytes))
                 .transpose()
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn store_stream_label_clock(&mut self, stamp: TimestampMillis) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = catalog.attempt.stage_with_primary_layouts(
-            vec![KvMutation::PutUnchunked {
-                key: STREAM_LABEL_CLOCK_KEY.to_vec(),
-                value: stamp.timestamp_millis().to_be_bytes().to_vec(),
-            }],
-            &mut catalog.primary_layouts,
-        );
-        settlement.complete(result)
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            catalog.attempt.stage_with_primary_layouts(
+                vec![KvMutation::PutUnchunked {
+                    key: STREAM_LABEL_CLOCK_KEY.to_vec(),
+                    value: stamp.timestamp_millis().to_be_bytes().to_vec(),
+                }],
+                &mut catalog.primary_layouts,
+            )
+        })
     }
 }
 

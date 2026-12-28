@@ -7,8 +7,8 @@ use serde::{
 use storage_types::{AttributeMap, AttributeValue, WireItem};
 
 const FIELDS: [&str; 18] = [
-    "pk", "sk", "ttl", "gsi1pk", "gsi1sk", "gsi2pk", "gsi2sk", "gsi3pk", "gsi3sk", "gsi4pk",
-    "gsi4sk", "gsi5pk", "gsi5sk", "indexer1", "indexer2", "indexer3", "indexer4", "indexer5",
+    "pk", "sk", "ttl", "g1p", "g1s", "g2p", "g2s", "g3p", "g3s", "g4p", "g4s", "g5p", "g5s",
+    "indexer1", "indexer2", "indexer3", "indexer4", "indexer5",
 ];
 
 struct Case {
@@ -379,8 +379,8 @@ fn given_varied_wire_items_when_extracting_selected_fields_then_match_full_decod
         );
         let scalars = wire.scalar_attributes(fields).unwrap();
         let borrowed = extract_borrowed_scalars(&wire, fields);
-        assert_eq!(borrowed, scalars);
-        let borrowed_count = borrowed
+        assert_eq!(borrowed.as_slice(), scalars.as_slice());
+        let borrowed_count = scalars
             .iter()
             .flatten()
             .filter(|value| matches!(value, Cow::Borrowed(_)))

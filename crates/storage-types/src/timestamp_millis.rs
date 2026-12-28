@@ -3,24 +3,13 @@ use std::ops::{Add, Deref, Sub};
 use jiff::{SignedDuration, Timestamp, tz::Offset};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::DurationSeconds;
 
 #[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    PartialOrd,
-    Copy,
-    Serialize,
-    Deserialize,
-    Eq,
-    Ord,
-    Hash,
-    ToSchema,
-    JsonSchema,
+    Debug, Clone, PartialEq, PartialOrd, Copy, Serialize, Deserialize, Eq, Ord, Hash, JsonSchema,
 )]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TimestampMillis(i64);
 
 impl TimestampMillis {
@@ -50,10 +39,22 @@ impl TimestampMillis {
     }
 
     #[must_use]
+    pub fn from_rfc3339(text: &str) -> Option<Self> {
+        let timestamp: Timestamp = text.parse().ok()?;
+        Some(Self(timestamp.as_millisecond()))
+    }
+
+    #[must_use]
     pub fn checked_add_signed(self, duration: SignedDuration) -> Option<Self> {
         i64::try_from(i128::from(self.0) + duration.as_millis())
             .ok()
             .map(Self::from_timestamp)
+    }
+
+    /// For durations that a caller chose and can be as large as `i64::MAX`.
+    #[must_use]
+    pub fn saturating_add_millis(self, millis: i64) -> Self {
+        Self(self.0.saturating_add(millis))
     }
 
     #[must_use]

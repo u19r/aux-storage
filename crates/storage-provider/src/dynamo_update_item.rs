@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use storage_backfill::GsiProjectionLifecycle;
 use storage_types::{
-    AttributeMap, BoundTableInfo, DynamoRequestValidate, IndexerDeclaration, KeyAttributes,
-    LogicalItemSize, ReturnValuesOldNewUpdated, StorageEnum, StorageError, StorageResult,
-    TableName, UpdateItemRequest, UpdateItemResponse, condition::CompiledCondition,
+    AttributeMap, AttributeValue, BoundTableInfo, DynamoRequestValidate, IndexerDeclaration,
+    KeyAttributes, LogicalItemSize, ReturnValuesOldNewUpdated, StorageEnum, StorageError,
+    StorageResult, TableName, UpdateItemRequest, UpdateItemResponse,
+    condition::{CompiledCondition, PathElement},
     return_values_on_condition_check_failure_all_old, validate_transact_key,
 };
 
@@ -14,8 +15,8 @@ use crate::{
     AcceptedUpsert, ItemWriteObservation, SemanticDecision,
     dynamo_put_item::ObservedWrite,
     update_logic::{
-        UpdateOperation, apply_update_operations, parse_update_expression, updated_attribute_map,
-        updated_attribute_map_borrowed,
+        UpdateOperand, UpdateOperation, apply_update_operations, parse_update_expression,
+        updated_attribute_map, updated_attribute_map_borrowed,
     },
 };
 
@@ -43,6 +44,56 @@ fn reject_key_attribute_updates(
         }
     }
     Ok(())
+}
+
+// AWS counts every SET and ADD target name and literal operand at its stored
+// size before it evaluates the condition or reads the item, so an operand the
+// update would not use still counts. REMOVE, DELETE and path operands do not.
+// See docs/evidence/dynamodb-expression-cursor-aws-probe.md.
+fn validate_update_operand_bytes(operations: &[UpdateOperation]) -> StorageResult<()> {
+    let mut bytes = 0;
+    for operation in operations {
+        bytes += match operation {
+            UpdateOperation::Remove { .. } | UpdateOperation::Delete { .. } => continue,
+            UpdateOperation::Set { value, .. }
+            | UpdateOperation::Add { value, .. }
+            | UpdateOperation::SetIfNotExists { operand: value, .. } => value_bytes(value)?,
+            UpdateOperation::SetExpression { value, .. } => operand_bytes(value)?,
+            UpdateOperation::SetListAppend {
+                operand1, operand2, ..
+            } => value_bytes(operand1)? + value_bytes(operand2)?,
+        };
+        bytes += operation
+            .field_path()
+            .elements()
+            .iter()
+            .map(|element| match element {
+                PathElement::Name(name) => name.len() as u64,
+                PathElement::Index(_) => 0,
+            })
+            .sum::<u64>();
+    }
+    // An update without literals or targets has no size to check.
+    if bytes == 0 {
+        return Ok(());
+    }
+    LogicalItemSize::validate_update_bytes(bytes)
+}
+
+fn operand_bytes(operand: &UpdateOperand) -> StorageResult<u64> {
+    match operand {
+        UpdateOperand::Path(_) => Ok(0),
+        UpdateOperand::Value(value) => value_bytes(value),
+        UpdateOperand::IfNotExists { operand, .. } => operand_bytes(operand),
+        UpdateOperand::Arithmetic { lhs, rhs, .. } => Ok(operand_bytes(lhs)? + operand_bytes(rhs)?),
+        UpdateOperand::ListAppend { operand1, operand2 } => {
+            Ok(operand_bytes(operand1)? + operand_bytes(operand2)?)
+        }
+    }
+}
+
+fn value_bytes(value: &AttributeValue) -> StorageResult<u64> {
+    LogicalItemSize::sum_attribute_bytes([("", value)])
 }
 
 impl UpdateItemShape {
@@ -80,12 +131,13 @@ impl UpdateItemShape {
                 ));
             }
         };
+        validate_update_operand_bytes(&operations)?;
         let condition = CompiledCondition::compile_write(
             request.condition_expression,
             request.expression_attribute_names,
             request.expression_attribute_values,
         )?;
-        request.key.normalize_numbers_for_write();
+        request.key.normalize_for_write();
         Ok(Self {
             table_name: request.table_name,
             key: request.key,
@@ -103,7 +155,17 @@ impl UpdateItemShape {
         self: Arc<Self>,
         table: Arc<BoundTableInfo>,
     ) -> StorageResult<BoundUpdateItem> {
+        table.require_table_created()?;
         validate_transact_key(&table.info, &self.key)?;
+        self.bind_validated_key(table)
+    }
+
+    /// Transaction members already checked this key against this table
+    /// with the transaction's key error mapping.
+    pub(crate) fn bind_validated_key(
+        self: Arc<Self>,
+        table: Arc<BoundTableInfo>,
+    ) -> StorageResult<BoundUpdateItem> {
         reject_key_attribute_updates(&table.info.key_schema, &self.operations)?;
         Ok(BoundUpdateItem {
             table,
@@ -124,14 +186,7 @@ impl BoundUpdateItem {
         self,
         observed: ItemWriteObservation,
         lifecycle: GsiProjectionLifecycle,
-    ) -> StorageResult<SemanticDecision<(AcceptedUpsert, UpdateReturnShape)>> {
-        // An if_not_exists operand too large for any item is a size error
-        // whether or not the condition would pass.
-        for operation in &self.shape.operations {
-            if let UpdateOperation::SetIfNotExists { operand, .. } = operation {
-                LogicalItemSize::try_from_updated_entries([("x", operand)])?;
-            }
-        }
+    ) -> StorageResult<SemanticDecision<(Option<AcceptedUpsert>, UpdateReturnShape)>> {
         let old = ObservedWrite::try_new(observed, &self.key)?;
         // The only decode of the old image: condition, failure item, response
         // and update base.
@@ -167,7 +222,24 @@ impl BoundUpdateItem {
             SemanticDecision::Accepted(updated) => updated,
             SemanticDecision::Rejected(error) => return Ok(SemanticDecision::Rejected(error)),
         };
-        SemanticDecision::try_from(self.accept_updated_item(old, lifecycle, updated, old_response))
+        // Removing a top-level attribute or set members from an absent item
+        // leaves it absent. Validate and evaluate first so malformed operands
+        // and document paths retain their normal errors. Empty requests and
+        // combined actions keep their existing upsert behavior.
+        if old.item.is_none()
+            && matches!(self.shape.operations.as_slice(),
+                [UpdateOperation::Remove { field } | UpdateOperation::Delete { field, .. }]
+                if field.top_level().is_some())
+        {
+            return Ok(SemanticDecision::Accepted((
+                None,
+                UpdateReturnShape { attributes: None },
+            )));
+        }
+        SemanticDecision::try_from(
+            self.accept_updated_item(old, lifecycle, updated, old_response)
+                .map(|(item, response)| (Some(item), response)),
+        )
     }
 
     fn evaluate_updated_item(
@@ -178,7 +250,7 @@ impl BoundUpdateItem {
         let result: StorageResult<(AttributeMap, LogicalItemSize, IndexerDeclaration)> = (|| {
             let mut updated = apply_update_operations(base, &self.shape.operations)?
                 .with_verified_keys(&self.key)?;
-            updated.normalize_numbers_for_write();
+            updated.normalize_for_write();
             let item_size = LogicalItemSize::try_from_updated_entries(updated.iter())?;
             let declaration = IndexerDeclaration::try_new(indexers, self.table.info.max_indexers)?;
             storage_types::validate_logical_item(&updated, &declaration)?;
@@ -206,12 +278,16 @@ impl BoundUpdateItem {
             }
             None | Some(ReturnValuesOldNewUpdated::None) => None,
         };
-        let prepared_gsi =
-            storage_backfill::PreparedGsiPut::try_new(&self.table.info, &new_item, &declaration)
-                .map_err(StorageError::for_index_key_update)?;
+        let prepared_gsi = storage_backfill::PreparedGsiPut::try_new(
+            &self.table.info,
+            new_item.shared(),
+            &declaration,
+        )
+        .map_err(StorageError::for_index_key_update)?;
         let history_route =
             crate::dynamo_write_execution::prepare_history_route(&self.table, &self.key)?;
         let accepted = AcceptedUpsert {
+            preparation_slot: None,
             history_route,
             ttl: crate::dynamo_put_item::UpsertTtlPreparation::ObservedItem,
             table: self.table,

@@ -13,21 +13,19 @@ use pubsub_provider::{
     SubscribeResponse, Subscription, SubscriptionAttributes, SubscriptionProtocol, SweepCursor,
     Topic, TopicArn, TopicName,
 };
-use queue::QueueWakeHandle;
+use queue::ReceiveWakeHandle;
 use storage_types::MessagingIdentity;
 use stream_provider::SubscriptionMessageSender;
 
 use crate::{
-    delivery_config::PubsubDeliveryConfig,
-    delivery_runner::DeliveryWake,
+    delivery_config::PubsubDeliveryConfig, delivery_runner::DeliveryWake,
     notification::PubsubNotificationSigner,
-    protocol::{PublishBatchFailure, PubsubAction, PubsubSuccess, SubscriptionView},
 };
 
 #[derive(Default)]
 pub struct PubsubManagerBuilder {
     provider: Option<Arc<dyn PubsubProvider>>,
-    queue_wake: Option<QueueWakeHandle>,
+    queue_wake: Option<ReceiveWakeHandle>,
     subscription_message_sender: Option<Arc<dyn SubscriptionMessageSender>>,
     notification_signer: Option<Arc<dyn PubsubNotificationSigner>>,
     http_client: Option<HttpClient>,
@@ -54,7 +52,7 @@ impl PubsubManagerBuilder {
     /// subscriptions need it (design 8.6); a delivery that commits into a
     /// queue wakes them.
     #[must_use]
-    pub fn queue_wake(mut self, queue_wake: QueueWakeHandle) -> Self {
+    pub fn queue_wake(mut self, queue_wake: ReceiveWakeHandle) -> Self {
         self.queue_wake = Some(queue_wake);
         self
     }
@@ -121,7 +119,7 @@ impl PubsubManagerBuilder {
 #[derive(Clone)]
 pub struct PubsubManager {
     pub(super) provider: Arc<dyn PubsubProvider>,
-    pub(super) queue_wake: Option<QueueWakeHandle>,
+    pub(super) queue_wake: Option<ReceiveWakeHandle>,
     pub(super) subscription_message_sender: Option<Arc<dyn SubscriptionMessageSender>>,
     pub(super) notification_signer: Option<Arc<dyn PubsubNotificationSigner>>,
     pub(super) http_client: Option<HttpClient>,
@@ -185,6 +183,7 @@ impl PubsubManager {
         &self,
         request: GetTopicAttributesRequest,
     ) -> PubsubResult<GetTopicAttributesResponse> {
+        self.validate_topic_region(&request.topic_arn)?;
         self.provider.get_topic_attributes(request).await
     }
 
@@ -204,21 +203,24 @@ impl PubsubManager {
         Ok(SubscribeResponse::from(&subscription))
     }
 
-    async fn subscribe_subscription(
+    pub(super) async fn subscribe_subscription(
         &self,
         request: SubscribeRequest,
     ) -> PubsubResult<Subscription> {
+        self.validate_topic_region(&request.topic_arn)?;
         if matches!(request.protocol, SubscriptionProtocol::Queue) && self.queue_wake.is_none() {
             return Err(ProtocolRejection::NotImplemented.error("sqs"));
         }
-        let subscription = Subscription::try_new(request, &self.identity)?;
-        self.provider.create_subscription(subscription).await
+        let input =
+            pubsub_provider::SubscriptionAcceptanceInput::from_request(request, &self.identity)?;
+        self.provider.create_subscription(input).await
     }
 
     pub async fn confirm_subscription(
         &self,
         request: ConfirmSubscriptionRequest,
     ) -> PubsubResult<ConfirmSubscriptionResponse> {
+        pubsub_provider::validate_token_identity(&request.token, &self.identity)?;
         self.provider.confirm_subscription(request).await
     }
 
@@ -233,6 +235,9 @@ impl PubsubManager {
         &self,
         request: ListSubscriptionsRequest,
     ) -> PubsubResult<ListSubscriptionsResponse> {
+        if let Some(topic) = &request.topic_arn {
+            self.validate_topic_region(topic)?;
+        }
         self.provider.list_subscriptions(request).await
     }
 
@@ -255,15 +260,29 @@ impl PubsubManager {
     }
 
     pub async fn publish(&self, request: PublishRequest) -> PubsubResult<PublishResponse> {
+        self.publish_with_structure(request, pubsub_provider::MessageStructure::String)
+            .await
+    }
+
+    pub async fn publish_with_structure(
+        &self,
+        request: PublishRequest,
+        structure: pubsub_provider::MessageStructure,
+    ) -> PubsubResult<PublishResponse> {
+        self.validate_topic_region(&request.topic_arn)?;
         let message_id = PubsubMessageId::new();
-        self.provider
-            .accept_publish(
+        let has_intents = self
+            .provider
+            .accept_publish_with_structure(
                 request,
                 message_id.clone(),
                 self.subscription_message_sender.is_some(),
+                structure,
             )
             .await?;
-        self.delivery_wake.notify();
+        if has_intents {
+            self.delivery_wake.notify();
+        }
         Ok(PublishResponse { message_id })
     }
 
@@ -274,21 +293,29 @@ impl PubsubManager {
         topic_arn: TopicArn,
         entries: Vec<PublishBatchEntry>,
     ) -> PubsubResult<Vec<PublishBatchResult>> {
-        let results = self
+        self.validate_topic_region(&topic_arn)?;
+        let accepted = self
             .provider
-            .accept_publish_batch(
+            .accept_publish_batch_with_outcome(
                 topic_arn,
                 entries,
                 self.subscription_message_sender.is_some(),
             )
             .await?;
-        if results
-            .iter()
-            .any(|result| matches!(result, PublishBatchResult::Successful { .. }))
-        {
+        if accepted.has_intents {
             self.delivery_wake.notify();
         }
-        Ok(results)
+        Ok(accepted.results)
+    }
+
+    fn validate_topic_region(&self, topic: &TopicArn) -> PubsubResult<()> {
+        if topic.is_in_region(&self.identity) {
+            return Ok(());
+        }
+        Err(PubsubError::validation_with_detail(
+            PubsubValidationKind::InvalidAttributeValue,
+            "TopicArn",
+        ))
     }
 
     /// The wake that publishes on this manager send.
@@ -314,10 +341,7 @@ impl PubsubManager {
         let batch = pubsub_provider::CLAIM_BATCH_LIMIT as usize;
         loop {
             let report = self.provider.materialize_publish_intents(batch).await?;
-            if let Some(error) = report.first_error {
-                return Err(error);
-            }
-            if report.chunks == 0 {
+            if report.chunks == 0 || !report.more {
                 break;
             }
         }
@@ -349,7 +373,7 @@ impl PubsubManager {
             let (local, remote) = futures_util::future::join(local, remote).await;
             if let Some(error) = local
                 .into_iter()
-                .find_map(Result::err)
+                .find_map(|pass| pass.error)
                 .or_else(|| remote.into_iter().find_map(Result::err))
             {
                 first_error.get_or_insert(error);
@@ -404,138 +428,5 @@ impl PubsubManager {
                 asks,
             })
             .await
-    }
-
-    pub async fn execute_query_action(&self, action: PubsubAction) -> PubsubResult<PubsubSuccess> {
-        match action {
-            PubsubAction::CreateTopic(request) => {
-                let topic = self.create_topic_with(request).await?;
-                Ok(PubsubSuccess::CreateTopic {
-                    topic_arn: topic.topic_arn,
-                })
-            }
-            PubsubAction::TagResource { resource_arn, tags } => {
-                self.provider
-                    .change_topic_tags(&resource_arn, tags, Vec::new())
-                    .await?;
-                Ok(PubsubSuccess::TagResource)
-            }
-            PubsubAction::UntagResource {
-                resource_arn,
-                tag_keys,
-            } => {
-                self.provider
-                    .change_topic_tags(&resource_arn, std::collections::BTreeMap::new(), tag_keys)
-                    .await?;
-                Ok(PubsubSuccess::UntagResource)
-            }
-            PubsubAction::ListTagsForResource { resource_arn } => {
-                let topic = self
-                    .provider
-                    .get_topic(&resource_arn)
-                    .await?
-                    .ok_or_else(|| {
-                        PubsubError::tagged_resource_not_found(resource_arn.to_string())
-                    })?;
-                Ok(PubsubSuccess::ListTagsForResource { tags: topic.tags })
-            }
-            PubsubAction::DeleteTopic { topic_arn } => {
-                self.delete_topic(topic_arn).await?;
-                Ok(PubsubSuccess::DeleteTopic)
-            }
-            PubsubAction::GetTopicAttributes(request) => {
-                let response = self.get_topic_attributes(request).await?;
-                Ok(PubsubSuccess::GetTopicAttributes {
-                    attributes: response.attributes,
-                })
-            }
-            PubsubAction::SetTopicAttributes(request) => {
-                self.set_topic_attributes(request).await?;
-                Ok(PubsubSuccess::SetTopicAttributes)
-            }
-            PubsubAction::ListTopics(request) => {
-                let response = self.list_topics(request).await?;
-                Ok(PubsubSuccess::ListTopics {
-                    topic_arns: response
-                        .topics
-                        .into_iter()
-                        .map(|topic| topic.topic_arn)
-                        .collect(),
-                    next_token: response.next_token,
-                })
-            }
-            PubsubAction::Subscribe {
-                request,
-                return_subscription_arn,
-            } => {
-                let subscription = self.subscribe_subscription(request).await?;
-                let subscription_arn = if return_subscription_arn {
-                    subscription.subscription_arn.to_string()
-                } else {
-                    SubscribeResponse::from(&subscription).subscription_arn
-                };
-                Ok(PubsubSuccess::Subscribe { subscription_arn })
-            }
-            PubsubAction::ConfirmSubscription(request) => {
-                let response = self.confirm_subscription(request).await?;
-                Ok(PubsubSuccess::ConfirmSubscription {
-                    subscription_arn: response.subscription_arn,
-                })
-            }
-            PubsubAction::Unsubscribe { subscription_arn } => {
-                self.unsubscribe(subscription_arn).await?;
-                Ok(PubsubSuccess::Unsubscribe)
-            }
-            PubsubAction::GetSubscriptionAttributes(request) => {
-                let response = self.get_subscription_attributes(request).await?;
-                Ok(PubsubSuccess::GetSubscriptionAttributes {
-                    attributes: response.attributes,
-                })
-            }
-            PubsubAction::SetSubscriptionAttributes(request) => {
-                self.set_subscription_attributes(request).await?;
-                Ok(PubsubSuccess::SetSubscriptionAttributes)
-            }
-            PubsubAction::ListSubscriptions(request)
-            | PubsubAction::ListSubscriptionsByTopic(request) => {
-                let by_topic = request.topic_arn.is_some();
-                let response = self.list_subscriptions(request).await?;
-                Ok(PubsubSuccess::ListSubscriptions {
-                    by_topic,
-                    subscriptions: response
-                        .subscriptions
-                        .into_iter()
-                        .map(SubscriptionView::from)
-                        .collect(),
-                    next_token: response.next_token,
-                })
-            }
-            PubsubAction::Publish(request) => {
-                let response = self.publish(request).await?;
-                Ok(PubsubSuccess::Publish {
-                    message_id: response.message_id,
-                })
-            }
-            PubsubAction::PublishBatch { topic_arn, entries } => {
-                let mut successful = Vec::new();
-                let mut failed = Vec::new();
-                for result in self.publish_batch(topic_arn, entries).await? {
-                    match result {
-                        PublishBatchResult::Successful { id, message_id } => {
-                            successful.push((id, message_id));
-                        }
-                        PublishBatchResult::Failed { id, error } => {
-                            failed.push(PublishBatchFailure {
-                                id,
-                                code: error.aws_query_error_type(),
-                                message: error.aws_query_message(),
-                                sender_fault: error.aws_query_status_code() < 500,
-                            });
-                        }
-                    }
-                }
-                Ok(PubsubSuccess::PublishBatch { successful, failed })
-            }
-        }
     }
 }

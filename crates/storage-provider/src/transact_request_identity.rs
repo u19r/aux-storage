@@ -7,8 +7,7 @@ use storage_types::{
     ReturnConsumedCapacity, StorageError, StorageResult, TransactWriteItemsRequest,
 };
 
-const REQUEST_IDENTITY_VERSION: u8 = 2;
-const JOB_REQUEST_IDENTITY_VERSION: u8 = 3;
+const REQUEST_IDENTITY_VERSION: u8 = 1;
 const PUBLIC_REQUEST_IDENTITY_BYTES: usize = 33;
 pub(crate) const REQUEST_IDENTITY_BYTES: usize = 65;
 
@@ -16,6 +15,23 @@ pub(crate) const REQUEST_IDENTITY_BYTES: usize = 65;
 pub(crate) struct TransactRequestIdentity {
     digest: [u8; 32],
     execution: Option<[u8; 32]>,
+}
+
+/// The token identity of a transaction as its caller sent it. A wrapper that
+/// rewrites the request before the provider sees it, such as with a
+/// wall-clock write time, computes this first so a retry still replays.
+#[derive(Clone)]
+pub struct CallerRequestIdentity(pub(crate) TransactRequestIdentity);
+
+impl CallerRequestIdentity {
+    /// `None`, without hashing anything, when the request has no token.
+    pub fn try_for_token(request: &TransactWriteItemsRequest) -> StorageResult<Option<Self>> {
+        request
+            .client_request_token
+            .is_some()
+            .then(|| TransactRequestIdentity::try_from_request(request).map(Self))
+            .transpose()
+    }
 }
 
 pub(crate) enum StoredRequestIdentity {
@@ -60,18 +76,16 @@ impl TransactRequestIdentity {
                     execution: None,
                 })
             }
-            Some(&JOB_REQUEST_IDENTITY_VERSION) if bytes.len() == REQUEST_IDENTITY_BYTES => {
-                Ok(Self {
-                    digest: bytes[1..PUBLIC_REQUEST_IDENTITY_BYTES]
+            Some(&REQUEST_IDENTITY_VERSION) if bytes.len() == REQUEST_IDENTITY_BYTES => Ok(Self {
+                digest: bytes[1..PUBLIC_REQUEST_IDENTITY_BYTES]
+                    .try_into()
+                    .map_err(|_| invalid_fingerprint())?,
+                execution: Some(
+                    bytes[PUBLIC_REQUEST_IDENTITY_BYTES..]
                         .try_into()
                         .map_err(|_| invalid_fingerprint())?,
-                    execution: Some(
-                        bytes[PUBLIC_REQUEST_IDENTITY_BYTES..]
-                            .try_into()
-                            .map_err(|_| invalid_fingerprint())?,
-                    ),
-                })
-            }
+                ),
+            }),
             _ => Err(invalid_fingerprint()),
         }
     }
@@ -79,7 +93,7 @@ impl TransactRequestIdentity {
     pub(crate) fn stored_bytes(&self) -> StoredRequestIdentity {
         if let Some(execution) = self.execution {
             let mut bytes = [0; REQUEST_IDENTITY_BYTES];
-            bytes[0] = JOB_REQUEST_IDENTITY_VERSION;
+            bytes[0] = REQUEST_IDENTITY_VERSION;
             bytes[1..PUBLIC_REQUEST_IDENTITY_BYTES].copy_from_slice(&self.digest);
             bytes[PUBLIC_REQUEST_IDENTITY_BYTES..].copy_from_slice(&execution);
             StoredRequestIdentity::Job(bytes)

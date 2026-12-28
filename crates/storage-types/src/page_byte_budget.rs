@@ -19,6 +19,23 @@ impl PageByteBudget {
         })
     }
 
+    /// Keep the admitted prefix and flag a continuation if any row is excluded.
+    pub fn limit_records<T>(
+        mut self,
+        rows: &mut Vec<T>,
+        more: &mut bool,
+        mut decoded_bytes: impl FnMut(&T) -> StorageResult<usize>,
+    ) -> StorageResult<()> {
+        for (index, row) in rows.iter().enumerate() {
+            if !self.admit(decoded_bytes(row)?) {
+                rows.truncate(index);
+                *more = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub fn admit(&mut self, bytes: usize) -> bool {
         if self.has_record && bytes > self.remaining {
             return false;

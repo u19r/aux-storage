@@ -13,6 +13,9 @@ pub const DYNAMODB_PROVISIONED_THROUGHPUT_EXCEEDED_MESSAGE: &str =
      global secondary indexes. To view performance metrics for provisioned throughput vs. \
      consumed throughput, open the Amazon CloudWatch console.";
 pub const DYNAMODB_REQUEST_LIMIT_EXCEEDED_MESSAGE: &str = "Throughput exceeds the current throughput limit for your account. To request a limit increase, contact AWS Support at https://aws.amazon.com/support.";
+pub const DYNAMODB_TABLE_INDEX_BUSY_MESSAGE: &str = "Attempt to change a resource which is still \
+                                                     in use: Cannot delete table while indexes \
+                                                     are being created, updated, or deleted.";
 pub const DYNAMODB_RESOURCE_IN_USE_MESSAGE: &str =
     "The resource which you are attempting to change is in use.";
 pub const DYNAMODB_RESOURCE_NOT_FOUND_MESSAGE: &str = "Requested resource not found";
@@ -53,6 +56,17 @@ pub const ENTITY_TYPE_ATTR: &str = "et";
 /// A reader may name the entity type `entity_type`; it reads the stored `et`.
 /// Nothing stores `entity_type`.
 pub const ENTITY_TYPE_NAME_ALIAS: &str = "entity_type";
+/// Every single-table entity write stores this numeric format version, and
+/// entity decode rejects any other value. Bump it only for a breaking change
+/// to a persisted entity format.
+pub const ENTITY_FORMAT_VERSION_ATTR: &str = "_fv";
+pub const ENTITY_FORMAT_VERSION: u32 = 1;
+/// DynamoDB `N` text of [`ENTITY_FORMAT_VERSION`].
+pub const ENTITY_FORMAT_VERSION_NUMBER: &str = "1";
+/// Single-table mode stamps every stored item with the 8-byte binary identity
+/// of the table it was written to, and checks the stamp on every read (see
+/// `table_stamp`).
+pub const TABLE_STAMP_ATTR: &str = "_tn";
 pub const CREATED_AT_ATTR: &str = "created_at";
 pub const UPDATED_AT_ATTR: &str = "updated_at";
 pub const EXPIRES_AT_ATTR: &str = "expires_at";
@@ -104,7 +118,7 @@ pub const READ_SEQUENCE_DEFAULT_MAX_SELECTOR_BINDINGS_PER_STEP: u32 = 16;
 pub const READ_SEQUENCE_HARD_MAX_SELECTOR_BINDINGS_PER_STEP: u32 = 64;
 pub const READ_SEQUENCE_DEFAULT_MAX_SELECTOR_PATH_DEPTH: u32 = 8;
 pub const READ_SEQUENCE_HARD_MAX_SELECTOR_PATH_DEPTH: u32 = 16;
-pub const READ_SEQUENCE_TOKEN_VERSION: u8 = 3;
+pub const READ_SEQUENCE_TOKEN_VERSION: u8 = 1;
 pub const READ_SEQUENCE_TOKEN_MAX_BYTES: usize = 64 * 1024;
 
 pub(crate) const READ_SEQUENCE_INPUT_MARKER_PREFIX: &str = "\u{1f}aux-read-sequence-input:\u{1f}";
@@ -188,6 +202,7 @@ pub(crate) const GET_SHARD_ITERATOR_FIELDS: &[&str] = &[
 pub(crate) const GET_RECORDS_FIELDS: &[&str] = &["Limit", "ShardIterator"];
 pub(crate) const GET_STREAM_RECORDS_FIELDS: &[&str] = &[
     "TableName",
+    "TableHistoryId",
     "SystemStream",
     "LastEvaluatedKey",
     "SourceScope",

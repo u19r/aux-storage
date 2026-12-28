@@ -821,3 +821,286 @@ async fn given_binary_base_and_gsi_keys_when_paged_and_mutated_then_identity_is_
     fixture.finish().await;
     outcome
 }
+
+fn incompressible_binary_bytes(length: usize, mut state: u64) -> Vec<u8> {
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn given_maximum_binary_gsi_and_base_keys_when_written_and_paged_then_full_identities_survive()
+-> anyhow::Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let fixture = TestStore::new().await;
+    let table = TableName::new("maximum-binary-index-keys");
+    let mut request = gsi_table_request("maximum-binary-index-keys");
+    for definition in &mut request.attribute_definitions {
+        definition.attribute_type = KeyAttributeType::B;
+    }
+    request.attribute_definitions.push(AttributeDefinition {
+        attribute_name: "gsi_sk".into(),
+        attribute_type: KeyAttributeType::B,
+    });
+    request.global_secondary_indexes.as_mut().unwrap()[0]
+        .key_schema
+        .push(KeySchemaElement {
+            attribute_name: "gsi_sk".into(),
+            key_type: KeyType::Range,
+        });
+    fixture.operations.create_table(request).await?;
+    let outcome = async {
+        let binary = |bytes: &[u8]| AttributeValue::B(STANDARD.encode(bytes));
+        let pk = binary(&incompressible_binary_bytes(2048, 101));
+        let mut sk = incompressible_binary_bytes(1024, 202);
+        let gpk = binary(&incompressible_binary_bytes(2048, 303));
+        let gsk = binary(&incompressible_binary_bytes(1024, 404));
+        let mut expected = Vec::new();
+        for last in [0, 255] {
+            *sk.last_mut().unwrap() = last;
+            let sk = binary(&sk);
+            let attributes = HashMap::from([
+                ("pk".into(), pk.clone()),
+                ("sk".into(), sk.clone()),
+                ("gsi_pk".into(), gpk.clone()),
+                ("gsi_sk".into(), gsk.clone()),
+            ]);
+            fixture
+                .operations
+                .put_item(PutItemRequest::new(
+                    table.clone(),
+                    WireItem::try_from(&attributes)?,
+                ))
+                .await?;
+            let key =
+                KeyAttributes::from_iter([("pk".into(), pk.clone()), ("sk".into(), sk.clone())]);
+            anyhow::ensure!(
+                fixture
+                    .operations
+                    .get_item(GetItemRequest {
+                        consistent_read: Some(true),
+                        ..GetItemRequest::new(table.clone(), key)
+                    })
+                    .await?
+                    .item
+                    .is_some()
+            );
+            expected.push(sk);
+        }
+        for forward in [true, false] {
+            let mut observed = Vec::new();
+            let mut start = None;
+            loop {
+                let response = fixture
+                    .operations
+                    .query(QueryRequest {
+                        index_name: Some(IndexName::new("TestGSI")),
+                        expression_attribute_values: Some(Into::into(HashMap::from([
+                            (":g".into(), gpk.clone()),
+                            (":s".into(), gsk.clone()),
+                        ]))),
+                        limit: Some(1),
+                        scan_index_forward: Some(forward),
+                        exclusive_start_key: start,
+                        ..QueryRequest::new(table.clone(), "gsi_pk = :g AND gsi_sk = :s".into())
+                    })
+                    .await?;
+                for item in response.items.unwrap_or_default() {
+                    observed.push(item.to_attribute_map()?.get("sk").unwrap().clone());
+                }
+                let Some(key) = response.last_evaluated_key else {
+                    break;
+                };
+                anyhow::ensure!(
+                    key.len() == 4,
+                    "index cursor must retain complete large keys"
+                );
+                start = Some(ExclusiveStartKey::Key(key));
+                anyhow::ensure!(observed.len() <= 2, "maximum key cursor repeated");
+            }
+            let mut desired = expected.clone();
+            if !forward {
+                desired.reverse();
+            }
+            anyhow::ensure!(observed == desired);
+        }
+        let mut observed = Vec::new();
+        let mut start = None;
+        loop {
+            let response = fixture
+                .operations
+                .scan(storage_types::ScanRequest {
+                    limit: Some(1),
+                    exclusive_start_key: start,
+                    ..storage_types::ScanRequest::new(table.clone())
+                })
+                .await?;
+            for item in response.items.unwrap_or_default() {
+                observed.push(item.to_attribute_map()?.get("sk").unwrap().clone());
+            }
+            let Some(key) = response.last_evaluated_key else {
+                break;
+            };
+            start = Some(ExclusiveStartKey::Key(key));
+            anyhow::ensure!(observed.len() <= 2, "maximum base key cursor repeated");
+        }
+        anyhow::ensure!(observed == expected);
+        for sk in expected {
+            fixture
+                .operations
+                .delete_item(DeleteItemRequest::new(
+                    table.clone(),
+                    KeyAttributes::from_iter([("pk".into(), pk.clone()), ("sk".into(), sk)]),
+                ))
+                .await?;
+        }
+        let response = fixture
+            .operations
+            .scan(storage_types::ScanRequest::new(table.clone()))
+            .await?;
+        anyhow::ensure!(response.items.unwrap_or_default().is_empty());
+        Ok(())
+    }
+    .await;
+    fixture.finish().await;
+    outcome
+}
+
+#[tokio::test]
+async fn given_unicode_and_nul_base_keys_shared_with_gsi_when_written_and_paged_then_strings_survive()
+-> anyhow::Result<()> {
+    let fixture = TestStore::new().await;
+    let table = TableName::new("unicode-nul-shared-keys");
+    let mut create = gsi_table_request("unicode-nul-shared-keys");
+    create
+        .attribute_definitions
+        .retain(|field| field.attribute_name != "gsi_pk");
+    create.global_secondary_indexes.as_mut().unwrap()[0].key_schema = vec![
+        KeySchemaElement {
+            attribute_name: "pk".into(),
+            key_type: KeyType::Hash,
+        },
+        KeySchemaElement {
+            attribute_name: "sk".into(),
+            key_type: KeyType::Range,
+        },
+    ];
+    fixture.operations.create_table(create).await?;
+    let outcome = async {
+        let partition = "tenant\0雪";
+        let expected = ["a\0x", "a\0y", "e\u{301}", "é", "雪", "😀"];
+        for sort in expected {
+            let attributes = HashMap::from([
+                ("pk".into(), AttributeValue::S(partition.into())),
+                ("sk".into(), AttributeValue::S(sort.into())),
+                ("payload".into(), AttributeValue::S("value\0é😀".into())),
+            ]);
+            fixture
+                .operations
+                .put_item(PutItemRequest::new(
+                    table.clone(),
+                    WireItem::try_from(&attributes)?,
+                ))
+                .await?;
+            let key = KeyAttributes::from_iter([
+                ("pk".into(), AttributeValue::S(partition.into())),
+                ("sk".into(), AttributeValue::S(sort.into())),
+            ]);
+            let result = fixture
+                .operations
+                .get_item(GetItemRequest::new(table.clone(), key))
+                .await?;
+            anyhow::ensure!(
+                result.item.unwrap().to_attribute_map()?
+                    == storage_types::AttributeMap::from(attributes)
+            );
+        }
+        for forward in [true, false] {
+            let mut observed = Vec::new();
+            let mut start = None;
+            loop {
+                let result = fixture
+                    .operations
+                    .query(QueryRequest {
+                        index_name: Some(IndexName::new("TestGSI")),
+                        expression_attribute_values: Some(Into::into(HashMap::from([(
+                            ":p".into(),
+                            AttributeValue::S(partition.into()),
+                        )]))),
+                        limit: Some(1),
+                        scan_index_forward: Some(forward),
+                        exclusive_start_key: start,
+                        ..QueryRequest::new(table.clone(), "pk = :p".into())
+                    })
+                    .await?;
+                for item in result.items.unwrap_or_default() {
+                    observed.push(item.to_attribute_map()?.get("sk").unwrap().clone());
+                }
+                let Some(key) = result.last_evaluated_key else {
+                    break;
+                };
+                anyhow::ensure!(key.len() == 2);
+                start = Some(ExclusiveStartKey::Key(key));
+                anyhow::ensure!(observed.len() <= expected.len());
+            }
+            let mut desired = expected
+                .map(|value| AttributeValue::S(value.into()))
+                .to_vec();
+            if !forward {
+                desired.reverse();
+            }
+            anyhow::ensure!(observed == desired);
+        }
+        for index_name in [None, Some(IndexName::new("TestGSI"))] {
+            let result = fixture
+                .operations
+                .query(QueryRequest {
+                    index_name,
+                    expression_attribute_values: Some(Into::into(HashMap::from([
+                        (":p".into(), AttributeValue::S(partition.into())),
+                        (":s".into(), AttributeValue::S("a\0".into())),
+                    ]))),
+                    ..QueryRequest::new(table.clone(), "pk = :p AND begins_with(sk, :s)".into())
+                })
+                .await?;
+            anyhow::ensure!(result.count == 2);
+        }
+        let mut observed = Vec::new();
+        let mut start = None;
+        loop {
+            let result = fixture
+                .operations
+                .scan(storage_types::ScanRequest {
+                    limit: Some(1),
+                    exclusive_start_key: start,
+                    ..storage_types::ScanRequest::new(table.clone())
+                })
+                .await?;
+            for item in result.items.unwrap_or_default() {
+                let attributes = item.to_attribute_map()?;
+                let Some(AttributeValue::S(sort)) = attributes.get("sk") else {
+                    anyhow::bail!("scan sort key is absent");
+                };
+                observed.push(sort.clone());
+            }
+            let Some(key) = result.last_evaluated_key else {
+                break;
+            };
+            start = Some(ExclusiveStartKey::Key(key));
+            anyhow::ensure!(observed.len() <= expected.len());
+        }
+        let mut desired = expected.map(str::to_owned).to_vec();
+        observed.sort();
+        desired.sort();
+        anyhow::ensure!(observed == desired);
+        Ok(())
+    }
+    .await;
+    fixture.finish().await;
+    outcome
+}

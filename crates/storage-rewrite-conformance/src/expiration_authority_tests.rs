@@ -177,6 +177,7 @@ async fn direct_pages(fixture: &TestStore) -> anyhow::Result<()> {
         captured_at,
     )?;
     for enabled in [false, true] {
+        fixture.advance_time(std::time::Duration::from_secs(3600));
         fixture
             .operations
             .update_time_to_live(UpdateTimeToLiveRequest {
@@ -268,6 +269,7 @@ async fn replace_active_target(fixture: &TestStore, recreate: bool) -> anyhow::R
         return Ok(3);
     }
     for enabled in [false, true] {
+        fixture.advance_time(std::time::Duration::from_secs(3600));
         fixture
             .operations
             .update_time_to_live(UpdateTimeToLiveRequest {

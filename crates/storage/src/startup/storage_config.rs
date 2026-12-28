@@ -10,94 +10,64 @@ use tokio::{net::TcpStream, time::timeout};
 use tracing::error;
 
 use super::constants::DEFAULT_DEPENDENCY_CONNECT_TIMEOUT;
-use crate::database_manager::ROUTED_DEFAULT_CONNECTION_ID;
+use crate::database_manager::{ROUTED_DEFAULT_CONNECTION_ID, validate_reserved_route_id};
 
 /// The one translation of a file backend section. A backend this build does
 /// not include is rejected when its store opens (`open_store`).
 pub fn storage_config_from_backends(backends: &config::Backends) -> StorageResult<StorageConfig> {
-    let initial_stream_lineages = backends.initial_stream_lineages;
+    let mut config = StorageConfig {
+        initial_stream_lineages: backends.initial_stream_lineages,
+        backend_type: StorageBackend::SQLite,
+        connection_string: None,
+        file_path: None,
+        sqlite: None,
+        postgres: None,
+        turso: None,
+        rocksdb: None,
+        foundationdb: None,
+        remote: None,
+    };
     if let Some(sqlite) = &backends.sqlite {
-        return Ok(StorageConfig {
-            initial_stream_lineages,
-            backend_type: StorageBackend::SQLite,
-            connection_string: Some(sqlite.db_path.clone()),
-            file_path: None,
-            sqlite: Some(SqliteSettings::default()),
-            postgres: None,
-            turso: None,
-            rocksdb: None,
-            foundationdb: None,
-            remote: None,
-        });
+        config.backend_type = StorageBackend::SQLite;
+        config.connection_string = Some(sqlite.db_path.clone());
+        config.sqlite = Some(SqliteSettings::default());
+        return Ok(config);
     }
     if let Some(turso) = &backends.turso {
-        return Ok(StorageConfig {
-            initial_stream_lineages,
-            backend_type: StorageBackend::Turso,
-            connection_string: Some(turso.db_path.clone()),
-            file_path: None,
-            sqlite: None,
-            postgres: None,
-            turso: Some(TursoSettings::default()),
-            rocksdb: None,
-            foundationdb: None,
-            remote: None,
-        });
+        config.backend_type = StorageBackend::Turso;
+        config.connection_string = Some(turso.db_path.clone());
+        config.turso = Some(TursoSettings::default());
+        return Ok(config);
     }
     if let Some(postgres) = &backends.postgres {
-        return Ok(StorageConfig {
-            initial_stream_lineages,
-            backend_type: StorageBackend::Postgres,
-            connection_string: Some(postgres.dsn.clone()),
-            file_path: None,
-            sqlite: None,
-            postgres: Some(PostgresSettings {
-                dsn: postgres.dsn.clone(),
-                max_pool_size: postgres.max_pool_size,
-                tls: postgres.tls,
-            }),
-            turso: None,
-            rocksdb: None,
-            foundationdb: None,
-            remote: None,
+        config.backend_type = StorageBackend::Postgres;
+        config.connection_string = Some(postgres.dsn.clone());
+        config.postgres = Some(PostgresSettings {
+            dsn: postgres.dsn.clone(),
+            max_pool_size: postgres.max_pool_size,
+            tls: postgres.tls,
         });
+        return Ok(config);
     }
     if let Some(rocksdb) = &backends.rocksdb {
-        return Ok(StorageConfig {
-            initial_stream_lineages,
-            backend_type: StorageBackend::RocksDB,
-            connection_string: Some(rocksdb.db_path.clone()),
-            file_path: None,
-            sqlite: None,
-            postgres: None,
-            turso: None,
-            rocksdb: Some(RocksdbSettings {
-                writer_queue_capacity: rocksdb.writer_queue_capacity,
-            }),
-            foundationdb: None,
-            remote: None,
+        config.backend_type = StorageBackend::RocksDB;
+        config.connection_string = Some(rocksdb.db_path.clone());
+        config.rocksdb = Some(RocksdbSettings {
+            writer_queue_capacity: rocksdb.writer_queue_capacity,
         });
+        return Ok(config);
     }
     if let Some(fdb) = &backends.foundationdb {
-        return Ok(StorageConfig {
-            initial_stream_lineages,
-            backend_type: StorageBackend::FoundationDb,
-            connection_string: None,
-            file_path: None,
-            sqlite: None,
-            postgres: None,
-            turso: None,
-            rocksdb: None,
-            foundationdb: Some(FoundationDbSettings {
-                transaction_byte_limit: fdb.transaction_byte_limit,
-                cluster_file: fdb.cluster_file.clone(),
-                tenant_name: fdb.tenant_name.clone(),
-                subspace_prefix: fdb.subspace_prefix.clone(),
-                cache_read_version_ms: fdb.cache_read_version_ms,
-                reply_byte_limit: fdb.reply_byte_limit,
-            }),
-            remote: None,
+        config.backend_type = StorageBackend::FoundationDb;
+        config.foundationdb = Some(FoundationDbSettings {
+            transaction_byte_limit: fdb.transaction_byte_limit,
+            cluster_file: fdb.cluster_file.clone(),
+            tenant_name: fdb.tenant_name.clone(),
+            subspace_prefix: fdb.subspace_prefix.clone(),
+            cache_read_version_ms: fdb.cache_read_version_ms,
+            reply_byte_limit: fdb.reply_byte_limit,
         });
+        return Ok(config);
     }
     if let Some(remote) = &backends.remote {
         let credentials = match remote
@@ -127,18 +97,9 @@ pub fn storage_config_from_backends(backends: &config::Backends) -> StorageResul
             timeouts,
         };
         settings.validate()?;
-        return Ok(StorageConfig {
-            initial_stream_lineages,
-            backend_type: StorageBackend::Remote,
-            connection_string: None,
-            file_path: None,
-            sqlite: None,
-            postgres: None,
-            turso: None,
-            rocksdb: None,
-            foundationdb: None,
-            remote: Some(settings),
-        });
+        config.backend_type = StorageBackend::Remote;
+        config.remote = Some(settings);
+        return Ok(config);
     }
     Err(StorageError::validation(
         "exactly one storage backend must be configured",
@@ -162,10 +123,12 @@ pub fn storage_connection_registry_from_features(
                 registry_cfg.default_connection
             )));
         }
-        return Ok(StorageConnectionRegistry {
+        let registry = StorageConnectionRegistry {
             default_connection_id: registry_cfg.default_connection.clone(),
             connections,
-        });
+        };
+        validate_reserved_route_id(&registry)?;
+        return Ok(registry);
     }
     Ok(StorageConnectionRegistry {
         default_connection_id: ROUTED_DEFAULT_CONNECTION_ID.to_owned(),

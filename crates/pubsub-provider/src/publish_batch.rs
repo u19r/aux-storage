@@ -1,27 +1,25 @@
-//! `PublishBatch` acceptance (W3 design 8, AWS run 2 A7): one Durable
-//! attempt reads the topic and its subscriptions once and writes one
-//! publication with its own snapshot generation for each valid entry. An
-//! invalid entry is a `Failed` member; a storage error fails the request.
+//! Accept valid entries against one topic revision in one durable attempt.
+//! Validation errors belong to individual entries. A storage error fails the
+//! request.
 
 use std::sync::Arc;
 
-use storage_types::StorageResult;
-
 use crate::{
-    AcceptedPublication, PublishRequest, PubsubAttempt, PubsubError, PubsubMessageId, PubsubPort,
-    PubsubResult, PubsubValidationKind, SubscriptionSnapshot, TopicArn,
-    constants::{PUBLISH_WRITE, PUBSUB_SNAPSHOT_CHUNK_SIZE},
-    publication_acceptance::{PublishAcceptanceInput, collect_subscriptions},
-    pubsub_port::read_topic,
+    PublishRequest, PubsubError, PubsubMessageId, PubsubPort, PubsubResult, PubsubValidationKind,
+    TopicArn,
+    constants::PUBLISH_WRITE,
+    publication_acceptance::{PublishAcceptanceInput, accept_publications},
 };
 
 /// One decoded entry of a `PublishBatch` request.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct PublishBatchEntry {
+    pub message_group_id: Option<String>,
+    pub message_deduplication_id: Option<String>,
     pub id: String,
     pub request: PublishRequest,
-    /// Not supported; an entry that sets it fails.
+    /// Optional SNS per-protocol message format.
     pub message_structure: Option<String>,
 }
 
@@ -41,28 +39,36 @@ pub enum PublishBatchResult {
 impl PublishBatchEntry {
     /// The checks of `Publish` for one entry, and the AWS texts for
     /// `MessageStructure`.
-    fn validate(&mut self) -> PubsubResult<()> {
-        if let Some(structure) = &self.message_structure {
-            if structure == "json"
-                && serde_json::from_str::<serde_json::Value>(&self.request.message).is_err()
-            {
-                return Err(PubsubError::validation_with_detail(
-                    PubsubValidationKind::InvalidAttributeValue,
-                    "Message Structure - JSON message body failed to parse",
-                ));
-            }
-            return Err(PubsubError::validation_with_detail(
-                PubsubValidationKind::UnsupportedAttribute,
-                "MessageStructure",
+    fn validate(&mut self) -> PubsubResult<crate::MessageStructure> {
+        if self.message_deduplication_id.is_some() {
+            return Err(PubsubError::validation(
+                PubsubValidationKind::MessageDeduplicationIdOnStandardTopic,
             ));
         }
-        self.request.validate()
+        let structure = crate::MessageStructure::parse(self.message_structure.as_deref())?;
+        structure.decode(&self.request.message)?;
+        if let Some(group) = self.message_group_id.take() {
+            self.request.message_group_id = Some(
+                queue_provider::MessageGroupId::try_from(group).map_err(|_| {
+                    PubsubError::validation(PubsubValidationKind::InvalidMessageGroupId)
+                })?,
+            );
+        }
+        self.request.validate_message()?;
+        Ok(structure)
     }
+}
+
+/// The caller wakes the delivery worker only when this commit wrote intents.
+pub struct PublishBatchAcceptance {
+    pub results: Vec<PublishBatchResult>,
+    pub has_intents: bool,
 }
 
 struct BatchInput {
     topic_arn: TopicArn,
     accepted: Vec<PublishAcceptanceInput>,
+    total_bytes: usize,
 }
 
 pub async fn accept_publish_batch_on_port<P: PubsubPort>(
@@ -70,21 +76,28 @@ pub async fn accept_publish_batch_on_port<P: PubsubPort>(
     topic_arn: TopicArn,
     entries: Vec<PublishBatchEntry>,
     custom_sender_enabled: bool,
-) -> PubsubResult<Vec<PublishBatchResult>> {
+) -> PubsubResult<PublishBatchAcceptance> {
     let accepted_at = port.now();
     let mut results = Vec::with_capacity(entries.len());
     let mut accepted = Vec::new();
+    let mut total_bytes = 0usize;
     for mut entry in entries {
         entry.request.topic_arn = topic_arn.clone();
+        total_bytes = total_bytes.saturating_add(entry.request.payload_bytes());
+        // A malformed message attribute rejects the request before any
+        // publication is stored.
+        entry.request.validate_message_attributes()?;
         match entry.validate() {
-            Ok(()) => {
+            Ok(structure) => {
                 let message_id = PubsubMessageId::new();
-                accepted.push(PublishAcceptanceInput::new(
+                let mut acceptance = PublishAcceptanceInput::new(
                     entry.request,
                     message_id.clone(),
                     accepted_at,
                     custom_sender_enabled,
-                ));
+                );
+                acceptance.message_structure = structure;
+                accepted.push(acceptance);
                 results.push(PublishBatchResult::Successful {
                     id: entry.id,
                     message_id,
@@ -99,48 +112,22 @@ pub async fn accept_publish_batch_on_port<P: PubsubPort>(
     let input = Arc::new(BatchInput {
         topic_arn,
         accepted,
+        total_bytes,
     });
-    let found = port
-        .run(PUBLISH_WRITE, Arc::clone(&input), |attempt, input, _| {
-            Box::pin(write_batch(
+    let has_intents = port
+        .run(PUBLISH_WRITE, input, |attempt, input, _| {
+            Box::pin(accept_publications(
                 attempt,
-                input.topic_arn.clone(),
-                input.accepted.clone(),
+                &input.topic_arn,
+                &input.accepted,
+                input.total_bytes,
+                PubsubValidationKind::BatchRequestTooLong,
             ))
         })
         .await
-        .map_err(PubsubError::from)?;
-    if !found {
-        return Err(PubsubError::topic_not_found(input.topic_arn.to_string()));
-    }
-    Ok(results)
-}
-
-/// Returns false when the topic does not exist; nothing is written then.
-async fn write_batch<A: PubsubAttempt>(
-    attempt: &mut A,
-    topic_arn: TopicArn,
-    accepted: Vec<PublishAcceptanceInput>,
-) -> StorageResult<bool> {
-    let Some(topic) = read_topic(attempt, &topic_arn).await? else {
-        return Ok(false);
-    };
-    let subscriptions = collect_subscriptions(attempt, topic.incarnation).await?;
-    for acceptance in accepted {
-        // Each publication has its own generation: chunks are deleted by
-        // generation, so two publications cannot share a snapshot.
-        let snapshot = SubscriptionSnapshot::with_generation(
-            topic.topic.topic_arn.clone(),
-            subscriptions.clone(),
-            PUBSUB_SNAPSHOT_CHUNK_SIZE,
-            acceptance.snapshot_generation,
-        )
-        .map_err(|_| {
-            storage_types::StorageError::internal("publish snapshot exceeds supported size")
-        })?;
-        let publication = AcceptedPublication::new(snapshot, acceptance);
-        publication.validate()?;
-        attempt.write_publication(publication).await?;
-    }
-    Ok(true)
+        .map_err(PubsubError::from)??;
+    Ok(PublishBatchAcceptance {
+        results,
+        has_intents,
+    })
 }

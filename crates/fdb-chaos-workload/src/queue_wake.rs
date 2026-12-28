@@ -1,3 +1,5 @@
+use queue::QueueSlot as _;
+
 use crate::{
     common::*,
     constants::*,
@@ -51,7 +53,7 @@ pub(crate) fn wake_queues() -> Vec<(String, u16)> {
     let mut suffix = 0_u32;
     while chosen.len() < QUEUE_WAKE_QUEUE_COUNT {
         let name = format!("FdbChaosWake{suffix}");
-        let slot = queue::QueueWakeSlot::of_queue(&name).index();
+        let slot = queue::WakeSlot::of_queue(&name).index();
         if chosen.iter().all(|(_, used)| *used != slot) {
             chosen.push((name, slot));
         }
@@ -60,7 +62,7 @@ pub(crate) fn wake_queues() -> Vec<(String, u16)> {
     chosen
 }
 
-pub(crate) struct QueueWakeWorkload {
+pub(crate) struct WakeWorkload {
     name: String,
     profile: String,
     operation_count: u64,
@@ -84,7 +86,7 @@ pub(crate) struct QueueWakeWorkload {
     clock: Option<Arc<crate::simulation_clock::SimulationClock>>,
 }
 
-impl QueueWakeWorkload {
+impl WakeWorkload {
     pub(crate) fn new(name: String, context: WorkloadContext) -> Self {
         let profile = option_or_default_string(&context, OPTION_PROFILE, "smoke");
         let operation_count = option_or_default(&context, OPTION_OPERATION_COUNT, 3_u64).max(1);
@@ -699,7 +701,7 @@ impl QueueWakeWorkload {
     }
 }
 
-impl RustWorkload for QueueWakeWorkload {
+impl RustWorkload for WakeWorkload {
     async fn setup(&mut self, db: SimDatabase) {
         self.run_simulation_phase(db, crate::simulation_clock::SimulationPhase::Setup)
             .await;

@@ -19,8 +19,9 @@ use pubsub_provider::{
 use super::{
     pubsub_contract_tests::{create_topic, queue_arn, subscribe},
     pubsub_delivery_contract_tests::claim_asks,
-    queue_claim_tests::{concurrent_backend, probed_store},
+    queue_claim_tests::concurrent_backend,
     test_support::TestStore,
+    transaction_test_support::probed_store,
 };
 
 async fn fanout(store: &TestStore, label: &str, subscriptions: usize, publishes: usize) {
@@ -50,6 +51,7 @@ async fn fanout(store: &TestStore, label: &str, subscriptions: usize, publishes:
             .pubsub_provider
             .accept_publish(
                 PublishRequest {
+                    message_group_id: None,
                     topic_arn: topic.topic_arn.clone(),
                     message: "claim".to_owned(),
                     subject: None,
@@ -133,6 +135,104 @@ async fn given_claim_held_at_commit_when_another_claims_then_it_takes_another_re
     assert_eq!(other.len(), 1);
     assert_eq!(held.len(), 1);
     assert_ne!(held[0].state.id, other[0].state.id, "disjoint records");
+    Arc::into_inner(store).unwrap().finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires STORAGE_TEST_BACKEND=foundationdb"]
+async fn given_acceptance_held_at_commit_when_settings_are_retired_and_cleaned_then_retry_uses_current_audience()
+ {
+    if TestStore::selected_backend() != "foundationdb" {
+        eprintln!("requires FoundationDB: SQL holds a topic lock until acceptance commits");
+        return;
+    }
+    let (store, probe) = probed_store().await;
+    let store = Arc::new(store);
+    let topic = create_topic(&store, "held-acceptance", HashMap::new())
+        .await
+        .unwrap();
+    let subscription = super::pubsub_delivery_contract_tests::sqs_subscription(
+        &store,
+        &topic.topic_arn,
+        "held-audience",
+        &[],
+    )
+    .await;
+    probe.hold_next_commit.store(true, Ordering::SeqCst);
+    let acceptance = {
+        let store = Arc::clone(&store);
+        let topic = topic.topic_arn.clone();
+        tokio::spawn(async move {
+            super::pubsub_delivery_contract_tests::publish(
+                &store,
+                &topic,
+                "held-publication",
+                HashMap::new(),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), probe.held.notified())
+        .await
+        .expect("acceptance did not reach its commit");
+    // FoundationDB permits the catalog edit while acceptance is held. Its
+    // protected topic read must then reject the old accepted revision.
+    let change = tokio::time::timeout(Duration::from_secs(5), async {
+        let updated = store
+            .pubsub_provider
+            .set_subscription_attributes(
+                &subscription.subscription_arn,
+                pubsub_provider::SubscriptionAttributes::parse(
+                    &HashMap::from([("RawMessageDelivery".to_owned(), "true".to_owned())]),
+                    &storage_types::MessagingIdentity::default(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        // A full native page may have a continuation even at the last row.
+        assert!(
+            store
+                .pubsub_provider
+                .sweep_retired_audiences(None, std::num::NonZeroU32::new(2).unwrap(),)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        updated
+    })
+    .await;
+    probe.release.notify_one();
+    let updated = change.expect("catalog edit and cleanup waited for held acceptance");
+    let message = tokio::time::timeout(Duration::from_secs(5), acceptance)
+        .await
+        .expect("acceptance did not retry")
+        .unwrap();
+    let report = store
+        .pubsub_provider
+        .materialize_publish_intents(1)
+        .await
+        .unwrap();
+    assert_eq!((report.records, report.more), (1, false));
+    let id = pubsub_provider::DeliveryRecordId(format!("{}:{message}", updated.subscription_arn));
+    let payload = store
+        .pubsub_provider
+        .get_delivery(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .1;
+    assert_eq!(payload.subscription, Some(updated));
+    assert_eq!(payload.message_body.as_deref(), Some("held-publication"));
+    assert_eq!(
+        store
+            .pubsub_provider
+            .materialize_publish_intents(1)
+            .await
+            .unwrap()
+            .records,
+        0
+    );
     Arc::into_inner(store).unwrap().finish().await;
 }
 

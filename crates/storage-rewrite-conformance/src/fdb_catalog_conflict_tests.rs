@@ -1,6 +1,5 @@
-//! FoundationDB catalog conflicts are per table: a schema change aborts only
-//! the attempts that depend on the changed table's catalog
-//! (`docs/plans/incomplete/fable-fdb-catalog-conflict-design.md`).
+//! A schema change in FoundationDB must abort only the transactions
+//! that depend on the affected table's catalog.
 
 use std::{
     sync::{

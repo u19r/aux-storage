@@ -1,8 +1,12 @@
+#[cfg(feature = "sqlite")]
 use std::sync::Arc;
 
-use storage_types::{StorageEnum, UpdateTableRequest};
+#[cfg(feature = "sqlite")]
+use storage_types::StorageEnum;
+use storage_types::UpdateTableRequest;
 
 use super::replica_ops::single_replica_update;
+#[cfg(feature = "sqlite")]
 use crate::database_manager::{
     DatabaseManager, DatabaseManagerRuntimeOptions, construction::single_connection_registry,
     test_database::immediate_sqlite_test_config,
@@ -59,10 +63,12 @@ fn given_two_replica_updates_or_none_then_validation() {
     assert!(single_replica_update(&none).is_err());
 }
 
+#[cfg(feature = "sqlite")]
 fn is_unavailable(error: &storage_types::StorageError) -> bool {
     matches!(error.base_error(), Some(StorageEnum::Unsupported { message }) if message.contains("not available"))
 }
 
+#[cfg(feature = "sqlite")]
 fn create_request() -> UpdateTableRequest {
     request(
         serde_json::json!({}),
@@ -70,6 +76,7 @@ fn create_request() -> UpdateTableRequest {
     )
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn given_no_regional_file_when_replica_create_then_unsupported() {
     let manager = DatabaseManager::new_for_test().await.unwrap();
@@ -81,6 +88,7 @@ async fn given_no_regional_file_when_replica_create_then_unsupported() {
     manager.shutdown_background_services().await.unwrap();
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn given_default_connection_named_primary_with_regional_file_when_replica_create_then_service_found()
  {

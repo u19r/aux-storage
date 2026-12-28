@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use storage_backfill::{GsiProjectionKey, GsiProjectionWriteBatch};
-use storage_types::{BoundTableInfo, StorageError, StorageResult, WireItem};
+use storage_types::{BoundTableInfo, StorageError, StorageResult, StoredWireItem};
 
 use super::key_layout::{entry_key, projection_suffix};
 use crate::catalog::table_id_from_history;
@@ -15,10 +15,7 @@ pub(crate) struct ProjectionChanges {
 
 impl ProjectionChanges {
     pub(crate) fn into_mutations(self) -> StorageResult<Vec<crate::KvMutation>> {
-        let mut mutations = Vec::new();
-        mutations
-            .try_reserve_exact(self.rows.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let mut mutations = storage_types::try_vec_with_capacity(self.rows.len())?;
         for (key, value) in self.rows {
             mutations.push(match value {
                 Some(value) => crate::KvMutation::Put { key, value },
@@ -40,54 +37,15 @@ pub(crate) fn prepare_gsi_writes<A: crate::KvAttempt>(
     catalog: &mut crate::catalog::KvCatalogAttempt<'_, A>,
     input: GsiWriteInput<'_>,
 ) -> StorageResult<()> {
-    let mut operation =
-        infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(catalog);
-    let catalog = operation.as_mut();
-    let result = (|| {
-        let table = input.table;
-        for (item_key, row) in bind_gsi_writes(input)? {
-            note_inline_entry(&mut catalog.primary_layouts, table, &item_key, &row.key)?;
-            row.store(&mut catalog.projection_changes)?;
+    infrastructure_provider::with_physical_record_attempt!(catalog, catalog, sync {
+        for row in bind_gsi_writes(input)? {
+            row.store(&mut catalog.projection_changes);
         }
         Ok(())
-    })();
-    operation.complete(result)
+    })
 }
 
-/// A GSI entry is a projection of its source item and is never larger than
-/// the item's primary record. When this attempt observed the source item
-/// inline (or absent), the entry at this key holds no chunks, so its put or
-/// delete needs no chunk clear.
-fn note_inline_entry(
-    layouts: &mut Vec<(Vec<u8>, bool)>,
-    table: &BoundTableInfo,
-    item_key: &storage_types::KeyAttributes,
-    entry: &[u8],
-) -> StorageResult<()> {
-    // Engines without chunks retain no layouts.
-    if layouts.is_empty() || layouts.iter().any(|(known, _)| known.as_slice() == entry) {
-        return Ok(());
-    }
-    let primary = crate::item_read::primary_item_key(
-        table_id_from_history(table.history_id)?,
-        table,
-        item_key,
-    )?;
-    if layouts
-        .iter()
-        .any(|(known, has_chunks)| *known == primary && !has_chunks)
-    {
-        layouts
-            .try_reserve(1)
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        layouts.push((entry.to_vec(), false));
-    }
-    Ok(())
-}
-
-fn bind_gsi_writes(
-    input: GsiWriteInput<'_>,
-) -> StorageResult<Vec<(storage_types::KeyAttributes, BoundGsiWrite)>> {
+fn bind_gsi_writes(input: GsiWriteInput<'_>) -> StorageResult<Vec<BoundGsiWrite>> {
     let mut rows = Vec::new();
     let writes = input.writes.into_iter();
     rows.try_reserve_exact(writes.len())
@@ -105,7 +63,7 @@ fn bind_gsi_writes(
             Some(position) => input.prepared.swap_remove(position),
             None => PreparedGsiWrite::try_new(input.table, &write.key, write.row.as_ref())?,
         };
-        rows.push((write.key.table_item_key, prepared.bind(input.table)?));
+        rows.push(prepared.bind(input.table)?);
     }
     Ok(rows)
 }
@@ -127,14 +85,11 @@ impl PreparedGsiWrite {
         let image = row
             .map(|row| {
                 let image = row.projected_image()?;
-                let declaration = storage_types::IndexerDeclaration::try_new(
-                    Vec::new(),
-                    storage_types::MaxIndexers::ZERO,
-                )?;
-                storage_types::MaterializedItemRecord::encode(
+                storage_types::MaterializedItemRecord::encode_with_prefix(
                     table.history_id,
                     &image,
-                    &declaration,
+                    &row.indexers,
+                    &[crate::constants::GSI_PROJECTION_FORMAT],
                 )
             })
             .transpose()?;
@@ -146,7 +101,7 @@ impl PreparedGsiWrite {
         })
     }
 
-    fn bind(self, table: &BoundTableInfo) -> StorageResult<BoundGsiWrite> {
+    pub(super) fn bind(self, table: &BoundTableInfo) -> StorageResult<BoundGsiWrite> {
         let index = table
             .binding
             .gsi(&self.key.index_name)
@@ -162,44 +117,31 @@ impl PreparedGsiWrite {
     }
 }
 
-struct BoundGsiWrite {
+pub(super) struct BoundGsiWrite {
     key: Vec<u8>,
     image: Option<Vec<u8>>,
 }
 
 impl BoundGsiWrite {
-    fn store(self, changes: &mut ProjectionChanges) -> StorageResult<()> {
-        let value = self.image.map(|image| {
-            let mut value = Vec::with_capacity(1 + image.len());
-            value.push(crate::constants::GSI_PROJECTION_FORMAT);
-            value.extend_from_slice(&image);
-            value
-        });
-        changes.rows.insert(self.key, value);
-        Ok(())
+    pub(super) fn store(self, changes: &mut ProjectionChanges) {
+        changes.rows.insert(self.key, self.image);
     }
-}
-
-pub(crate) struct DecodedProjection {
-    pub image: WireItem,
 }
 
 pub(super) fn decode_projection(
     table: &BoundTableInfo,
     value: &[u8],
-) -> StorageResult<DecodedProjection> {
+) -> StorageResult<StoredWireItem> {
     let (&format, image) = value
         .split_first()
         .ok_or_else(|| StorageError::internal("GSI envelope is empty"))?;
     if format != crate::constants::GSI_PROJECTION_FORMAT {
         return Err(StorageError::internal("GSI envelope format is invalid"));
     }
-    let image = storage_types::MaterializedItemRecord::decode(
+    storage_types::MaterializedItemRecord::decode(
         image,
         table.history_id,
         storage_types::MaterializedItemRecord::encoded_length_bound(),
     )?
-    .into_stored(storage_types::MaxIndexers::ZERO)?
-    .item;
-    Ok(DecodedProjection { image })
+    .into_stored(table.info.max_indexers)
 }

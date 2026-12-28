@@ -6,8 +6,11 @@
 //! order. Tables are stored once; members map to them by index instead of
 //! cloning a table schema per key. No database access.
 
+use std::sync::Arc;
+
+use smallvec::SmallVec;
 use storage_types::{
-    DynamoRequestValidate, ReturnConsumedCapacity, StorageError, StorageResult, StoredTableInfo,
+    BoundTableInfo, DynamoRequestValidate, ReturnConsumedCapacity, StorageError, StorageResult,
     TableName, TransactGetItem, TransactGetItemsRequest,
 };
 
@@ -17,47 +20,72 @@ use super::prepared::PreparedTransactGet;
 /// response names, and stable table/member ordinals.
 pub struct TransactGetPlan {
     items: Vec<TransactGetItem>,
-    tables: Vec<TableName>,
-    table_indexes: Vec<usize>,
-    /// First requested spelling per distinct table, parallel to `tables`.
-    response_tables: Vec<TableName>,
+    tables: RequestedTables,
     return_consumed_capacity: Option<ReturnConsumedCapacity>,
+}
+
+/// The common case has one canonical name and implicit ordinal zero for
+/// every member. Only a second distinct name requires a lookup table.
+enum RequestedTables {
+    Single(TableName),
+    Multiple {
+        names: Vec<TableName>,
+        indexes: Box<[usize]>,
+    },
 }
 
 impl TryFrom<TransactGetItemsRequest> for TransactGetPlan {
     type Error = StorageError;
 
     fn try_from(request: TransactGetItemsRequest) -> StorageResult<Self> {
+        Self::for_endpoint(request, None)
+    }
+}
+
+impl TransactGetPlan {
+    pub(crate) fn for_endpoint(
+        request: TransactGetItemsRequest,
+        endpoint: Option<&storage_types::MessagingIdentity>,
+    ) -> StorageResult<Self> {
         request
             .validate_for_dynamodb()
             .map_err(StorageError::raw_validation)?;
-        let mut tables = Vec::new();
-        let mut table_indexes = Vec::with_capacity(request.transact_items.len());
-        let mut response_tables = Vec::new();
-        let mut items = Vec::with_capacity(request.transact_items.len());
-        for item in request.transact_items {
-            let canonical = TableName::new(item.get.table_name.dynamodb_resource_name());
-            let table_index = match tables.iter().position(|table| table == &canonical) {
-                Some(index) => index,
+        // Validation guarantees at least one member.
+        let first = request.transact_items[0]
+            .get
+            .table_name
+            .dynamodb_resource_name();
+        let mut distinct = None;
+        for (index, item) in request.transact_items.iter().enumerate() {
+            if let Some(endpoint) = endpoint {
+                item.get
+                    .table_name
+                    .validate_transaction_region(endpoint, index + 1, "get")?;
+            }
+            let canonical = item.get.table_name.dynamodb_resource_name();
+            if canonical == first {
+                continue;
+            }
+            let (names, indexes) = distinct.get_or_insert_with(|| {
+                let names = vec![TableName::new(first), TableName::new(canonical)];
+                let indexes = vec![0; request.transact_items.len()].into_boxed_slice();
+                (names, indexes)
+            });
+            indexes[index] = match names.iter().position(|table| table.as_ref() == canonical) {
+                Some(ordinal) => ordinal,
                 None => {
-                    tables.push(canonical.clone());
-                    response_tables.push(item.get.table_name.clone());
-                    tables.len() - 1
+                    names.push(TableName::new(canonical));
+                    names.len() - 1
                 }
             };
-            table_indexes.push(table_index);
-            items.push(TransactGetItem {
-                get: storage_types::TransactGetRequest {
-                    table_name: canonical,
-                    ..item.get
-                },
-            });
         }
+        let tables = match distinct {
+            Some((names, indexes)) => RequestedTables::Multiple { names, indexes },
+            None => RequestedTables::Single(TableName::new(first)),
+        };
         Ok(Self {
-            items,
+            items: request.transact_items,
             tables,
-            table_indexes,
-            response_tables,
             return_consumed_capacity: request.return_consumed_capacity,
         })
     }
@@ -66,7 +94,10 @@ impl TryFrom<TransactGetItemsRequest> for TransactGetPlan {
 impl TransactGetPlan {
     /// Distinct requested tables in first-occurrence order.
     pub fn table_names(&self) -> &[TableName] {
-        &self.tables
+        match &self.tables {
+            RequestedTables::Single(name) => std::slice::from_ref(name),
+            RequestedTables::Multiple { names, .. } => names,
+        }
     }
 
     /// Bind one metadata result per [`TransactGetPlan::table_names`] entry,
@@ -78,69 +109,66 @@ impl TransactGetPlan {
     /// replaces.
     pub fn bind(
         &self,
-        tables: Vec<StorageResult<StoredTableInfo>>,
+        mut observations: impl ExactSizeIterator<Item = StorageResult<Arc<BoundTableInfo>>>,
     ) -> StorageResult<PreparedTransactGet<'_>> {
-        if tables.len() != self.tables.len() {
+        let names = self.table_names();
+        if observations.len() != names.len() {
             return Err(StorageError::internal(
                 "transact-get metadata carrier length must match distinct tables",
             ));
         }
-        let mut slots: Vec<Option<StorageResult<StoredTableInfo>>> =
-            tables.into_iter().map(Some).collect();
-        let mut infos: Vec<Option<StoredTableInfo>> =
-            std::iter::repeat_with(|| None).take(slots.len()).collect();
-        let mut preflights = Vec::with_capacity(self.items.len());
-        for (member, table_index) in self.items.iter().zip(&self.table_indexes) {
-            let table_info = self.resolve_member_table(&mut slots, &mut infos, *table_index)?;
-            preflights.push(
-                storage_types::preflight_transact_get_item_key_with_table_info(member, table_info)?,
-            );
+        let mut tables = SmallVec::<[_; 1]>::with_capacity(names.len());
+        // One or two validated string keys compare directly as maps. Other
+        // keys retain canonical numeric and binary equivalence.
+        let compare_directly = self.items.len() <= 2
+            && self.items.iter().all(|item| {
+                item.get
+                    .key
+                    .iter()
+                    .all(|(_, value)| matches!(value, storage_types::AttributeValue::S(_)))
+            });
+        let mut preflights = SmallVec::<[_; 2]>::with_capacity(self.items.len());
+        for (ordinal, member) in self.items.iter().enumerate() {
+            let index = self.member_table(ordinal);
+            // Indexes are assigned in first-use order. Resolve a table only at
+            // its first member so later errors cannot mask an earlier bad key.
+            if index == tables.len() {
+                let table = observations
+                    .next()
+                    .ok_or_else(|| StorageError::internal("transact-get table was not observed"))?
+                    .map_err(transact_get_table_not_found_as_resource_not_found)?;
+                if table.info.table_name != names[index] {
+                    return Err(StorageError::internal(
+                        "transact-get metadata identity must match the requested table",
+                    ));
+                }
+                tables.push(table);
+            }
+            let info = &tables[index].info;
+            if !info.matches_table_name(&member.get.table_name) {
+                return Err(StorageError::table_not_found(&member.get.table_name)
+                    .into_data_plane_table_not_found());
+            }
+            preflights.push(if compare_directly {
+                storage_types::validate_transact_get_member_key(member, info)?
+            } else {
+                storage_types::preflight_transact_get_item_key_with_table_info(member, info)?
+            });
         }
         if let Some(error) = storage_types::transaction_canceled_for_preflights(&preflights) {
             return Err(error);
         }
-        storage_types::validate_no_duplicate_transact_item_keys(&preflights)?;
-        let infos = infos
-            .into_iter()
-            .map(|info| {
-                info.ok_or_else(|| StorageError::internal("transact-get table was not observed"))
-            })
-            .collect::<StorageResult<Vec<_>>>()?;
-        Ok(PreparedTransactGet::bound(self, infos))
-    }
-
-    /// Resolve one distinct table observation on first-member encounter.
-    /// Owns the resolve-once, miss-mapping, and metadata-identity
-    /// invariants: the carrier slot is taken exactly once, a miss maps to
-    /// the public not-found contract, and a surviving observation must
-    /// match the requested canonical name.
-    fn resolve_member_table<'slots>(
-        &self,
-        slots: &mut [Option<StorageResult<StoredTableInfo>>],
-        infos: &'slots mut [Option<StoredTableInfo>],
-        table_index: usize,
-    ) -> StorageResult<&'slots StoredTableInfo> {
-        if infos[table_index].is_none() {
-            let slot = slots[table_index]
-                .take()
-                .ok_or_else(|| StorageError::internal("transact-get table resolved twice"))?;
-            match slot {
-                Err(error) => {
-                    return Err(transact_get_table_not_found_as_resource_not_found(error));
-                }
-                Ok(info) => {
-                    if info.table_name != self.tables[table_index] {
-                        return Err(StorageError::internal(
-                            "transact-get metadata identity must match the requested table",
-                        ));
-                    }
-                    infos[table_index] = Some(info);
-                }
+        if compare_directly {
+            if let [first, second] = self.items.as_slice()
+                && names.len() == 1
+                && first.get.key == second.get.key
+            {
+                return Err(storage_types::duplicate_transact_item_error());
             }
+        } else {
+            storage_types::validate_no_duplicate_transact_item_keys(&preflights)?;
         }
-        infos[table_index]
-            .as_ref()
-            .ok_or_else(|| StorageError::internal("transact-get table was not resolved"))
+        Ok(PreparedTransactGet::bound(self, tables))
     }
 
     pub(super) fn member(&self, ordinal: usize) -> &TransactGetItem {
@@ -148,13 +176,14 @@ impl TransactGetPlan {
     }
 
     pub(super) fn member_table(&self, ordinal: usize) -> usize {
-        self.table_indexes[ordinal]
+        match &self.tables {
+            RequestedTables::Single(_) => 0,
+            RequestedTables::Multiple { indexes, .. } => indexes[ordinal],
+        }
     }
 
-    /// Each distinct table's first requested spelling, in
-    /// [`TransactGetPlan::table_names`] order.
-    pub(super) fn response_table_names(&self) -> &[TableName] {
-        &self.response_tables
+    pub(super) fn response_table_names(&self) -> impl Iterator<Item = &TableName> {
+        self.items.iter().map(|item| &item.get.table_name)
     }
 
     pub(super) fn len(&self) -> usize {

@@ -5,10 +5,7 @@ use std::sync::Arc;
 
 use bg_job_store::{ScheduledJobStore, ScheduledJobStoreConfig};
 use storage_common::native_admission::{AdmittedStore, AttemptAdmission, NativeAdmissionBinding};
-use storage_provider::{
-    DynamoOperations, MaintenanceOperations, StorageStreamOperations,
-    maintenance::PartitionReconciliationSource,
-};
+use storage_provider::{DynamoOperations, MaintenanceOperations, StorageStreamOperations};
 use storage_types::{NativeAttemptCapacity, StorageResult};
 
 use super::models::MaintenanceRepositories;
@@ -19,6 +16,7 @@ use crate::{
 
 pub(crate) trait NativeStore: Send + Sync {
     fn attempt_capacity(&self) -> StorageResult<NativeAttemptCapacity>;
+    fn bind_table_stamps(&self);
     fn durability_health(&self) -> Option<storage_common::durability::DurabilityHealth>;
     fn scheduled_job_store(
         &self,
@@ -46,8 +44,8 @@ where
         + queue_provider::QueueMessageCleanupRepository
         + pubsub_provider::PubsubProvider
         + pubsub_provider::PubsubPort
+        + execution_provider::execution_port::ExecutionPort
         + queue_provider::QueuePort
-        + PartitionReconciliationSource
         + MaintenanceOperations
         + 'static,
     for<'native> <S as storage_provider::DynamoPort>::Attempt<'native>:
@@ -55,6 +53,10 @@ where
 {
     fn attempt_capacity(&self) -> StorageResult<NativeAttemptCapacity> {
         storage_common::native_admission::NativeAttemptSource::attempt_capacity(self.0.as_ref())
+    }
+
+    fn bind_table_stamps(&self) {
+        storage_common::native_admission::NativeAttemptSource::bind_table_stamps(self.0.as_ref());
     }
 
     fn durability_health(&self) -> Option<storage_common::durability::DurabilityHealth> {
@@ -75,6 +77,9 @@ where
     fn capabilities(&self, binding: &Arc<NativeAdmissionBinding>) -> NativeCapabilities {
         let store = &self.0;
         NativeCapabilities {
+            execution: Arc::new(execution_provider::execution_store::ExecutionStore::new(
+                Arc::new(store.admitted(AttemptAdmission::Foreground(Arc::clone(binding)))),
+            )),
             stream: store.clone(),
             regional: store.clone(),
             maintenance: store.clone(),
@@ -103,11 +108,10 @@ where
     fn maintenance(&self, lane: AttemptAdmission) -> MaintenanceRepositories {
         // Every maintenance job shares this one store value.
         let store = Arc::new(self.0.admitted(lane));
-        let partition = PartitionReconciliationSource::partition_reconciliation(Arc::clone(&store));
         MaintenanceRepositories {
             job_catalog: scheduled_bg_jobs::JobCatalog::new(),
             operations: store.clone(),
-            partition_reconciliation_repository: partition,
+            user_streams: store.clone(),
             queue_message_cleanup_repository: Some(store.clone()),
             pubsub_stale_subscriptions: Some(store),
         }

@@ -68,30 +68,6 @@ pub(crate) fn user_stream_sequence_key(stream_name: &StreamName) -> StorageResul
     Ok(key)
 }
 
-/// Catalog creation already initializes this physical sequence. Explicit
-/// initialization also serves callers that do not use that catalog writer.
-pub(crate) async fn initialize_user_sequence<A: KvAttempt>(
-    attempt: &mut A,
-    stream: &StreamName,
-) -> StorageResult<()> {
-    let key = user_stream_sequence_key(stream)?;
-    if attempt
-        .get_admitted(
-            &key,
-            ReadProtection::Conflict,
-            crate::KvValueAllowance::new(USER_STREAM_SEQUENCE_BYTES, USER_STREAM_SEQUENCE_BYTES),
-        )
-        .await?
-        .is_none()
-    {
-        attempt.stage(vec![KvMutation::PutUnchunked {
-            key,
-            value: 1u64.to_be_bytes().to_vec(),
-        }])?;
-    }
-    Ok(())
-}
-
 pub(crate) fn delete_user_sequence<A: KvAttempt>(
     attempt: &mut A,
     stream: &StreamName,

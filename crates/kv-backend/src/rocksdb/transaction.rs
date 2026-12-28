@@ -15,7 +15,7 @@ use super::{
     attempt::Command,
     error::{commit_error, map_operation_error},
 };
-use crate::{AttemptMode, KvMutation, KvRange, KvRangePage, ReadProtection};
+use crate::{AttemptMode, KvMutation, KvRange, KvRangePage};
 
 /// What the worker checks before it opens the native transaction and before
 /// it commits it.
@@ -87,12 +87,13 @@ impl NativeCommandExecutor<'_, '_> {
             Command::FirstKeyInRange {
                 begin,
                 end,
+                reverse,
                 protection,
                 answer,
             } => {
                 let result = self.execute_command(&answer, || {
                     protection.validate(self.mode).and_then(|()| {
-                        load_first_native_key(self.native, &begin, &end, &self.settlement)
+                        load_first_native_key(self.native, &begin, &end, reverse, &self.settlement)
                     })
                 });
                 self.reply(answer, result);
@@ -124,20 +125,50 @@ impl NativeCommandExecutor<'_, '_> {
                 answer,
             } => {
                 let result = self.execute_command(&answer, || {
-                    let mut pages = Vec::new();
-                    pages
-                        .try_reserve_exact(ranges.len())
-                        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+                    protection.validate(self.mode)?;
+                    let mut pages = storage_types::try_vec_with_capacity(ranges.len())?;
                     for range in ranges {
-                        pages.push(scan_native(
-                            self.native,
-                            range,
-                            protection,
-                            self.mode,
-                            probe.as_deref(),
-                        )?);
+                        pages.push(scan_native(self.native, range, probe.as_deref())?);
                     }
                     Ok(pages)
+                });
+                self.reply(answer, result);
+            }
+            Command::ReadWave {
+                requests,
+                answer,
+                probe,
+            } => {
+                let result = self.execute_command(&answer, || {
+                    let mut results = storage_types::try_vec_with_capacity(requests.len())?;
+                    let mut allowance =
+                        crate::KvValueAllowance::for_unqualified_values(requests.len());
+                    for request in requests {
+                        let result = match request {
+                            crate::native_read::ReadRequest::Point { key, .. } => {
+                                crate::NativeReadResult::Point(load_native_value(
+                                    self.native,
+                                    self.reads,
+                                    key,
+                                    &mut allowance,
+                                    probe.as_deref(),
+                                )?)
+                            }
+                            crate::native_read::ReadRequest::Range(range) => {
+                                // The serialized writer protects the whole
+                                // interval, including the prefix required by
+                                // RangeToFirst.
+                                crate::NativeReadResult::Range(scan_native(
+                                    self.native,
+                                    range,
+                                    probe.as_deref(),
+                                )?)
+                            }
+                        };
+                        result.observe(probe.as_deref(), &self.settlement)?;
+                        results.push(result);
+                    }
+                    Ok(results)
                 });
                 self.reply(answer, result);
             }
@@ -290,7 +321,7 @@ fn apply_changes(
         KvMutation::Delete { key } | KvMutation::DeleteUnchunked { key } => {
             native.delete(key).map_err(map_operation_error)
         }
-        KvMutation::ClearUnchunkedRange { begin, end } => {
+        KvMutation::ClearPhysicalRange { begin, end } => {
             clear_unchunked_range(native, &begin, &end)
         }
         KvMutation::DeleteRange { .. } => Err(storage_types::StorageError::internal(
@@ -311,24 +342,56 @@ fn clear_unchunked_range(
     if begin >= end {
         return Ok(());
     }
+    // A write invalidates a transaction iterator. Save only the next
+    // group of keys and resume at the first one we have not deleted.
+    const GROUP: usize = 256;
+    let mut start = begin.to_owned();
     let mut keys = Vec::new();
-    {
+    loop {
         let mut iterator = native.raw_iterator();
-        iterator.seek(begin);
-        while let Some(key) = iterator.key().filter(|key| *key < end) {
+        iterator.seek(&start);
+        while let Some(key) = iterator
+            .key()
+            .filter(|key| *key < end && keys.len() < GROUP)
+        {
             keys.push(key.to_vec());
             iterator.next();
         }
+        let next = iterator.key().filter(|key| *key < end).map(<[u8]>::to_vec);
         iterator.status().map_err(map_operation_error)?;
+        drop(iterator);
+        for key in keys.drain(..) {
+            native.delete(key).map_err(map_operation_error)?;
+        }
+        let Some(next) = next else { return Ok(()) };
+        start = next;
     }
-    keys.into_iter()
-        .try_for_each(|key| native.delete(key).map_err(map_operation_error))
+}
+
+fn seek_range(
+    iterator: &mut rocksdb::DBRawIteratorWithThreadMode<
+        '_,
+        rocksdb::Transaction<'_, OptimisticTransactionDB>,
+    >,
+    begin: &[u8],
+    end: &[u8],
+    reverse: bool,
+) {
+    if reverse {
+        iterator.seek_for_prev(end);
+        if iterator.key() == Some(end) {
+            iterator.prev();
+        }
+    } else {
+        iterator.seek(begin);
+    }
 }
 
 fn load_first_native_key(
     native: &rocksdb::Transaction<'_, OptimisticTransactionDB>,
     begin: &[u8],
     end: &[u8],
+    reverse: bool,
     settlement: &NativeAttemptSettlement,
 ) -> StorageResult<Option<Vec<u8>>> {
     if begin >= end {
@@ -338,9 +401,9 @@ fn load_first_native_key(
     let mut reads = ReadOptions::default();
     reads.set_snapshot(&snapshot);
     let mut iterator = native.raw_iterator_opt(reads);
-    iterator.seek(begin);
+    seek_range(&mut iterator, begin, end, reverse);
     iterator.status().map_err(map_operation_error)?;
-    let Some(key) = iterator.key().filter(|key| *key < end) else {
+    let Some(key) = iterator.key().filter(|key| *key >= begin && *key < end) else {
         return Ok(None);
     };
     settlement.charge_data(key.len())?;
@@ -350,11 +413,8 @@ fn load_first_native_key(
 fn scan_native(
     native: &rocksdb::Transaction<'_, OptimisticTransactionDB>,
     range: KvRange,
-    protection: ReadProtection,
-    mode: AttemptMode,
     probe: Option<&dyn crate::KvFaultProbe>,
 ) -> StorageResult<KvRangePage> {
-    protection.validate(mode)?;
     if range.begin >= range.end {
         return Ok(KvRangePage {
             entries: Vec::new(),
@@ -365,14 +425,7 @@ fn scan_native(
     let mut reads = ReadOptions::default();
     reads.set_snapshot(&snapshot);
     let mut iterator = native.raw_iterator_opt(reads);
-    if range.reverse {
-        iterator.seek_for_prev(&range.end);
-        if iterator.key() == Some(range.end.as_slice()) {
-            iterator.prev();
-        }
-    } else {
-        iterator.seek(&range.begin);
-    }
+    seek_range(&mut iterator, &range.begin, &range.end, range.reverse);
     load_native_page(&mut iterator, &range, probe)
 }
 
@@ -383,23 +436,36 @@ fn load_native_values(
     mut allowance: crate::KvValueAllowance,
     probe: Option<&dyn crate::KvFaultProbe>,
 ) -> StorageResult<Vec<Option<Vec<u8>>>> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(keys.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut values = storage_types::try_vec_with_capacity(keys.len())?;
     for key in keys {
-        let value = native
-            .get_pinned_opt(key, reads)
-            .map_err(map_operation_error)?;
-        if let Some(probe) = probe {
-            probe.observe(crate::KvNativeEvent::ReturnedData {
-                rows: usize::from(value.is_some()),
-                bytes: value.as_ref().map_or(0, |bytes| bytes.len()),
-            });
-        }
-        values.push(allowance.copy_value(value.as_ref().map(|bytes| bytes.as_ref()))?);
+        values.push(load_native_value(
+            native,
+            reads,
+            key,
+            &mut allowance,
+            probe,
+        )?);
     }
     Ok(values)
+}
+
+fn load_native_value(
+    native: &rocksdb::Transaction<'_, OptimisticTransactionDB>,
+    reads: &ReadOptions,
+    key: Vec<u8>,
+    allowance: &mut crate::KvValueAllowance,
+    probe: Option<&dyn crate::KvFaultProbe>,
+) -> StorageResult<Option<Vec<u8>>> {
+    let value = native
+        .get_pinned_opt(key, reads)
+        .map_err(map_operation_error)?;
+    if let Some(probe) = probe {
+        probe.observe(crate::KvNativeEvent::ReturnedData {
+            rows: usize::from(value.is_some()),
+            bytes: value.as_ref().map_or(0, |bytes| bytes.len()),
+        });
+    }
+    allowance.own_value(value.as_ref().map(|bytes| bytes.as_ref().into()))
 }
 
 fn load_native_page(
@@ -423,7 +489,7 @@ fn load_native_page(
         if key < range.begin.as_slice() || key >= range.end.as_slice() {
             break;
         }
-        if !buffer.append(range, key, value)? {
+        if !buffer.append(range, key, value.into())? {
             more = true;
             break;
         }

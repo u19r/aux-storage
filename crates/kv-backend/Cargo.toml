@@ -12,7 +12,7 @@ doctest = false
 [features]
 default = []
 fault-injection = ["dep:tracing", "storage-common/fault-injection"]
-foundationdb = ["dep:foundationdb", "dep:tracing"]
+foundationdb = ["dep:foundationdb", "dep:memchr", "dep:tracing"]
 simulation = ["foundationdb"]
 test-support = []
 rocksdb = ["dep:rocksdb"]
@@ -21,10 +21,12 @@ rocksdb = ["dep:rocksdb"]
 async-trait = { workspace = true }
 bg-job-store = { path = "../bg-job-store" }
 bytes = { workspace = true }
+execution-provider = { path = "../execution-provider" }
 foundationdb = { workspace = true, optional = true }
 foundationdb-tuple = { workspace = true }
 futures = { workspace = true }
 infrastructure-provider = { workspace = true }
+memchr = { workspace = true, optional = true }
 metrics-facade = { workspace = true }
 pubsub-provider = { path = "../pubsub-provider" }
 queue-provider = { path = "../queue-provider" }
@@ -44,6 +46,7 @@ tracing = { workspace = true, optional = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+execution-provider = { path = "../execution-provider", features = ["test-support"] }
 storage-provider = { path = "../storage-provider", features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

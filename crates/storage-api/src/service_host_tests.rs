@@ -108,7 +108,7 @@ async fn given_serving_sqlite_when_native_commit_wal_sync_fails_then_health_and_
     let database = Arc::new(
         DatabaseManager::from_initialized_store(
             config,
-            InitializedStore::native(store.clone()),
+            InitializedStore::initialize_native(store.clone()),
             DatabaseManagerRuntimeOptions::builder()
                 .enable_database_jobs(false)
                 .build(),
@@ -116,22 +116,30 @@ async fn given_serving_sqlite_when_native_commit_wal_sync_fails_then_health_and_
         .await
         .unwrap(),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let bind_addr = "127.0.0.1:0";
     let state = Arc::new(
-        super::service_host::prepare_app_state(
+        super::service_setup::prepare_app_state(
             database.clone(),
             &config::RootConfig::default(),
-            &address.to_string(),
+            bind_addr,
         )
         .unwrap(),
     );
     let router = crate::router::server_router(state.clone(), false);
-    let host = tokio::spawn(super::service_host::serve_listener(
-        listener,
+    use super::service_host::{ListenerSpec, ListenerTransport, bind_listeners};
+    let listeners = bind_listeners(vec![ListenerSpec {
+        address: bind_addr.parse().unwrap(),
+        transport: ListenerTransport::Tcp,
         router,
-        state.clone(),
+    }])
+    .await
+    .unwrap();
+    let address = listeners[0].address;
+    let host = tokio::spawn(super::service_host::serve(
+        listeners,
+        super::service_setup::run_services(state.clone(), None),
         Duration::from_secs(5),
+        None,
     ));
     tokio::time::timeout(Duration::from_secs(10), async {
         while !state.is_startup_ready() {
@@ -161,6 +169,11 @@ async fn given_serving_sqlite_when_native_commit_wal_sync_fails_then_health_and_
         "{}",
         response.text().await.unwrap()
     );
+    crate::dynamodb_test_support::wait_for_table_active(
+        &crate::server_router(state.clone(), false),
+        "durability",
+    )
+    .await;
     let response = send_dynamo(
         &client,
         &url,
@@ -185,12 +198,27 @@ async fn given_serving_sqlite_when_native_commit_wal_sync_fails_then_health_and_
         response.json::<Value>().await.unwrap()["Item"]["count"]["N"],
         "0"
     );
+    // The sync fault belongs to UpdateItem. Table maintenance can still commit
+    // after the table becomes active, even when scheduled jobs are disabled.
+    database.stop_database_jobs_for_test().await.unwrap();
     assert!(!health.is_stopped());
     database.check_background_services().unwrap();
     let commits_before = fault.commits.load(Ordering::SeqCst);
     let frames_before = fault.frames.load(Ordering::SeqCst);
     fault.is_armed.store(true, Ordering::SeqCst);
-    let response = send_dynamo(&client, &url, "UpdateItem", json!({"TableName":"durability","Key":{"pk":{"S":"healthy"}},"UpdateExpression":"ADD #counter :one","ExpressionAttributeNames":{"#counter":"count"},"ExpressionAttributeValues":{":one":{"N":"1"}}})).await;
+    let response = send_dynamo(
+        &client,
+        &url,
+        "UpdateItem",
+        json!({
+            "TableName": "durability",
+            "Key": {"pk": {"S": "healthy"}},
+            "UpdateExpression": "ADD #counter :one",
+            "ExpressionAttributeNames": {"#counter": "count"},
+            "ExpressionAttributeValues": {":one": {"N": "1"}}
+        }),
+    )
+    .await;
     assert_eq!(
         response.status(),
         reqwest::StatusCode::INTERNAL_SERVER_ERROR,

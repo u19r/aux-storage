@@ -1,0 +1,589 @@
+{
+  "create": {
+    "BillingMode": "PAY_PER_REQUEST",
+    "KeySchema": [
+      {
+        "AttributeName": "ContentId",
+        "KeyType": "HASH"
+      },
+      {
+        "AttributeName": "TaskId",
+        "KeyType": "RANGE"
+      }
+    ],
+    "AttributeDefinitions": [
+      {
+        "AttributeName": "ContentId",
+        "AttributeType": "S"
+      },
+      {
+        "AttributeName": "TaskId",
+        "AttributeType": "S"
+      },
+      {
+        "AttributeName": "TaskStatus",
+        "AttributeType": "S"
+      },
+      {
+        "AttributeName": "CreationTime",
+        "AttributeType": "N"
+      },
+      {
+        "AttributeName": "AssignedTo",
+        "AttributeType": "S"
+      },
+      {
+        "AttributeName": "Priority",
+        "AttributeType": "S"
+      }
+    ],
+    "GlobalSecondaryIndexes": [
+      {
+        "IndexName": "TaskStatus_CreationTime",
+        "KeySchema": [
+          {
+            "AttributeName": "TaskStatus",
+            "KeyType": "HASH"
+          },
+          {
+            "AttributeName": "CreationTime",
+            "KeyType": "RANGE"
+          }
+        ],
+        "Projection": {
+          "ProjectionType": "ALL"
+        }
+      },
+      {
+        "IndexName": "TaskId",
+        "KeySchema": [
+          {
+            "AttributeName": "TaskId",
+            "KeyType": "HASH"
+          }
+        ],
+        "Projection": {
+          "ProjectionType": "ALL"
+        }
+      },
+      {
+        "IndexName": "CreationTime",
+        "KeySchema": [
+          {
+            "AttributeName": "CreationTime",
+            "KeyType": "HASH"
+          }
+        ],
+        "Projection": {
+          "ProjectionType": "ALL"
+        }
+      },
+      {
+        "IndexName": "ContentIdOnly",
+        "KeySchema": [
+          {
+            "AttributeName": "ContentId",
+            "KeyType": "HASH"
+          }
+        ],
+        "Projection": {
+          "ProjectionType": "ALL"
+        }
+      },
+      {
+        "IndexName": "AssignedTo_TaskStatus",
+        "KeySchema": [
+          {
+            "AttributeName": "AssignedTo",
+            "KeyType": "HASH"
+          },
+          {
+            "AttributeName": "TaskStatus",
+            "KeyType": "RANGE"
+          }
+        ],
+        "Projection": {
+          "ProjectionType": "ALL"
+        }
+      },
+      {
+        "IndexName": "Priority_CreationTime",
+        "KeySchema": [
+          {
+            "AttributeName": "Priority",
+            "KeyType": "HASH"
+          },
+          {
+            "AttributeName": "CreationTime",
+            "KeyType": "RANGE"
+          }
+        ],
+        "Projection": {
+          "ProjectionType": "ALL"
+        }
+      }
+    ]
+  },
+  "items": [
+    {
+      "ContentId": {
+        "S": "CONT001"
+      },
+      "TaskId": {
+        "S": "TASK001"
+      },
+      "TaskStatus": {
+        "S": "PENDING"
+      },
+      "CreationTime": {
+        "N": "1700000001000"
+      },
+      "AssignedTo": {
+        "S": "user1@example.com"
+      },
+      "Priority": {
+        "S": "HIGH"
+      },
+      "Description": {
+        "S": "Initial task 1"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT002"
+      },
+      "TaskId": {
+        "S": "TASK002"
+      },
+      "TaskStatus": {
+        "S": "IN_PROGRESS"
+      },
+      "CreationTime": {
+        "N": "1700000002000"
+      },
+      "AssignedTo": {
+        "S": "user2@example.com"
+      },
+      "Priority": {
+        "S": "MEDIUM"
+      },
+      "Description": {
+        "S": "Initial task 2"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT003"
+      },
+      "TaskId": {
+        "S": "TASK003"
+      },
+      "TaskStatus": {
+        "S": "COMPLETED"
+      },
+      "CreationTime": {
+        "N": "1700000003000"
+      },
+      "AssignedTo": {
+        "S": "user3@example.com"
+      },
+      "Priority": {
+        "S": "LOW"
+      },
+      "Description": {
+        "S": "Content review task"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT004"
+      },
+      "TaskId": {
+        "S": "TASK004"
+      },
+      "TaskStatus": {
+        "S": "PENDING"
+      },
+      "CreationTime": {
+        "N": "1700000004000"
+      },
+      "AssignedTo": {
+        "S": "user4@example.com"
+      },
+      "Priority": {
+        "S": "HIGH"
+      },
+      "Description": {
+        "S": "Security audit task"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT005"
+      },
+      "TaskId": {
+        "S": "TASK005"
+      },
+      "TaskStatus": {
+        "S": "IN_PROGRESS"
+      },
+      "CreationTime": {
+        "N": "1700000005000"
+      },
+      "AssignedTo": {
+        "S": "user1@example.com"
+      },
+      "Priority": {
+        "S": "MEDIUM"
+      },
+      "Description": {
+        "S": "Database optimization"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT006"
+      },
+      "TaskId": {
+        "S": "TASK006"
+      },
+      "TaskStatus": {
+        "S": "BLOCKED"
+      },
+      "CreationTime": {
+        "N": "1700000006000"
+      },
+      "AssignedTo": {
+        "S": "user2@example.com"
+      },
+      "Priority": {
+        "S": "HIGH"
+      },
+      "Description": {
+        "S": "API integration"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT007"
+      },
+      "TaskId": {
+        "S": "TASK007"
+      },
+      "TaskStatus": {
+        "S": "PENDING"
+      },
+      "CreationTime": {
+        "N": "1700000007000"
+      },
+      "AssignedTo": {
+        "S": "user3@example.com"
+      },
+      "Priority": {
+        "S": "LOW"
+      },
+      "Description": {
+        "S": "Documentation update"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT008"
+      },
+      "TaskId": {
+        "S": "TASK008"
+      },
+      "TaskStatus": {
+        "S": "IN_PROGRESS"
+      },
+      "CreationTime": {
+        "N": "1700000008000"
+      },
+      "AssignedTo": {
+        "S": "user4@example.com"
+      },
+      "Priority": {
+        "S": "MEDIUM"
+      },
+      "Description": {
+        "S": "Performance testing"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT009"
+      },
+      "TaskId": {
+        "S": "TASK009"
+      },
+      "TaskStatus": {
+        "S": "COMPLETED"
+      },
+      "CreationTime": {
+        "N": "1700000009000"
+      },
+      "AssignedTo": {
+        "S": "user1@example.com"
+      },
+      "Priority": {
+        "S": "HIGH"
+      },
+      "Description": {
+        "S": "Code review"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT010"
+      },
+      "TaskId": {
+        "S": "TASK010"
+      },
+      "TaskStatus": {
+        "S": "PENDING"
+      },
+      "CreationTime": {
+        "N": "1700000010000"
+      },
+      "AssignedTo": {
+        "S": "user2@example.com"
+      },
+      "Priority": {
+        "S": "MEDIUM"
+      },
+      "Description": {
+        "S": "UI enhancement"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT011"
+      },
+      "TaskId": {
+        "S": "TASK011"
+      },
+      "TaskStatus": {
+        "S": "IN_PROGRESS"
+      },
+      "CreationTime": {
+        "N": "1700000011000"
+      },
+      "AssignedTo": {
+        "S": "user3@example.com"
+      },
+      "Priority": {
+        "S": "HIGH"
+      },
+      "Description": {
+        "S": "Security patch"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT012"
+      },
+      "TaskId": {
+        "S": "TASK012"
+      },
+      "TaskStatus": {
+        "S": "BLOCKED"
+      },
+      "CreationTime": {
+        "N": "1700000012000"
+      },
+      "AssignedTo": {
+        "S": "user4@example.com"
+      },
+      "Priority": {
+        "S": "LOW"
+      },
+      "Description": {
+        "S": "Database backup"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT013"
+      },
+      "TaskId": {
+        "S": "TASK013"
+      },
+      "TaskStatus": {
+        "S": "COMPLETED"
+      },
+      "CreationTime": {
+        "N": "1700000013000"
+      },
+      "AssignedTo": {
+        "S": "user1@example.com"
+      },
+      "Priority": {
+        "S": "MEDIUM"
+      },
+      "Description": {
+        "S": "Load testing"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT014"
+      },
+      "TaskId": {
+        "S": "TASK014"
+      },
+      "TaskStatus": {
+        "S": "PENDING"
+      },
+      "CreationTime": {
+        "N": "1700000014000"
+      },
+      "AssignedTo": {
+        "S": "user2@example.com"
+      },
+      "Priority": {
+        "S": "HIGH"
+      },
+      "Description": {
+        "S": "Feature implementation"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT015"
+      },
+      "TaskId": {
+        "S": "TASK015"
+      },
+      "TaskStatus": {
+        "S": "IN_PROGRESS"
+      },
+      "CreationTime": {
+        "N": "1700000015000"
+      },
+      "AssignedTo": {
+        "S": "user3@example.com"
+      },
+      "Priority": {
+        "S": "LOW"
+      },
+      "Description": {
+        "S": "Bug fixing"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT016"
+      },
+      "TaskId": {
+        "S": "TASK016"
+      },
+      "TaskStatus": {
+        "S": "COMPLETED"
+      },
+      "CreationTime": {
+        "N": "1700000016000"
+      },
+      "AssignedTo": {
+        "S": "user4@example.com"
+      },
+      "Priority": {
+        "S": "MEDIUM"
+      },
+      "Description": {
+        "S": "User acceptance testing"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT017"
+      },
+      "TaskId": {
+        "S": "TASK017"
+      },
+      "TaskStatus": {
+        "S": "BLOCKED"
+      },
+      "CreationTime": {
+        "N": "1700000017000"
+      },
+      "AssignedTo": {
+        "S": "user1@example.com"
+      },
+      "Priority": {
+        "S": "HIGH"
+      },
+      "Description": {
+        "S": "Infrastructure upgrade"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT018"
+      },
+      "TaskId": {
+        "S": "TASK018"
+      },
+      "TaskStatus": {
+        "S": "PENDING"
+      },
+      "CreationTime": {
+        "N": "1700000018000"
+      },
+      "AssignedTo": {
+        "S": "user2@example.com"
+      },
+      "Priority": {
+        "S": "LOW"
+      },
+      "Description": {
+        "S": "Monitoring setup"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT019"
+      },
+      "TaskId": {
+        "S": "TASK019"
+      },
+      "TaskStatus": {
+        "S": "IN_PROGRESS"
+      },
+      "CreationTime": {
+        "N": "1700000019000"
+      },
+      "AssignedTo": {
+        "S": "user3@example.com"
+      },
+      "Priority": {
+        "S": "MEDIUM"
+      },
+      "Description": {
+        "S": "Data migration"
+      }
+    },
+    {
+      "ContentId": {
+        "S": "CONT020"
+      },
+      "TaskId": {
+        "S": "TASK020"
+      },
+      "TaskStatus": {
+        "S": "COMPLETED"
+      },
+      "CreationTime": {
+        "N": "1700000020000"
+      },
+      "AssignedTo": {
+        "S": "user4@example.com"
+      },
+      "Priority": {
+        "S": "HIGH"
+      },
+      "Description": {
+        "S": "Final deployment"
+      }
+    }
+  ]
+}

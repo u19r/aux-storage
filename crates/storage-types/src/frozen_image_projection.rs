@@ -45,6 +45,15 @@ impl From<FrozenProjectionFields> for Vec<String> {
 }
 
 impl FrozenImageProjection {
+    /// The selected names, or `None` for ALL.
+    #[must_use]
+    pub fn field_names(&self) -> Option<&[String]> {
+        match self {
+            Self::All => None,
+            Self::Fields(fields) => Some(&fields.0),
+        }
+    }
+
     /// ALL has no finite field observation; its writes remain unconditional.
     pub fn select_values(
         &self,

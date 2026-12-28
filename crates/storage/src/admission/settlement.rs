@@ -1,5 +1,6 @@
 use std::{future::Future, time::Duration};
 
+use futures::TryFutureExt as _;
 use storage_common::native_admission::{
     NativeAdmissionOutcome, NativeAdmissionPermit, NativeWork, settle_native_attempt,
 };
@@ -72,21 +73,21 @@ impl AdmissionController {
         }
     }
 
-    pub(crate) async fn settle_foreground<F, Fut, T>(
+    pub(crate) fn settle_foreground<F, Fut, T>(
         &self,
         class: AdmissionClass,
         operation: F,
-    ) -> StorageResult<T>
+    ) -> impl Future<Output = StorageResult<T>>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = StorageResult<T>> + Send + 'static,
         T: Send + 'static,
     {
-        let permit = self
-            .acquire(class)
-            .await
-            .map_err(|error| StorageError::service_unavailable(error.retry_after_seconds))?;
-        settle_native_attempt(Box::new(permit), operation()).await
+        // Hold the operation once while queued. Only build it after admission
+        // and transfer it directly to the cancellation-safe settlement task.
+        self.acquire(class)
+            .map_err(|error| StorageError::service_unavailable(error.retry_after_seconds))
+            .and_then(move |permit| settle_native_attempt(Box::new(permit), operation()))
     }
 
     pub(crate) async fn settle_native<F, Fut, T>(

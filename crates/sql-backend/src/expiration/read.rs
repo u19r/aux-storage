@@ -27,9 +27,7 @@ pub(super) async fn read_expiration_index<A: SqlAttempt>(
         )
         .await?;
     let more = page.more;
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(page.rows.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut rows = storage_types::try_vec_with_capacity(page.rows.len())?;
     for row in page.rows {
         let mut values = row.into_values().into_iter();
         let Some(SqlValue::Blob(key)) = values.next() else {

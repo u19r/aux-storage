@@ -93,11 +93,11 @@ fn given_bad_key_or_name_then_decode_is_invalid() {
     let mut wrong_family = key.clone();
     wrong_family[0] = b'x';
     for (key, value) in [
-        (key[..20].to_vec(), value.clone()),
-        (wrong_family, value),
-        (key, vec![0xff]),
+        (key[..20].to_vec(), value.as_slice()),
+        (wrong_family, value.as_slice()),
+        (key, &[0xff]),
     ] {
-        let Err(error) = decode_due_marker(&key, &value) else {
+        let Err(error) = decode_due_marker(&key, value) else {
             panic!("a malformed due entry must not decode");
         };
         assert_internal(&error, "KV stream trim due key is invalid");
@@ -119,4 +119,24 @@ fn given_state_without_schedule_then_no_entry() {
     };
     assert_eq!(key, due_key(&marker).unwrap());
     assert_eq!(value, due_value(&marker));
+}
+
+#[test]
+fn given_unique_history_when_due_marker_round_trips_then_prefix_and_physical_key_survive() {
+    let mut expected = marker(123, 7, "retention-table", 3);
+    let mut history = [9; 16];
+    history[12..].copy_from_slice(&7_u32.to_be_bytes());
+    expected.scope.scope_id = table_retention_scope_id(TableHistoryId::from(history));
+    let key = due_key(&expected).unwrap();
+    assert_eq!(key, due_key(&marker(123, 7, "retention-table", 3)).unwrap());
+    let value = due_value(&expected);
+    assert!(decode_due_marker(&key, &value).unwrap() == expected);
+    assert_eq!(
+        state_key(&expected.scope),
+        state_key(&marker(123, 7, "retention-table", 3).scope)
+    );
+    assert!(
+        decode_due_marker(&key, b"retention-table").unwrap()
+            == marker(123, 7, "retention-table", 3)
+    );
 }

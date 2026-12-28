@@ -1,0 +1,491 @@
+[
+  {
+    "candidates": [
+      ["{\"status\":\"shipped\"}", []],
+      ["{\"status\":\"Cancelled\"}", []],
+      ["{\"status\":[\"cancelled\",\"shipped\"]}", []],
+      ["{\"status\":\"cancelled\"}", []],
+      ["{\"status\":\"void\"}", []],
+      ["{\"status\":[\"void\"]}", []],
+      ["{\"state\":\"shipped\"}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_candidates_when_message_body_anything_but_filter_withholds_listed_values_and_a_missing_key_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_anything_but_filter_withholds_listed_values_and_a_missing_key.py"],
+        "policy": "{\"status\":[{\"anything-but\":[\"cancelled\",\"void\"]}]}",
+        "scope": "MessageBody",
+        "matches": [true, true, true, false, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"order\":{\"status\":\"paid\",\"channel\":\"web\",\"total\":20}}", []],
+      ["{\"order\":{\"status\":\"paid\",\"channel\":\"store\",\"total\":150}}", []],
+      ["{\"order\":{\"status\":\"paid\",\"channel\":\"web\",\"total\":300}}", []],
+      ["{\"order\":{\"status\":\"paid\",\"channel\":\"store\",\"total\":20}}", []],
+      ["{\"order\":{\"status\":\"refunded\",\"channel\":\"web\",\"total\":500}}", []],
+      ["{\"channel\":\"web\",\"order\":{\"status\":\"paid\",\"channel\":\"store\",\"total\":5}}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_candidates_when_message_body_nested_or_under_an_object_delivers_either_branch_only_with_its_sibling_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_nested_or_under_an_object_delivers_either_branch_only_with_its_sibling.py"],
+        "policy": "{\"order\":{\"status\":[\"paid\"],\"$or\":[{\"channel\":[\"web\"]},{\"total\":[{\"numeric\":[\">=\",100]}]}]}}",
+        "scope": "MessageBody",
+        "matches": [true, true, true, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"file\":{\"name\":\"cat.png\"}}", []],
+      ["{\"file\":{\"name\":\".png\"}}", []],
+      ["{\"file\":{\"name\":[\"notes.txt\",\"dog.png\"]}}", []],
+      ["{\"file\":{\"name\":\"cat.PNG\"}}", []],
+      ["{\"file\":{\"name\":\"cat.png.bak\"}}", []],
+      ["{\"name\":\"cat.png\"}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_candidates_when_message_body_suffix_filter_withholds_case_trailing_and_path_mismatches_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_suffix_filter_withholds_case_trailing_and_path_mismatches.py"],
+        "policy": "{\"file\":{\"name\":[{\"suffix\":\".png\"}]}}",
+        "scope": "MessageBody",
+        "matches": [true, true, true, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"label\": \"first\", \"peer\": {\"addr\": \"172.16.8.0\"}}", []],
+      ["{\"label\": \"last\", \"peer\": {\"addr\": \"172.16.11.255\"}}", []],
+      ["{\"label\": \"inner\", \"peer\": {\"addr\": \"172.16.10.17\"}}", []],
+      ["{\"label\": \"above\", \"peer\": {\"addr\": \"172.16.12.0\"}}", []],
+      ["{\"label\": \"below\", \"peer\": {\"addr\": \"172.16.7.255\"}}", []],
+      ["{\"label\": \"word\", \"peer\": {\"addr\": \"gateway\"}}", []],
+      ["{\"label\": \"absent\", \"peer\": {\"port\": 443}}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_candidates_when_message_body_cidr_filter_delivers_only_addresses_inside_a_22_block_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_cidr_filter_delivers_only_addresses_inside_a_22_block.py"],
+        "policy": "{\"peer\":{\"addr\":[{\"cidr\":\"172.16.8.0/22\"}]}}",
+        "scope": "MessageBody",
+        "matches": [true, true, true, false, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"label\": \"low_edge\", \"order\": {\"weight\": 0}}", []],
+      ["{\"label\": \"just_above\", \"order\": {\"weight\": 0.25}}", []],
+      ["{\"label\": \"high_edge\", \"order\": {\"weight\": 40}}", []],
+      ["{\"label\": \"exponent\", \"order\": {\"weight\": 4e1}}", []],
+      ["{\"label\": \"past_high\", \"order\": {\"weight\": 40.5}}", []],
+      ["{\"label\": \"negative\", \"order\": {\"weight\": -3}}", []],
+      ["{\"label\": \"quoted\", \"order\": {\"weight\": \"20\"}}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_candidates_when_message_body_numeric_range_filter_honours_both_bounds_and_exponent_form_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_numeric_range_filter_honours_both_bounds_and_exponent_form.py"],
+        "policy": "{\"order\":{\"weight\":[{\"numeric\":[\">\",0,\"<=\",40]}]}}",
+        "scope": "MessageBody",
+        "matches": [false, true, true, true, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"doc\":{\"ref\":\"inv-20931\"}}", []],
+      ["{\"doc\":{\"ref\":\"inv-\"}}", []],
+      ["{\"doc\":{\"ref\":\"INV-20931\"}}", []],
+      ["{\"doc\":{\"ref\":\"pre-inv-20931\"}}", []],
+      ["{\"doc\":{\"ref\":\"inv\"}}", []],
+      ["{\"doc\":{\"ref\":\"inv_20931\"}}", []],
+      ["{\"doc\":{\"ref\":20931}}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_candidates_when_message_body_prefix_filter_withholds_case_variants_and_inner_matches_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_prefix_filter_withholds_case_variants_and_inner_matches.py"],
+        "policy": "{\"doc\":{\"ref\":[{\"prefix\":\"inv-\"}]}}",
+        "scope": "MessageBody",
+        "matches": [true, true, false, false, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"plan\":{\"tier\":\"Silver\"}}", []],
+      ["{\"plan\":{\"tier\":\"SILVER\"}}", []],
+      ["{\"plan\":{\"tier\":\"silver\"}}", []],
+      ["{\"plan\":{\"tier\":\"sIlVeR\"}}", []],
+      ["{\"plan\":{\"tier\":\"Silverware\"}}", []],
+      ["{\"plan\":{\"tier\":\"Silver \"}}", []],
+      ["{\"plan\":{\"tier\":\"Bronze\"}}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_candidates_when_message_body_equals_ignore_case_filter_admits_every_casing_but_no_near_miss_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_equals_ignore_case_filter_admits_every_casing_but_no_near_miss.py"],
+        "policy": "{\"plan\":{\"tier\":[{\"equals-ignore-case\":\"Silver\"}]}}",
+        "scope": "MessageBody",
+        "matches": [true, true, true, true, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"labels\":[\"low\",\"urgent\",\"billing\"]}", []],
+      ["{\"labels\":\"urgent\"}", []],
+      ["{\"labels\":[\"low\",\"billing\"]}", []],
+      ["{\"labels\":[]}", []],
+      ["{\"labels\":[\"Urgent\",\"URGENT\"]}", []],
+      ["{\"labels\":[\"urgently\",\"non-urgent\"]}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_candidates_when_message_body_string_array_with_no_matching_element_is_withheld_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_string_array_with_no_matching_element_is_withheld.py"],
+        "policy": "{\"labels\":[\"urgent\"]}",
+        "scope": "MessageBody",
+        "matches": [true, true, false, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"store\":\"fans\"}", []],
+      ["{\"store\":null}", []],
+      ["{\"store\":\"\"}", []],
+      ["{\"other\":\"x\"}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_candidates_when_message_body_exists_true_matches_null_and_empty_values_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_exists_true_matches_null_and_empty_values.py"],
+        "policy": "{\"store\":[{\"exists\":true}]}",
+        "scope": "MessageBody",
+        "matches": [true, true, true, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"order\":\"paid\"}", []],
+      ["{\"order\":{\"status\":\"paid\"}}", []]
+    ],
+    "filters": [
+      {
+        "name": "given_message_body_candidates_when_message_body_exists_true_matches_only_a_leaf_value_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_exists_true_matches_only_a_leaf_value.py"],
+        "policy": "{\"order\":[{\"exists\":true}]}",
+        "scope": "MessageBody",
+        "matches": [true, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["0", [["event", {"Type": "String", "Value": "order-placed"}]]],
+      ["1", [["event", {"Type": "String", "Value": "order-"}]]],
+      ["2", [["event", {"Type": "String", "Value": "Order-placed"}]]],
+      ["3", [["event", {"Type": "String", "Value": "reorder-placed"}]]]
+    ],
+    "filters": [
+      {
+        "name": "given_attribute_candidates_when_attribute_prefix_filter_delivers_only_values_that_begin_with_the_prefix_0_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_attribute_prefix_filter_delivers_only_values_that_begin_with_the_prefix.py"],
+        "policy": "{\"event\":[{\"prefix\":\"order-\"}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, true, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["0", [["tier", {"Type": "String", "Value": "gold"}]]],
+      ["1", [["tier", {"Type": "String", "Value": "GOLD"}]]],
+      ["2", [["tier", {"Type": "String", "Value": "gOlD"}]]],
+      ["3", [["tier", {"Type": "String.Array", "Value": "[\"silver\", \"GOLD\"]"}]]],
+      ["4", [["tier", {"Type": "String", "Value": "golden"}]]],
+      ["5", [["tier", {"Type": "String", "Value": "gold "}]]],
+      ["6", [["tier", {"Type": "String.Array", "Value": "[\"silver\", \"bronze\"]"}]]]
+    ],
+    "filters": [
+      {
+        "name": "given_attribute_candidates_when_attribute_equals_ignore_case_filter_matches_any_casing_but_not_a_longer_value_1_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_attribute_equals_ignore_case_filter_matches_any_casing_but_not_a_longer_value.py"],
+        "policy": "{\"tier\":[{\"equals-ignore-case\":\"Gold\"}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, true, true, true, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["0", [["price", {"Type": "Number", "Value": "301.5"}]]],
+      ["1", [["price", {"Type": "Number", "Value": "3.015e2"}]]],
+      ["2", [["price", {"Type": "Number", "Value": "301.50"}]]],
+      ["3", [["price", {"Type": "Number", "Value": "301.6"}]]],
+      ["4", [["price", {"Type": "String", "Value": "301.5"}]]]
+    ],
+    "filters": [
+      {
+        "name": "given_attribute_candidates_when_number_attribute_numeric_equality_matches_every_spelling_of_the_value_2_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_number_attribute_numeric_equality_matches_every_spelling_of_the_value.py"],
+        "policy": "{\"price\":[{\"numeric\":[\"=\",301.5]}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, true, true, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["billing-gold", [["source", {"Type": "String", "Value": "billing"}], ["tier", {"Type": "String", "Value": "gold"}]]],
+      ["billing-eu", [["source", {"Type": "String", "Value": "billing"}], ["zone", {"Type": "String", "Value": "eu-west"}]]],
+      ["billing-both", [["source", {"Type": "String", "Value": "billing"}], ["tier", {"Type": "String", "Value": "gold"}], ["zone", {"Type": "String", "Value": "eu-north"}]]],
+      ["billing-neither", [["source", {"Type": "String", "Value": "billing"}], ["tier", {"Type": "String", "Value": "silver"}], ["zone", {"Type": "String", "Value": "us-east"}]]],
+      ["shipping-gold", [["source", {"Type": "String", "Value": "shipping"}], ["tier", {"Type": "String", "Value": "gold"}], ["zone", {"Type": "String", "Value": "eu-west"}]]],
+      ["no-source", [["tier", {"Type": "String", "Value": "gold"}]]]
+    ],
+    "filters": [
+      {
+        "name": "given_attribute_candidates_when_or_branch_under_a_shared_key_delivers_only_publishes_satisfying_the_conjunct_and_one_branch_3_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_or_branch_under_a_shared_key_delivers_only_publishes_satisfying_the_conjunct_and_one_branch.py"],
+        "policy": "{\"source\":[\"billing\"],\"$or\":[{\"tier\":[\"gold\"]},{\"zone\":[{\"prefix\":\"eu-\"}]}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, true, true, false, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["zero", [["amount", {"Type": "Number", "Value": "0"}]]],
+      ["just-above-zero", [["amount", {"Type": "Number", "Value": "0.00001"}]]],
+      ["negative", [["amount", {"Type": "Number", "Value": "-3"}]]],
+      ["mid", [["amount", {"Type": "Number", "Value": "75"}]]],
+      ["upper", [["amount", {"Type": "Number", "Value": "150"}]]],
+      ["upper-exponent", [["amount", {"Type": "Number", "Value": "1.5e2"}]]],
+      ["just-above-upper", [["amount", {"Type": "Number", "Value": "150.00001"}]]]
+    ],
+    "filters": [
+      {
+        "name": "given_attribute_candidates_when_numeric_range_on_a_number_attribute_splits_publishes_at_both_bounds_with_its_complement_4_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_numeric_range_on_a_number_attribute_splits_publishes_at_both_bounds_with_its_complement.py"],
+        "policy": "{\"amount\":[{\"numeric\":[\">\",0,\"<=\",150]}]}",
+        "scope": "MessageAttributes",
+        "matches": [false, true, false, true, true, true, false]
+      },
+      {
+        "name": "given_attribute_candidates_when_numeric_range_on_a_number_attribute_splits_publishes_at_both_bounds_with_its_complement_5_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_numeric_range_on_a_number_attribute_splits_publishes_at_both_bounds_with_its_complement.py"],
+        "policy": "{\"amount\":[{\"numeric\":[\"<=\",0]},{\"numeric\":[\">\",150]}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, false, true, false, false, false, true]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["other", [["channel", {"Type": "String", "Value": "sms"}]]],
+      ["bare", []]
+    ],
+    "filters": [
+      {
+        "name": "given_attribute_candidates_when_exists_false_withholds_a_message_published_without_attributes_6_then_only_matches_arrive",
+        "aws_sources": ["behavioral/sns__sqs/check_exists_false_withholds_a_message_published_without_attributes.py"],
+        "policy": "{\"store\":[{\"exists\":false}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["cancelled", [["event", {"Type": "String", "Value": "order-cancelled"}]]],
+      ["underscore", [["event", {"Type": "String", "Value": "order_number"}]]],
+      ["other-word", [["event", {"Type": "String", "Value": "data-entry"}]]],
+      ["upper-case", [["event", {"Type": "String", "Value": "Order-shipped"}]]],
+      ["bare-prefix", [["event", {"Type": "String", "Value": "order-"}]]],
+      ["no-event", []]
+    ],
+    "filters": [
+      {
+        "name": "attribute_prefix_complements/false",
+        "aws_sources": ["behavioral/sns__sqs/check_anything_but_prefix_attribute_policy_splits_publishes_with_its_prefix_complement.py"],
+        "policy": "{\"event\":[{\"anything-but\":{\"prefix\":\"order-\"}}]}",
+        "scope": "MessageAttributes",
+        "matches": [false, true, true, true, false, false]
+      },
+      {
+        "name": "attribute_prefix_complements/true",
+        "aws_sources": ["behavioral/sns__sqs/check_anything_but_prefix_attribute_policy_splits_publishes_with_its_prefix_complement.py"],
+        "policy": "{\"event\":[{\"prefix\":\"order-\"}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, false, false, false, true, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["mixed", [["sport", {"Type": "String.Array", "Value": "[\"rugby\",\"baseball\"]"}]]],
+      ["listed-only", [["sport", {"Type": "String.Array", "Value": "[\"tennis\",\"rugby\"]"}]]],
+      ["unlisted-only", [["sport", {"Type": "String.Array", "Value": "[\"golf\",\"baseball\"]"}]]],
+      ["single-listed", [["sport", {"Type": "String.Array", "Value": "[\"rugby\"]"}]]],
+      ["plain-string", [["sport", {"Type": "String", "Value": "golf"}]]]
+    ],
+    "filters": [
+      {
+        "name": "array_attribute_complements/true",
+        "aws_sources": ["behavioral/sns__sqs/check_string_array_attribute_meets_anything_but_and_exact_match_twin_policies_member_by_member.py"],
+        "policy": "{\"sport\":[\"rugby\",\"tennis\"]}",
+        "scope": "MessageAttributes",
+        "matches": [true, true, false, true, false]
+      },
+      {
+        "name": "array_attribute_complements/false",
+        "aws_sources": ["behavioral/sns__sqs/check_string_array_attribute_meets_anything_but_and_exact_match_twin_policies_member_by_member.py"],
+        "policy": "{\"sport\":[{\"anything-but\":[\"rugby\",\"tennis\"]}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, false, true, false, true]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"amount\":250}", []],
+      ["{\"amount\":5}", [["amount", {"Type": "Number", "Value": "250"}]]],
+      ["{\"amount\":100}", [["amount", {"Type": "Number", "Value": "100"}]]],
+      ["{\"amount\":\"250\"}", []],
+      ["{\"amount\":99.99999}", [["amount", {"Type": "Number", "Value": "99.99999"}]]]
+    ],
+    "filters": [
+      {
+        "name": "numeric_sources/MessageBody",
+        "aws_sources": ["behavioral/sns__sqs/check_number_attribute_is_invisible_to_a_message_body_scoped_numeric_policy.py"],
+        "policy": "{\"amount\":[{\"numeric\":[\">=\",100]}]}",
+        "scope": "MessageBody",
+        "matches": [true, false, true, false, false]
+      },
+      {
+        "name": "numeric_sources/MessageAttributes",
+        "aws_sources": ["behavioral/sns__sqs/check_number_attribute_is_invisible_to_a_message_body_scoped_numeric_policy.py"],
+        "policy": "{\"amount\":[{\"numeric\":[\">=\",100]}]}",
+        "scope": "MessageAttributes",
+        "matches": [false, true, true, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["{\"Records\":[{\"eventName\":\"ObjectCreated:Put\",\"s3\":{\"object\":{\"key\":\"uploads/report.csv\"}}}]}", []],
+      ["{\"Records\":[{\"eventName\":\"ObjectRemoved:Delete\",\"s3\":{\"object\":{\"key\":\"archive/report.csv\"}}}]}", []]
+    ],
+    "filters": [
+      {
+        "name": "nested_body_array/key",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_filter_matches_a_key_inside_an_array_of_objects.py"],
+        "policy": "{\"Records\":{\"s3\":{\"object\":{\"key\":[{\"prefix\":\"uploads/\"}]}}}}",
+        "scope": "MessageBody",
+        "matches": [true, false]
+      },
+      {
+        "name": "nested_body_array/eventName",
+        "aws_sources": ["behavioral/sns__sqs/check_message_body_filter_matches_a_key_inside_an_array_of_objects.py"],
+        "policy": "{\"Records\":{\"eventName\":[{\"prefix\":\"ObjectCreated:\"}]}}",
+        "scope": "MessageBody",
+        "matches": [true, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["10.0.0.7", [["source_ip", {"Type": "String", "Value": "10.0.0.7"}]]],
+      ["10.0.1.7", [["source_ip", {"Type": "String", "Value": "10.0.1.7"}]]],
+      ["10.0.0.255", [["source_ip", {"Type": "String", "Value": "10.0.0.255"}]]],
+      ["10.0.10.7", [["source_ip", {"Type": "String", "Value": "10.0.10.7"}]]]
+    ],
+    "filters": [
+      {
+        "name": "attribute_cidr/10.0.0.0/24",
+        "policy": "{\"source_ip\":[{\"cidr\":\"10.0.0.0/24\"}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, false, true, false]
+      },
+      {
+        "name": "attribute_cidr/10.0.1.0/24",
+        "policy": "{\"source_ip\":[{\"cidr\":\"10.0.1.0/24\"}]}",
+        "scope": "MessageAttributes",
+        "matches": [false, true, false, false]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["0", [["color", {"Type": "String", "Value": "red"}], ["size", {"Type": "String", "Value": "L"}]]],
+      ["1", [["color", {"Type": "String", "Value": "red"}], ["size", {"Type": "String", "Value": "S"}]]],
+      ["2", [["color", {"Type": "String", "Value": "green"}], ["size", {"Type": "String", "Value": "L"}]]],
+      ["3", [["color", {"Type": "String", "Value": "blue"}], ["size", {"Type": "String", "Value": "L"}]]],
+      ["4", [["color", {"Type": "String", "Value": "green"}], ["size", {"Type": "String", "Value": "S"}]]],
+      ["5", [["color", {"Type": "String", "Value": "red"}]]]
+    ],
+    "filters": [
+      {
+        "name": "attribute_boolean/conjunction",
+        "policy": "{\"color\":[\"red\",\"blue\"],\"size\":[\"L\"]}",
+        "scope": "MessageAttributes",
+        "matches": [true, false, false, true, false, false]
+      },
+      {
+        "name": "attribute_boolean/disjunction",
+        "policy": "{\"$or\":[{\"color\":[\"red\"]},{\"size\":[\"L\"]}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, true, true, true, false, true]
+      }
+    ]
+  },
+  {
+    "candidates": [
+      ["us-west-2", [["region", {"Type": "String", "Value": "us-west-2"}]]],
+      ["eu-west-1", [["region", {"Type": "String", "Value": "eu-west-1"}]]],
+      ["US-WEST-2", [["region", {"Type": "String", "Value": "US-WEST-2"}]]],
+      ["us-east-1", [["region", {"Type": "String", "Value": "us-east-1"}]]]
+    ],
+    "filters": [
+      {
+        "name": "attribute_string/prefix",
+        "policy": "{\"region\":[{\"prefix\":\"us-\"}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, false, false, true]
+      },
+      {
+        "name": "attribute_string/suffix",
+        "policy": "{\"region\":[{\"suffix\":\"-1\"}]}",
+        "scope": "MessageAttributes",
+        "matches": [false, true, false, true]
+      },
+      {
+        "name": "attribute_string/equals_ignore_case",
+        "policy": "{\"region\":[{\"equals-ignore-case\":\"us-west-2\"}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, false, true, false]
+      },
+      {
+        "name": "attribute_string/wildcard",
+        "policy": "{\"region\":[{\"wildcard\":\"*-west-*\"}]}",
+        "scope": "MessageAttributes",
+        "matches": [true, true, false, false]
+      },
+      {
+        "name": "attribute_string/anything_but_prefix",
+        "policy": "{\"region\":[{\"anything-but\":{\"prefix\":\"us-\"}}]}",
+        "scope": "MessageAttributes",
+        "matches": [false, true, true, false]
+      }
+    ]
+  }
+]

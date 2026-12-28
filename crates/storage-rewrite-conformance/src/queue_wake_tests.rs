@@ -7,7 +7,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use queue_provider::{
-    Queue, QueueWakeSlot, ReceiptHandle, ReceiveMessageRequest, SendMessageRequest,
+    Queue, QueueSlot as _, ReceiptHandle, ReceiveMessageRequest, SendMessageRequest, WakeSlot,
     queue_message_for_send,
 };
 use storage_types::DurationSeconds;
@@ -212,7 +212,7 @@ async fn given_waiter_on_store_b_when_store_a_sends_then_it_returns_before_the_p
             .with_receive_probe_interval(Duration::from_secs(60)),
     );
     let queue_url = queue(&a, "wake_cross").await;
-    let slot = QueueWakeSlot::of_queue(&queue_url);
+    let slot = WakeSlot::of_queue(&queue_url);
     let board = b
         .queue_operations
         .queue_wake_board()
@@ -225,7 +225,7 @@ async fn given_waiter_on_store_b_when_store_a_sends_then_it_returns_before_the_p
         })
         .await;
         until(TEST_BUDGET, "the slot to be covered", || {
-            board.mark(slot).covered
+            board.mark(slot).covered()
         })
         .await;
         // The re-probe that coverage causes would find the message without a
@@ -255,7 +255,7 @@ async fn given_purge_and_delete_on_store_a_when_store_b_watches_then_its_slot_ad
     let a = TestStore::new().await;
     let b = a.open_same_database().await;
     let queue_url = queue(&a, "wake_catalog").await;
-    let slot = QueueWakeSlot::of_queue(&queue_url);
+    let slot = WakeSlot::of_queue(&queue_url);
     let board = b
         .queue_operations
         .queue_wake_board()
@@ -263,7 +263,7 @@ async fn given_purge_and_delete_on_store_a_when_store_b_watches_then_its_slot_ad
 
     let interest = board.register(slot);
     until(TEST_BUDGET, "the slot to be covered", || {
-        board.mark(slot).covered
+        board.mark(slot).covered()
     })
     .await;
 
@@ -273,7 +273,8 @@ async fn given_purge_and_delete_on_store_a_when_store_b_watches_then_its_slot_ad
         .await
         .expect("purge");
     until(TEST_BUDGET, "the purge to advance the slot", || {
-        board.mark(slot).generation > before_purge
+        let mark = board.mark(slot);
+        mark.covered() && mark.generation > before_purge
     })
     .await;
 
@@ -283,11 +284,24 @@ async fn given_purge_and_delete_on_store_a_when_store_b_watches_then_its_slot_ad
         .await
         .expect("delete");
     until(TEST_BUDGET, "the delete to advance the slot", || {
-        board.mark(slot).generation > before_delete
+        let mark = board.mark(slot);
+        mark.covered() && mark.generation > before_delete
     })
     .await;
 
+    let watching = board.mark(slot).watched();
     drop(interest);
+    if watching {
+        until(TEST_BUDGET, "the unused watch to be cancelled", || {
+            !board.mark(slot).covered()
+        })
+        .await;
+        let _again = board.register(slot);
+        until(TEST_BUDGET, "the slot to be watched again", || {
+            board.mark(slot).watched()
+        })
+        .await;
+    }
     drop(b);
     a.finish().await;
 }
@@ -324,14 +338,14 @@ async fn given_1000_idle_queues_with_10000_waiters_on_store_b_when_3_seconds_pas
         .collect::<Vec<_>>();
     let slots = queues
         .iter()
-        .map(|url| QueueWakeSlot::of_queue(url))
+        .map(|url| WakeSlot::of_queue(url))
         .collect::<Vec<_>>();
     until(SETUP_BUDGET, "10,000 waiting receives", || {
         b_manager.waiting_receives() == 10_000
     })
     .await;
     until(SETUP_BUDGET, "every queue slot to be covered", || {
-        slots.iter().all(|slot| board.mark(*slot).covered)
+        slots.iter().all(|slot| board.mark(*slot).covered())
     })
     .await;
 
@@ -367,7 +381,7 @@ async fn given_listener_session_terminated_when_it_reconnects_then_a_send_from_s
             .with_receive_probe_interval(Duration::from_secs(60)),
     );
     let queue_url = queue(&a, "wake_listener").await;
-    let slot = QueueWakeSlot::of_queue(&queue_url);
+    let slot = WakeSlot::of_queue(&queue_url);
     let board = b
         .queue_operations
         .queue_wake_board()
@@ -375,7 +389,7 @@ async fn given_listener_session_terminated_when_it_reconnects_then_a_send_from_s
 
     let interest = board.register(slot);
     until(TEST_BUDGET, "the slot to be covered", || {
-        board.mark(slot).covered
+        board.mark(slot).covered()
     })
     .await;
     let recorded = board.mark(slot).generation;
@@ -390,7 +404,7 @@ async fn given_listener_session_terminated_when_it_reconnects_then_a_send_from_s
         "the listener to reconnect and cover again",
         || {
             let mark = board.mark(slot);
-            mark.covered && mark.generation >= recorded + 2
+            mark.covered() && mark.generation >= recorded + 2
         },
     )
     .await;
@@ -402,7 +416,7 @@ async fn given_listener_session_terminated_when_it_reconnects_then_a_send_from_s
     })
     .await;
     until(TEST_BUDGET, "the slot to be covered", || {
-        board.mark(slot).covered
+        board.mark(slot).covered()
     })
     .await;
     settle_begins(&census).await;
@@ -428,12 +442,12 @@ async fn given_listener_session_terminated_when_it_reconnects_then_a_send_from_s
 fn local_wake_board(
     store: &TestStore,
     queue_url: &str,
-) -> (Arc<queue_provider::QueueWakeBoard>, QueueWakeSlot) {
+) -> (Arc<queue_provider::WakeBoard>, WakeSlot) {
     let board = store
         .queue_operations
         .queue_wake_board()
         .expect("every provider has a wake board");
-    (board, QueueWakeSlot::of_queue(queue_url))
+    (board, WakeSlot::of_queue(queue_url))
 }
 
 fn spawn_send(
@@ -457,7 +471,7 @@ fn spawn_send(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn given_caller_dropped_after_send_commit_submitted_when_released_then_the_wake_still_publishes()
  {
-    use super::commit_mark_tests::{Plan, probed_store};
+    use storage_rewrite_conformance::commit_test_support::{Plan, probed_store};
     if concurrent_backend() {
         eprintln!("skipped: cross-node boards publish through a feed");
         return;
@@ -493,7 +507,9 @@ async fn given_caller_dropped_after_send_commit_submitted_when_released_then_the
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn given_caller_dropped_before_send_commit_when_the_attempt_expires_then_no_wake_publishes() {
-    use super::commit_mark_tests::{Plan, WRITE_BUDGET, probed_store_with_write_budget};
+    use storage_rewrite_conformance::commit_test_support::{
+        Plan, WRITE_BUDGET, probed_store_with_write_budget,
+    };
     if concurrent_backend() {
         eprintln!("skipped: cross-node boards publish through a feed");
         return;
@@ -528,5 +544,56 @@ async fn given_caller_dropped_before_send_commit_when_the_attempt_expires_then_n
         .await
         .expect("receive");
     assert!(received.messages.is_empty(), "nothing was committed");
+    store.finish().await;
+}
+
+/// Specular CR-D-8: a local delivery that committed without an answer still
+/// wakes the waiters of its queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires STORAGE_TEST_BACKEND=postgres or foundationdb"]
+async fn given_lost_commit_answer_when_delivered_locally_then_the_slot_advances() {
+    use super::pubsub_delivery_contract_tests::{claim, materialize, publish, sqs_subscription};
+
+    assert!(concurrent_backend(), "select postgres or foundationdb");
+    let (store, probe) = super::transaction_test_support::probed_store().await;
+    let queue_url = queue(&store, "wake_unknown").await;
+    let queue_name = queue_url.rsplit('/').next().unwrap();
+    let topic = super::pubsub_contract_tests::create_topic(
+        &store,
+        &format!("wake-{}", uuid::Uuid::new_v4().simple()),
+        HashMap::new(),
+    )
+    .await
+    .unwrap();
+    sqs_subscription(&store, &topic.topic_arn, queue_name, &[]).await;
+    publish(&store, &topic.topic_arn, "unknown", HashMap::new()).await;
+    assert_eq!(materialize(&store).await, 1);
+    let records = claim(&store, "wake").await;
+    let board = store.queue_operations.queue_wake_board().unwrap();
+    let slot = WakeSlot::of_queue(&queue_url);
+    let _interest = board.register(slot);
+    until(TEST_BUDGET, "the slot to be covered", || {
+        board.mark(slot).covered()
+    })
+    .await;
+    let before = board.mark(slot).generation;
+    probe
+        .lose_next_answer
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = store
+        .pubsub_provider
+        .deliver_to_local_queue(super::pubsub_delivery_contract_tests::batch_of(
+            &store, queue_name, &records,
+        ))
+        .await;
+    assert!(
+        !probe
+            .lose_next_answer
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    until(TEST_BUDGET, "the delivery to advance the slot", || {
+        board.mark(slot).generation > before
+    })
+    .await;
     store.finish().await;
 }

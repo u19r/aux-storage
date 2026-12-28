@@ -269,3 +269,122 @@ async fn read_records_after(
     }
     anyhow::bail!("split descendants exceeded bounded pagination")
 }
+
+/// A trim can finish a child before a paged reader reaches it, because the
+/// parent still holds a record of a slower clock.
+#[tokio::test]
+async fn given_a_child_trimmed_before_its_parent_when_a_fresh_reader_pages_then_it_reads_every_retained_record()
+-> anyhow::Result<()> {
+    let store = TestStore::new().await;
+    let outcome = async {
+        let table = TableName::new("split_retained_start");
+        super::cdc_stream_tests::create_named_table(&store, table.clone()).await?;
+        let scope = store.stream_operations.system_stream_scope().await?;
+        let put = async |key: &str| {
+            store
+                .operations
+                .put_item(
+                    PutItemRequest::try_from(json!({
+                        "TableName": table, "Item": {"pk": {"S": key}}
+                    }))
+                    .map_err(anyhow::Error::msg)?,
+                )
+                .await?;
+            anyhow::Ok(())
+        };
+        let start = store.now();
+        // The parent's two records are one hour younger than the child's.
+        store.advance_time(std::time::Duration::from_secs(3600));
+        put("same").await?;
+        put("same").await?;
+        store.wait_until_changes_are_readable().await;
+        let parent = super::cdc_stream_tests::system_records(&store, 10)
+            .await?
+            .first()
+            .and_then(|record| record.system_position.clone())
+            .ok_or_else(|| anyhow::anyhow!("parent position is absent"))?;
+        let parent = store
+            .stream_operations
+            .system_stream_lineage_catalog(scope.clone())
+            .await?
+            .into_iter()
+            .find(|lineage| lineage.lineage_id() == parent.lineage_id())
+            .ok_or_else(|| anyhow::anyhow!("written lineage is absent"))?;
+        let children = ["retained-left", "retained-right"].map(|id| {
+            SystemStreamSplitChild::try_new(
+                SystemStreamLineage::try_new(
+                    id,
+                    id,
+                    Some(parent.lineage_id().as_str().to_owned()),
+                    false,
+                )
+                .expect("child lineage"),
+                1,
+            )
+            .expect("split child")
+        });
+        store
+            .stream_operations
+            .split_system_stream(SystemStreamSplitRequest::try_new(
+                scope.clone(),
+                parent,
+                children,
+                SystemStreamSplitOperationId::try_new("retained-start-split")?,
+            )?)
+            .await?;
+        store.set_time(start);
+        put("same").await?;
+        store.wait_until_changes_are_readable().await;
+        store.set_time(start + 25 * 3600 * 1000 - 1);
+        let page = async |token| {
+            anyhow::Ok(
+                store
+                    .stream_operations
+                    .get_system_stream_page(SystemStreamPageRequest::try_new(
+                        scope.clone(),
+                        token,
+                        1,
+                    )?)
+                    .await?,
+            )
+        };
+        // Issued before the trim: this reader was promised the child's record.
+        let mut held = page(None).await?;
+        while held.records().is_empty() {
+            held = page(Some(held.issued_checkpoint().token().clone())).await?;
+        }
+        let trimmed =
+            storage_provider::SystemStreamTrimExecutor::new(store.maintenance.as_ref(), 10)
+                .run_page(scope.clone(), store.now() - 24 * 3600 * 1000, None)
+                .await?;
+        anyhow::ensure!(trimmed.reclaimed_records() == 1, "only the child is due");
+        let mut token = None;
+        let mut records = 0;
+        for _ in 0..32 {
+            let next = page(token).await?;
+            records += next.records().len();
+            token = Some(next.issued_checkpoint().token().clone());
+            if next.terminal() {
+                break;
+            }
+        }
+        anyhow::ensure!(records == 2, "a fresh reader read {records} records");
+        let mut token = held.issued_checkpoint().token().clone();
+        let lost = loop {
+            match page(Some(token)).await {
+                Ok(next) if next.terminal() => anyhow::bail!("a strict reader skipped the trim"),
+                Ok(next) => token = next.issued_checkpoint().token().clone(),
+                Err(error) => break error,
+            }
+        };
+        anyhow::ensure!(matches!(
+            lost.downcast::<stream_provider::StreamError>()?
+                .into_storage_enum(),
+            storage_types::StorageEnum::HistoryUnavailable
+        ));
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
+}

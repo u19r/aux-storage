@@ -8,17 +8,22 @@ use super::error::map_operation_error;
 
 #[test]
 fn given_fdb_codes_when_operation_error_then_typed() {
-    let conflict = map_operation_error(FdbError::from_code(1020));
-    assert_eq!(
-        conflict.attempt_failure(),
-        Some(&AttemptFailure::Conflict(ConflictCause::Native(
-            NativeCause {
-                engine: NativeEngine::FoundationDb,
-                code: NativeCode::Fdb(1020),
-                phase: NativeCallPhase::Statement,
-            }
-        )))
-    );
+    // not_committed, process_behind, and cluster_version_changed, which leaves
+    // only a submitted commit unknown.
+    for code in [1020, 1037, 1039] {
+        let conflict = map_operation_error(FdbError::from_code(code));
+        assert_eq!(
+            conflict.attempt_failure(),
+            Some(&AttemptFailure::Conflict(ConflictCause::Native(
+                NativeCause {
+                    engine: NativeEngine::FoundationDb,
+                    code: NativeCode::Fdb(code),
+                    phase: NativeCallPhase::Statement,
+                }
+            ))),
+            "code {code}"
+        );
+    }
     let large = map_operation_error(FdbError::from_code(2101));
     assert_eq!(
         large.attempt_failure(),
@@ -48,7 +53,7 @@ fn given_commit_codes_when_classified_then_only_proven_aborts_are_known() {
 
     use super::error::commit_error;
 
-    for code in [1025, 1031, 1021] {
+    for code in [1025, 1031, 1021, 1039] {
         let classified = commit_error(FdbError::from_code(code));
         assert!(
             matches!(classified, NativeCommitError::Unproven { .. }),

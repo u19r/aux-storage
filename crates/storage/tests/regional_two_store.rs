@@ -1,4 +1,4 @@
-#![cfg(all(feature = "test-support", feature = "sqlite"))]
+#![cfg(feature = "test-support")]
 //! Two regions, two managers, loopback TCP (REG-12 section 5.2). SQLite runs by
 //! default.
 //!
@@ -31,7 +31,7 @@ struct Region {
     name: &'static str,
     rank: u16,
     port: u16,
-    database: std::path::PathBuf,
+    fixture: storage::NativeTestBackend,
     regional_file: std::path::PathBuf,
 }
 
@@ -52,28 +52,25 @@ impl Region {
             .to_string(),
         )
         .unwrap();
+        let provider =
+            std::env::var("REGIONAL_TEST_PROVIDER").unwrap_or_else(|_| "sqlite".to_owned());
+        let mut fixture =
+            storage::NativeTestBackend::new(&provider, &directory.join(format!("{name}.db")));
+        // Consecutive writes must advance the lineage inspected by the gap
+        // test.
+        fixture.backends.initial_stream_lineages = Some(storage_types::InitialStreamLineages::ONE);
         Self {
             name,
             rank,
             port: own,
-            database: directory.join(format!("{name}.db")),
+            fixture,
             regional_file,
         }
     }
 
     async fn open(&self) -> DatabaseManager {
         let features = config::Features {
-            backends: config::Backends {
-                initial_stream_lineages: None,
-                sqlite: Some(config::SqliteBackendConfig {
-                    db_path: self.database.display().to_string(),
-                }),
-                turso: None,
-                postgres: None,
-                rocksdb: None,
-                foundationdb: None,
-                remote: None,
-            },
+            backends: self.fixture.backends.clone(),
             regional_connections: HashMap::from([(
                 "default".to_owned(),
                 self.regional_file.clone(),
@@ -161,8 +158,17 @@ async fn replica_update(
     action: &str,
     region: &str,
 ) -> storage_types::StorageResult<()> {
+    replica_update_for(manager, table(), action, region).await
+}
+
+async fn replica_update_for(
+    manager: &DatabaseManager,
+    table_name: TableName,
+    action: &str,
+    region: &str,
+) -> storage_types::StorageResult<()> {
     let request: UpdateTableRequest = serde_json::from_value(json!({
-        "TableName": table().as_ref(),
+        "TableName": table_name.as_ref(),
         "ReplicaUpdates": [{action: {"RegionName": region}}]
     }))
     .unwrap();
@@ -172,26 +178,7 @@ async fn replica_update(
 /// One region with its manager.
 type Side<'a> = (&'a Region, &'a DatabaseManager);
 
-/// Rows of the regional marker relation of the region's database; the error
-/// says which step failed (no item data).
-fn marker_count(region: &Region) -> Result<i64, String> {
-    let connection = rusqlite::Connection::open_with_flags(
-        &region.database,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|error| format!("open {error}"))?;
-    connection
-        .busy_timeout(Duration::from_secs(2))
-        .map_err(|error| format!("busy {error}"))?;
-    connection
-        .query_row("SELECT COUNT(*) FROM regional_markers", [], |row| {
-            row.get(0)
-        })
-        .map_err(|error| format!("query {error}"))
-}
-
-/// Pair state, replica status and marker count of one region, for a timeout
-/// message (no item data).
+/// Report pair state and outstanding delete markers on convergence failure.
 async fn describe(side: Side<'_>) -> String {
     let state = side
         .1
@@ -207,9 +194,9 @@ async fn describe(side: Side<'_>) -> String {
         })
     });
     format!(
-        "region {}: pair state {state:?}, replicas {replicas:?}, markers {:?}",
+        "region {}: pair state {state:?}, replicas {replicas:?}, has markers {:?}",
         side.0.name,
-        marker_count(side.0)
+        side.1.has_regional_markers_for_test(&table()).await
     )
 }
 
@@ -228,7 +215,10 @@ async fn await_converged(a: Side<'_>, b: Side<'_>, keys: &[String]) {
             differing += usize::from(left != right);
         }
         let equal = errors_a == 0 && errors_b == 0 && differing == 0;
-        if equal && marker_count(a.0) == Ok(0) && marker_count(b.0) == Ok(0) {
+        if equal
+            && matches!(a.1.has_regional_markers_for_test(&table()).await, Ok(false))
+            && matches!(b.1.has_regional_markers_for_test(&table()).await, Ok(false))
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -327,6 +317,89 @@ async fn close(manager: DatabaseManager) {
 }
 
 #[tokio::test]
+async fn given_unpaired_table_when_replica_changes_name_the_local_or_an_absent_region_then_the_table_remains_usable()
+ {
+    let Pair {
+        a,
+        b,
+        _directory,
+        a_region: _a_region,
+        b_region: _b_region,
+    } = pair().await;
+    put(&a, "kept", "before").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&read(&a, "kept").await.unwrap().unwrap())
+            .unwrap(),
+        json!({"pk":{"S":"kept"},"value":{"S":"before"}})
+    );
+    let local_error = "Cannot add or delete the local region through ReplicaUpdates. Use \
+                       CreateTable, DeleteTable, or UpdateTable as required.";
+    let missing_error = "Replica specified in the Replica Update or Replica Delete action of the \
+                         request was not found.";
+    for (action, region, expected) in [
+        ("Delete", "b", missing_error),
+        ("Delete", "a", local_error),
+        ("Create", "a", local_error),
+    ] {
+        let error = replica_update(&a, action, region).await.unwrap_err();
+        assert!(
+            matches!(error.as_ref(),storage_types::StorageEnum::Validation {message,..} if message==expected),
+            "{error}"
+        );
+    }
+    let request = storage_types::DescribeTableRequest {
+        table_name: table(),
+    };
+    let desc = a.describe_table(request.clone()).await.unwrap().table;
+    let body = serde_json::to_value(desc).unwrap();
+    assert_eq!(body["TableStatus"], "ACTIVE");
+    assert!(body.get("Replicas").is_none_or(|rows| rows == &json!([])));
+    assert!(body.get("GlobalTableVersion").is_none());
+    let listed = a
+        .list_tables(storage_types::ListTablesRequest {
+            exclusive_start_table_name: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.table_names, vec![table()]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&read(&a, "kept").await.unwrap().unwrap())
+            .unwrap(),
+        json!({"pk":{"S":"kept"},"value":{"S":"before"}})
+    );
+    put(&a, "fresh", "after").await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&read(&a, "fresh").await.unwrap().unwrap())
+            .unwrap(),
+        json!({"pk":{"S":"fresh"},"value":{"S":"after"}})
+    );
+    let disable = serde_json::from_value(
+        json!({"TableName":table(),"StreamSpecification":{"StreamEnabled":false}}),
+    )
+    .unwrap();
+    a.update_table(disable).await.unwrap();
+    let enable=serde_json::from_value(json!({"TableName":table(),"StreamSpecification":{"StreamEnabled":true,"StreamViewType":"NEW_AND_OLD_IMAGES"}})).unwrap();
+    let updated = serde_json::to_value(a.update_table(enable).await.unwrap()).unwrap();
+    assert_eq!(
+        updated["TableDescription"]["StreamSpecification"]["StreamViewType"],
+        "NEW_AND_OLD_IMAGES"
+    );
+    let described = serde_json::to_value(a.describe_table(request).await.unwrap()).unwrap();
+    assert_eq!(
+        described["Table"]["StreamSpecification"]["StreamEnabled"],
+        true
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&read(&a, "kept").await.unwrap().unwrap())
+            .unwrap(),
+        json!({"pk":{"S":"kept"},"value":{"S":"before"}})
+    );
+    close(a).await;
+    close(b).await;
+}
+
+#[tokio::test]
 async fn given_items_before_and_during_enable_when_bootstrap_completes_then_target_converges() {
     let Pair {
         a_region,
@@ -338,7 +411,30 @@ async fn given_items_before_and_during_enable_when_bootstrap_completes_then_targ
     for name in names("k", 20) {
         put(&a, &name, "before").await;
     }
-    replica_update(&a, "Create", "b").await.unwrap();
+    let arn = |region| {
+        TableName::new(&format!(
+            "arn:aws:dynamodb:{region}:123456789012:table/{}",
+            table()
+        ))
+    };
+    assert!(
+        replica_update_for(&a, arn("b"), "Create", "b")
+            .await
+            .is_err()
+    );
+    assert_eq!(state(&a).await, None);
+    // check_concurrent_global_table_replica_update_consistency.py
+    let outcomes =
+        futures::future::join_all((0..4).map(|_| replica_update_for(&a, arn("a"), "Create", "b")))
+            .await;
+    assert!(outcomes.iter().any(Result::is_ok));
+    let conflict = format!("Global table with name: '{}' already exists.", table());
+    for error in outcomes.into_iter().filter_map(Result::err) {
+        assert!(
+            matches!(error.as_ref(),storage_types::StorageEnum::Validation {message,..} if message==&conflict),
+            "unexpected create conflict: {error}"
+        );
+    }
     for name in &names("k", 25)[20..] {
         put(&a, name, "during").await;
     }
@@ -357,6 +453,55 @@ async fn given_items_before_and_during_enable_when_bootstrap_completes_then_targ
     // and no marker is left.
     await_state(&a, Some(PairState::Active)).await;
     await_state(&b, Some(PairState::Active)).await;
+    let repeated = replica_update(&a, "Create", "b").await.unwrap_err();
+    let already_active = format!(
+        "Failed to create a the new replica of table with name: ‘{}’ because one or more replicas \
+         already existed as tables.",
+        table()
+    );
+    assert!(
+        matches!(repeated.as_ref(),storage_types::StorageEnum::Validation {message,..} if message==&already_active),
+        "unexpected duplicate replica error: {repeated}"
+    );
+    for (manager, local, peer) in [(&a, "a", "b"), (&b, "b", "a")] {
+        let arn = format!("arn:aws:dynamodb:{local}:123456789012:table/{}", table());
+        let description = manager
+            .describe_table(storage_types::DescribeTableRequest {
+                table_name: TableName::new(&arn),
+            })
+            .await
+            .unwrap()
+            .table;
+        let listed = manager
+            .list_tables(storage_types::ListTablesRequest {
+                exclusive_start_table_name: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert!(listed.table_names.contains(&table()));
+        let wire = serde_json::to_value(&description).unwrap();
+        assert_eq!(wire["GlobalTableVersion"], "2019.11.21");
+        assert_eq!(wire["Replicas"][0]["RegionName"], peer);
+        assert_eq!(wire["Replicas"][0]["ReplicaStatus"], "ACTIVE");
+        assert_eq!(description.table_arn, arn);
+        assert!(
+            description
+                .latest_stream_arn
+                .as_ref()
+                .unwrap()
+                .starts_with(&format!("{arn}/stream/"))
+        );
+        let foreign = format!("arn:aws:dynamodb:{peer}:123456789012:table/{}", table());
+        assert!(
+            manager
+                .describe_table(storage_types::DescribeTableRequest {
+                    table_name: TableName::new(&foreign),
+                })
+                .await
+                .is_err()
+        );
+    }
     let replicas = a
         .replicas_for_test(table())
         .await
@@ -475,22 +620,16 @@ async fn given_peer_down_when_writes_continue_then_held_and_delivered_on_return(
     assert_eq!(public_records(&b).await, 50);
 }
 
-#[tokio::test]
-async fn given_page_dropped_when_next_page_arrives_then_gap_and_resend() {
-    let Pair {
-        a_region,
-        b_region,
-        a,
-        b,
-        _directory,
-    } = pair().await;
-    replica_update(&a, "Create", "b").await.unwrap();
-    let first = names("p", 6);
-    for name in &first {
-        put(&a, name, "one").await;
-    }
-    await_converged((&a_region, &a), (&b_region, &b), &first).await;
-    let pair_id = state_pair(&a).await;
+/// B's receive cursor of A's first lane, read with a page that covers nothing
+/// (acknowledged with the cursor; nothing changes).
+struct Probe {
+    pair: storage_types::PairId,
+    lineage: LineageRef,
+    cursor: SystemStreamOffset,
+}
+
+async fn probe_receive_cursor(a: &DatabaseManager, b: &DatabaseManager) -> Probe {
+    let pair = state_pair(a).await;
     let frontier = a
         .get_stream_records_for_table_name(&table(), None, Some(1))
         .await
@@ -500,11 +639,8 @@ async fn given_page_dropped_when_next_page_arrives_then_gap_and_resend() {
         shard: lane.shard_id.clone(),
         lineage: lane.lineage_id.clone(),
     };
-    // B's cursor in its provider's offset form (SQL offsets are order-only,
-    // KV offsets are versionstamps; the two do not compare): a page that
-    // covers nothing is acknowledged with the cursor and changes nothing.
     let probe = ReplicationPage {
-        pair: pair_id,
+        pair,
         table: table(),
         lineage: lineage.clone(),
         parents: Vec::new(),
@@ -523,11 +659,43 @@ async fn given_page_dropped_when_next_page_arrives_then_gap_and_resend() {
     let cursor = ack
         .through
         .expect("B has applied pages, so its cursor is set");
+    Probe {
+        pair,
+        lineage,
+        cursor,
+    }
+}
+
+/// Offset `n` in the provider's form of `cursor` (SQL offsets are order-only,
+/// KV offsets are versionstamps; the two do not compare).
+fn offset_like(cursor: &SystemStreamOffset, n: u64) -> SystemStreamOffset {
     let suffix = cursor
         .as_str()
-        .trim_start_matches(|c: char| c.is_ascii_digit())
-        .to_owned();
-    let offset = |n: u64| SystemStreamOffset::try_new(format!("{n:020}{suffix}")).unwrap();
+        .trim_start_matches(|c: char| c.is_ascii_digit());
+    SystemStreamOffset::try_new(format!("{n:020}{suffix}")).unwrap()
+}
+
+#[tokio::test]
+async fn given_page_dropped_when_next_page_arrives_then_gap_and_resend() {
+    let Pair {
+        a_region,
+        b_region,
+        a,
+        b,
+        _directory,
+    } = pair().await;
+    replica_update(&a, "Create", "b").await.unwrap();
+    let first = names("p", 6);
+    for name in &first {
+        put(&a, name, "one").await;
+    }
+    await_converged((&a_region, &a), (&b_region, &b), &first).await;
+    let Probe {
+        pair: pair_id,
+        lineage,
+        cursor,
+    } = probe_receive_cursor(&a, &b).await;
+    let offset = |n: u64| offset_like(&cursor, n);
     let skipping_page = || ReplicationPage {
         pair: pair_id,
         table: table(),
@@ -594,14 +762,49 @@ async fn given_graceful_removal_when_finished_then_both_unpaired_and_delete_tabl
         put(&a, name, "v").await;
     }
     await_converged((&a_region, &a), (&b_region, &b), &keys).await;
-    replica_update(&a, "Delete", "b").await.unwrap();
+    let arn = |region| {
+        TableName::new(&format!(
+            "arn:aws:dynamodb:{region}:123456789012:table/{}",
+            table()
+        ))
+    };
+    assert!(
+        replica_update_for(&a, arn("b"), "Delete", "b")
+            .await
+            .is_err()
+    );
+    assert_eq!(state(&a).await, Some(PairState::Active));
+    replica_update_for(&a, arn("a"), "Delete", "b")
+        .await
+        .unwrap();
     // Both regions end unpaired, with no marker and no replica listed.
     await_state(&a, None).await;
     await_state(&b, None).await;
-    assert_eq!(marker_count(&a_region), Ok(0));
-    assert_eq!(marker_count(&b_region), Ok(0));
+    assert!(!a.has_regional_markers_for_test(&table()).await.unwrap());
+    assert!(!b.has_regional_markers_for_test(&table()).await.unwrap());
     assert!(a.replicas_for_test(table()).await.unwrap().is_none());
     assert!(b.replicas_for_test(table()).await.unwrap().is_none());
+    // Aux leaves unpaired tables in both regions. A fresh replica can be
+    // provisioned after its owner explicitly removes the former target table.
+    b.delete_table(&table()).await.unwrap();
+    replica_update(&a, "Create", "b").await.unwrap();
+    await_converged((&a_region, &a), (&b_region, &b), &keys).await;
+    await_state(&a, Some(PairState::Active)).await;
+    let again = serde_json::to_value(
+        a.describe_table(storage_types::DescribeTableRequest {
+            table_name: table(),
+        })
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(again["Table"]["GlobalTableVersion"], "2019.11.21");
+    assert_eq!(again["Table"]["Replicas"][0]["RegionName"], "b");
+    assert_eq!(again["Table"]["Replicas"][0]["ReplicaStatus"], "ACTIVE");
+    replica_update(&a, "Delete", "b").await.unwrap();
+    await_state(&a, None).await;
+    await_state(&b, None).await;
+    assert!(a.replicas_for_test(table()).await.unwrap().is_none());
     // A paired table cannot be deleted; once the pair ends on each side,
     // DeleteTable succeeds.
     for manager in [&a, &b] {
@@ -633,7 +836,7 @@ async fn given_peer_down_when_force_local_then_unpaired_here_and_peer_unpairs_on
     // Force: Delete of the local region name ends the pair here at once.
     replica_update(&a, "Delete", "a").await.unwrap();
     assert_eq!(state(&a).await, None);
-    assert_eq!(marker_count(&a_region), Ok(0));
+    assert!(!a.has_regional_markers_for_test(&table()).await.unwrap());
     a.delete_table(&table()).await.unwrap();
     // B was unreachable, so the best-effort Force never arrived: B is still
     // paired.
@@ -648,9 +851,111 @@ async fn given_peer_down_when_force_local_then_unpaired_here_and_peer_unpairs_on
         .unwrap();
     assert!(matches!(forced, RegionalResponse::Forced), "{forced:?}");
     assert_eq!(state(&b).await, None);
-    assert_eq!(marker_count(&b_region), Ok(0));
+    assert!(!b.has_regional_markers_for_test(&table()).await.unwrap());
     assert!(b.replicas_for_test(table()).await.unwrap().is_none());
     // B is an ordinary unpaired table now.
     put(&b, "after", "v").await;
     assert!(read(&b, "after").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn given_force_lost_when_the_peer_writes_then_it_learns_the_pair_ended_and_unpairs() {
+    let Pair {
+        a_region,
+        b_region,
+        a,
+        b,
+        _directory,
+    } = pair().await;
+    replica_update(&a, "Create", "b").await.unwrap();
+    let keys = names("l", 2);
+    await_converged((&a_region, &a), (&b_region, &b), &keys).await;
+    // A ends the pair and B never hears of it (a lost Force).
+    let forced = a
+        .regional_request_for_test(RegionalRequest::Force(PairTable {
+            pair: state_pair(&a).await,
+            table: table(),
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(forced, RegionalResponse::Forced), "{forced:?}");
+    assert_eq!(state(&b).await, Some(PairState::Active));
+    // B's own traffic is answered UnknownPair: pair ids are never reused, so
+    // that answer ends the pair at B too, markers included.
+    delete(&b, &keys[0]).await;
+    put(&b, "after-force", "v").await;
+    await_state(&b, None).await;
+    assert!(!b.has_regional_markers_for_test(&table()).await.unwrap());
+    assert!(b.replicas_for_test(table()).await.unwrap().is_none());
+    assert!(read(&b, "after-force").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn given_unsealed_cursor_when_a_sealed_page_ends_below_it_then_the_cursor_seals_in_place() {
+    let Pair {
+        a_region,
+        b_region,
+        a,
+        b,
+        _directory,
+    } = pair().await;
+    replica_update(&a, "Create", "b").await.unwrap();
+    let keys = names("s", 4);
+    for name in &keys {
+        put(&a, name, "v").await;
+    }
+    await_converged((&a_region, &a), (&b_region, &b), &keys).await;
+    let Probe {
+        pair,
+        lineage,
+        cursor,
+    } = probe_receive_cursor(&a, &b).await;
+    // A sealed lineage whose final head is below a bound already published
+    // while it was open: everything through the head is received, so the
+    // lineage is complete at B; its cursor seals and never moves back.
+    let sealed = ReplicationPage {
+        pair,
+        table: table(),
+        lineage,
+        parents: Vec::new(),
+        after: None,
+        through: Some(offset_like(&cursor, 1)),
+        sealed: true,
+        entries: Vec::new(),
+    };
+    let RegionalResponse::Ack(ack) = b
+        .regional_request_for_test(RegionalRequest::Page(sealed))
+        .await
+        .unwrap()
+    else {
+        panic!("a sealed page inside the cursor is acknowledged");
+    };
+    assert_eq!(
+        ack.through.as_ref(),
+        Some(&cursor),
+        "the cursor never moves back"
+    );
+    assert!(ack.sealed, "the lineage is complete at B");
+}
+
+#[tokio::test]
+async fn given_region_restarted_when_it_writes_then_its_writes_still_reach_the_peer() {
+    let Pair {
+        a_region,
+        b_region,
+        a,
+        b,
+        _directory,
+    } = pair().await;
+    replica_update(&a, "Create", "b").await.unwrap();
+    await_converged((&a_region, &a), (&b_region, &b), &names("r", 1)).await;
+    close(b).await;
+    // The reopened region's pair job is the same job: its namespace is the
+    // store's identity, which a restart does not change.
+    let b = b_region.open().await;
+    let keys = names("from-b", 2);
+    for name in &keys {
+        put(&b, name, "v").await;
+    }
+    await_converged((&a_region, &a), (&b_region, &b), &keys).await;
 }

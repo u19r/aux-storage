@@ -57,6 +57,8 @@ fn given_invalid_files_when_loaded_then_validation() {
         file(rank_zero, ""),
         file(local_unlisted, ""),
         file(TWO, r#","page_byte_limit":2048,"frame_limit_bytes":1024"#),
+        file(TWO, r#","frame_limit_bytes":4194304"#),
+        file(TWO, r#","request_timeout_ms":18446744073709551615"#),
         file(TWO, r#","unknown_field":1"#),
     ];
     for json in cases {

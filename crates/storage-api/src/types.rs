@@ -14,6 +14,7 @@ use crate::health::HealthTracker;
 #[derive(Clone)]
 pub struct AppState {
     pub db_manager: Arc<DatabaseManager>,
+    pub(crate) dynamodb_discovery_authority: Option<String>,
     pub queue_manager: Option<Arc<queue::QueueManager>>,
     pub pubsub_manager: Option<Arc<pubsub::PubsubManager>>,
     /// The services `prepare_app_state` built; the host starts their
@@ -34,6 +35,7 @@ impl AppState {
         let ingress_limit = db_manager.fixed_ingress_limit();
         Self {
             db_manager,
+            dynamodb_discovery_authority: None,
             queue_manager: None,
             pubsub_manager: None,
             messaging: None,

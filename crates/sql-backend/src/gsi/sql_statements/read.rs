@@ -14,34 +14,39 @@ pub(in crate::gsi) fn scan_source_statement(
     after: Option<&KeyAttributes>,
     limit: GsiPageLimit,
 ) -> StorageResult<SqlStatement> {
-    render_source_scan(
-        engine,
-        ScanSourceStatement {
-            table,
-            after,
-            limit,
-            index: None,
-        },
-    )
-}
-
-pub(in crate::gsi) struct ScanSourceStatement<'a> {
-    pub table: &'a BoundTableInfo,
-    pub after: Option<&'a KeyAttributes>,
-    pub limit: GsiPageLimit,
-    pub index: Option<&'a storage_types::BoundGsi>,
-}
-
-pub(in crate::gsi) fn render_source_scan(
-    engine: impl SqlLayout,
-    source: ScanSourceStatement<'_>,
-) -> StorageResult<SqlStatement> {
-    let ScanSourceStatement {
-        table,
-        after,
-        limit,
-        index,
-    } = source;
+    if engine.engine() == SqlEngine::Postgres {
+        let mut columns = vec!["stored.item_value".to_owned()];
+        columns.extend(KeySchemaElement::ordered(&table.key_schema).map(|field| {
+            let name = AttributeName::new(&field.attribute_name);
+            let physical = format!("stored.\"{}\"", name.sanitized());
+            if table.attribute_definitions.iter().any(|definition| {
+                definition.attribute_name == field.attribute_name
+                    && definition.attribute_type == KeyAttributeType::N
+            }) {
+                format!("CAST({physical} AS TEXT)")
+            } else {
+                physical
+            }
+        }));
+        let start = after
+            .map(|key| {
+                crate::primary_key_layout::primary_address(table, key)
+                    .map(|address| address.ordered)
+            })
+            .transpose()?;
+        return crate::ordered_index::primary_page_statement(
+            engine,
+            crate::ordered_index::PrimaryPage {
+                table,
+                start,
+                forward: true,
+                items: u32::from(limit),
+                bytes: storage_provider::CATALOG_READ_BYTES.get() as u64,
+                columns: &columns,
+                protection: storage_types::ReadProtection::Conflict,
+            },
+        );
+    }
     let columns = KeySchemaElement::ordered(&table.info.key_schema)
         .map(|element| {
             (
@@ -78,24 +83,10 @@ pub(in crate::gsi) fn render_source_scan(
         .collect::<Vec<_>>()
         .join(", ");
     let physical = engine.item_table_name(table.history_id);
-    let mut extra = String::new();
-    if let Some(index) = index {
-        if engine.engine() == SqlEngine::Postgres {
-            extra.push_str(", ctid::text, xmin::text");
-        }
-        for column in &index.columns {
-            let name = crate::item_schema::key_column_identifier(column);
-            if engine.engine() == SqlEngine::Postgres && column.kind == KeyAttributeType::N {
-                extra.push_str(&format!(", CAST(\"{name}\" AS TEXT)"));
-            } else {
-                extra.push_str(&format!(", \"{name}\""));
-            }
-        }
-    }
     Ok(SqlStatement::new(
         format!(
-            "SELECT item_value, {physical_keys}{extra} FROM \"{physical}\" {where_clause} ORDER \
-             BY {order} LIMIT {}",
+            "SELECT item_value, {physical_keys} FROM \"{physical}\" {where_clause} ORDER BY \
+             {order} LIMIT {}",
             engine.engine().placeholder(binds.len()),
         ),
         binds,
@@ -170,12 +161,9 @@ pub(in crate::gsi) fn candidate_binding_statement(
     target: &GsiBuildTarget,
 ) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "SELECT table_id, table_name, index_name, incarnation, phase, state FROM \
-             {relation_sys_gsi_builds} WHERE table_id = {} AND index_name = {}",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            relation_sys_gsi_builds = engine.relation_name("sys_gsi_builds"),
+        crate::sql_template::sql_template!(engine,
+            "SELECT table_id, table_name, index_name, incarnation, phase, state FROM " ["sys_gsi_builds"],
+            " WHERE table_id = " {1}, " AND index_name = " {2},
         ),
         vec![
             SqlValue::Blob(target.history_id.as_ref().to_vec()),

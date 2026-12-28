@@ -26,6 +26,24 @@ pub(crate) fn is_read_only(target: &str) -> bool {
     )
 }
 
+/// Whether a failed answer leaves open that a write applied: a server error
+/// that is not one of the typed refusals sent before anything is applied.
+pub(crate) fn is_write_outcome_unknown(target: &str, status: u16, body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct ErrorType {
+        #[serde(rename = "__type")]
+        error_type: String,
+    }
+    let is_refusal = || {
+        serde_json::from_slice::<ErrorType>(body).is_ok_and(|body| {
+            ["ServiceUnavailable", "Throttl", "RequestLimitExceeded"]
+                .iter()
+                .any(|refusal| body.error_type.contains(refusal))
+        })
+    };
+    status >= 500 && !is_read_only(target) && !is_refusal()
+}
+
 /// The answer to a transport failure of one send of `target`.
 pub(crate) fn transport_failure(target: &str, dispatch: HttpRequestDispatchStatus) -> QueueError {
     let error =

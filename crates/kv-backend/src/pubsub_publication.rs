@@ -1,171 +1,133 @@
-//! One publication intent and immutable snapshot layout for both KV drivers.
+//! Accepted audience versions and publication positions for both KV drivers.
 
 use std::num::NonZeroU32;
 
 use pubsub_provider::{
-    AcceptedPublication, DueRow, PublishCandidate, PublishDueRequest, PublishIntent,
-    PublishIntentClaim, PubsubMessageId, Subscription, SubscriptionSnapshotGeneration,
-    UndecodableRow,
+    AcceptedPublication, Audience, AudienceMember, AudiencePage, AudiencePageRequest, DueRow,
+    PublishCandidate, PublishCursor, PublishDueRequest, PublishIntent, PublishPage,
+    PublishProgress, RetiredAudience, RetiredAudiencePage, TopicIncarnation, UndecodableRow,
 };
 use storage_types::{
-    MissExpectation, ReadProtection, StorageError, StorageResult, TimestampMillis, storage_serde,
+    Exact, ReadProtection, StorageError, StorageResult, TimestampMillis, storage_serde,
 };
 
+pub(crate) use crate::pubsub_publication_key_layout::intent_key;
+pub use crate::pubsub_publication_key_layout::{due_key, member_key, reference_key};
 use crate::{
     KvAttempt, KvMutation, KvRange,
     constants::{
-        CATALOG_BYTES, PUBSUB_PUBLISH_CHUNK_PREFIX, PUBSUB_PUBLISH_DUE_PREFIX,
-        PUBSUB_PUBLISH_INTENT_PREFIX,
+        CATALOG_BYTES, PUBSUB_AUDIENCE_MEMBER_PREFIX, PUBSUB_AUDIENCE_RETIRED_PREFIX,
+        PUBSUB_PUBLISH_DUE_PREFIX, PUBSUB_PUBLISH_INTENT_PREFIX, PUBSUB_PUBLISH_REFERENCE_PREFIX,
+    },
+    pubsub_publication_key_layout::{
+        audience_key, decode_audience_key, decode_due_time, due_time_prefix,
     },
     range::prefix_upper_bound,
 };
 
-pub(crate) async fn write_publication<A: KvAttempt>(
+pub(crate) fn stage_publication<A: KvAttempt>(
     native: &mut A,
-    publication: AcceptedPublication,
+    publication: AcceptedPublication<'_>,
 ) -> StorageResult<()> {
-    let generation = publication.snapshot.root.generation;
-    let keys = (0..publication.snapshot.chunks.len())
-        .map(|index| {
-            let index = u32::try_from(index)
-                .map_err(|_| StorageError::internal("publish chunk index exceeds KV range"))?;
-            Ok(chunk_key(generation, index))
-        })
-        .collect::<StorageResult<Vec<_>>>()?;
-    // No read of the chunk keys (W3 C8): the generation is new for this
-    // acceptance (`SubscriptionSnapshotGeneration::new`), as the message id
-    // of the intent key is (review C7); a retry follows only a proven abort.
-    let mut mutations = keys
-        .into_iter()
-        .zip(publication.snapshot.chunks)
-        .map(|(key, chunk)| {
-            Ok(KvMutation::Put {
-                key,
-                value: storage_serde::to_bytes(&chunk)?,
-            })
-        })
-        .collect::<StorageResult<Vec<_>>>()?;
-    mutations.push(KvMutation::Put {
-        key: due_key(&publication.intent),
-        value: Vec::new(),
-    });
-    mutations.push(KvMutation::Put {
-        key: intent_key(&publication.intent.acceptance.message_id),
-        value: storage_serde::to_bytes(&publication.intent)?,
-    });
+    let message_id = &publication.acceptance.message_id;
+    let mutations = vec![
+        KvMutation::PutUnchunked {
+            key: due_key(message_id, publication.acceptance.accepted_at),
+            value: storage_serde::to_bytes(&publication.cursor())?,
+        },
+        KvMutation::insert(
+            intent_key(message_id),
+            storage_serde::to_bytes(&publication)?,
+        ),
+        KvMutation::PutUnchunked {
+            key: reference_key(publication.audience, message_id),
+            value: Vec::new(),
+        },
+    ];
     native.stage(mutations)
 }
 
-/// A snapshot scan of `request.window` due entries, the slot choice, then
-/// a conflict read of the chosen intents and their current chunks only
-/// (design 7.2, review D8): concurrent claims conflict only on a shared
-/// intent. An intent that changed after the scan is left out.
+/// Read the due window and immutable messages at the
+/// same version. Only consumed positions need a read conflict at commit.
 pub(crate) async fn read_due_publish_chunks<A: KvAttempt>(
     native: &mut A,
     request: &PublishDueRequest,
-) -> StorageResult<Vec<DueRow<PublishCandidate>>> {
+) -> StorageResult<PublishPage> {
     let due_prefix = due_time_prefix(request.now.timestamp_millis());
     let end = prefix_upper_bound(&due_prefix)
         .ok_or_else(|| StorageError::internal("KV publish due bound is invalid"))?;
     let page = native
         .scan(
-            KvRange {
-                entry_bounds: None,
-                begin: PUBSUB_PUBLISH_DUE_PREFIX.to_vec(),
+            KvRange::forward(
+                PUBSUB_PUBLISH_DUE_PREFIX.to_vec(),
                 end,
-                reverse: false,
-                limit: request.window,
-                max_bytes: CATALOG_BYTES,
-            },
+                request.window,
+                CATALOG_BYTES,
+            ),
             ReadProtection::Snapshot,
         )
         .await?;
-    let window_full = page.entries.len() >= request.window.get() as usize || page.more;
-    let chosen = request
-        .slot
-        .positions(page.entries.len(), window_full)
-        .into_iter()
-        .filter_map(|position| page.entries.get(position))
-        .map(|entry| {
-            let suffix = entry
-                .key
-                .strip_prefix(PUBSUB_PUBLISH_DUE_PREFIX)
-                .ok_or_else(|| StorageError::internal("KV publish due key has another prefix"))?;
-            let id = suffix
-                .get(8..)
-                .ok_or_else(|| StorageError::internal("KV publish due key is short"))?;
-            let id = std::str::from_utf8(id)
-                .map_err(|_| StorageError::internal("KV publish message ID is not UTF-8"))?;
-            let due_at = decode_due_time(&entry.key, PUBSUB_PUBLISH_DUE_PREFIX)?;
-            Ok((id.to_owned(), due_at))
-        })
-        .collect::<StorageResult<Vec<_>>>()?;
-    let values = native
-        .get_batch(
-            chosen
-                .iter()
-                .map(|(id, _)| [PUBSUB_PUBLISH_INTENT_PREFIX, id.as_bytes()].concat())
-                .collect(),
-            ReadProtection::Conflict,
-        )
-        .await?;
-    let mut rows = Vec::with_capacity(chosen.len());
-    let mut intents = Vec::with_capacity(chosen.len());
-    for (bytes, (id, due_at)) in values.into_iter().zip(chosen) {
-        let Some(bytes) = bytes else {
+    let mut rows = Vec::new();
+    let mut chosen = Vec::new();
+    let mut keys = Vec::new();
+    for entry in &page.entries[request.slot.positions(page.entries.len())] {
+        let suffix = entry
+            .key
+            .strip_prefix(PUBSUB_PUBLISH_DUE_PREFIX)
+            .ok_or_else(|| StorageError::internal("KV publish due key has another prefix"))?;
+        let id = suffix
+            .get(8..)
+            .and_then(|id| std::str::from_utf8(id).ok())
+            .ok_or_else(|| StorageError::internal("KV publish message ID is invalid"))?
+            .to_owned();
+        let due_at = decode_due_time(&entry.key, PUBSUB_PUBLISH_DUE_PREFIX)?;
+        let Ok(cursor) = storage_serde::from_bytes::<PublishCursor>(&entry.value) else {
+            rows.push(DueRow::Undecodable(UndecodableRow {
+                key: id,
+                due_at,
+                reason: "publish due locator does not decode",
+                is_decodable: false,
+            }));
             continue;
         };
+        keys.push([PUBSUB_PUBLISH_INTENT_PREFIX, id.as_bytes()].concat());
+        chosen.push((id, due_at, cursor));
+    }
+    let values = native
+        .get_batch_exact(keys, ReadProtection::Snapshot)
+        .await?;
+    let mut values = values.into_iter();
+    for (id, due_at, cursor) in chosen {
+        let bytes = values.next().flatten();
         let undecodable = |reason| {
             DueRow::Undecodable(UndecodableRow {
                 key: id.clone(),
                 due_at,
                 reason,
+                is_decodable: false,
             })
         };
-        // A row that does not decode is a typed observation (review D4).
-        // The scanned key is the only due source (finding 2): after a poison
-        // move it differs from the intent's own times, and the claim
-        // replaces that scanned key (W3S review finding 1).
-        match storage_serde::from_bytes::<PublishIntent>(&bytes) {
-            Ok(intent) if intent.acceptance.message_id.as_str() == id => {
-                intents.push((intent, due_at));
-            }
-            _ => rows.push(undecodable("publish intent does not decode")),
-        }
-    }
-    let chunk_keys = intents
-        .iter()
-        .map(|(intent, _)| intent)
-        .filter(|intent| intent.snapshot.chunk_count != 0)
-        .map(|intent| chunk_key(intent.snapshot.generation, intent.next_chunk))
-        .collect::<Vec<_>>();
-    let chunks = native
-        .get_batch(chunk_keys, ReadProtection::Conflict)
-        .await?;
-    let mut chunks = chunks.into_iter();
-    for (intent, due_at) in intents {
-        let subscriptions = if intent.snapshot.chunk_count == 0 {
-            Some(Vec::new())
-        } else {
-            chunks
-                .next()
-                .flatten()
-                .and_then(|bytes| storage_serde::from_bytes::<Vec<Subscription>>(&bytes).ok())
+        let Some(bytes) = bytes else {
+            rows.push(undecodable("publish intent is missing"));
+            continue;
         };
-        rows.push(match subscriptions {
-            Some(subscriptions) => DueRow::Decoded(PublishCandidate {
-                intent,
-                subscriptions,
-                due_at,
-            }),
-            None => DueRow::Undecodable(UndecodableRow {
-                key: intent.acceptance.message_id.to_string(),
-                due_at,
-                reason: "publish chunk is missing or does not decode",
-            }),
-        });
+        let intent = match storage_serde::from_bytes::<PublishIntent>(&bytes) {
+            Ok(intent) if intent.acceptance.message_id.as_str() == id => intent,
+            _ => {
+                rows.push(undecodable("publish intent does not decode"));
+                continue;
+            }
+        };
+        rows.push(DueRow::Decoded(PublishCandidate {
+            intent,
+            cursor,
+            due_at,
+        }));
     }
-    Ok(rows)
+    Ok(PublishPage {
+        more: page.more || rows.len() < page.entries.len(),
+        rows,
+    })
 }
 
 /// Move the due entry of one undecodable intent (review D4).
@@ -175,13 +137,15 @@ pub(crate) async fn move_publish_due<A: KvAttempt>(
     until: TimestampMillis,
 ) -> StorageResult<()> {
     let id = row.key.as_bytes();
+    let previous_key = [due_time_prefix(row.due_at.timestamp_millis()), id.to_vec()].concat();
+    let Some(value) = native.get(&previous_key, ReadProtection::Conflict).await? else {
+        return Ok(());
+    };
     native.stage(vec![
-        KvMutation::Delete {
-            key: [due_time_prefix(row.due_at.timestamp_millis()), id.to_vec()].concat(),
-        },
+        KvMutation::Delete { key: previous_key },
         KvMutation::Put {
             key: [due_time_prefix(until.timestamp_millis()), id.to_vec()].concat(),
-            value: Vec::new(),
+            value,
         },
     ])
 }
@@ -194,14 +158,12 @@ pub(crate) async fn read_next_publish_due<A: KvAttempt>(
         .ok_or_else(|| StorageError::internal("KV publish due bound is invalid"))?;
     let page = native
         .scan(
-            KvRange {
-                entry_bounds: None,
-                begin: PUBSUB_PUBLISH_DUE_PREFIX.to_vec(),
+            KvRange::forward(
+                PUBSUB_PUBLISH_DUE_PREFIX.to_vec(),
                 end,
-                reverse: false,
-                limit: NonZeroU32::MIN,
-                max_bytes: CATALOG_BYTES,
-            },
+                NonZeroU32::MIN,
+                CATALOG_BYTES,
+            ),
             ReadProtection::Snapshot,
         )
         .await?;
@@ -211,123 +173,198 @@ pub(crate) async fn read_next_publish_due<A: KvAttempt>(
         .transpose()
 }
 
-/// The time of a due key: 8 bytes after the prefix, sign bit flipped.
-fn decode_due_time(key: &[u8], prefix: &[u8]) -> StorageResult<TimestampMillis> {
-    let bytes: [u8; 8] = key
-        .strip_prefix(prefix)
-        .and_then(|suffix| suffix.get(..8))
-        .and_then(|time| time.try_into().ok())
-        .ok_or_else(|| StorageError::internal("KV due key is short"))?;
-    let ordered = u64::from_be_bytes(bytes) ^ (1_u64 << 63);
-    Ok(TimestampMillis::from_timestamp(ordered as i64))
-}
-
-/// The stored intent must equal `expected`: KV has no conditional write, so
-/// the key is read with conflict protection and compared (a physical check).
-pub(crate) async fn replace_publish_intent<A: KvAttempt>(
+/// The due key is the only mutable position. The snapshot scan alone
+/// cannot detect concurrent progress, so protect exactly the consumed keys.
+pub(crate) async fn finish_publish_chunks<A: KvAttempt>(
     native: &mut A,
-    expected: PublishIntent,
-    next: Option<PublishIntent>,
+    progress: Vec<PublishProgress>,
 ) -> StorageResult<()> {
-    let stored = native
-        .get_batch(
-            vec![intent_key(&expected.acceptance.message_id)],
-            ReadProtection::Conflict,
-        )
-        .await?
-        .pop()
-        .flatten();
-    if stored != Some(storage_serde::to_bytes(&expected)?) {
-        return Err(conflict());
-    }
-    native.stage(intent_mutations(expected, next)?)
-}
-
-pub(crate) async fn replace_publish_intents<A: KvAttempt>(
-    native: &mut A,
-    replacements: Vec<PublishIntentClaim>,
-) -> StorageResult<()> {
-    let mut changes = Vec::with_capacity(replacements.len() * 3);
-    for claim in replacements {
-        let id = claim.previous.acceptance.message_id.as_str().as_bytes();
-        changes.push(KvMutation::Delete {
-            key: [
-                due_time_prefix(claim.scanned_due.timestamp_millis()),
-                id.to_vec(),
-            ]
-            .concat(),
-        });
-        changes.push(KvMutation::Put {
-            key: due_key(&claim.claimed),
-            value: Vec::new(),
-        });
-        changes.push(KvMutation::Put {
-            key: intent_key(&claim.claimed.acceptance.message_id),
-            value: storage_serde::to_bytes(&claim.claimed)?,
-        });
-    }
-    if changes.is_empty() {
-        return Ok(());
+    let keys = progress
+        .iter()
+        .map(|row| due_key(&row.message_id, row.due_at))
+        .collect::<Vec<_>>();
+    native.native_protect_reads(&keys, &[])?;
+    let mut changes = Vec::with_capacity(progress.len() * 3);
+    for (row, key) in progress.into_iter().zip(keys) {
+        if let Some(cursor) = row.next {
+            changes.push(KvMutation::PutUnchunked {
+                key,
+                value: storage_serde::to_bytes(&cursor)?,
+            });
+        } else {
+            changes.push(KvMutation::DeleteUnchunked { key });
+            changes.push(KvMutation::Delete {
+                key: intent_key(&row.message_id),
+            });
+            changes.push(KvMutation::DeleteUnchunked {
+                key: reference_key(row.audience, &row.message_id),
+            });
+        }
     }
     native.stage(changes)
 }
 
-fn intent_mutations(
-    expected: PublishIntent,
-    next: Option<PublishIntent>,
-) -> StorageResult<Vec<KvMutation>> {
-    let mut changes = vec![KvMutation::Delete {
-        key: due_key(&expected),
-    }];
-    let key = intent_key(&expected.acceptance.message_id);
-    if let Some(next) = next {
+pub(crate) async fn store_audience_members<A: KvAttempt>(
+    native: &mut A,
+    incarnation: TopicIncarnation,
+    members: Vec<AudienceMember>,
+) -> StorageResult<()> {
+    let mut changes = Vec::with_capacity(members.len() * 2);
+    for member in members {
+        let audience = Audience {
+            incarnation,
+            revision: member.start,
+        };
         changes.push(KvMutation::Put {
-            key: due_key(&next),
-            value: Vec::new(),
+            key: member_key(audience),
+            value: storage_serde::to_bytes(&member)?,
         });
-        changes.push(KvMutation::Put {
-            key,
-            value: storage_serde::to_bytes(&next)?,
-        });
-    } else {
-        changes.push(KvMutation::Delete { key });
-        for index in 0..expected.snapshot.chunk_count {
-            changes.push(KvMutation::Delete {
-                key: chunk_key(expected.snapshot.generation, index),
+        if let Some(until) = member.until {
+            changes.push(KvMutation::PutUnchunked {
+                key: audience_key(PUBSUB_AUDIENCE_RETIRED_PREFIX, audience),
+                value: storage_serde::to_bytes(&Some(until))?,
             });
         }
     }
-    Ok(changes)
+    native.stage(changes)
 }
 
-pub(crate) fn intent_key(id: &PubsubMessageId) -> Vec<u8> {
-    [PUBSUB_PUBLISH_INTENT_PREFIX, id.as_str().as_bytes()].concat()
+pub(crate) async fn read_publication_members<A: KvAttempt>(
+    native: &mut A,
+    requests: &[AudiencePageRequest],
+) -> StorageResult<Exact<Option<AudiencePage>>> {
+    let ranges = requests
+        .iter()
+        .map(|request| {
+            let mut begin = member_key(Audience {
+                incarnation: request.audience.incarnation,
+                revision: request.after.min(request.audience.revision),
+            });
+            begin.push(0);
+            let mut end = member_key(request.audience);
+            end.push(0);
+            KvRange::forward(begin, end, request.limit, CATALOG_BYTES)
+        })
+        .collect();
+    native
+        .scan_batch_exact(ranges, ReadProtection::Snapshot)
+        .await?
+        .try_zip_map(requests, |request, page| {
+            let mut rows = Vec::with_capacity(page.entries.len());
+            for entry in page.entries {
+                let Ok(member) = storage_serde::from_bytes::<AudienceMember>(&entry.value) else {
+                    return Ok(None);
+                };
+                let key = Audience {
+                    incarnation: request.audience.incarnation,
+                    revision: member.start,
+                };
+                if entry.key != member_key(key) {
+                    return Ok(None);
+                }
+                rows.push(member);
+            }
+            Ok(Some(AudiencePage {
+                rows,
+                more: page.more,
+            }))
+        })
 }
 
-pub fn chunk_key(generation: SubscriptionSnapshotGeneration, index: u32) -> Vec<u8> {
-    [
-        PUBSUB_PUBLISH_CHUNK_PREFIX,
-        generation.to_string().as_bytes(),
-        &index.to_be_bytes(),
-    ]
-    .concat()
+pub(crate) fn retire_incarnation(incarnation: TopicIncarnation) -> StorageResult<KvMutation> {
+    Ok(KvMutation::PutUnchunked {
+        key: audience_key(
+            PUBSUB_AUDIENCE_RETIRED_PREFIX,
+            Audience {
+                incarnation,
+                revision: 0,
+            },
+        ),
+        value: storage_serde::to_bytes(&None::<u64>)?,
+    })
 }
 
-/// Unleased intents are due at their acceptance (review D2).
-fn due_key(intent: &PublishIntent) -> Vec<u8> {
-    let due = intent.due_at().timestamp_millis();
-    [
-        due_time_prefix(due),
-        intent.acceptance.message_id.as_str().as_bytes().to_vec(),
-    ]
-    .concat()
+pub(crate) async fn read_retired_audiences<A: KvAttempt>(
+    native: &mut A,
+    after: Option<Audience>,
+    limit: NonZeroU32,
+) -> StorageResult<RetiredAudiencePage> {
+    let begin = after
+        .map(|audience| {
+            let mut key = audience_key(PUBSUB_AUDIENCE_RETIRED_PREFIX, audience);
+            key.push(0);
+            key
+        })
+        .unwrap_or_else(|| PUBSUB_AUDIENCE_RETIRED_PREFIX.to_vec());
+    let end = prefix_upper_bound(PUBSUB_AUDIENCE_RETIRED_PREFIX)
+        .ok_or_else(|| StorageError::internal("KV retired audience prefix has no upper bound"))?;
+    let page = native
+        .scan(
+            KvRange::forward(begin, end, limit, CATALOG_BYTES),
+            ReadProtection::Snapshot,
+        )
+        .await?;
+    let mut keys = Vec::with_capacity(page.entries.len());
+    let mut ranges = Vec::with_capacity(page.entries.len());
+    for entry in page.entries {
+        let key = decode_audience_key(PUBSUB_AUDIENCE_RETIRED_PREFIX, &entry.key)?;
+        let until = storage_serde::from_bytes::<Option<u64>>(&entry.value)?;
+        if (key.revision == 0) != until.is_none()
+            || until.is_some_and(|until| until <= key.revision)
+        {
+            return Err(StorageError::internal(
+                "KV retired audience interval is invalid",
+            ));
+        }
+        let prefix = [PUBSUB_PUBLISH_REFERENCE_PREFIX, key.incarnation.as_bytes()].concat();
+        let begin = [prefix.as_slice(), &key.revision.to_be_bytes()].concat();
+        let end = match until {
+            Some(until) => [prefix.as_slice(), &until.to_be_bytes()].concat(),
+            None => prefix_upper_bound(&prefix).ok_or_else(|| {
+                StorageError::internal("KV publication reference prefix has no upper bound")
+            })?,
+        };
+        ranges.push(KvRange::forward(begin, end, NonZeroU32::MIN, CATALOG_BYTES));
+        keys.push(key);
+    }
+    let references = native
+        .scan_batch_exact(ranges, ReadProtection::Snapshot)
+        .await?;
+    let rows = references
+        .zip(keys)
+        .map(|(key, page)| RetiredAudience {
+            key,
+            referenced: !page.entries.is_empty(),
+        })
+        .collect();
+    Ok(RetiredAudiencePage {
+        rows,
+        more: page.more,
+    })
 }
 
-fn due_time_prefix(due: i64) -> Vec<u8> {
-    let ordered = (due as u64) ^ (1_u64 << 63);
-    [PUBSUB_PUBLISH_DUE_PREFIX, &ordered.to_be_bytes()].concat()
-}
-
-fn conflict() -> StorageError {
-    StorageError::write_miss("pubsub_publish_generation", MissExpectation::Absent)
+pub(crate) async fn delete_audience_members<A: KvAttempt>(
+    native: &mut A,
+    keys: Vec<Audience>,
+) -> StorageResult<()> {
+    let mut changes = Vec::new();
+    for key in keys {
+        if key.revision == 0 {
+            let prefix = [PUBSUB_AUDIENCE_MEMBER_PREFIX, key.incarnation.as_bytes()].concat();
+            let chunks = crate::table_key_layout::chunk_prefix(&prefix, prefix.len() + 8)?;
+            changes.push(KvMutation::clear_prefix(prefix)?);
+            changes.push(KvMutation::clear_prefix(chunks)?);
+            changes.push(KvMutation::clear_prefix(
+                [PUBSUB_AUDIENCE_RETIRED_PREFIX, key.incarnation.as_bytes()].concat(),
+            )?);
+        } else {
+            changes.push(KvMutation::Delete {
+                key: member_key(key),
+            });
+            changes.push(KvMutation::DeleteUnchunked {
+                key: audience_key(PUBSUB_AUDIENCE_RETIRED_PREFIX, key),
+            });
+        }
+    }
+    native.stage(changes)
 }

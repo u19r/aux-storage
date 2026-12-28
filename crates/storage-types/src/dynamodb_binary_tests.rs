@@ -1,5 +1,8 @@
 use alloc_counter::AllocationGuard;
-use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -220,5 +223,35 @@ fn given_optional_bytes_when_wire_encoded_then_binary_and_null_remain_distinct()
             dynamodb_binary::encode_optional(&bytes, "payload").expect("wire binary"),
             expected
         );
+    }
+}
+
+#[test]
+fn given_any_short_text_when_checked_as_base64_then_the_decoder_agrees_and_padding_is_canonical() {
+    let alphabet = ['A', 'Q', 'g', 'w', '/', '+', '=', '-', ' ', 'é'];
+    let mut texts = vec![String::new()];
+    let mut start = 0;
+    for _ in 0..5 {
+        let end = texts.len();
+        for index in start..end {
+            for letter in alphabet {
+                texts.push(format!("{}{letter}", texts[index]));
+            }
+        }
+        start = end;
+    }
+    for text in texts {
+        let decoded = dynamodb_binary::decode_base64_string(&text);
+        assert_eq!(
+            dynamodb_binary::is_base64_text(&text),
+            decoded.is_ok(),
+            "{text:?}"
+        );
+        let Ok(bytes) = decoded else { continue };
+        assert_eq!(dynamodb_binary::decoded_binary_len(&text), bytes.len());
+        let mut padded = text.clone();
+        let changed = dynamodb_binary::pad_binary_text(&mut padded);
+        assert_eq!(padded, STANDARD.encode(&bytes));
+        assert_eq!(changed, padded != text);
     }
 }

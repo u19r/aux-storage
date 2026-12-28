@@ -22,6 +22,8 @@ pub struct PublishIntentAudit {
     pub message_id: String,
     pub message_body: String,
     pub subscription_arns: Vec<String>,
+    pub pending_subscription_arns: Vec<String>,
+    pub cursor_after: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -125,16 +127,31 @@ fn check_attempt_effects(
     if intents.len() > 1 {
         return Err("duplicate publish intent".into());
     }
-    if !intents.is_empty() && !deliveries.is_empty() {
-        return Err("intent and delivery fanout coexist".into());
-    }
     if let Some(intent) = intents.first()
         && (intent.message_body != attempt.message_body
             || collect_unique_subscriptions(&intent.subscription_arns)? != expected_subscriptions)
     {
         return Err("intent body or subscription snapshot differs from attempt".into());
     }
-    check_delivery_fanout(attempt, &deliveries, phase)?;
+    let pending = intents
+        .first()
+        .map(|intent| collect_unique_subscriptions(&intent.pending_subscription_arns))
+        .transpose()?
+        .unwrap_or_default();
+    if !pending.is_subset(&expected_subscriptions) || !intents.is_empty() && pending.is_empty() {
+        return Err("pending audience is empty or differs from accepted audience".into());
+    }
+    let materialized = expected_subscriptions
+        .difference(&pending)
+        .copied()
+        .collect();
+    check_delivery_fanout(
+        attempt,
+        &deliveries,
+        &materialized,
+        !intents.is_empty(),
+        phase,
+    )?;
     check_attempt_acceptance(attempt, !intents.is_empty(), deliveries.len(), phase)
 }
 
@@ -149,6 +166,8 @@ fn collect_unique_subscriptions(subscriptions: &[String]) -> Result<BTreeSet<&st
 fn check_delivery_fanout(
     attempt: &PublishAttempt,
     deliveries: &[&PublishDeliveryAudit],
+    expected_subscriptions: &BTreeSet<&str>,
+    has_intent: bool,
     phase: PublishAuditPhase,
 ) -> Result<(), String> {
     let mut subscriptions = BTreeSet::new();
@@ -165,15 +184,8 @@ fn check_delivery_fanout(
             return Err("delivery is not terminal".into());
         }
     }
-    if !deliveries.is_empty()
-        && subscriptions
-            != attempt
-                .subscription_arns
-                .iter()
-                .map(String::as_str)
-                .collect()
-    {
-        return Err("delivery fanout differs from subscription snapshot".into());
+    if (has_intent || !deliveries.is_empty()) && &subscriptions != expected_subscriptions {
+        return Err("delivery fanout differs from remaining accepted audience".into());
     }
     Ok(())
 }

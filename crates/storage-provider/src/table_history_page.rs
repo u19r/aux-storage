@@ -73,7 +73,7 @@ impl<'a> TableHistoryPage<'a> {
             if checkpoint.history_id() != table.history_id {
                 return Err(StorageError::table_not_found(&table.info.table_name));
             }
-            if checkpoint.source_scope() != state.source.as_ref().source_scope()
+            if checkpoint.source_scope() != &state.source_scope
                 || checkpoint.positions().iter().any(|position| {
                     !lanes.iter().any(|lane| {
                         lane.origin.shard_id() == position.shard_id()
@@ -142,7 +142,7 @@ impl<'a> TableHistoryPage<'a> {
     fn checkpoint(&self, next_lane: usize) -> StorageResult<String> {
         Ok(TableStreamCheckpoint::try_new(
             self.table.history_id,
-            self.state.source.as_ref().source_scope().clone(),
+            self.state.source_scope.clone(),
             self.positions.clone(),
             storage_types::TableStreamReadProgress {
                 next_lane,
@@ -156,10 +156,10 @@ impl<'a> TableHistoryPage<'a> {
         mut self,
         attempt: &mut impl StreamRetentionPort,
         limit: NonZeroU32,
-        frontier: TableStreamFrontier,
+        frontier: Option<TableStreamFrontier>,
     ) -> StorageResult<DynamoTableStreamPage> {
-        if matches!(self.options.selection, TableStreamImageSelection::Snapshot) {
-            self.response_bytes = serde_json::to_vec(&frontier)?.len();
+        if let Some(frontier) = &frontier {
+            self.response_bytes = serde_json::to_vec(frontier)?.len();
         }
         let reads = (0..self.lanes.len())
             .map(|step| self.lane_read((self.next_lane + step) % self.lanes.len(), limit))
@@ -175,7 +175,7 @@ impl<'a> TableHistoryPage<'a> {
         let sealed_end = self.lanes.len() == 1
             && self.lanes[0].lineage.sealed()
             && self.positions[0] == self.lanes[0].through;
-        let checkpoint = Some(self.checkpoint(self.next_lane)?);
+        let checkpoint = self.checkpoint(self.next_lane)?;
         Ok(DynamoTableStreamPage {
             records: self.records,
             checkpoint,
@@ -206,7 +206,7 @@ impl<'a> TableHistoryPage<'a> {
         for entry in page.entries {
             if entry.history_id != self.table.history_id
                 || entry.source_table_name != self.table.table_name
-                || &entry.source_scope != self.state.source.as_ref().source_scope()
+                || entry.source_scope != self.state.source_scope
             {
                 return Err(history_unavailable());
             }
@@ -214,7 +214,12 @@ impl<'a> TableHistoryPage<'a> {
                 self.positions[index] = entry.position;
                 continue;
             }
-            if !entry.entry.is_public() {
+            if !entry.entry.is_public()
+                || (matches!(
+                    self.options.selection,
+                    TableStreamImageSelection::DynamoDbImages
+                ) && entry.entry.has_unchanged_item())
+            {
                 self.positions[index] = entry.position;
                 continue;
             }
@@ -224,8 +229,14 @@ impl<'a> TableHistoryPage<'a> {
             }
             let previous = self.positions[index].clone();
             self.positions[index] = entry.position.clone();
-            let cursor = self.checkpoint((index + 1) % self.lanes.len())?;
-            if !self.include_record(decode_record(entry, cursor)?)? {
+            // A DynamoDB Streams page resumes from its page checkpoint only.
+            let cursor = match self.options.selection {
+                TableStreamImageSelection::Snapshot => {
+                    Some(self.checkpoint((index + 1) % self.lanes.len())?)
+                }
+                TableStreamImageSelection::DynamoDbImages => None,
+            };
+            if !self.include_record(decode_record(entry, cursor, self.visible_images())?)? {
                 self.positions[index] = previous;
                 self.next_lane = index;
                 return Ok(true);
@@ -290,6 +301,26 @@ impl<'a> TableHistoryPage<'a> {
             + 1024)
     }
 
+    /// The images that the response shows; the others are never converted.
+    fn visible_images(&self) -> VisibleImages {
+        let view = match self.options.selection {
+            TableStreamImageSelection::Snapshot => Some(storage_types::StreamViewType::NewImage),
+            TableStreamImageSelection::DynamoDbImages => self
+                .table
+                .info
+                .stream_specification
+                .as_ref()
+                .and_then(storage_types::StreamSpecification::effective_view),
+        };
+        let (old, new) = match view {
+            Some(storage_types::StreamViewType::KeysOnly) => (false, false),
+            Some(storage_types::StreamViewType::OldImage) => (true, false),
+            Some(storage_types::StreamViewType::NewImage) => (false, true),
+            Some(storage_types::StreamViewType::NewAndOldImages) | None => (true, true),
+        };
+        VisibleImages { old, new }
+    }
+
     fn include_record(&mut self, mut record: DynamoStreamRecord) -> StorageResult<bool> {
         let (bytes, maximum_bytes, overhead) = match self.options.selection {
             TableStreamImageSelection::Snapshot => (
@@ -302,21 +333,6 @@ impl<'a> TableHistoryPage<'a> {
                 // Standard Streams limits logical data, including raw binary
                 // bytes. Snapshot framing and checkpoint reserves belong only
                 // to Aux TABLE responses.
-                match self
-                    .table
-                    .info
-                    .stream_specification
-                    .as_ref()
-                    .and_then(|spec| spec.stream_view_type.as_ref())
-                {
-                    Some(storage_types::StreamViewType::KeysOnly) => {
-                        record.old_image = None;
-                        record.new_image = None;
-                    }
-                    Some(storage_types::StreamViewType::OldImage) => record.new_image = None,
-                    Some(storage_types::StreamViewType::NewImage) => record.old_image = None,
-                    _ => {}
-                }
                 record.size_bytes = storage_types::LogicalItemSize::sum_attribute_bytes(
                     record
                         .keys
@@ -349,27 +365,36 @@ impl<'a> TableHistoryPage<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct VisibleImages {
+    old: bool,
+    new: bool,
+}
+
 fn decode_record(
     record: PositionedStreamEntry,
-    cursor: String,
+    cursor: Option<String>,
+    visible: VisibleImages,
 ) -> StorageResult<DynamoStreamRecord> {
     Ok(DynamoStreamRecord {
         size_bytes: 0,
-        cursor: Some(cursor),
+        cursor,
         source_table_name: Some(record.source_table_name),
         keys: record.entry.keys().clone(),
-        sequence_number: TableStreamSequence::try_from(record.position.offset())?.to_string(),
+        sequence_number: TableStreamSequence::try_from(record.position.offset())?,
         change: record.entry.change(),
         created_at: record.entry.created_at(),
         user_identity: record.entry.user_identity().cloned(),
         old_image: record
             .entry
             .old_image()
+            .filter(|_| visible.old)
             .map(|image| image.item.to_attribute_map())
             .transpose()?,
         new_image: record
             .entry
             .new_image()
+            .filter(|_| visible.new)
             .map(|image| image.item.to_attribute_map())
             .transpose()?,
     })

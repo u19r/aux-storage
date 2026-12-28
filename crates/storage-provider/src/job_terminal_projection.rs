@@ -81,6 +81,11 @@ impl JobTerminalProjection {
         Ok(job_writes)
     }
 
+    /// Members of this projection, for the storage-owned item envelope.
+    pub fn items_mut(&mut self) -> &mut [TransactWriteItem] {
+        &mut self.request.transact_items
+    }
+
     pub(crate) fn into_request(self) -> TransactWriteItemsRequest {
         self.request
     }

@@ -119,7 +119,7 @@ fn set_request(return_values: &str) -> UpdateItemRequest {
 fn accept(
     request: UpdateItemRequest,
     observation: ItemWriteObservation,
-) -> SemanticDecision<(AcceptedUpsert, UpdateReturnShape)> {
+) -> SemanticDecision<(Option<AcceptedUpsert>, UpdateReturnShape)> {
     Arc::new(UpdateItemShape::try_from_request(request).expect("shape"))
         .bind_table(table())
         .expect("bind")
@@ -201,6 +201,7 @@ fn update_new_image_bytes_equal_response() {
     let (accepted, shape) = accept(set_request("ALL_NEW"), live(OLD_ITEM))
         .into_result()
         .expect("accepted");
+    let accepted = accepted.expect("SET must write");
     let response = shape
         .into_response()
         .attributes
@@ -342,5 +343,34 @@ fn update_all_old_allocates_one_clone() {
         none.allocation_count,
         all_old.allocation_count,
         clones.allocation_count
+    );
+}
+
+#[test]
+fn given_absent_item_when_one_top_level_remove_or_delete_runs_then_acceptance_contains_no_write_or_attributes()
+ {
+    for return_values in ["NONE", "ALL_NEW", "ALL_OLD", "UPDATED_NEW", "UPDATED_OLD"] {
+        for expression in ["REMOVE absent_attribute", "DELETE absent_attribute :v"] {
+            let mut extra =
+                serde_json::json!({"UpdateExpression":expression,"ReturnValues":return_values});
+            if expression.starts_with("DELETE") {
+                extra["ExpressionAttributeValues"] = serde_json::json!({":v":{"SS":["z"]}});
+            }
+            let (accepted, response) = accept(request(extra), ItemWriteObservation::Absent)
+                .into_result()
+                .unwrap();
+            assert!(accepted.is_none());
+            assert!(response.into_response().attributes.is_none());
+        }
+    }
+    let (accepted, _) = accept(request(serde_json::json!({})), ItemWriteObservation::Absent)
+        .into_result()
+        .unwrap();
+    assert!(accepted.is_some());
+    let (accepted,response)=accept(request(serde_json::json!({"UpdateExpression":"REMOVE absent_attribute","ReturnValues":"ALL_NEW"})),live(OLD_ITEM)).into_result().unwrap();
+    assert!(accepted.is_some());
+    assert_eq!(
+        response.into_response().attributes,
+        Some(expected(OLD_ITEM))
     );
 }

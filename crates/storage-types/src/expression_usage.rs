@@ -1,6 +1,9 @@
 use smallvec::SmallVec;
 
-use crate::{AttributeMap, StorageError, StorageResult, VecMap};
+use crate::{
+    AttributeMap, StorageError, StorageResult, VecMap,
+    expression_tokens::{Lexer, Token, TokenKind},
+};
 
 #[must_use]
 pub fn extract_expression_attribute_placeholders(
@@ -31,26 +34,22 @@ where
         );
     }
 
-    if let Some(values) = expression_attribute_values {
-        let unused_values = collect_unused_expression_attribute_keys(values.keys(), &used_values);
-        if !unused_values.is_empty() {
-            return Err(StorageError::validation(format!(
-                "Value provided in ExpressionAttributeValues unused in expressions: keys: {{{}}}",
-                unused_values.join(", ")
-            )));
-        }
-    }
-
-    if let Some(names) = expression_attribute_names {
-        let unused_names =
-            collect_unused_expression_attribute_keys(names.keys().map(String::as_str), &used_names);
-        if !unused_names.is_empty() {
-            return Err(StorageError::validation(format!(
-                "Value provided in ExpressionAttributeNames unused in expressions: keys: {{{}}}",
-                unused_names.join(", ")
-            )));
-        }
-    }
+    validate_unused_expression_attribute_keys(
+        expression_attribute_values
+            .into_iter()
+            .flat_map(AttributeMap::keys),
+        |key| used_values.contains(&key),
+        "Values",
+    )
+    .map_err(StorageError::validation)?;
+    validate_unused_expression_attribute_keys(
+        expression_attribute_names
+            .into_iter()
+            .flat_map(|names| names.keys().map(String::as_str)),
+        |key| used_names.contains(&key),
+        "Names",
+    )
+    .map_err(StorageError::validation)?;
 
     Ok(())
 }
@@ -101,86 +100,53 @@ pub fn subset_expression_attribute_values_for_expression(
     }
 }
 
-fn collect_unused_expression_attribute_keys<'a>(
+pub(crate) fn validate_unused_expression_attribute_keys<'a>(
     provided: impl IntoIterator<Item = &'a str>,
-    used: &[&str],
-) -> Vec<String> {
+    is_used: impl Fn(&str) -> bool,
+    attribute_kind: &str,
+) -> Result<(), String> {
     let mut unused = provided
         .into_iter()
-        .filter(|key| !used.contains(key))
-        .map(str::to_owned)
+        .filter(|key| !is_used(key))
         .collect::<Vec<_>>();
-    unused.sort();
-    unused
+    if unused.is_empty() {
+        return Ok(());
+    }
+    unused.sort_unstable();
+    Err(format!(
+        "Value provided in ExpressionAttribute{attribute_kind} unused in expressions: keys: {{{}}}",
+        unused.join(", ")
+    ))
 }
 
-pub(crate) fn collect_expression_attribute_placeholder_refs<'a>(
+fn collect_expression_attribute_placeholder_refs<'a>(
     expression: &'a str,
     names: &mut SmallVec<[&'a str; 8]>,
     values: &mut SmallVec<[&'a str; 8]>,
 ) {
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut chars = expression.char_indices().peekable();
+    let mut lexer = Lexer::<false, true>::new(expression);
+    loop {
+        let token = lexer.next_token(None);
+        if token.kind == TokenKind::Eof {
+            break;
+        }
+        record_placeholder(expression, token, names, values);
+    }
+}
 
-    while let Some((idx, ch)) = chars.next() {
-        if in_single_quote {
-            if ch == '\\' {
-                let _ = chars.next();
-                continue;
-            }
-            if ch == '\'' {
-                in_single_quote = false;
-            }
-            continue;
-        }
-        if in_double_quote {
-            if ch == '\\' {
-                let _ = chars.next();
-                continue;
-            }
-            if ch == '"' {
-                in_double_quote = false;
-            }
-            continue;
-        }
-
-        if ch == '\'' {
-            in_single_quote = true;
-            continue;
-        }
-        if ch == '"' {
-            in_double_quote = true;
-            continue;
-        }
-
-        if ch != '#' && ch != ':' {
-            continue;
-        }
-
-        let mut end = idx + ch.len_utf8();
-        let mut has_identifier = false;
-        while let Some((next_idx, next_ch)) = chars.peek().copied() {
-            if next_ch.is_ascii_alphanumeric() || next_ch == '_' {
-                has_identifier = true;
-                end = next_idx + next_ch.len_utf8();
-                let _ = chars.next();
-            } else {
-                break;
-            }
-        }
-
-        if !has_identifier {
-            continue;
-        }
-
-        let token = expression.get(idx..end).unwrap_or_default();
-        if ch == '#' {
-            if !names.contains(&token) {
-                names.push(token);
-            }
-        } else if !values.contains(&token) {
-            values.push(token);
-        }
+pub(crate) fn record_placeholder<'a>(
+    source: &'a str,
+    token: Token,
+    names: &mut SmallVec<[&'a str; 8]>,
+    values: &mut SmallVec<[&'a str; 8]>,
+) {
+    let written = match token.kind {
+        TokenKind::Name => names,
+        TokenKind::Value => values,
+        _ => return,
+    };
+    let text = source.get(token.start..token.end).unwrap_or_default();
+    if !written.contains(&text) {
+        written.push(text);
     }
 }

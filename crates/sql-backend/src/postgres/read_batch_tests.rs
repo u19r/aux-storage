@@ -859,10 +859,24 @@ async fn given_missing_or_stale_authority_when_combined_get_runs_then_item_scan_
         .admin
         .batch_execute(&format!(
             "CREATE TABLE {}.tables (id text, catalog_revision bigint, table_name text, \
-             table_status text); CREATE TABLE {}.\"{physical}\" (\"key_0_\" text PRIMARY KEY, \
-             item_value bytea); INSERT INTO {}.\"{physical}\" VALUES ('value', 'image')",
-            fixture.schema, fixture.schema, fixture.schema
+             table_status text); CREATE TABLE {}.\"{physical}\" (\"__aux-primary-key\" bytea \
+             PRIMARY KEY, \"key_0_\" bytea, item_value bytea)",
+            fixture.schema, fixture.schema
         ))
+        .await
+        .unwrap();
+    let identity = crate::primary_key_layout::primary_address(&table, &key)
+        .unwrap()
+        .identity;
+    fixture
+        .admin
+        .execute(
+            &format!(
+                "INSERT INTO {}.\"{physical}\" VALUES ($1, $2, $3)",
+                fixture.schema
+            ),
+            &[&identity, &b"value".as_slice(), &b"image".as_slice()],
+        )
         .await
         .unwrap();
     let history = uuid::Uuid::from_bytes(*table.history_id.as_ref()).to_string();

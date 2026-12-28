@@ -7,7 +7,10 @@ use crate::admission::AdmissionConfig;
 
 #[derive(Debug, Clone)]
 pub struct DatabaseManagerRuntimeOptions {
+    /// Enables optional database maintenance. Public table transitions continue
+    /// through the required native worker when this is false.
     pub enable_database_jobs: bool,
+    pub dynamodb_identity: Option<Arc<storage_types::MessagingIdentity>>,
     /// Native scheduled-job operation budget for capabilities on the
     /// initialized local store.
     pub scheduled_job_store_config: bg_job_store::ScheduledJobStoreConfig,
@@ -36,6 +39,7 @@ impl Default for DatabaseManagerRuntimeOptions {
     fn default() -> Self {
         Self {
             enable_database_jobs: true,
+            dynamodb_identity: None,
             scheduled_job_store_config: Default::default(),
             enable_single_table_mode: false,
             database_job_intervals: DatabaseJobIntervals::default(),

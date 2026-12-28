@@ -39,7 +39,7 @@
           "crate::routes::queue"
         ],
         "summary": "Dispatch queue operations.",
-        "description": "Dispatches SQS-compatible operations and the native JSON AmazonSQS.PublishMessage extension. PublishMessage accepts MessageId (a hyphenated UUID, excluding the nil UUID) and Message (a SendMessage request). Repeating an existing identity preserves its pending delivery, receipt, visibility, expiry and checkpoint. Different body or attributes conflict. A missing or expired delivery can be recovered from its retained source intent.",
+        "description": "Dispatches SQS-compatible operations and the native JSON AmazonSQS.PublishMessage and AmazonSQS.UpdateMessageSnapshot extensions. PublishMessage accepts MessageId (a hyphenated UUID, excluding the nil UUID) and Message (a SendMessage request). Repeating an existing identity preserves its pending delivery, receipt, visibility, expiry and checkpoint. Different body or attributes conflict. A missing or expired delivery can be recovered from its retained source intent. UpdateMessageSnapshot accepts QueueUrl, ReceiptHandle and CheckpointData, and replaces the checkpoint of the message that the receipt holds.",
         "operationId": "queue_endpoint",
         "requestBody": {
           "content": {

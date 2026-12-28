@@ -39,7 +39,7 @@ async fn pair_and_runtime(namespace: &str) -> (Arc<RegionalPair>, MaintenanceRun
         .await
         .unwrap(),
     );
-    let bundle = crate::InitializedStore::native(store.clone()).caller_maintenance();
+    let bundle = crate::InitializedStore::initialize_native(store.clone()).caller_maintenance();
     let pair = RegionalPair::new("default", regional_config(), store);
     let runtime = MaintenanceRuntime::try_new(
         namespace,
@@ -125,4 +125,41 @@ async fn given_regional_file_when_manager_starts_then_one_lag_gauge_labelled_by_
         vec![(vec![("connection".to_owned(), "default".to_owned())], 0.0)]
     );
     manager.shutdown_background_services().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_pair_job_is_recreated_when_ensured() {
+    let (_, runtime) = pair_and_runtime("pair-jobs-recreate").await;
+    let jobs = runtime.pair_jobs().unwrap();
+    runtime.initialize_seeds().await.unwrap();
+    let table = TableName::new("orders");
+    let pair = PairId::from_bytes([8; 16]);
+    jobs.ensure(&table, pair).await.unwrap();
+    jobs.runtime
+        .test_system()
+        .cancel_job(PairJobs::job_id(pair), jobs.runtime.wall_now())
+        .await
+        .unwrap();
+    assert!(
+        jobs.runtime
+            .terminal_authority(PairJobs::job_id(pair))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    jobs.ensure(&table, pair).await.unwrap();
+    assert!(
+        jobs.runtime
+            .terminal_authority(PairJobs::job_id(pair))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        jobs.runtime
+            .observe_lifecycle(PairJobs::job_id(pair))
+            .await
+            .unwrap(),
+        LifecycleObservation::Current { .. }
+    ));
 }

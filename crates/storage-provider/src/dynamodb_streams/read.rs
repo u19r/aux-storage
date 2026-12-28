@@ -1,7 +1,7 @@
 use storage_types::{
     BoundTableInfo, GetRecordsRequest, GetRecordsResponse, GetStreamRecordsRequest, StorageEnum,
-    StorageError, StorageResult, TableHistoryTarget, TableName, context::WrappedError as _,
-    stream_arn_table_name, stream_identity,
+    StorageError, StorageResult, TableHistoryTarget, TableName, stream_arn_table_name,
+    stream_identity,
 };
 
 use super::{
@@ -23,35 +23,16 @@ pub trait DynamoStreamRead: Send + Sync + 'static {
     fn stream_missing(&self) -> StorageError {
         stream_not_found()
     }
-    fn metadata_failure(&self, error: StorageError) -> StorageResult<Self::Response>
-    where Self: Sized {
-        Err(match error.to_enum() {
-            StorageEnum::TableNotFound { .. } => self.stream_missing(),
-            _ => error,
-        })
+    fn validate_time(&self, _now: storage_types::TimestampMillis) -> StorageResult<()> {
+        Ok(())
     }
     fn read<A: StreamRetentionPort>(
         &self,
         attempt: &mut A,
         table: &BoundTableInfo,
+        stream: &crate::PublicStreamHistory,
         now: storage_types::TimestampMillis,
     ) -> impl Future<Output = StorageResult<Self::Response>> + Send;
-
-    fn execute<A: StreamRetentionPort>(
-        &self,
-        attempt: &mut A,
-        table: &BoundTableInfo,
-        now: storage_types::TimestampMillis,
-    ) -> impl Future<Output = StorageResult<Self::Response>> + Send
-    where
-        Self: Sized,
-    {
-        async move {
-            require_stream_table(table, self.table_name(), self.stream_arn())
-                .map_err(|_| self.stream_missing())?;
-            self.read(attempt, table, now).await
-        }
-    }
 }
 
 pub(crate) async fn read_dynamo_stream<P: DynamoPort, S: DynamoStreamRead>(
@@ -59,6 +40,7 @@ pub(crate) async fn read_dynamo_stream<P: DynamoPort, S: DynamoStreamRead>(
     request: S,
 ) -> StorageResult<S::Response> {
     let now = port.now();
+    request.validate_time(now)?;
     let state = std::sync::Arc::new(request);
     crate::dynamo_operation_port::read_operation(
         port,
@@ -66,15 +48,26 @@ pub(crate) async fn read_dynamo_stream<P: DynamoPort, S: DynamoStreamRead>(
         move |attempt, session| {
             Box::pin(async move {
                 let request = state.as_ref();
-                let observed = session.resolve_table(attempt, request.table_name()).await;
-                let (table, publication) = match observed {
-                    Ok(observed) => observed,
-                    Err(error) => return Ok((request.metadata_failure(error)?, None)),
-                };
-                if let Err(error) = table.require_data_readable() {
-                    return Ok((request.metadata_failure(error)?, None));
+                // An internal table's stream is as unknown to a customer as
+                // one that never existed.
+                if !crate::dynamo_list_tables::is_public_table_name(request.table_name()) {
+                    return Err(request.stream_missing());
                 }
-                let response = request.execute(attempt, &table, now).await?;
+                let stream = crate::public_stream_history::find(attempt, request.stream_arn(), now)
+                    .await?
+                    .ok_or_else(|| request.stream_missing())?;
+                let publication = if stream.closed.is_none() {
+                    let (current, publication) =
+                        session.resolve_table(attempt, request.table_name()).await?;
+                    current.require_data_readable()?;
+                    require_stream_table(&current, request.table_name(), request.stream_arn())
+                        .map_err(|_| request.stream_missing())?;
+                    publication
+                } else {
+                    None
+                };
+                let table = stream.bound();
+                let response = request.read(attempt, &table, &stream, now).await?;
                 Ok((response, publication))
             })
         },
@@ -152,13 +145,28 @@ impl DynamoStreamRead for GetDynamoStreamRecords {
     fn stream_arn(&self) -> &str {
         &self.iterator.stream_arn
     }
+    fn validate_time(&self, now: storage_types::TimestampMillis) -> StorageResult<()> {
+        self.iterator.validate_time(now)
+    }
     async fn read<A: StreamRetentionPort>(
         &self,
         attempt: &mut A,
         table: &BoundTableInfo,
+        stream: &crate::PublicStreamHistory,
         now: storage_types::TimestampMillis,
     ) -> StorageResult<Self::Response> {
         let start = self.iterator.page_token.clone();
+        if let Some(start) = &start {
+            // This API never issued a token it cannot decode. A decodable one
+            // of another incarnation, scope or lane names history that this
+            // stream no longer has.
+            let checkpoint = start
+                .parse::<storage_types::TableStreamCheckpoint>()
+                .map_err(|_| invalid_shard_iterator())?;
+            if checkpoint.history_id() != table.history_id {
+                return Err(StorageEnum::TrimmedDataAccess.into());
+            }
+        }
         let response = read_table_stream_page(
             attempt,
             table,
@@ -171,6 +179,7 @@ impl DynamoStreamRead for GetDynamoStreamRecords {
                 now,
                 selection: TableStreamImageSelection::DynamoDbImages,
                 shard_id: Some(&self.iterator.shard_id),
+                public_stream: Some(stream),
             },
         )
         .await
@@ -181,28 +190,34 @@ impl DynamoStreamRead for GetDynamoStreamRecords {
             }
             _ => error,
         })?;
-        let specification = table
+        let view = table
             .info
             .stream_specification
             .as_ref()
+            .and_then(storage_types::StreamSpecification::effective_view)
             .ok_or_else(stream_not_found)?;
-        let records = response.records;
-        let checkpoint = response.checkpoint;
-        let next = checkpoint.or_else(|| records.last().and_then(|record| record.cursor.clone()));
-        let stream_arn = self.iterator.stream_arn.clone();
+        let stream_arn = &self.iterator.stream_arn;
+        let owner = table
+            .info
+            .dynamodb_identity
+            .as_deref()
+            .unwrap_or_else(|| storage_types::MessagingIdentity::dynamodb_default());
         Ok(GetRecordsResponse {
-            next_shard_iterator: (!response.sealed_end).then(|| match next {
-                Some(token) => StreamIterator::new(
+            next_shard_iterator: (!response.sealed_end).then(|| {
+                StreamIterator::new(
                     self.iterator.stream_arn.clone(),
                     self.iterator.shard_id.clone(),
+                    now,
                 )
-                .with_page_token(Some(token))
-                .encode(),
-                None => self.iterator.encode(),
+                .with_page_token(Some(response.checkpoint))
+                .encode()
             }),
-            records: records
+            records: response
+                .records
                 .into_iter()
-                .map(|record| dynamodb_stream_record(record, specification, &stream_arn))
+                .map(|record| {
+                    dynamodb_stream_record(record, view.clone(), stream_arn, &owner.region)
+                })
                 .collect(),
         })
     }

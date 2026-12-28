@@ -4,8 +4,7 @@
 use std::{future::Future, sync::Arc};
 
 use storage_types::{
-    AttemptDeadline, AttemptPhase, AttemptPlan, AttemptRequest, ReadVersionPolicy, StorageResult,
-    TableName,
+    AttemptDeadline, AttemptPhase, AttemptPlan, AttemptRequest, StorageResult, TableName,
 };
 
 use crate::{
@@ -28,11 +27,6 @@ pub(crate) trait WritePlan: Send + Sync + 'static {
     /// The tables this write resolves; a missing relation invalidates them.
     fn table_names(&self) -> impl Iterator<Item = &TableName>;
 
-    /// The read-version policy of the first try; every later try is `Fresh`.
-    fn first_read_version<P: DynamoPort>(&self, port: &P) -> ReadVersionPolicy {
-        port.ordinary_write_read_version_policy()
-    }
-
     /// Prepare the tables (from the cache, or one ReadOnly attempt on a miss)
     /// and bind the request, before admission.
     fn prepare<P: DynamoPort>(
@@ -44,7 +38,7 @@ pub(crate) trait WritePlan: Send + Sync + 'static {
 
     /// The put items to encode before admission; `None` when the binding was
     /// rejected (nothing is encoded).
-    fn put_items(bound: &Self::Bound) -> Option<Vec<&crate::BoundPutItem>>;
+    fn put_items(bound: &mut Self::Bound) -> Option<Vec<&crate::BoundPutItem>>;
 
     /// Inside the attempt: observe, decide, apply, and finish the write. The
     /// publications are those of the confirmed observations; a rejection
@@ -130,33 +124,25 @@ where
     P: DynamoPort,
     W: WritePlan,
 {
-    let first_read_version = plan.first_read_version(port);
-    storage_common::retry::retry_started_tries(port, request, |request, attempt_try| {
+    storage_common::retry::retry_started_tries(port, request, |request, _| {
         let plan = Arc::clone(&plan);
         async move {
             let deadline = request.deadline;
-            let (tables, bound) = plan.prepare(port, session, deadline).await?;
-            let writes = match W::put_items(&bound) {
+            let (tables, mut bound) = plan.prepare(port, session, deadline).await?;
+            let writes = match W::put_items(&mut bound) {
                 Some(items) => port.prepare_put_items(&items),
                 None => Ok(P::PreparedWrites::default()),
-            };
-            let read_version = if attempt_try.is_first() {
-                first_read_version
-            } else {
-                ReadVersionPolicy::Fresh
             };
             let write = WriteTry {
                 tables,
                 cache: Arc::clone(session.cache()),
-                bindings: session.bindings().for_write_attempt(read_version),
+                bindings: session.bindings().for_write_attempt(request.read_version),
             };
             let promotion = write.bindings.clone();
-            let mut attempt_request = request;
-            attempt_request.read_version = read_version;
             deadline.require_remaining(AttemptPhase::Acquire)?;
             let attempt_plan = Arc::clone(&plan);
             let result = port
-                .with_attempt(attempt_request, move |attempt| {
+                .with_attempt(request, move |attempt| {
                     Box::pin(async move {
                         attempt_plan
                             .accept_and_apply(attempt, &write, bound, writes)

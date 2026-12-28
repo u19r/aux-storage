@@ -170,9 +170,28 @@ impl TursoBackend {
         if let Err(error) = attempt.begin().await {
             return Err(crate::backend::local_begin_failure(error, &deadline));
         }
-        let outcome = AssertUnwindSafe(operation(&mut attempt))
-            .catch_unwind()
-            .await;
+        let outcome = {
+            let work = std::pin::pin!(AssertUnwindSafe(operation(&mut attempt)).catch_unwind());
+            match futures::future::select(work, std::pin::pin!(deadline.expired(clock.as_ref())))
+                .await
+            {
+                futures::future::Either::Left((outcome, _)) => Some(outcome),
+                futures::future::Either::Right(_) => None,
+            }
+        };
+        let Some(outcome) = outcome else {
+            // The operation and its statement are dropped. Abandon first, then
+            // roll back while this attempt still holds the lease. A rollback
+            // that outlives the settle bound keeps the lease until it ends. A
+            // failed one leaves the connection in its transaction, and the
+            // next BEGIN on it rolls back before it starts.
+            lifecycle.abandon();
+            let rollback = async move { attempt.rollback().await };
+            // Nothing was submitted, so the expiry is the answer whatever the
+            // rollback reports.
+            let _ = await_settle(clock.as_ref(), deadline, rollback, LateSettle::Expired).await;
+            return Err(expired_in(AttemptPhase::Statement));
+        };
         match outcome {
             Ok(Ok(value)) => {
                 // A missing acknowledgement leaves the lease with the

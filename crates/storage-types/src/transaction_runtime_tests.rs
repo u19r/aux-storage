@@ -228,8 +228,47 @@ fn number_table_info() -> StoredTableInfo {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: crate::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,
     }
+}
+
+#[test]
+fn given_two_base64_spellings_of_one_binary_key_then_the_fingerprints_match() {
+    let mut table_info = number_table_info();
+    for definition in &mut table_info.attribute_definitions {
+        definition.attribute_type = KeyAttributeType::B;
+    }
+    let fingerprint = |pk: &str| {
+        transact_put_item_key_fingerprint(
+            &table_info,
+            &HashMap::from([
+                ("pk".to_string(), AttributeValue::B(pk.to_string())),
+                ("sk".to_string(), AttributeValue::B("YQ==".to_string())),
+            ]),
+        )
+        .expect("binary key fingerprint")
+    };
+    assert_eq!(fingerprint("YQ=="), fingerprint("YQ"));
+    assert_ne!(fingerprint("YQ"), fingerprint("Yg"));
+}
+
+#[test]
+fn given_an_extra_key_attribute_when_transact_get_is_preflighted_then_it_cancels_with_schema_error()
+{
+    let table_info = number_table_info();
+    let item: crate::TransactGetItem = serde_json::from_value(serde_json::json!({"Get": {
+        "TableName": table_info.table_name.to_string(),
+        "Key": {"pk": {"N": "1"}, "sk": {"N": "2"}, "color": {"S": "blue"}}
+    }}))
+    .expect("transact get member");
+    let preflight = crate::preflight_transact_get_item_key_with_table_info(&item, &table_info)
+        .expect("item cancellation reason");
+    let reason = preflight.validation_reason.expect("validation reason");
+    assert_eq!(
+        reason.message.as_deref(),
+        Some("The provided key element does not match the schema")
+    );
 }

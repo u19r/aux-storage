@@ -34,12 +34,7 @@ pub(crate) async fn scan_build_candidates<A: SqlAttempt>(
 }
 
 fn decode_candidate_page(page: crate::SqlQueryPage) -> StorageResult<Option<GsiBuild<Vec<u8>>>> {
-    if page.more || page.rows.len() > 1 {
-        return Err(StorageError::internal(
-            "SQL GSI candidate query returned multiple rows",
-        ));
-    }
-    let Some(row) = page.rows.into_iter().next() else {
+    let Some(row) = page.optional_row("SQL GSI candidate query returned multiple rows")? else {
         return Ok(None);
     };
     decode_build_row(row).map(Some)

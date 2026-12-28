@@ -120,17 +120,16 @@ impl DatabaseManager {
         Ok(())
     }
 
-    pub async fn delete_capped_entity(
-        &self,
-        input: DeleteCappedEntityInput,
-    ) -> Result<(), CappedStorageError> {
+    /// Prepare the same atomic entity/cap removal as `delete_capped_entity`.
+    /// Callers may strengthen the entity delete condition before composing it
+    /// with their own audit and receipt writes. No database operation happens.
+    pub fn prepare_capped_entity_delete(input: DeleteCappedEntityInput) -> [TransactEncodeItem; 2] {
         let DeleteCappedEntityInput {
             table_name,
             key,
             counted_entity_type,
         } = input;
-        let item_key = key.clone();
-        let transact_items = vec![
+        [
             TransactEncodeItem {
                 delete: Some(storage_types::TransactDeleteRequest {
                     table_name: table_name.clone(),
@@ -160,7 +159,25 @@ impl DatabaseManager {
                 }),
                 ..Default::default()
             },
-        ];
+        ]
+    }
+
+    pub async fn delete_capped_entity(
+        &self,
+        input: DeleteCappedEntityInput,
+    ) -> Result<(), CappedStorageError> {
+        let DeleteCappedEntityInput {
+            table_name,
+            key,
+            counted_entity_type,
+        } = input;
+        let item_key = key.clone();
+        let transact_items = Self::prepare_capped_entity_delete(DeleteCappedEntityInput {
+            table_name: table_name.clone(),
+            key,
+            counted_entity_type,
+        })
+        .into();
 
         match self
             .transact_write_items_encode(TransactWriteItemsEncodeRequest {

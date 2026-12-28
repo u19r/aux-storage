@@ -22,10 +22,7 @@ pub(super) fn prepare_key_binds(
     key: &DurableRecordKey,
     count: usize,
 ) -> StorageResult<Vec<SqlValue>> {
-    let mut binds = Vec::new();
-    binds
-        .try_reserve_exact(count)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut binds = storage_types::try_vec_with_capacity(count)?;
     binds.extend(encode_key(key)?);
     Ok(binds)
 }
@@ -42,7 +39,7 @@ pub(super) fn decode_record(row: SqlRow) -> StorageResult<DurableRecord> {
         SqlValue::Blob(suffix),
         SqlValue::Blob(revision),
         SqlValue::Blob(bytes),
-    ] = <[SqlValue; 6]>::try_from(row.into_values()).map_err(|_| invalid_row())?
+    ] = row.into_columns::<6, _>(invalid_row)?
     else {
         return Err(invalid_row());
     };
@@ -63,18 +60,14 @@ pub(super) fn decode_record(row: SqlRow) -> StorageResult<DurableRecord> {
 }
 
 pub(super) fn decode_revision(row: SqlRow) -> StorageResult<Revision> {
-    let [SqlValue::Blob(revision)] =
-        <[SqlValue; 1]>::try_from(row.into_values()).map_err(|_| invalid_row())?
-    else {
+    let [SqlValue::Blob(revision)] = row.into_columns::<1, _>(invalid_row)? else {
         return Err(invalid_row());
     };
     Ok(u64::from_be_bytes(revision.try_into().map_err(|_| invalid_row())?).into())
 }
 
 pub(super) fn decode_generation(row: SqlRow) -> StorageResult<u64> {
-    let [SqlValue::Blob(generation)] =
-        <[SqlValue; 1]>::try_from(row.into_values()).map_err(|_| invalid_row())?
-    else {
+    let [SqlValue::Blob(generation)] = row.into_columns::<1, _>(invalid_row)? else {
         return Err(invalid_row());
     };
     Ok(u64::from_be_bytes(

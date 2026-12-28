@@ -1,15 +1,16 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use bg_jobs_tokio::{QueueOutcome, QueueWorker};
+use bg_jobs_tokio::{QueueCall, QueueOutcome, QueueWorker};
 use metrics_facade::{counter, histogram};
 
 use crate::{
     ChangeMessageVisibilityRequest, DeleteMessageRequest, ImmediateJobHandler,
     ImmediateJobQueueRuntime, MessageResponse, QueueError, ReceiveMessageRequest,
     constants::{
-        MAX_IMMEDIATE_JOB_RETRY_VISIBILITY_SECS, METRIC_QUEUE_EMPTY_RECEIVES_TOTAL,
-        METRIC_QUEUE_MESSAGE_DELAY_MS, QUEUE_ATTRIBUTE_SENT_TIMESTAMP,
-        SENDER_FAULT_RECEIVE_RETRY_DELAY, TRANSIENT_RECEIVE_RETRY_DELAY,
+        MAX_IMMEDIATE_JOB_RETRY_VISIBILITY_SECS, METRIC_QUEUE_CALLS_CUT_TOTAL,
+        METRIC_QUEUE_EMPTY_RECEIVES_TOTAL, METRIC_QUEUE_MESSAGE_DELAY_MS,
+        QUEUE_ATTRIBUTE_SENT_TIMESTAMP, SENDER_FAULT_RECEIVE_RETRY_DELAY,
+        TRANSIENT_RECEIVE_RETRY_DELAY,
     },
 };
 
@@ -19,6 +20,7 @@ pub(super) struct ImmediateQueueWorker {
     config: crate::ImmediateJobRunnerConfig,
     dead_letter_queue_url: String,
     empty_polls: std::sync::atomic::AtomicU32,
+    progress: crate::ImmediateJobRunnerProgress,
 }
 
 impl ImmediateQueueWorker {
@@ -34,7 +36,12 @@ impl ImmediateQueueWorker {
             config,
             dead_letter_queue_url,
             empty_polls: Default::default(),
+            progress: Default::default(),
         }
+    }
+
+    pub(super) fn progress(&self) -> crate::ImmediateJobRunnerProgress {
+        self.progress.clone()
     }
 
     async fn change_visibility(&self, message: &MessageResponse, seconds: u32) -> bool {
@@ -48,7 +55,10 @@ impl ImmediateQueueWorker {
             })
             .await
         {
-            Ok(_) => true,
+            Ok(_) => {
+                self.progress.record_success();
+                true
+            }
             Err(_) => {
                 tracing::warn!("immediate job visibility update failed");
                 false
@@ -182,6 +192,7 @@ impl QueueWorker for ImmediateQueueWorker {
             .await
         {
             Ok(response) => {
+                self.progress.record_success();
                 let Some(message) = response.messages.into_iter().next() else {
                     return Err(self.defer_empty_poll());
                 };
@@ -241,6 +252,27 @@ impl QueueWorker for ImmediateQueueWorker {
                     .await;
             }
         }
+    }
+
+    fn time_limit(&self, message: &MessageResponse) -> Duration {
+        self.handler.time_limit(&message.body)
+    }
+
+    fn settlement_after_cut(&self, message: &MessageResponse) -> QueueOutcome {
+        self.handler.settlement_after_cut(&message.body)
+    }
+
+    fn observe_cut_call(&self, call: QueueCall) {
+        let call = match call {
+            QueueCall::Receive => "receive",
+            QueueCall::Renew => "renew",
+            QueueCall::Settle => "settle",
+        };
+        counter!(METRIC_QUEUE_CALLS_CUT_TOTAL, "call" => call).increment(1);
+        tracing::warn!(
+            call,
+            "immediate job queue call did not return and was given up"
+        );
     }
 }
 

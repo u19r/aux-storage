@@ -1,6 +1,8 @@
 use super::{
-    Condition, evaluate_condition, evaluate_wire_condition, parse_condition_expression_opt,
-    parse_condition_expression_typed,
+    Condition, KeyConditionOperandTypes, evaluate_condition, evaluate_wire_condition,
+    key_operands::KeyOperandCollector,
+    parse_condition_expression_opt, parse_condition_expression_typed,
+    parser_impl::{ConditionBindings, ExpressionNameLookup, Lexer, Parser},
 };
 use crate::{AttributeMap, AttributeValueLookup, StorageError, StorageResult, VecMap, WireItem};
 
@@ -47,9 +49,27 @@ impl CompiledCondition {
     ) -> StorageResult<Self> {
         parse_condition_expression_typed(expression, names, values)
             .map(|condition| Self { condition })
-            .map_err(|error| {
-                StorageError::validation(format!("Invalid key condition expression: {error}"))
-            })
+            .map_err(key_condition_parse_error)
+    }
+
+    /// Prepare a checked Query's condition and retain its placeholder types
+    /// for the schema check at the native attempt boundary.
+    pub fn prepare_query_key(
+        expression: &str,
+        names: Option<&VecMap<String, String>>,
+        values: Option<&AttributeMap>,
+    ) -> StorageResult<(Self, KeyConditionOperandTypes)> {
+        let mut parser = Parser::new(
+            Lexer::new(expression),
+            ConditionBindings {
+                names: names.map(|names| names as &dyn ExpressionNameLookup),
+                values: values.map(|values| values as &dyn AttributeValueLookup),
+            },
+            KeyOperandCollector::default(),
+        )
+        .map_err(key_condition_parse_error)?;
+        let condition = parser.parse().map_err(key_condition_parse_error)?;
+        Ok((Self { condition }, parser.into_observer().finish()))
     }
 
     #[must_use]
@@ -70,4 +90,8 @@ impl CompiledCondition {
     pub fn matches(&self, item: &impl AttributeValueLookup) -> bool {
         evaluate_condition(item, &self.condition)
     }
+}
+
+fn key_condition_parse_error(error: String) -> StorageError {
+    StorageError::validation(format!("Invalid key condition expression: {error}"))
 }

@@ -222,7 +222,7 @@ async fn run_point_race(case: SchemaRaceCase, operation: &str) {
         read_points(&store, &table, if matches!(operation, "put" | "update" | "delete" | "batch_write" | "transact_write") { "get" } else { operation }).await.unwrap();
         let (admin, connection) = tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls).await.unwrap();
         let connection = tokio::spawn(async move { connection.await.unwrap(); });
-        let physical: String = admin.query_one("SELECT table_name FROM information_schema.columns WHERE table_schema = current_schema() AND column_name = 'item_value'", &[]).await.unwrap().get(0);
+        let physical: String = admin.query_one("SELECT table_name FROM information_schema.columns WHERE table_schema = current_schema() AND column_name = '__aux-primary-key'", &[]).await.unwrap().get(0);
         probe.queries.store(0, Ordering::SeqCst);
         probe.begins.store(0, Ordering::SeqCst);
         probe.armed.store(true, Ordering::SeqCst);
@@ -253,7 +253,7 @@ async fn run_point_race(case: SchemaRaceCase, operation: &str) {
                 })).unwrap()).await.unwrap();
             }
             if recreate_after_conflict {
-                admin.batch_execute(&format!("CREATE FUNCTION native_race_failure() RETURNS bytea LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION USING ERRCODE = ''42703''; END'; CREATE VIEW \"{physical}\" AS SELECT pk, native_race_failure() AS item_value, __aux_provenance, __aux_ttl_epoch, __aux_evaluated_bytes FROM retired_race_item")).await.unwrap();
+                admin.batch_execute(&format!("CREATE FUNCTION native_race_failure() RETURNS bytea LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION USING ERRCODE = ''42703''; END'; CREATE VIEW \"{physical}\" AS SELECT \"__aux-primary-key\", \"__aux-partition-key\", pk, native_race_failure() AS item_value, __aux_provenance, __aux_ttl_epoch, __aux_evaluated_bytes FROM retired_race_item")).await.unwrap();
             }
             if expired {
                 tokio::time::pause();
@@ -263,6 +263,9 @@ async fn run_point_race(case: SchemaRaceCase, operation: &str) {
             probe.released.notify_one();
             if let Some(pause) = retry_pause {
                 tokio::time::timeout(std::time::Duration::from_secs(10), pause.arrived.notified()).await.unwrap();
+                if matches!(operation, "query" | "scan") {
+                    assert!(probe.queries.load(Ordering::SeqCst) >= 1, "actual catalog prefix completed before the schema rejection");
+                }
                 let writer = store.independent_operations.as_ref().unwrap();
                 writer.delete_table(storage_types::DeleteTableRequest { table_name: table.clone() }).await.unwrap();
                 store.create_hash_table(table.clone()).await;
@@ -448,7 +451,7 @@ async fn given_corrupt_primary_image_when_warm_batch_or_transaction_finishes_the
         let physical: String = admin
             .query_one(
                 "SELECT table_name FROM information_schema.columns WHERE table_schema = \
-                 current_schema() AND column_name = 'item_value'",
+                 current_schema() AND column_name = '__aux-primary-key'",
                 &[],
             )
             .await
@@ -549,7 +552,7 @@ async fn given_candidate_execution_schema_failure_and_later_stronger_rejection_w
         let healthy: String = admin.query_one("SELECT 'table_' || replace(id, '-', '') FROM tables WHERE table_name = 'zz_capacity'", &[]).await.unwrap().get(0);
         // A view keeps preparation valid, then raises a genuine candidate
         // SQLSTATE after the authority prefix has actually executed.
-        admin.batch_execute(&format!("CREATE FUNCTION native_public_schema_failure() RETURNS bytea LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION USING ERRCODE = ''42703'', MESSAGE = ''test missing column''; END'; ALTER TABLE \"{physical}\" RENAME TO retired_schema_item; CREATE VIEW \"{physical}\" AS SELECT pk, native_public_schema_failure() AS item_value FROM retired_schema_item")).await.unwrap();
+        admin.batch_execute(&format!("CREATE FUNCTION native_public_schema_failure() RETURNS bytea LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION USING ERRCODE = ''42703'', MESSAGE = ''test missing column''; END'; ALTER TABLE \"{physical}\" RENAME TO retired_schema_item; CREATE VIEW \"{physical}\" AS SELECT \"__aux-primary-key\", pk, native_public_schema_failure() AS item_value FROM retired_schema_item")).await.unwrap();
         for (expected, error) in [
             (&[storage_types::AttemptKind::Capacity, storage_types::AttemptKind::TransactionBytes][..], StorageError::from(storage_types::AttemptFailure::CAPACITY)),
             (&[storage_types::AttemptKind::Unavailable, storage_types::AttemptKind::Deadline][..], StorageError::from(storage_types::AttemptFailure::Unavailable(storage_types::NativeUnavailable::WriterQueueFull))),
@@ -686,7 +689,7 @@ async fn given_token_receipt_when_relation_is_broken_behind_catalog_then_second_
             let physical: String = admin
                 .query_one(
                     "SELECT table_name FROM information_schema.columns WHERE table_schema = \
-                     current_schema() AND column_name = 'item_value'",
+                     current_schema() AND column_name = '__aux-primary-key'",
                     &[],
                 )
                 .await
@@ -716,9 +719,9 @@ async fn given_token_receipt_when_relation_is_broken_behind_catalog_then_second_
                                  LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION USING ERRCODE = \
                                  ''42703'', MESSAGE = ''test missing column''; END'; ALTER TABLE \
                                  \"{physical}\" RENAME TO retired_bulk_receipt_item; CREATE VIEW \
-                                 \"{physical}\" AS SELECT pk, native_bulk_schema_failure() AS \
-                                 item_value, __aux_provenance, __aux_ttl_epoch FROM \
-                                 retired_bulk_receipt_item"
+                                 \"{physical}\" AS SELECT \"__aux-primary-key\", pk, \
+                                 native_bulk_schema_failure() AS item_value, __aux_provenance, \
+                                 __aux_ttl_epoch FROM retired_bulk_receipt_item"
                             ))
                             .await
                             .unwrap();
@@ -856,7 +859,7 @@ async fn given_recreated_table_with_completed_token_when_relation_is_dropped_the
         let physical: String = admin
             .query_one(
                 "SELECT table_name FROM information_schema.columns WHERE table_schema = \
-                 current_schema() AND column_name = 'item_value'",
+                 current_schema() AND column_name = '__aux-primary-key'",
                 &[],
             )
             .await
@@ -960,7 +963,7 @@ async fn given_completed_receipt_when_observation_has_permanent_or_capacity_fail
             store.operations.transact_write_items(serde_json::from_value(request.clone()).unwrap()).await.unwrap();
             let (admin, connection) = tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls).await.unwrap();
             let connection = tokio::spawn(async move { connection.await.unwrap(); });
-            let physical: String = admin.query_one("SELECT table_name FROM information_schema.columns WHERE table_schema = current_schema() AND column_name = 'item_value'", &[]).await.unwrap().get(0);
+            let physical: String = admin.query_one("SELECT table_name FROM information_schema.columns WHERE table_schema = current_schema() AND column_name = '__aux-primary-key'", &[]).await.unwrap().get(0);
             *probe.query_failure.lock().unwrap() = Some((physical, failure.clone()));
             let error = store.operations.transact_write_items(serde_json::from_value(request).unwrap()).await.unwrap_err();
             if matches!(failure.attempt_kind(), Some(storage_types::AttemptKind::Capacity | storage_types::AttemptKind::TransactionBytes)) {
@@ -1028,7 +1031,7 @@ async fn given_corrupt_scan_image_when_filter_is_malformed_then_stored_error_has
         let physical: String = admin
             .query_one(
                 "SELECT table_name FROM information_schema.columns WHERE table_schema = \
-                 current_schema() AND column_name = 'item_value'",
+                 current_schema() AND column_name = '__aux-primary-key'",
                 &[],
             )
             .await
@@ -1300,7 +1303,11 @@ async fn given_each_attempt_scope_when_public_operations_run_then_postgres_begin
                 .any(|text| text.contains("LOCK TABLE")),
             "DeleteTable takes no topology fence"
         );
-        assert_begin_texts(&probe, "DeleteTable", SERIALIZABLE);
+        assert_begin_texts(
+            &probe,
+            "DeleteTable",
+            "START TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        );
     })
     .catch_unwind()
     .await;

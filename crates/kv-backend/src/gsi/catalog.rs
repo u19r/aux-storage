@@ -5,10 +5,7 @@ use storage_backfill::GsiBuild;
 use storage_types::{IndexName, StorageError, StorageResult, storage_serde};
 
 use super::key_layout::{gsi_build_key, gsi_runnable_key, index_incarnation};
-use crate::{
-    KvAttempt, KvMutation, ReadProtection,
-    catalog::{KvIndexKind, KvTableIdentity},
-};
+use crate::{KvAttempt, KvMutation, ReadProtection, catalog::KvTableIdentity};
 
 /// Register a decided build in the caller's
 /// native attempt. The caller has captured a protected SystemStream frontier.
@@ -24,12 +21,11 @@ pub async fn register_gsi_builds<A: KvAttempt>(
             .indexes
             .iter()
             .find(|index| {
-                index.index_name == build.target.index_name
-                    && index.index_kind == KvIndexKind::UserGsi
+                index.index_name == build.target.index_name && index.index_kind.is_user_gsi()
             })
             .ok_or_else(|| StorageError::internal("KV GSI build has no index identity"))?;
         let incarnation = index_incarnation(identity.table_id, index.index_id);
-        if build.target.history_id != identity.table_id.into()
+        if build.target.history_id != identity.history_id()
             || build.target.table_name != identity.table_name
             || build.target.incarnation.as_ref() != incarnation.as_slice()
         {
@@ -62,8 +58,7 @@ pub(crate) async fn delete_gsi_builds<A: KvAttempt>(
         .indexes
         .iter()
         .filter(|index| {
-            index.index_kind == KvIndexKind::UserGsi
-                && selected.is_none_or(|name| index.index_name == *name)
+            index.index_kind.is_user_gsi() && selected.is_none_or(|name| index.index_name == *name)
         })
         .collect::<Vec<_>>();
     if selected.is_some() && indexes.len() != 1 {

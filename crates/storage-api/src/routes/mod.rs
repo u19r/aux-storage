@@ -1,5 +1,6 @@
 pub mod dynamodb;
 mod dynamodb_metrics;
+pub(crate) mod execution;
 #[cfg(any(test, feature = "internal-test-routes"))]
 pub mod internal;
 pub mod pubsub;

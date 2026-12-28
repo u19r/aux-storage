@@ -108,6 +108,7 @@ async fn given_gsi_removed_then_stale_writer_retries_and_writes_no_entry() -> an
 #[derive(Default)]
 struct GsiPageHoldProbe {
     commits: std::sync::atomic::AtomicUsize,
+    source_ranges: std::sync::atomic::AtomicUsize,
     reached: tokio::sync::Notify,
     /// The next page commit waits for this; a dropped controller fails it.
     release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -127,6 +128,15 @@ impl GsiPageHoldProbe {
 impl KvFaultProbe for GsiPageHoldProbe {
     fn fail(&self, _: KvFaultCall) -> Option<StorageError> {
         None
+    }
+
+    fn observe_access(&self, access: kv_backend::KvAccess<'_>) {
+        if access.kind == kv_backend::KvAccessKind::ReadRange
+            && kv_backend::key_family(access.key) == "item"
+        {
+            self.source_ranges
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     fn at_commit_boundary(
@@ -158,7 +168,7 @@ async fn given_absent_key_in_gsi_source_range_when_inserted_before_page_commit_t
 -> anyhow::Result<()> {
     use std::sync::atomic::Ordering::SeqCst;
 
-    use super::gsi_workflow_tests::{build_request, put_group, table_request};
+    use super::gsi_workflow_tests::{build_request, group_keys, put_group, table_request};
     // RocksDB serializes write attempts on one writer, so no insert can run
     // while the page commit is held; the phantom race exists only on
     // FoundationDB.
@@ -175,20 +185,28 @@ async fn given_absent_key_in_gsi_source_range_when_inserted_before_page_commit_t
         fixture.operations.update_table(serde_json::from_value(json!({
             "TableName": "gsi_absent_range", "GlobalSecondaryIndexUpdates": indexes.into_iter().map(|index| json!({"Create": index})).collect::<Vec<_>>()
         }))?).await?;
-        probe.commits.store(0, SeqCst);
-        let controller = probe.arm();
-        let repository = Arc::clone(&fixture.maintenance);
         let mut request = build_request(1);
         request.page_limit = storage_backfill::GsiPageLimit::try_from(8usize)?;
+        // Allocation publishes Backfilling without reading source items. Hold
+        // the following source-page commit so k01 is inserted into its range.
+        fixture.maintenance.advance_gsi_build(request.clone()).await?;
+        probe.commits.store(0, SeqCst);
+        probe.source_ranges.store(0, SeqCst);
+        let controller = probe.arm();
+        let repository = Arc::clone(&fixture.maintenance);
         let page = tokio::spawn(async move { repository.advance_gsi_build(request).await });
         probe.reached.notified().await;
+        anyhow::ensure!(probe.source_ranges.load(SeqCst) == 1, "held commit did not read one source page");
         fixture.operations.put_item(PutItemRequest::try_from(json!({
             "TableName": "gsi_absent_range", "Item": {"pk": {"S": "k01"}}
         })).map_err(anyhow::Error::msg)?).await?;
         controller.send(()).map_err(|()| anyhow::anyhow!("held page commit was abandoned"))?;
         page.await??;
         anyhow::ensure!(probe.commits.load(SeqCst) >= 3, "source phantom did not abort the page (one writer plus two page attempts required)");
+        anyhow::ensure!(probe.source_ranges.load(SeqCst) >= 2, "source phantom did not reread the source page");
         super::gsi_lifecycle_tests::finish_backfill(&fixture, 8).await?;
+        let expected = (0..12).map(|ordinal| format!("k{:02}", ordinal * 2)).collect::<Vec<_>>();
+        anyhow::ensure!(group_keys(&fixture, "gsi_absent_range", "x").await? == expected, "backfill did not preserve the exact index entries after the sparse insert");
         Ok(())
     }.await;
     fixture.finish().await;
@@ -251,14 +269,18 @@ async fn given_gsi_page_when_commit_aborts_then_retry_halves_limit_and_preserves
         }))?).await?;
         let mut request = build_request(1);
         request.page_limit = storage_backfill::GsiPageLimit::try_from(8usize)?;
+        // Publish Backfilling before arming: allocation has its own commit
+        // and does not read a source page.
+        fixture.maintenance.advance_gsi_build(request.clone()).await?;
         *probe.0.lock().unwrap() = (true, Vec::new(), Vec::new());
         fixture.maintenance.advance_gsi_build(request).await?;
         {
             let state = probe.0.lock().unwrap();
             anyhow::ensure!(!state.0, "the page did not reach its commit");
-            anyhow::ensure!(state.1.len() == 2 && state.1[0] == state.1[1], "retry advanced the source cursor");
+            anyhow::ensure!(state.1.len() == 2 && state.1[0] == state.1[1], "retry advanced the source cursor: {:?}; pages {:?}", state.1, state.2);
             let pages = state.2.iter().copied().filter(|entries| *entries >= 4).collect::<Vec<_>>();
             anyhow::ensure!(pages == [8, 4], "retry did not halve the source page: {:?}", state.2);
+            eprintln!("GSI_ABORT_RETRY source_range_starts={:?} native_range_entries={:?}", state.1, state.2);
         }
         super::gsi_lifecycle_tests::finish_backfill(&fixture, 8).await?;
         anyhow::ensure!(group_keys(&fixture, "gsi_page_abort", "x").await?.len() == 12);

@@ -1,13 +1,13 @@
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize, de::Visitor};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::constants::STREAM_ITEM_ID_LEN;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, ToSchema)]
-#[schema(value_type = String, example = "000000000000000000000000")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(value_type = String, example = "000000000000000000000000"))]
 pub struct StreamItemId([u8; STREAM_ITEM_ID_LEN]);
 
 impl StreamItemId {

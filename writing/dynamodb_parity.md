@@ -1,70 +1,182 @@
-# DynamoDB compatibility matrix
+# Amazon DynamoDB compatibility
 
-Last updated: 2026-11-14
+Aux Storage implements 18 of the 62 Amazon DynamoDB operations and all four DynamoDB Streams operations through the AWS JSON protocol, with the limits below.
 
-Legend: ✅ supported | 🟡 partial or different | ❌ unsupported
+## Storage and access
 
-## Overall status
+| Feature | Support | Compatibility notes |
+| --- | --- | --- |
+| Storage providers | Supported | SQLite, Turso, PostgreSQL, RocksDB and FoundationDB. |
+| DynamoDB Accelerator (DAX) | Unsupported | No DAX cluster or caching API. |
+| IAM and request signing | Unsupported | Aux does not authenticate requests, verify AWS signatures or isolate callers by AWS account. |
+| Resource policies | Unsupported | AWS resource policies do not restrict access to tables or streams. |
+| Server-side encryption | Unsupported | DynamoDB encryption settings do not control storage encryption or AWS KMS keys. |
+| CloudWatch | Unsupported | Aux exposes Prometheus metrics separately. |
 
-| Area                                       | Status | Unsupported / differences                                                                                                          |
-| ------------------------------------------ | ------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| DynamoDB JSON HTTP endpoint                | ✅     |                                                                                                                                    |
-| AWS SDK-style request bodies               | ✅     |                                                                                                                                    |
-| SQLite backend                             | ✅     |                                                                                                                                    |
-| Turso backend                       | ✅     |                                                                                                                                    |
-| Postgres backend                           | ✅     |                                                                                                                                    |
-| RocksDB backend                            | ✅     |                                                                                                                                    |
-| FoundationDB backend                       | ✅     |                                                                                                                                    |
-| Remote provider mode                       | ✅     |                                                                                                                                    |
-| `CreateTable`                              | 🟡     | Response shape (`CREATING`, GSIs `CREATING` without `Backfilling`, GSI `IndexArn`/size/count) and attribute definitions in name order match AWS (probe P13 in [ddb-parity-aws-probe-2026-11-13.log](../docs/plans/incomplete/handover/ddb-parity-aws-probe-2026-11-13.log)). Capacity is intentionally unsupported: `BillingMode` and `ProvisionedThroughput` are accepted and ignored, and every table reports the fixed on-demand `BillingModeSummary` with no throughput. LSIs are validated, not created; resource policy, SSE/KMS, tags, table class, `OnDemandThroughput` and `WarmThroughput` are not provided. `TableArn` uses a fixed `us-east-1:123456789012`. |
-| `ListTables`                               | ✅     |                                                                                                                                    |
-| `DescribeTable`                            | 🟡     | GSI `IndexArn`/size/count, `Backfilling` only while an index is not `ACTIVE`, and `UPDATING` while a GSI builds match AWS (probe P13). Capacity is intentionally unsupported: no `ProvisionedThroughput` and no `LastUpdateToPayPerRequestDateTime`. `WarmThroughput` and `TableClassSummary` are absent; `TableSizeBytes`, `ItemCount` and GSI sizes are 0; `LatestStreamLabel` is the ISO timestamp of the stream enable (the table creation for a stream created with the table), as in AWS (P13 DeleteTable probe); each enable, including a re-enable after a disable or a recreated table name, gets a new label and ARN, and the store moves a stamp that another enable already used (same millisecond, or a node clock behind) forward by 1 ms; `MaxIndexers` is an aux extension. |
-| `DeleteTable`                              | 🟡     | The response is `DELETING` and leaves out `AttributeDefinitions`, `KeySchema` and `CreationDateTime`, as the AWS description does (P13 DeleteTable in the [probe log](../docs/plans/incomplete/handover/ddb-parity-aws-probe-2026-11-13.log)). Capacity is intentionally unsupported (no `ProvisionedThroughput`). The probe table had no GSI, so GSI entries in the response are unverified; `MaxIndexers` is an aux extension. |
-| `UpdateTable`                              | 🟡     | `UPDATING` with the new GSI `CREATING` and `Backfilling: false` for a GSI create, the stream re-enable text, a view-type change after a disable (accepted) and the CREATING-GSI Query text match AWS (probe P13). A stream enable after a disable starts a new, empty stream with a new label and ARN, as on AWS; records of the earlier enable are retired and are not served under the new ARN or view. Unlike AWS, the earlier stream is not readable for 24 hours under its old ARN: requests with that ARN or its iterators return `ResourceNotFoundException`. A deleted GSI is shown `DELETING` in the response with the table `UPDATING` (the probe log has no GSI-delete case; this is the AWS-documented behaviour) and is gone in DescribeTable. Capacity is intentionally unsupported: `BillingMode`, `ProvisionedThroughput` and GSI throughput updates are accepted and ignored. Changes apply synchronously, so DescribeTable is `ACTIVE` once a GSI build finishes. SSE/KMS, table class and non-GSI attribute definition changes are not provided. A deleted GSI's `AttributeDefinitions` entries are kept after the delete (recorded AWS ddbpar5b: DescribeTable right after delete still lists them); AWS prunes them once the index is gone, and aux has no completion step (🟡 deferred). |
-| `PutItem`                                  | 🟡     | Legacy `Expected` and `ConditionalOperator` are rejected, not applied (AWS texts for mixed or lone use, probe P11 in [ddb-parity-aws-probe-2026-11-13.log](../docs/plans/incomplete/handover/ddb-parity-aws-probe-2026-11-13.log)); item collection metrics differ; consumed capacity is returned with zero values when requested (intentionally unsupported). |
-| `GetItem`                                  | 🟡     | Consumed capacity is returned with zero values when requested (intentionally unsupported). |
-| `DeleteItem`                               | 🟡     | Legacy `Expected` and `ConditionalOperator` are rejected, not applied; item collection metrics differ; consumed capacity is returned with zero values when requested (intentionally unsupported). |
-| `UpdateItem`                               | 🟡     | Legacy `AttributeUpdates`, `Expected` and `ConditionalOperator` are rejected, not applied (mixed with an expression: AWS text, probe P11); item collection metrics differ; consumed capacity is returned with zero values when requested (intentionally unsupported). |
-| `Query`                                    | 🟡     | Deliberate difference: a 1 MB page stops before the item that would cross 1 MB (AWS includes it), so each non-final page is the maximal prefix within 1 MB. Legacy `KeyConditions`, `QueryFilter` and `ConditionalOperator` are rejected, not applied (mixed with an expression: AWS text, probe P11); `AttributesToGet` is supported. Consumed capacity is returned with zero values when requested (intentionally unsupported). |
-| `Scan`                                     | 🟡     | Deliberate difference: a 1 MB page stops before the item that would cross 1 MB (AWS includes it). Legacy `ScanFilter` and `ConditionalOperator` are rejected (AWS applies `ScanFilter` alone; mixed with `FilterExpression` the AWS text, probe P11); `AttributesToGet` is supported. Consumed capacity is returned with zero values when requested (intentionally unsupported). |
-| `BatchWriteItem`                           | 🟡     | AWS throttling and item-collection metrics differ; consumed capacity is returned with zero values when requested (intentionally unsupported). |
-| `BatchGetItem`                             | ✅     | Consumed capacity is returned with zero values when requested (intentionally unsupported). An unknown table returns the bare `Requested resource not found`, as AWS does. |
-| `TransactWriteItems`                       | 🟡     | Item-collection metrics differ; consumed capacity is returned with zero values when requested (intentionally unsupported). |
-| `TransactGetItems`                         | 🟡     | Items totalling more than 4 MB return `ValidationException` `Payload in response is too large.` and no items. Consumed capacity is returned with zero values when requested (intentionally unsupported). |
-| `UpdateTimeToLive`                         | ✅     |                                                                                                                                    |
-| `DescribeTimeToLive`                       | ✅     |                                                                                                                                    |
-| `GetStreamRecords`                         | 🟡     | Simplified API. Not full DynamoDB Streams compatibility. An invalid `ShardIterator` returns `ValidationException`: `Invalid ShardIterator`. |
-| Global secondary indexes                   | ✅     | Eventually consistent reads; creation backfills existing items while writes continue. A backfill skips items whose index key attribute has the wrong type, on every provider. |
-| Local secondary indexes                    | ❌     | Real LSI semantics are not implemented.                                                                                            |
-| Condition expressions                      | ✅     | Syntax errors, empty expressions, literal operands and function arity return the AWS texts (`Syntax error; token: ..., near: ...`, probes P1–P10 in [ddb-parity-aws-probe-2026-11-13.log](../docs/plans/incomplete/handover/ddb-parity-aws-probe-2026-11-13.log)). |
-| Update expressions                         | ✅     | Syntax errors, empty expressions, literal operands and function arity return the AWS texts (`Syntax error; token: ..., near: ...`, probes P1–P10 in [ddb-parity-aws-probe-2026-11-13.log](../docs/plans/incomplete/handover/ddb-parity-aws-probe-2026-11-13.log)). |
-| Key-condition expressions                  | ✅     | Syntax errors, empty expressions, literal operands and function arity return the AWS texts (`Syntax error; token: ..., near: ...`, probes P1–P10 in [ddb-parity-aws-probe-2026-11-13.log](../docs/plans/incomplete/handover/ddb-parity-aws-probe-2026-11-13.log)). |
-| Filter expressions                         | ✅     | Matches AWS as probed on 2026-11-13 ([gsi-filter-aws-probe.md](../docs/plans/incomplete/handover/gsi-filter-aws-probe.md)). On a `KEYS_ONLY` or `INCLUDE` GSI, a `Query` `FilterExpression` that names (at any path depth) an unprojected attribute returns `ValidationException` (`One or more parameter values were invalid: Secondary index <name> does not project one or more filter attributes: [...]`) before the read; a `Scan` accepts it and evaluates the filter against the projected index item, so the attribute is missing (`a = :v` matches nothing, `attribute_not_exists(a)` matches, `ScannedCount` counts index items). A GSI `ProjectionExpression` or `AttributesToGet` naming an unprojected attribute returns `Global secondary index <name> does not project [...]`, and `Select: ALL_ATTRIBUTES` returns `Select type ALL_ATTRIBUTES is not supported for global secondary index <name> because its projection type is not ALL` (Query probed; Scan uses the same check). Table and index key attributes count as projected; `ALL` indexes are not checked ([projection_expression.rs](../crates/storage-types/src/projection_expression.rs), [dynamo_range_read.rs:465](../crates/storage-provider/src/dynamo_range_read.rs#L465)). A `Query` `FilterExpression` that names a key attribute is rejected. |
-| Projection expressions                     | ✅     | Syntax errors, empty expressions, literal operands and function arity return the AWS texts (`Syntax error; token: ..., near: ...`, probes P1–P10 in [ddb-parity-aws-probe-2026-11-13.log](../docs/plans/incomplete/handover/ddb-parity-aws-probe-2026-11-13.log)). |
-| Number attribute values | ✅ | Stored and returned in canonical spelling (`1e3` is returned as `1000`; zero is `"0"`). A zero with an out-of-range exponent (`0E126`, `0E-131`) is rejected, and `1E<huge>` reports overflow. A malformed number returns `ValidationException` echoing the value (`...numeric value: abc`); an empty number keeps the bare message. |
-| Unknown-table errors | ✅ | Data-plane item operations (`PutItem`, `GetItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan`, `BatchGetItem`, `BatchWriteItem`, `TransactGetItems`) on a missing table return bare `Requested resource not found`; control-plane operations return `Requested resource not found: Table: X not found`. |
-| Strongly consistent reads                  | ✅     | Base-table reads only; strongly consistent GSI reads are rejected.                                                                                              |
-| Pagination markers                         | ✅     | Query that evaluates exactly its `Limit` returns `LastEvaluatedKey`; the next page may be empty. |
-| Table streams                              | 🟡     | Not the AWS DynamoDB Streams API. Each enable is its own stream (label, ARN, records); a disabled stream is not readable afterwards (AWS keeps it for 24 hours). |
-| TTL expiry behavior                        | ✅     |                                                                                                                                    |
-| Consumed capacity reporting                | 🟡     | Returned with zero values when requested (intentionally unsupported): no capacity accounting runs. |
-| Item collection metrics                    | 🟡     | Complete AWS item-collection metrics are not implemented.                                                                          |
-| Provisioned/on-demand capacity enforcement | ❌     | Intentionally unsupported (owner decision, not a gap): billing mode and throughput are accepted and ignored, never stored, echoed or enforced. |
-| PartiQL                                    | ❌     | `ExecuteStatement` and `BatchExecuteStatement` are not implemented.                                                                |
-| Continuous backups / PITR                  | ❌     | `UpdateContinuousBackups` returns an unsupported validation error. Backups and PITR available via backend provider.                |
-| Export/import APIs                         | ❌     | DynamoDB export/import control-plane APIs are not implemented.                                                                     |
-| IAM / SigV4 / account isolation            | ❌     | Auth and account-management services are outside the compatibility surface.                                                        |
-| KMS / SSE management                       | ❌     | AWS KMS/SSE behavior is not implemented.                                                                                           |
-| Tags as AWS resource management            | ❌     | AWS resource tagging behavior is not implemented.                                                                                  |
-| CloudWatch / AWS service events            | 🟡     | CloudWatch metrics and AWS service events are not implemented. Uses prometheus /metrics endpoint                                   |
-| Global tables                              | 🟡     | Two regions; `ReplicaUpdates` Create/Delete; eventual consistency only (no MRSC); table settings are per region |
+## Tables and endpoints
 
-## Gaps
+| Operation | Support | Compatibility notes |
+| --- | --- | --- |
+| `CreateTable` | **Partial** | Tables start in `CREATING`. Local secondary index definitions are checked, but no local index is created. |
+| `DescribeTable` | **Partial** | Always reports `PAY_PER_REQUEST` and omits provisioned throughput. |
+| `ListTables` | Supported | Lists table names with pagination. |
+| `UpdateTable` | **Partial** | Supports global secondary indexes, streams, deletion protection and a second region. Throughput settings have no effect. |
+| `DeleteTable` | **Partial** | The name stays reserved during `DELETING`. A repeat request returns `ResourceInUseException`. |
+| `DescribeEndpoints` | Supported | When discovery is configured, the endpoint address has a 60-minute cache lifetime. |
+| `DescribeLimits` | Unsupported | No AWS account or table capacity quotas to report. |
 
-| Gap | Aux behavior | AWS behavior | Proposed fix |
-| --- | ------------ | ------------ | ------------ |
-| Query `ProjectionExpression` on an attribute an LSI does not project | LSIs are not implemented (see Local secondary indexes); the index is not found. | Fetches the attribute from the base table and returns it ([gsi-filter-aws-probe.md](../docs/plans/incomplete/handover/gsi-filter-aws-probe.md)). Query and Scan filters on an LSI behave as on a GSI. | Part of real LSI support. |
-| `UpdateTable` delete of a GSI that is still `CREATING` | Rejected with `LimitExceededException` until the build finishes. | Accepted (the build is cancelled). | Cancel a running backfill. |
-| `DeleteTable` while a GSI is `CREATING` | Accepted. | `ResourceInUseException`: `Cannot delete table while indexes are being created, updated, or deleted.` | Refuse the delete; needs a `ResourceInUseException` carrying a message. |
-| `UpdateTimeToLive` disable soon after an enable | Accepted. | `ValidationException`: `Time to live has been modified multiple times within a fixed interval`. | Track the last TTL change time. |
-| Stream ARN of a disabled stream | The stream is not readable (see Table streams). `DescribeTable` drops `StreamSpecification` and `LatestStreamArn` once the stream is off. | `LatestStreamArn` keeps naming the disabled stream. | Keep disabled streams readable. |
+## Items and queries
+
+| Operation | Support | Compatibility notes |
+| --- | --- | --- |
+| `GetItem` | **Partial** | Supports strongly consistent reads and attribute selection. Reported capacity use is zero. |
+| `PutItem` | **Partial** | Supports conditional writes. Rejects `Expected` and `ConditionalOperator`. |
+| `UpdateItem` | **Partial** | Supports update and condition expressions. Rejects `AttributeUpdates`, `Expected` and `ConditionalOperator`. |
+| `DeleteItem` | **Partial** | Supports conditional deletes. Rejects `Expected` and `ConditionalOperator`. |
+| `Query` | **Partial** | Supports key and filter expressions. Rejects `KeyConditions`, `QueryFilter` and `ConditionalOperator`. |
+| `Scan` | **Partial** | Supports sequential scans with filter expressions. Rejects parallel scans, `ScanFilter` and `ConditionalOperator`. |
+
+| Feature | Support | Compatibility notes |
+| --- | --- | --- |
+| Item size | Supported | Up to 400 KiB per item, including attribute names. |
+| Numbers | Supported | Equivalent values have one spelling in responses. For example, `1e3` returns as `1000`. |
+| Attribute selection | Supported | Both `ProjectionExpression` and `AttributesToGet` are available. |
+| Strongly consistent reads | Supported | Available on the table itself. Global secondary indexes reject `ConsistentRead` when set to `true`. |
+| Page size | **Partial** | `Query` and `Scan` stop before the item that would take the page over 1 MiB. Page boundaries can differ from DynamoDB. |
+| Pagination | Supported | An empty page can still have a `LastEvaluatedKey` when a filter removes every item. |
+
+## Batches and transactions
+
+| Operation | Support | Compatibility notes |
+| --- | --- | --- |
+| `BatchGetItem` | **Partial** | Up to 100 keys per request. Reported capacity use is zero. |
+| `BatchWriteItem` | **Partial** | Up to 25 puts or deletes. Distinct writes under both a table name and its ARN all apply on success. |
+| `TransactGetItems` | **Partial** | Up to 100 reads. Responses over 4 MiB fail as a whole. Reported capacity use is zero. |
+| `TransactWriteItems` | **Partial** | Up to 100 actions and 4 MiB of items commit together in one region. Item collection metrics are incomplete. |
+
+## Secondary indexes
+
+| Feature | Support | Compatibility notes |
+| --- | --- | --- |
+| Global secondary indexes | Supported | An active index reflects a successful write immediately in the same region. |
+| Multi-attribute index keys | Supported | One to four partition key attributes and up to four sort key attributes. |
+| Index queries | Supported | Every partition key attribute requires equality. Sort conditions follow key order, with any range condition last. |
+| Index creation | Supported | Writes continue while the index builds. Existing items with the wrong index key type are skipped. |
+| Index build restrictions | Supported | Table deletion is blocked during a build. The build can be cancelled once copying existing items begins. |
+| Index deletion | **Partial** | A deleted index's key attributes can remain in `AttributeDefinitions`. |
+| Index projections | Supported | An index returns only attributes included in its projection. |
+| Index filters | Supported | `Query` rejects filters on attributes missing from the projection. `Scan` treats those attributes as absent. |
+| Local secondary indexes | Unsupported | A successful `CreateTable` request can include a local index definition, but the index is unavailable for reads. |
+
+## Time to live
+
+| Operation | Support | Compatibility notes |
+| --- | --- | --- |
+| `UpdateTimeToLive` | Supported | Changes to the expiry policy must be at least one hour apart. Expired items are removed in the background. |
+| `DescribeTimeToLive` | Supported | Returns the expiry attribute and current status. |
+
+## DynamoDB Streams
+
+| Operation | Support | Compatibility notes |
+| --- | --- | --- |
+| `ListStreams` | Supported | Lists up to 100 streams per page, optionally filtered by table. |
+| `DescribeStream` | Supported | Lists shards by page and supports filtering by parent shard. |
+| `GetShardIterator` | **Partial** | Supports `TRIM_HORIZON`, `LATEST`, `AT_SEQUENCE_NUMBER` and `AFTER_SEQUENCE_NUMBER`. A sequence number inside the shard's range that names no record starts at the next record, as on AWS. No timestamp-based start. |
+| `GetRecords` | Supported | Returns up to 1,000 records in shard order. The last page of a closed shard has no next iterator. |
+
+| Feature | Support | Compatibility notes |
+| --- | --- | --- |
+| Stream views | Supported | Keys only, old item, new item or both item versions. |
+| Change records | Supported | Failed conditions and writes that leave an item unchanged produce no record. |
+| Shard iterator lifetime | Supported | Each iterator expires after 15 minutes. |
+| Stream closure | Supported | A closed stream remains readable under its original ARN for 24 hours. |
+| Stream reactivation | Supported | Each new stream starts empty with a new label and ARN. |
+
+## Replication
+
+| Feature | Support | Compatibility notes |
+| --- | --- | --- |
+| [Multi-region replication](multi-region-replication.md) | **Partial** | `UpdateTable` supports adding or removing one replica through `ReplicaUpdates`. Both regions accept writes. |
+| Consistency across regions | **Partial** | Changes arrive asynchronously. A strong read sees the latest committed state in its own region. |
+| Transactions across regions | **Partial** | A transaction commits in one region. The other region can see its items arrive separately. |
+| Regional settings | **Partial** | Indexes, time to live and stream settings are independent in each region. |
+| Multi-region strong consistency | Unsupported | No synchronous replication or witness region. |
+| Cross-account global tables | Unsupported | Replicas cannot span AWS accounts. |
+
+| Operation | Support | Compatibility notes |
+| --- | --- | --- |
+| `CreateGlobalTable` | Unsupported | The legacy global table API is unavailable. |
+| `DescribeGlobalTable` | Unsupported | `DescribeTable` reports the paired region and its status. |
+| `ListGlobalTables` | Unsupported | No separate list of global tables. |
+| `UpdateGlobalTable` | Unsupported | Replica changes are part of `UpdateTable`. |
+| `DescribeGlobalTableSettings` | Unsupported | No global settings shared between regions. |
+| `UpdateGlobalTableSettings` | Unsupported | No simultaneous settings changes across regions. |
+| `DescribeTableReplicaAutoScaling` | Unsupported | No replica scaling policies to report. |
+| `UpdateTableReplicaAutoScaling` | Unsupported | No automatic scaling of replica capacity. |
+
+## Capacity and table settings
+
+| Feature | Support | Compatibility notes |
+| --- | --- | --- |
+| Deletion protection | Supported | Protected tables reject deletion. |
+| Table and index statistics | Supported | Item counts and sizes start at zero and refresh about every six hours. |
+| Billing mode and provisioned throughput | Unsupported | Valid settings are accepted but do not provision or throttle reads and writes. |
+| On-demand limits and warm throughput | Unsupported | These settings do not control table or index performance. |
+| Consumed capacity | **Partial** | All operations that accept `ReturnConsumedCapacity` report zero units when requested. |
+| Item collection metrics | **Partial** | Writes do not report the full DynamoDB size estimates for items sharing a partition key. |
+| Table classes | Unsupported | No storage class selection. |
+
+## PartiQL, vector search and bulk writes
+
+| Operation | Support | Compatibility notes |
+| --- | --- | --- |
+| `ExecuteStatement` | Unsupported | No PartiQL statements. |
+| `BatchExecuteStatement` | Unsupported | No batches of PartiQL statements. |
+| `ExecuteTransaction` | Unsupported | No PartiQL transactions. |
+| `SearchVectors` | Unsupported | No vector indexes or similarity search. |
+| `StartBulkPutItems` | Unsupported | No bulk writes from Amazon S3. |
+| `DescribeBulkOperation` | Unsupported | No bulk write status. |
+| `ListBulkOperations` | Unsupported | No bulk write history. |
+| `CancelBulkOperation` | Unsupported | No bulk write cancellation. |
+
+## Backups, recovery and data transfer
+
+| Operation | Support | Compatibility notes |
+| --- | --- | --- |
+| `CreateBackup` | Unsupported | Backups depend on the storage provider. |
+| `DescribeBackup` | Unsupported | No DynamoDB backup metadata. |
+| `ListBackups` | Unsupported | No DynamoDB backup catalogue. |
+| `DeleteBackup` | Unsupported | No DynamoDB backup deletion. |
+| `RestoreTableFromBackup` | Unsupported | Restores depend on the storage provider. |
+| `DescribeContinuousBackups` | Unsupported | No DynamoDB recovery window to report. |
+| `UpdateContinuousBackups` | Unsupported | Returns a validation error. |
+| `RestoreTableToPointInTime` | Unsupported | No point-in-time recovery through the DynamoDB API. |
+| `ExportTableToPointInTime` | Unsupported | No table export to Amazon S3. |
+| `DescribeExport` | Unsupported | No export status. |
+| `ListExports` | Unsupported | No export history. |
+| `ImportTable` | Unsupported | No table import from Amazon S3. |
+| `DescribeImport` | Unsupported | No import status. |
+| `ListImports` | Unsupported | No import history. |
+
+## Resource policies and tags
+
+| Operation | Support | Compatibility notes |
+| --- | --- | --- |
+| `GetResourcePolicy` | Unsupported | No stored AWS resource policy. |
+| `PutResourcePolicy` | Unsupported | No resource policy enforcement. |
+| `DeleteResourcePolicy` | Unsupported | No resource policy removal. |
+| `TagResource` | Unsupported | No AWS resource tags. |
+| `UntagResource` | Unsupported | No tag removal. |
+| `ListTagsOfResource` | Unsupported | No tag listing. |
+
+## Monitoring and streaming integrations
+
+| Operation | Support | Compatibility notes |
+| --- | --- | --- |
+| `DescribeContributorInsights` | Unsupported | No CloudWatch Contributor Insights status. |
+| `ListContributorInsights` | Unsupported | No Contributor Insights reports for tables or indexes. |
+| `UpdateContributorInsights` | Unsupported | No CloudWatch Contributor Insights settings. |
+| `EnableKinesisStreamingDestination` | Unsupported | No delivery to Amazon Kinesis Data Streams. |
+| `DescribeKinesisStreamingDestination` | Unsupported | No Kinesis destination status. |
+| `UpdateKinesisStreamingDestination` | Unsupported | No Kinesis destination settings. |
+| `DisableKinesisStreamingDestination` | Unsupported | No Kinesis destination to disable. |

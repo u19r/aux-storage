@@ -1,11 +1,38 @@
 use fdb_chaos_model::{
-    PublishAttempt, PublishAuditPhase, PublishDeliveryAudit, PublishIntentAudit, PublishOutcome,
-    check_publish_attempts, check_publish_progress,
+    PublishAttempt, PublishAuditPhase, PublishOutcome, check_publish_attempts,
+    check_publish_progress,
 };
 
 use crate::{imports::*, pubsub_delivery::*};
 
 impl PubsubDeliveryWorkload {
+    /// Catalog edits below reuse the same identity and requested value. A lost
+    /// commit reply can safely repeat those edits, unlike a fresh publication.
+    pub(crate) async fn retry_catalog_change<T, F, Fut>(&self, mut call: F) -> Result<T, String>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = pubsub_provider::PubsubResult<T>>,
+    {
+        let clock = self
+            .clock
+            .as_ref()
+            .ok_or("simulation phase clock is absent")?;
+        for _ in 0..6 {
+            match call().await {
+                Err(error) if is_retryable(&error) => {
+                    storage_types::Clock::sleep(
+                        clock.as_ref(),
+                        std::time::Duration::from_millis(25),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                }
+                result => return result.map_err(|error| error.to_string()),
+            }
+        }
+        Err("idempotent SNS catalog change failed six times".into())
+    }
+
     pub(crate) async fn publish_for_delivery_audit(
         &mut self,
         provider: &Arc<kv_backend::KvStore<kv_backend::foundationdb::FoundationDbBackend>>,
@@ -23,6 +50,7 @@ impl PubsubDeliveryWorkload {
                 result = provider
                     .accept_publish(
                         PublishRequest {
+                            message_group_id: None,
                             topic_arn: topic_arn.clone(),
                             message: message_body.clone(),
                             subject: None,
@@ -69,40 +97,65 @@ impl PubsubDeliveryWorkload {
         Err("independent publish control was also unknown; delivery coverage incomplete".into())
     }
 
+    pub(crate) async fn check_duplicate_publish_identity(
+        &self,
+        provider: &impl PubsubProvider,
+        topic_arn: &TopicArn,
+        message_id: &PubsubMessageId,
+    ) -> Result<(), String> {
+        for _ in 0..6 {
+            let result = provider
+                .accept_publish(
+                    PublishRequest {
+                        message_group_id: None,
+                        topic_arn: topic_arn.clone(),
+                        message: "replacement must never be accepted".into(),
+                        subject: None,
+                        message_attributes: HashMap::new(),
+                    },
+                    message_id.clone(),
+                    true,
+                )
+                .await;
+            match result {
+                Err(pubsub_provider::PubsubError::Storage(ref error))
+                    if matches!(
+                        error.attempt_failure(),
+                        Some(storage_types::AttemptFailure::Conflict(
+                            storage_types::ConflictCause::WriteMiss(
+                                storage_types::PhysicalWriteMiss {
+                                    record: "pubsub_publish_intent",
+                                    expected: storage_types::MissExpectation::Absent,
+                                },
+                            )
+                        ))
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) if is_retryable(&error) => {}
+                other => return Err(format!("duplicate publication identity returned {other:?}")),
+            }
+        }
+        Err("duplicate publication identity rejection was not observed".into())
+    }
+
     pub(crate) async fn audit_publish_effects(
         &mut self,
         db: SimDatabase,
         phase: PublishAuditPhase,
     ) -> Result<Vec<DeliveryPayload>, String> {
-        let (candidates, records) =
+        let (intents, records) =
             super::pubsub_snapshot::read_pubsub_snapshot(self.driver(db)?).await?;
-        let intents = candidates
-            .into_iter()
-            .map(|candidate| PublishIntentAudit {
-                message_id: candidate.intent.acceptance.message_id.to_string(),
-                message_body: candidate.intent.acceptance.request.message,
-                subscription_arns: candidate
-                    .subscriptions
-                    .iter()
-                    .map(|subscription| subscription.subscription_arn.to_string())
-                    .collect(),
+        let deliveries = super::pubsub_snapshot::delivery_audits(&records);
+        if self.publish_audit_count == 0
+            && intents.iter().any(|intent| {
+                intent.cursor_after != 0
+                    || intent.pending_subscription_arns != intent.subscription_arns
             })
-            .collect::<Vec<_>>();
-        let deliveries = records
-            .iter()
-            .map(|record| PublishDeliveryAudit {
-                record_id: record.id.0.clone(),
-                message_id: record.message_id.to_string(),
-                subscription_arn: record
-                    .subscription
-                    .as_ref()
-                    .map(|subscription| subscription.subscription_arn.to_string())
-                    .unwrap_or_default(),
-                message_body: record.message_body.clone(),
-                // A stored record is pending; terminal records are deleted.
-                terminal: false,
-            })
-            .collect::<Vec<_>>();
+        {
+            return Err("accepted publication did not retain its initial cursor".into());
+        }
         self.publish_audit_count += 1;
         self.write_publish_audit(&format!("publish-audit-{:02}-{phase:?}.json", self.publish_audit_count),
             &serde_json::json!({"attempts": self.publish_attempts, "previously_observed_acceptances": self.observed_publish_acceptances, "intents": intents, "deliveries": deliveries}))?;
@@ -120,57 +173,48 @@ impl PubsubDeliveryWorkload {
         let started_at = TimestampMillis::now();
         let simulated_start = self.context.now();
         let mut now = started_at;
-        for pass in 0..2 {
+        for _ in 0..16 {
             let request = pubsub_provider::PublishChunkClaimRequest {
                 limit: pubsub_provider::PublishChunkClaimLimit::try_from(10usize)
                     .map_err(|error| error.to_string())?,
                 now,
             };
-            // A failed chunk is reported, not returned (review D8).
-            let outcome = provider
-                .materialize_publish_chunks(request)
-                .await
-                .and_then(|report| report.first_error.map_or(Ok(()), Err));
-            match outcome {
-                Ok(()) => return Ok(()),
+            match provider.materialize_publish_chunks(request, None).await {
+                Ok(_) => {}
                 Err(error) if is_unknown_commit(&error) => {
                     self.unknown_materialization_count += 1;
-                    let records = self
-                        .audit_publish_effects(db.clone(), PublishAuditPhase::Accepted)
-                        .await?;
-                    if self
-                        .publish_attempts
-                        .iter()
-                        .filter(|attempt| attempt.outcome == PublishOutcome::Acknowledged)
-                        .all(|attempt| {
-                            records
-                                .iter()
-                                .filter(|record| record.message_id.as_str() == attempt.message_id)
-                                .count()
-                                == attempt.subscription_arns.len()
-                        })
-                    {
-                        return Ok(());
-                    }
-                    if pass == 1 {
-                        return Err(format!(
-                            "materialization recovery remained unknown: {error}"
-                        ));
-                    }
-                    self.context
-                        .delay(std::time::Duration::from_millis(
-                            pubsub_provider::PUBLISH_INTENT_LEASE_MILLIS as u64 + 1,
-                        ))
-                        .await
-                        .map_err(|error| {
-                            format!("materialization recovery delay failed: {error}")
-                        })?;
-                    now = recovery_timestamp(started_at, simulated_start, self.context.now())?;
                 }
+                Err(error) if is_known_not_committed_retryable(&error) => continue,
                 Err(error) => return Err(error.to_string()),
             }
+            // A partial commit must retain exactly the unmaterialized audience
+            // behind its cursor, including after a lost commit reply.
+            self.sweep_audience_versions(provider.as_ref()).await?;
+            let records = self
+                .audit_publish_effects(db.clone(), PublishAuditPhase::Accepted)
+                .await?;
+            if self
+                .publish_attempts
+                .iter()
+                .filter(|attempt| {
+                    attempt.outcome == PublishOutcome::Acknowledged
+                        || self
+                            .observed_publish_acceptances
+                            .contains(&attempt.message_id)
+                })
+                .all(|attempt| {
+                    records
+                        .iter()
+                        .filter(|record| record.message_id.as_str() == attempt.message_id)
+                        .count()
+                        == attempt.subscription_arns.len()
+                })
+            {
+                return Ok(());
+            }
+            now = recovery_timestamp(started_at, simulated_start, self.context.now())?;
         }
-        unreachable!("bounded materialization passes return on the second attempt")
+        Err("publication materialization did not finish in sixteen passes".into())
     }
 
     /// Claim up to `take` due records of one destination. An unknown claim
@@ -223,13 +267,9 @@ impl PubsubDeliveryWorkload {
         fs::write(root.join(name), bytes).map_err(|error| format!("write publish audit: {error}"))
     }
 
-    /// The first subscription (in ARN order) is delivered; the other fails.
+    /// Setup creates only the queue named by the first subscription.
     pub(crate) fn expects_delivery(&self, subscription: &SubscriptionArn) -> bool {
-        let first = self
-            .subscription_arns
-            .iter()
-            .min_by_key(|arn| arn.to_string());
-        first == Some(subscription)
+        self.subscription_arns.first() == Some(subscription)
     }
 }
 

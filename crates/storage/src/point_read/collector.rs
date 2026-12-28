@@ -17,6 +17,20 @@ pub(super) struct PointReadRequest {
     pub(super) charge: NonZeroUsize,
 }
 
+/// Counts encoded bytes without retaining them.
+struct EncodedLength(usize);
+
+impl std::io::Write for EncodedLength {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct PointReadPlan {
@@ -48,9 +62,10 @@ impl PointReadPlan {
         if self.dedupe.contains(&fingerprint) {
             return Ok(());
         }
-        let encoded = serde_json::to_vec(&(&table_name, &key))
-            .map_err(|error| StorageError::internal(&error))?
-            .len();
+        let mut encoded = EncodedLength(0);
+        serde_json::to_writer(&mut encoded, &(&table_name, &key))
+            .map_err(|error| StorageError::internal(&error))?;
+        let encoded = encoded.0;
         // Bound peak owned key/fingerprint copies, provider request and map
         // overhead.
         let bytes = encoded

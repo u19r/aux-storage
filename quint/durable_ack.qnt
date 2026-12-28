@@ -754,6 +754,49 @@ module durable_ack {
       assert(CFG.policy != "P1" or (op.phase == "responded" and not(durableAcksAt(st)))),
     }
   }
+  /// A restart keeps the native commit but loses its writer registration.
+  /// The startup hold must stop a replay from answering before the next sync.
+  run restartReplayRequiresStartupHoldTest = {
+    val writer = start(initial, 1, "write")
+    val observed = observe(writer, 1)
+    val staged = stage(observed, 1)
+    val committed = commit(staged, 1, "ok")
+    val restarted = restart(committed, false)
+    val replay = start(restarted, 2, "replay")
+    val receipt = observe(replay, 2)
+    val completed = complete(receipt, 2, false, false, true)
+    if (CFG.policy == "P2" and CFG.restarts and not(CFG.external)) all {
+      assert(canStart(initial, 1, "write")),
+      assert(canObserve(writer, 1)),
+      assert(canStage(observed, 1)),
+      assert(canCommit(staged, 1)),
+      assert(CFG.restarts and committed.restarts < MAX_RESTARTS),
+      assert(committed.log.length() == 1 and committed.durable == 0),
+      assert(restarted.log == committed.log and restarted.durable == 0),
+      assert(not(restarted.ops.get(1).registered)),
+      assert(canStart(restarted, 2, "replay")),
+      assert(canObserve(replay, 2)),
+      assert(receipt.ops.get(2).dependLen == 1),
+      assert(canComplete(receipt, 2, false)),
+      if (CFG.startupHold) {
+        val syncing = startBarrier(completed, true)
+        val synced = completeBarrier(syncing)
+        all {
+          assert(pendingWriters(restarted) == 1),
+          assert(completed.ops.get(2).phase == "waiting"),
+          assert(durableAcksAt(completed)),
+          assert(canStartBarrier(completed)),
+          assert(syncing.barrierRunning),
+          assert(synced.ops.get(2).phase == "responded"),
+          assert(synced.durable == 1 and durableAcksAt(synced)),
+        }
+      } else all {
+        assert(pendingWriters(restarted) == 0),
+        assert(completed.ops.get(2).phase == "responded"),
+        assert(not(durableAcksAt(completed))),
+      },
+    } else assert(true)
+  }
   run loneWriterOneBarrierTest = {
     val a = settle(commit(stage(observe(start(initial, 1, "write"), 1), 1), 1, "ok"), 1)
     val b = completeBarrier(startBarrier(a, true))

@@ -58,21 +58,6 @@ struct PrometheusMetricsState {
     handle: PrometheusHandle,
 }
 
-fn router_with_storage_prefix(app_state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/up", get(up))
-        .route("/ready", get(ready))
-        .route("/health", get(health_status))
-        .route(
-            "/",
-            post(crate::routes::dynamodb::dynamodb_endpoint).layer::<_, Infallible>(
-                middleware::from_fn_with_state(app_state.clone(), fixed_ingress_ceiling),
-            ),
-        )
-        .with_state(app_state)
-        .layer(DefaultBodyLimit::max(DYNAMODB_JSON_BODY_LIMIT_BYTES))
-}
-
 pub fn server_router(app_state: Arc<AppState>, enable_internal_helper_routes: bool) -> Router {
     server_router_with_metrics(
         app_state,
@@ -100,19 +85,27 @@ pub(crate) fn server_router_with_metrics_and_routes(
     metrics_config: MetricsEndpointConfig,
     routes: ServiceRoutePaths,
 ) -> Router {
-    let prefixed_router = router_with_storage_prefix(app_state.clone());
-    let mut router = Router::new()
+    let storage_endpoint = post(crate::routes::dynamodb::dynamodb_endpoint)
+        .layer::<_, Infallible>(middleware::from_fn_with_state(
+            app_state.clone(),
+            fixed_ingress_ceiling,
+        ))
+        .layer(middleware::from_fn(
+            crate::dynamodb_response_headers::add_protocol_headers,
+        ));
+    let storage_router = Router::new()
         .route("/up", get(up))
         .route("/ready", get(ready))
         .route("/health", get(health_status))
+        .route("/", storage_endpoint.clone())
+        .with_state(app_state.clone());
+    let mut router = storage_router
+        .clone()
         .route(
-            "/",
-            post(crate::routes::dynamodb::dynamodb_endpoint).layer::<_, Infallible>(
-                middleware::from_fn_with_state(app_state.clone(), fixed_ingress_ceiling),
-            ),
+            &format!("{}/", routes.storage.trim_end_matches('/')),
+            storage_endpoint.with_state(app_state.clone()),
         )
-        .with_state(app_state.clone())
-        .nest(&routes.storage, prefixed_router);
+        .nest(&routes.storage, storage_router);
 
     {
         // A receive releases its ingress slot when it starts to wait. A
@@ -330,10 +323,6 @@ pub(crate) fn internal_helper_router(app_state: Arc<AppState>) -> Router {
             post(crate::routes::internal::append_table_stream_record_endpoint),
         )
         .route(
-            "/_internal/test/table-stream-records/reconcile",
-            post(crate::routes::internal::reconcile_table_stream_record_endpoint),
-        )
-        .route(
             "/_internal/test/system-stream/split",
             post(crate::routes::internal::split_system_stream_endpoint),
         )
@@ -448,6 +437,7 @@ async fn check_storage_ready(db: &DatabaseManager) -> Result<(), StorageError> {
         .map_err(|err| StorageError::internal(&format!("storage readiness check failed: {err}")))
 }
 
+#[cfg(feature = "openapi")]
 #[must_use]
 pub fn openapi() -> utoipa::openapi::OpenApi {
     use utoipa::OpenApi;
@@ -467,6 +457,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
     prefix_paths(Doc::openapi(), constants::BASE_PATH)
 }
 
+#[cfg(feature = "openapi")]
 fn prefix_paths(mut doc: utoipa::openapi::OpenApi, base_path: &str) -> utoipa::openapi::OpenApi {
     let base = base_path.trim_end_matches('/');
     if base.is_empty() || base == "/" {

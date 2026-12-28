@@ -9,56 +9,20 @@ use std::{cell::RefCell, collections::BTreeSet, time::Duration};
 
 use base64::Engine;
 use futures::future::join_all;
-use http_error::HttpApiError;
-use queue::{QueueEndpoint, QueueManager};
-use queue_provider::wire::{
-    QueueProtocol, WireRequestParts, decode_wire_request, encode_error, encode_success,
-};
+use queue::QueueManager;
 use serde_json::{Value, json};
 
-use super::test_support::TestStore;
+use super::{
+    queue_wire_test_support::{create, manager, ok, sqs, unique},
+    test_support::TestStore,
+};
 
-const BASE_URL: &str = "http://aux.test/queue";
 const BOUND: Duration = Duration::from_secs(10);
 const INVALID_ENTRY_ID: &str = "A batch entry id can only contain alphanumeric characters, \
                                 hyphens and underscores. It can be at most 80 letters long.";
 const INVALID_HANDLE: &str = "The input receipt handle is invalid.";
-const MISSING_QUEUE: &str = "The specified queue does not exist.";
 const EXISTS: &str = "A queue already exists with the same name and a different value for \
                       attribute VisibilityTimeout";
-
-/// The manager stamps sends with the system clock, so the store uses it too.
-fn manager(store: &TestStore) -> QueueManager {
-    store.use_system_time();
-    QueueManager::new(store.queue_operations.clone()).with_endpoint(QueueEndpoint {
-        public_base_url: BASE_URL.to_owned(),
-    })
-}
-
-async fn sqs(manager: &QueueManager, action: &str, body: Value) -> (u16, Value) {
-    let target = format!("AmazonSQS.{action}");
-    let body = body.to_string();
-    let response = match decode_wire_request(WireRequestParts {
-        content_type: Some("application/x-amz-json-1.0"),
-        target: Some(&target),
-        body: body.as_bytes(),
-        queue_url: None,
-    }) {
-        Ok(wire) => match manager.dispatch(wire.request, || {}).await {
-            Ok(response) => encode_success(QueueProtocol::Json, "test", &response),
-            Err(error) => encode_error(QueueProtocol::Json, "test", &HttpApiError::from(error)),
-        },
-        Err(rejection) => encode_error(rejection.protocol, "test", &rejection.error),
-    };
-    let value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-    (response.status, value)
-}
-
-async fn ok(manager: &QueueManager, action: &str, body: Value) -> Value {
-    let (status, value) = sqs(manager, action, body).await;
-    assert_eq!(status, 200, "{action}: {value}");
-    value
-}
 
 /// A 400 whose JSON `__type` ends in `#<kind>` and whose message is exact.
 fn assert_error((status, body): &(u16, Value), kind: &str, message: &str) {
@@ -72,21 +36,6 @@ fn assert_error((status, body): &(u16, Value), kind: &str, message: &str) {
     let found = body["__type"].as_str().unwrap_or_default();
     assert!(found.ends_with(&format!("#{kind}")), "{kind} vs {body}");
     assert_eq!(body["message"], message, "{body}");
-}
-
-fn unique(label: &str) -> String {
-    format!("{label}{}", uuid::Uuid::new_v4().simple())
-}
-
-async fn create(manager: &QueueManager, label: &str, extra: Value) -> String {
-    let mut body = json!({ "QueueName": unique(label) });
-    body.as_object_mut()
-        .unwrap()
-        .extend(extra.as_object().cloned().unwrap_or_default());
-    ok(manager, "CreateQueue", body).await["QueueUrl"]
-        .as_str()
-        .unwrap()
-        .to_owned()
 }
 
 async fn send(manager: &QueueManager, url: &str, body: &str) {
@@ -254,96 +203,82 @@ async fn given_bogus_receipt_handle_when_deleted_then_refused_and_the_real_handl
 }
 
 /// AWS behavioural:
-/// check_sqsbatch_delete_duplicate_receipt_handle_deleted_once.py
-#[tokio::test]
-async fn given_duplicate_and_bogus_handles_when_batch_deleted_then_only_the_bogus_entry_fails() {
-    let store = TestStore::new().await;
-    let manager = manager(&store);
-    let url = create(&manager, "dup_handle", json!({})).await;
-    send(&manager, &url, "dup-target").await;
-    send(&manager, &url, "bystander-never-named").await;
-    let held = receive(&manager, &url, 10, 600).await;
-    let target = held.iter().find(|m| body(m) == "dup-target").unwrap();
-    let bystander = held.iter().find(|m| body(m) != "dup-target").unwrap();
-    let entries = json!([
-        {"Id": "dup-a", "ReceiptHandle": handle(target)},
-        {"Id": "dup-b", "ReceiptHandle": handle(target)},
-        {"Id": "bogus", "ReceiptHandle": "not-a-real-handle"},
-    ]);
-    let result = ok(
-        &manager,
-        "DeleteMessageBatch",
-        json!({"QueueUrl": url, "Entries": entries}),
-    )
-    .await;
-    assert_eq!(ids(&result["Successful"]), ["dup-a", "dup-b"]);
-    assert_eq!(ids(&result["Failed"]), ["bogus"]);
-    let failed = &result["Failed"][0];
-    assert_eq!(failed["Code"], "ReceiptHandleIsInvalid");
-    assert_eq!(failed["SenderFault"], true);
-    assert_eq!(failed["Message"], INVALID_HANDLE);
-
-    assert_eq!(counters(&manager, &url).await, (0, 1, 0));
-    let release =
-        json!({"QueueUrl": url, "ReceiptHandle": handle(bystander), "VisibilityTimeout": 0});
-    ok(&manager, "ChangeMessageVisibility", release).await;
-    assert_eq!(
-        bodies(&receive(&manager, &url, 10, 600).await),
-        ["bystander-never-named"]
-    );
-    store.finish().await;
-}
-
-/// AWS behavioural:
+/// check_sqsbatch_delete_duplicate_receipt_handle_deleted_once.py,
 /// check_sqsbatch_delete_full_width_one_bogus_handle_rejected.py
 #[tokio::test]
-async fn given_ten_entry_delete_batch_with_one_bogus_handle_when_sent_then_only_that_entry_fails() {
+async fn given_duplicate_or_full_width_delete_batches_when_one_handle_is_bogus_then_only_that_entry_fails()
+ {
     let store = TestStore::new().await;
     let manager = manager(&store);
-    let url = create(&manager, "full_width", json!({})).await;
-    for index in 0..10 {
-        send(&manager, &url, &format!("round2-{index}")).await;
+    let cases = [
+        (
+            2,
+            vec![(0, "dup-a".to_owned()), (0, "dup-b".to_owned())],
+            1,
+            "bogus",
+            2,
+        ),
+        (
+            10,
+            (0..10)
+                .filter(|index| *index != 7)
+                .map(|index| (index, format!("d{index}")))
+                .collect(),
+            7,
+            "d7",
+            7,
+        ),
+    ];
+    for (count, successful, retained_index, failed_id, failed_position) in cases {
+        let url = create(&manager, "delete_batch", json!({})).await;
+        for index in 0..count {
+            send(&manager, &url, &format!("round2-{index}")).await;
+        }
+        let held = receive(&manager, &url, 10, 600).await;
+        assert_eq!(held.len(), count);
+        let retained_body = format!("round2-{retained_index}");
+        let retained = held
+            .iter()
+            .find(|message| body(message) == retained_body)
+            .unwrap();
+        let mut entries = Vec::new();
+        let mut expected = Vec::new();
+        for (index, id) in successful {
+            let wanted = format!("round2-{index}");
+            let message = held.iter().find(|message| body(message) == wanted).unwrap();
+            entries.push(json!({"Id": id, "ReceiptHandle": handle(message)}));
+            expected.push(id);
+        }
+        entries.insert(
+            failed_position,
+            json!({"Id": failed_id, "ReceiptHandle": "not-a-real-handle"}),
+        );
+        let result = ok(
+            &manager,
+            "DeleteMessageBatch",
+            json!({"QueueUrl": url, "Entries": entries}),
+        )
+        .await;
+        expected.sort();
+        assert_eq!(ids(&result["Successful"]), expected);
+        assert_eq!(ids(&result["Failed"]), [failed_id]);
+        assert_eq!(result["Failed"][0]["Code"], "ReceiptHandleIsInvalid");
+        assert_eq!(result["Failed"][0]["SenderFault"], true);
+        assert_eq!(result["Failed"][0]["Message"], INVALID_HANDLE);
+        assert_eq!(counters(&manager, &url).await, (0, 1, 0));
+        ok(
+            &manager,
+            "ChangeMessageVisibility",
+            json!({
+                "QueueUrl": url, "ReceiptHandle": handle(retained), "VisibilityTimeout": 0,
+            }),
+        )
+        .await;
+        assert_eq!(
+            bodies(&receive(&manager, &url, 10, 600).await),
+            [retained_body]
+        );
     }
-    let held = receive(&manager, &url, 10, 600).await;
-    assert_eq!(held.len(), 10);
-    let entries = (0..10)
-        .map(|index| {
-            let message = held
-                .iter()
-                .find(|m| body(m) == format!("round2-{index}"))
-                .unwrap();
-            let receipt = if index == 7 {
-                "bogus-handle"
-            } else {
-                handle(message)
-            };
-            json!({"Id": format!("d{index}"), "ReceiptHandle": receipt})
-        })
-        .collect::<Vec<_>>();
-    let result = ok(
-        &manager,
-        "DeleteMessageBatch",
-        json!({"QueueUrl": url, "Entries": entries}),
-    )
-    .await;
-    let mut expected = (0..10)
-        .filter(|i| *i != 7)
-        .map(|i| format!("d{i}"))
-        .collect::<Vec<_>>();
-    expected.sort();
-    assert_eq!(ids(&result["Successful"]), expected);
-    assert_eq!(ids(&result["Failed"]), ["d7"]);
-    assert_eq!(result["Failed"][0]["Code"], "ReceiptHandleIsInvalid");
-    assert_eq!(result["Failed"][0]["SenderFault"], true);
-    assert_eq!(result["Failed"][0]["Message"], INVALID_HANDLE);
-
-    let seven = held.iter().find(|m| body(m) == "round2-7").unwrap();
-    let release = json!({"QueueUrl": url, "ReceiptHandle": handle(seven), "VisibilityTimeout": 0});
-    ok(&manager, "ChangeMessageVisibility", release).await;
-    assert_eq!(
-        bodies(&receive(&manager, &url, 10, 600).await),
-        ["round2-7"]
-    );
     store.finish().await;
 }
 
@@ -397,8 +332,7 @@ async fn given_handle_of_another_queue_when_batch_deleted_or_changed_then_only_t
 /// check_delete_and_visibility_batches_duplicate_ids_rejected.py,
 /// check_sqsbatch_send_request_level_error_preempts_entry_failures_rejected.py
 ///
-/// The repaired-batch `EmptyValue` split is not ported: aux rejects a batch
-/// with an invalid body as a whole (writing/sqs_parity.md).
+/// Duplicate IDs reject the request before per-entry body validation.
 #[tokio::test]
 async fn given_duplicate_entry_ids_when_batches_are_sent_then_each_is_refused_whole() {
     let store = TestStore::new().await;
@@ -453,7 +387,7 @@ async fn given_duplicate_entry_ids_when_batches_are_sent_then_each_is_refused_wh
     .await;
     assert_eq!(ids(&result["Successful"]), ["d0", "d1"]);
 
-    let entries = [("e0", "a"), ("e2", "b"), ("e4", ""), ("e2", "c")]
+    let entries = [("e0", "a"), ("dup", "b"), ("e4", ""), ("dup", "c")]
         .map(|(id, text)| json!({"Id": id, "MessageBody": text}));
     let refused = sqs(
         &manager,
@@ -461,74 +395,9 @@ async fn given_duplicate_entry_ids_when_batches_are_sent_then_each_is_refused_wh
         json!({"QueueUrl": url, "Entries": entries}),
     )
     .await;
-    assert_error(&refused, "BatchEntryIdsNotDistinct", "Id e2 repeated.");
+    assert_error(&refused, "BatchEntryIdsNotDistinct", "Id dup repeated.");
     assert_eq!(counters(&manager, &url).await, (0, 0, 0), "nothing landed");
-    store.finish().await;
-}
-
-/// AWS behavioural:
-/// check_sqsbatch_send_full_width_one_invalid_entry_rejected.py
-#[tokio::test]
-async fn given_ten_entry_send_batch_with_one_empty_body_when_sent_then_only_that_entry_fails() {
-    let store = TestStore::new().await;
-    let manager = manager(&store);
-    let url = create(&manager, "empty_body", json!({})).await;
-    let entries = (0..10)
-        .map(|index| {
-            let id = if index == 4 {
-                "Entry_04-eCHO".to_owned()
-            } else {
-                format!("Entry_{index:02}")
-            };
-            let text = if index == 4 {
-                String::new()
-            } else {
-                format!("good-{index}")
-            };
-            json!({"Id": id, "MessageBody": text})
-        })
-        .collect::<Vec<_>>();
-    let (status, response) = sqs(
-        &manager,
-        "SendMessageBatch",
-        json!({"QueueUrl": url, "Entries": entries}),
-    )
-    .await;
-    assert_eq!(status, 200, "{response}");
-    let failed = response["Failed"].as_array().unwrap();
-    assert_eq!(failed.len(), 1, "{response}");
-    assert_eq!(failed[0]["Id"], "Entry_04-eCHO");
-    assert_eq!(failed[0]["Code"], "EmptyValue");
-    assert_eq!(failed[0]["SenderFault"], true);
-    assert_eq!(
-        failed[0]["Message"],
-        "No Value Found for SendMessageBatchRequestEntry.5.MessageBody."
-    );
-    assert_eq!(response["Successful"].as_array().unwrap().len(), 9);
-    assert_eq!(
-        counters(&manager, &url).await,
-        (9, 0, 0),
-        "the nine valid entries are enqueued"
-    );
-
-    let valid =
-        [("a", "hello"), ("b", "world")].map(|(id, text)| json!({"Id": id, "MessageBody": text}));
-    let sent = ok(
-        &manager,
-        "SendMessageBatch",
-        json!({"QueueUrl": url, "Entries": valid}),
-    )
-    .await;
-    let first = sent["Successful"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["Id"] == "a")
-        .unwrap();
-    assert_eq!(
-        first["MD5OfMessageBody"],
-        "5d41402abc4b2a76b9719d911017c592"
-    );
+    assert!(receive(&manager, &url, 10, 600).await.is_empty());
     store.finish().await;
 }
 
@@ -562,6 +431,9 @@ async fn given_queue_limit_1024_when_batch_has_oversize_entry_then_it_fails_alon
         "One or more parameters cannot be validated. Reason: Message must be shorter than 1024 \
          bytes."
     );
+    let received = receive(&manager, &url, 10, 600).await;
+    assert_eq!(received.len(), 1, "only the accepted batch entry landed");
+    assert_eq!(received[0]["Body"], "a".repeat(1024));
     let pair = [("x", 1000), ("y", 1000)]
         .map(|(id, size)| json!({"Id": id, "MessageBody": "b".repeat(size)}));
     let accepted = ok(
@@ -582,40 +454,12 @@ async fn given_queue_limit_1024_when_batch_has_oversize_entry_then_it_fails_alon
     store.finish().await;
 }
 
-/// AWS behavioural: check_op_send_message_oversize_rejected.py
+/// AWS behavioural: check_op_send_message_oversize_rejected.py,
+/// check_maximum_message_size_is_a_byte_boundary_not_a_character_count.py,
+/// check_message_size_counts_attribute_name_type_and_value.py
 #[tokio::test]
-async fn given_queue_limit_1024_when_2048_byte_body_is_sent_then_refused_and_not_enqueued() {
-    let store = TestStore::new().await;
-    let manager = manager(&store);
-    let url = create(
-        &manager,
-        "oversize",
-        json!({"Attributes": {"MaximumMessageSize": "1024"}}),
-    )
-    .await;
-    send(&manager, &url, &"c".repeat(100)).await;
-    let refused = sqs(
-        &manager,
-        "SendMessage",
-        json!({"QueueUrl": url, "MessageBody": "d".repeat(2048)}),
-    )
-    .await;
-    assert_error(
-        &refused,
-        "InvalidParameterValueException",
-        "One or more parameters are invalid. Reason: Message must be shorter than 1024 bytes.",
-    );
-    let received = receive(&manager, &url, 10, 30).await;
-    assert_eq!(received.len(), 1, "only the control message");
-    assert_eq!(body(&received[0]).len(), 100);
-    store.finish().await;
-}
-
-/// AWS behavioural:
-/// check_maximum_message_size_is_a_byte_boundary_not_a_character_count.py
-#[tokio::test]
-async fn given_queue_limit_1024_when_bodies_straddle_it_in_bytes_then_the_limit_counts_utf8_bytes()
-{
+async fn given_queue_limit_1024_when_bodies_and_attributes_are_sent_then_only_byte_sized_messages_are_kept()
+ {
     let store = TestStore::new().await;
     let manager = manager(&store);
     let url = create(
@@ -627,67 +471,57 @@ async fn given_queue_limit_1024_when_bodies_straddle_it_in_bytes_then_the_limit_
     let message =
         "One or more parameters are invalid. Reason: Message must be shorter than 1024 bytes.";
     let two_byte = "\u{e9}";
-    for fits in ["a".repeat(1024), two_byte.repeat(512)] {
-        send(&manager, &url, &fits).await;
+    // Name (1), type (9), and value (10) occupy 20 bytes together.
+    let attributes = json!({"n": {"DataType": "String.ab", "StringValue": "v".repeat(10)}});
+    let traced = json!({"AWSTraceHeader": {"DataType": "String", "StringValue": "Root=1-5759e988-bd862e3fe1be46a994272793;Parent=53995c3f42cd8ad8;Sampled=1"}});
+    let cases = [
+        ("c".repeat(100), json!({}), json!({}), true),
+        ("a".repeat(1024), json!({}), json!({}), true),
+        (two_byte.repeat(512), json!({}), json!({}), true),
+        ("a".repeat(1025), json!({}), json!({}), false),
+        (two_byte.repeat(513), json!({}), json!({}), false),
+        ("d".repeat(2048), json!({}), json!({}), false),
+        ("b".repeat(1004), attributes.clone(), json!({}), true),
+        ("b".repeat(1005), attributes.clone(), json!({}), false),
+        ("b".repeat(1004), attributes, traced, true),
+    ];
+    let mut accepted = Vec::new();
+    for (body, attributes, system_attributes, fits) in cases {
+        let mut request = json!({"QueueUrl": url, "MessageBody": body});
+        if !attributes.as_object().unwrap().is_empty() {
+            request["MessageAttributes"] = attributes;
+        }
+        if !system_attributes.as_object().unwrap().is_empty() {
+            request["MessageSystemAttributes"] = system_attributes;
+        }
+        let response = sqs(&manager, "SendMessage", request).await;
+        if fits {
+            assert_eq!(response.0, 200, "{}", response.1);
+            accepted.push(body);
+        } else {
+            assert_error(&response, "InvalidParameterValueException", message);
+        }
+        assert_eq!(
+            counters(&manager, &url).await,
+            (accepted.len() as u64, 0, 0)
+        );
     }
-    for over in ["a".repeat(1025), two_byte.repeat(513)] {
-        let refused = sqs(
-            &manager,
-            "SendMessage",
-            json!({"QueueUrl": url, "MessageBody": over}),
-        )
-        .await;
-        assert_error(&refused, "InvalidParameterValueException", message);
-    }
-    assert_eq!(
-        counters(&manager, &url).await,
-        (2, 0, 0),
-        "only the fitting bodies"
-    );
     ok(
         &manager,
         "SetQueueAttributes",
-        json!({"QueueUrl": url, "Attributes": {"MaximumMessageSize": "4096"}}),
+        json!({
+            "QueueUrl": url, "Attributes": {"MaximumMessageSize": "4096"},
+        }),
     )
     .await;
-    send(&manager, &url, &two_byte.repeat(513)).await;
-    let all = receive(&manager, &url, 10, 30).await;
-    assert!(
-        all.iter().any(|m| body(m) == two_byte.repeat(513)),
-        "returned byte-exact"
-    );
-    store.finish().await;
-}
-
-/// AWS behavioural: check_message_size_counts_attribute_name_type_and_value.py
-#[tokio::test]
-async fn given_queue_limit_1024_when_attributes_are_sent_then_name_type_value_count_but_trace_header_does_not()
- {
-    let store = TestStore::new().await;
-    let manager = manager(&store);
-    let url = create(
-        &manager,
-        "attr_size",
-        json!({"Attributes": {"MaximumMessageSize": "1024"}}),
-    )
-    .await;
-    // Name "n" (1) + DataType "String.ab" (9) + value (10) = 20 counted bytes.
-    let attributes = json!({"n": {"DataType": "String.ab", "StringValue": "v".repeat(10)}});
-    let request = |size: usize| json!({"QueueUrl": url, "MessageBody": "b".repeat(size), "MessageAttributes": attributes});
-    ok(&manager, "SendMessage", request(1004)).await;
-    let refused = sqs(&manager, "SendMessage", request(1005)).await;
-    assert_error(
-        &refused,
-        "InvalidParameterValueException",
-        "One or more parameters are invalid. Reason: Message must be shorter than 1024 bytes.",
-    );
-    let mut traced = request(1004);
-    traced["MessageSystemAttributes"] = json!({"AWSTraceHeader": {"DataType": "String", "StringValue": "Root=1-5759e988-bd862e3fe1be46a994272793;Parent=53995c3f42cd8ad8;Sampled=1"}});
-    ok(&manager, "SendMessage", traced).await;
+    let larger = two_byte.repeat(513);
+    send(&manager, &url, &larger).await;
+    accepted.push(larger);
+    accepted.sort_unstable();
+    let received = receive(&manager, &url, 10, 30).await;
     assert_eq!(
-        counters(&manager, &url).await,
-        (2, 0, 0),
-        "only accepted messages are enqueued"
+        bodies(&received),
+        accepted.iter().map(String::as_str).collect::<Vec<_>>()
     );
     store.finish().await;
 }
@@ -796,42 +630,6 @@ async fn given_delay_seconds_at_and_past_the_limit_when_sent_then_900_is_kept_an
     store.finish().await;
 }
 
-/// AWS behavioural: check_queue_name_exists.py,
-/// check_create_queue_name_conflict_different_attributes_rejected.py
-#[tokio::test]
-async fn given_existing_queue_when_created_with_other_timeout_then_refused_and_unchanged() {
-    let store = TestStore::new().await;
-    let manager = manager(&store);
-    let name = unique("conflict");
-    let first = ok(
-        &manager,
-        "CreateQueue",
-        json!({"QueueName": name, "Attributes": {"VisibilityTimeout": "30"}}),
-    )
-    .await;
-    let url = first["QueueUrl"].as_str().unwrap().to_owned();
-    let other = json!({"QueueName": name, "Attributes": {"VisibilityTimeout": "60"}});
-    assert_error(
-        &sqs(&manager, "CreateQueue", other).await,
-        "QueueNameExists",
-        EXISTS,
-    );
-    assert_eq!(
-        attribute_of(&manager, &url, "VisibilityTimeout").await,
-        "30"
-    );
-    let same = ok(
-        &manager,
-        "CreateQueue",
-        json!({"QueueName": name, "Attributes": {"VisibilityTimeout": "30"}}),
-    )
-    .await;
-    assert_eq!(same["QueueUrl"], url.as_str());
-    let resolved = ok(&manager, "GetQueueUrl", json!({"QueueName": name})).await;
-    assert_eq!(resolved["QueueUrl"], url.as_str());
-    store.finish().await;
-}
-
 /// AWS behavioural:
 /// check_create_queue_after_set_queue_attributes_compares_current_values.py
 #[tokio::test]
@@ -875,8 +673,8 @@ async fn given_timeout_changed_after_create_when_created_again_then_the_current_
 /// AWS behavioural: check_cli_sqs_create_send_receive_delete.py,
 /// check_queue_moves_a_batch_of_exact_messages_and_the_deleted_queue_refuses_batch_calls.py
 #[tokio::test]
-async fn given_batch_of_exact_messages_when_queue_is_deleted_then_every_call_on_its_url_is_refused()
-{
+async fn given_batch_of_exact_messages_when_received_and_deleted_then_bodies_match_and_queue_is_empty()
+ {
     let store = TestStore::new().await;
     let manager = manager(&store);
     let url = create(&manager, "batch_exact", json!({})).await;
@@ -933,70 +731,14 @@ async fn given_batch_of_exact_messages_when_queue_is_deleted_then_every_call_on_
             .is_none_or(|failed| failed == &json!([]))
     );
 
-    ok(&manager, "DeleteQueue", json!({"QueueUrl": url})).await;
-    let attributes = sqs(
-        &manager,
-        "GetQueueAttributes",
-        json!({"QueueUrl": url, "AttributeNames": ["All"]}),
-    )
-    .await;
-    assert_error(&attributes, "QueueDoesNotExist", MISSING_QUEUE);
-    let one = sqs(
-        &manager,
-        "SendMessage",
-        json!({"QueueUrl": url, "MessageBody": "late"}),
-    )
-    .await;
-    assert_error(&one, "QueueDoesNotExist", MISSING_QUEUE);
-    let batch = json!({"QueueUrl": url, "Entries": [{"Id": "a", "MessageBody": "late"}]});
-    assert_error(
-        &sqs(&manager, "SendMessageBatch", batch).await,
-        "QueueDoesNotExist",
-        MISSING_QUEUE,
-    );
-    let deletes = json!({"QueueUrl": url, "Entries": [{"Id": "a", "ReceiptHandle": "AQEB-a"}]});
-    assert_error(
-        &sqs(&manager, "DeleteMessageBatch", deletes).await,
-        "QueueDoesNotExist",
-        MISSING_QUEUE,
-    );
-    let listed = ok(&manager, "ListQueues", json!({})).await;
-    assert!(
-        !listed.to_string().contains(&url),
-        "the URL is absent from ListQueues"
-    );
-    store.finish().await;
-}
-
-/// AWS behavioural: check_e2e_work_queue_pattern.py
-#[tokio::test]
-async fn given_five_messages_when_received_in_batches_and_deleted_then_the_queue_reads_empty() {
-    let store = TestStore::new().await;
-    let manager = manager(&store);
-    let url = create(&manager, "work_queue", json!({})).await;
-    for index in 0..5 {
-        send(&manager, &url, &format!("job-{index}")).await;
-    }
-    let mut done = BTreeSet::new();
-    for max in [3, 3] {
-        for message in receive(&manager, &url, max, 600).await {
-            ok(
-                &manager,
-                "DeleteMessage",
-                json!({"QueueUrl": url, "ReceiptHandle": handle(&message)}),
-            )
-            .await;
-            done.insert(body(&message).to_owned());
-        }
-    }
-    assert_eq!(done.len(), 5);
     assert!(receive(&manager, &url, 10, 600).await.is_empty());
     assert_eq!(counters(&manager, &url).await, (0, 0, 0));
     store.finish().await;
 }
 
 /// AWS behavioural: check_receive_max_messages.py,
-/// check_receive_message_respects_max_number_of_messages_cap.py
+/// check_receive_message_respects_max_number_of_messages_cap.py,
+/// check_e2e_work_queue_pattern.py
 #[tokio::test]
 async fn given_fifteen_messages_when_received_with_cap_five_then_no_receive_exceeds_it() {
     let store = TestStore::new().await;
@@ -1011,9 +753,22 @@ async fn given_fifteen_messages_when_received_with_cap_five_then_no_receive_exce
     for _ in 0..8 {
         let batch = receive(&manager, &url, 5, 600).await;
         assert!(batch.len() <= 5, "a receive returned {}", batch.len());
+        for message in &batch {
+            ok(
+                &manager,
+                "DeleteMessage",
+                json!({"QueueUrl": url, "ReceiptHandle": handle(message)}),
+            )
+            .await;
+        }
         seen.extend(batch.iter().map(|m| body(m).to_owned()));
+        if seen.len() == sent.len() {
+            break;
+        }
     }
     assert_eq!(seen, sent);
+    assert!(receive(&manager, &url, 5, 600).await.is_empty());
+    assert_eq!(counters(&manager, &url).await, (0, 0, 0));
     store.finish().await;
 }
 

@@ -7,13 +7,7 @@ use axum::{
     response::{IntoResponse, Json, Response as AxumResponse},
 };
 use http_error::{ErrorResponse, HttpApiError};
-use storage::DatabaseManager;
-use storage_types::{
-    BatchGetItemRequest, BatchWriteItemRequest, DeleteItemRequest, DescribeStreamRequest,
-    DescribeSystemStreamRequest, DescribeTimeToLiveRequest, GetItemRequest, GetRecordsRequest,
-    GetShardIteratorRequest, ListStreamsRequest, PutItemRequest, QueryRequest,
-    TransactGetItemsRequest, TransactWriteItemsRequest, UpdateItemRequest, UpdateTimeToLiveRequest,
-};
+use storage_types::DescribeSystemStreamRequest;
 
 use crate::{
     constants::{
@@ -55,15 +49,22 @@ impl IntoResponse for DynamoError {
 }
 
 macro_rules! execute_try_into_operation {
-    ($body:expr, $timer:expr, $manager_call:expr) => {{
-        let request = parse_try_into_request_timed($body, $timer)?;
+    ($body:expr, $timer:expr, $manager_call:expr) => {
+        execute_try_into_operation!($body, $timer, $manager_call, |_| Ok(()))
+    };
+    ($body:expr, $timer:expr, $manager_call:expr, $check_wire_shape:expr) => {{
+        let request = parse_try_into_request_timed($body, $timer, $check_wire_shape)?;
         record_manager_stage($timer, $manager_call(request)).await?
     }};
 }
 
 macro_rules! execute_dynamo_json_operation {
     ($body:expr, $timer:expr, $request_ty:ty, $manager_call:expr) => {{
-        let request = parse_dynamo_json_request_timed::<$request_ty>($body, $timer)?;
+        let request = parse_dynamo_json_request_timed::<$request_ty>(
+            $body,
+            $timer,
+            try_from_capacity_error::<$request_ty>,
+        )?;
         record_manager_stage($timer, $manager_call(request)).await?
     }};
 }
@@ -75,7 +76,7 @@ macro_rules! execute_json_operation {
     }};
 }
 
-#[utoipa::path(
+#[cfg_attr(feature = "openapi", utoipa::path(
     post,
     path = "/",
     summary = "Execute a DynamoDB-compatible storage operation.",
@@ -94,18 +95,9 @@ macro_rules! execute_json_operation {
     extensions(
         ("x-aux-audience" = json!("internal_private")),
         ("x-aux-internal" = json!(true)),
-    ))]
+    )))]
 pub async fn dynamodb_endpoint(
     State(app_state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<AxumResponse, DynamoError> {
-    execute_dynamodb_request(app_state.db_manager.clone(), headers, body).await
-}
-
-/// The DynamoDB protocol boundary of the service.
-pub(crate) async fn execute_dynamodb_request(
-    db: Arc<DatabaseManager>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<AxumResponse, DynamoError> {
@@ -115,184 +107,126 @@ pub(crate) async fn execute_dynamodb_request(
         .unwrap_or("");
     let operation = dynamodb_operation_label(target);
     let timer = DynamoRouteTimer::new(operation);
-    let result = execute_dynamodb_operation(db, target, &body, &timer).await;
+    let result = execute_dynamodb_operation(&app_state, target, &body, &timer).await;
     timer.record_request(status_label(&result));
     result
 }
 
-async fn execute_dynamodb_operation(
-    db: Arc<DatabaseManager>,
-    target: &str,
-    body: &Bytes,
-    timer: &DynamoRouteTimer,
-) -> Result<AxumResponse, DynamoError> {
-    timer.record_already_completed_stage(BODY_READ_STAGE, SUCCESS_STATUS);
-    let response = match target {
-        "DynamoDB_20120810.CreateTable" => {
-            execute_try_into_operation!(body, timer, |request| manager_call(
-                db.create_table_request(request),
-                ApiResponse::CreateTable
-            ))
-        }
-        "DynamoDB_20120810.ListTables" => {
-            execute_try_into_operation!(body, timer, |request| manager_call(
-                db.list_tables(request),
-                ApiResponse::ListTables
-            ))
-        }
-        "DynamoDB_20120810.DeleteTable" => {
-            execute_try_into_operation!(body, timer, |request| manager_call(
-                db.delete_table_request(request),
-                ApiResponse::DeleteTable
-            ))
-        }
-        "DynamoDB_20120810.DescribeTable" => {
-            execute_try_into_operation!(body, timer, |request| manager_call(
-                db.describe_table(request),
-                ApiResponse::DescribeTable
-            ))
-        }
-        "DynamoDB_20120810.PutItem" => {
-            execute_dynamo_json_operation!(body, timer, PutItemRequest, |request| manager_call(
-                db.put_item_request(request),
-                ApiResponse::PutItem
-            ))
-        }
-        "DynamoDB_20120810.GetItem" => {
-            execute_dynamo_json_operation!(body, timer, GetItemRequest, |request| manager_call(
-                db.get_item_request(request),
-                ApiResponse::GetItem
-            ))
-        }
-        "DynamoDB_20120810.DeleteItem" => {
-            execute_dynamo_json_operation!(body, timer, DeleteItemRequest, |request| {
-                manager_call(db.delete_item_request(request), ApiResponse::DeleteItem)
-            })
-        }
-        "DynamoDB_20120810.Query" => {
-            execute_dynamo_json_operation!(body, timer, QueryRequest, |request| manager_call(
-                db.query(request),
-                ApiResponse::Query
-            ))
-        }
-        "DynamoDB_20120810.Scan" => {
-            execute_dynamo_json_operation!(body, timer, storage_types::ScanRequest, |request| {
-                manager_call(db.scan(request), ApiResponse::Scan)
-            })
-        }
-        "DynamoDB_20120810.BatchWriteItem" => {
-            execute_dynamo_json_operation!(body, timer, BatchWriteItemRequest, |request| {
-                manager_call(db.batch_write_item(request), ApiResponse::BatchWriteItem)
-            })
-        }
-        "DynamoDB_20120810.BatchGetItem" => {
-            execute_dynamo_json_operation!(body, timer, BatchGetItemRequest, |request| {
-                manager_call(db.batch_get_item(request), ApiResponse::BatchGetItem)
-            })
-        }
-        "DynamoDB_20120810.TransactWriteItems" => {
-            execute_dynamo_json_operation!(body, timer, TransactWriteItemsRequest, |request| {
-                manager_call(
-                    db.transact_write_items(request),
-                    ApiResponse::TransactWriteItems,
-                )
-            })
-        }
-        "DynamoDB_20120810.TransactGetItems" => {
-            execute_dynamo_json_operation!(body, timer, TransactGetItemsRequest, |request| {
-                manager_call(
-                    db.transact_get_items(request),
-                    ApiResponse::TransactGetItems,
-                )
-            })
-        }
-        "DynamoDB_20120810.ReadSequence" => {
-            let request = parse_dynamo_json_request_timed(body, timer)?;
-            record_manager_stage(
-                timer,
-                manager_call(db.read_sequence(request), ApiResponse::ReadSequence),
-            )
-            .await?
-        }
-        "DynamoDB_20120810.UpdateItem" => {
-            execute_dynamo_json_operation!(body, timer, UpdateItemRequest, |request| {
-                manager_call(db.update_item_request(request), ApiResponse::UpdateItem)
-            })
-        }
-        "DynamoDB_20120810.UpdateTable" => {
-            execute_try_into_operation!(body, timer, |request| {
-                // Boxed: the replica-routing future is large, and the
-                // dispatch future is as large as its largest arm, which
-                // overflowed the stack of every route in debug builds.
-                manager_call(Box::pin(db.update_table(request)), ApiResponse::UpdateTable)
-            })
-        }
-        "DynamoDB_20120810.UpdateTimeToLive" => {
-            execute_json_operation!(body, timer, UpdateTimeToLiveRequest, |request| {
-                manager_call(
-                    db.update_time_to_live(request),
-                    ApiResponse::UpdateTimeToLive,
-                )
-            })
-        }
-        "DynamoDB_20120810.GetStreamRecords" => {
-            execute_try_into_operation!(body, timer, |request| { get_stream_records(&db, request) })
-        }
-        "DynamoDB_20120810.DescribeSystemStream" => {
-            execute_try_into_operation!(body, timer, |request: DescribeSystemStreamRequest| {
-                describe_system_stream(&db, request)
-            })
-        }
-        "DynamoDBStreams_20120810.ListStreams" => {
-            execute_try_into_operation!(body, timer, |request: ListStreamsRequest| {
-                manager_call(db.list_streams(request), ApiResponse::ListStreams)
-            })
-        }
-        "DynamoDBStreams_20120810.DescribeStream" => {
-            execute_try_into_operation!(body, timer, |request: DescribeStreamRequest| {
-                manager_call(db.describe_stream(request), ApiResponse::DescribeStream)
-            })
-        }
-        "DynamoDBStreams_20120810.GetShardIterator" => {
-            execute_try_into_operation!(body, timer, |request: GetShardIteratorRequest| {
-                manager_call(
-                    db.get_shard_iterator(request),
-                    ApiResponse::GetShardIterator,
-                )
-            })
-        }
-        "DynamoDBStreams_20120810.GetRecords" => {
-            execute_try_into_operation!(body, timer, |request: GetRecordsRequest| {
-                manager_call(db.get_records(request), ApiResponse::GetRecords)
-            })
-        }
-        "DynamoDB_20120810.DescribeTimeToLive" => {
-            execute_json_operation!(body, timer, DescribeTimeToLiveRequest, |request| {
-                manager_call(
-                    db.describe_time_to_live_request(request),
-                    ApiResponse::DescribeTimeToLive,
-                )
-            })
-        }
-        "DynamoDB_20120810.UpdateContinuousBackups" => {
-            execute_json_operation!(body, timer, UpdateContinuousBackupsRequest, |request| {
-                async move { update_continuous_backups(request) }
-            })
-        }
-        "DynamoDB_20120810.QuerySourcePage" => {
-            execute_json_operation!(body, timer, storage_types::QueryTableRequest, |request| {
-                manager_call(db.query_source_page(request), ApiResponse::QuerySourcePage)
-            })
-        }
-        _ => {
-            return Err(with_empty_error_headers(validation_error(format!(
-                "Unknown operation: {target}"
-            ))));
+macro_rules! execute_contract_operation {
+    (@decode $body:expr, $timer:expr, $request:ty, convert, $call:expr) => {
+        {
+            let request = parse_try_into_request_timed::<$request>($body, $timer, |_| Ok(()))?;
+            record_manager_stage($timer, $call(request)).await?
         }
     };
+    (@decode $body:expr, $timer:expr, $request:ty, table, $call:expr) => {{
+        let request = parse_try_into_request_timed::<$request>($body, $timer, table_name_wire_type)?;
+        record_manager_stage($timer, $call(request)).await?
+    }};
+    (@decode $body:expr, $timer:expr, $request:ty, batch_write, $call:expr) => {{
+        let request =
+            parse_dynamo_json_request_timed::<$request>($body, $timer, try_from_capacity_error::<$request>)
+                .map_err(|error| batch_write_wire_error($body, error))?;
+        record_manager_stage($timer, $call(request)).await?
+    }};
+    (@decode $body:expr, $timer:expr, $request:ty, dynamo, $call:expr) => {
+        execute_dynamo_json_operation!($body, $timer, $request, $call)
+    };
+    (@decode $body:expr, $timer:expr, $request:ty, transact_write, $call:expr) => {{
+        let request = parse_dynamo_json_request_timed::<$request>($body, $timer, |body| {
+            storage_types::transact_write_capacity_error(body)
+        })?;
+        record_manager_stage($timer, $call(request)).await?
+    }};
+    (@decode $body:expr, $timer:expr, $request:ty, read_sequence, $call:expr) => {{
+        let request =
+            parse_dynamo_json_request_timed::<$request>($body, $timer, read_sequence_capacity_error)?;
+        record_manager_stage($timer, $call(request)).await?
+    }};
+    (@decode $body:expr, $timer:expr, $request:ty, json, $call:expr) => {
+        execute_json_operation!($body, $timer, $request, $call)
+    };
+    ($(
+        $action:ident: $target:literal,
+        $remote:ident, $manager:ident, $request:ident, $response:ident,
+        $decoder:ident, $metric:literal, $replay:ident, $admission:ident;
+    )+) => {
+        async fn execute_dynamodb_operation(
+            state: &AppState,
+            target: &str,
+            body: &Bytes,
+            timer: &DynamoRouteTimer,
+        ) -> Result<AxumResponse, DynamoError> {
+            timer.record_already_completed_stage(BODY_READ_STAGE, SUCCESS_STATUS);
+            let db = &state.db_manager;
+            let response = match target {
+                $($target => {
+                    execute_contract_operation!(@decode body, timer, storage_types::$request, $decoder,
+                        |request| manager_call(db.$manager(request), ApiResponse::$action))
+                })+
 
-    timer.response_to_http(response)
+                "DynamoDB_20120810.DescribeEndpoints" => {
+                    #[derive(serde::Deserialize)]
+                    struct DescribeEndpointsRequest {}
+                    let _: DescribeEndpointsRequest = parse_json_request_timed(body, timer)?;
+                    let address = state
+                        .dynamodb_discovery_authority
+                        .as_deref()
+                        .ok_or_else(|| {
+                            with_empty_error_headers(validation_error(
+                                "Endpoint discovery is not configured",
+                            ))
+                        })?;
+                    ApiResponse::Raw(serde_json::json!({
+                        "Endpoints": [{"Address": address, "CachePeriodInMinutes": 60}]
+                    }))
+                }
+                "DynamoDB_20120810.CreateTable" => {
+                    execute_try_into_operation!(body, timer, |request| manager_call(
+                        db.create_table_request(request),
+                        ApiResponse::CreateTable
+                    ), table_name_wire_type)
+                }
+                "DynamoDB_20120810.UpdateTable" => {
+                    execute_try_into_operation!(body, timer, |request| {
+                        // Boxed: the replica-routing future is large, and the
+                        // dispatch future is as large as its largest arm, which
+                        // overflowed the stack of every route in debug builds.
+                        manager_call(Box::pin(db.update_table(request)), ApiResponse::UpdateTable)
+                    })
+                }
+                "DynamoDB_20120810.GetStreamRecords" => {
+                    execute_try_into_operation!(body, timer, |request| { get_stream_records(db, request) })
+                }
+                "DynamoDB_20120810.DescribeSystemStream" => {
+                    execute_try_into_operation!(body, timer, |request: DescribeSystemStreamRequest| {
+                        describe_system_stream(db, request)
+                    })
+                }
+                "DynamoDB_20120810.UpdateContinuousBackups" => {
+                    execute_json_operation!(body, timer, UpdateContinuousBackupsRequest, |request| {
+                        async move { update_continuous_backups(request) }
+                    })
+                }
+                "DynamoDB_20120810.QuerySourcePage" => {
+                    execute_json_operation!(body, timer, storage_types::QueryTableRequest, |request| {
+                        manager_call(db.query_source_page(request), ApiResponse::QuerySourcePage)
+                    })
+                }
+                _ => {
+                    return Err(with_empty_error_headers(validation_error(format!(
+                        "Unknown operation: {target}"
+                    ))));
+                }
+            };
+
+            timer.response_to_http(response)
+        }
+
+    };
 }
+
+storage_types::dynamo_operation_contract!(execute_contract_operation);
 
 fn update_continuous_backups(
     request: UpdateContinuousBackupsRequest,
@@ -354,9 +288,63 @@ pub(crate) fn is_conditional_check_failed_api_error(error: &HttpApiError) -> boo
         .ends_with("ConditionalCheckFailedException")
 }
 
+/// DynamoDB table control operations distinguish a JSON token-type error from a
+/// well-formed string whose value does not satisfy the table-name constraints.
+fn table_name_wire_type(payload: &serde_json::Value) -> Result<(), DynamoError> {
+    use serde_json::Value;
+    let message = match payload.get("TableName") {
+        Some(Value::Number(number)) if number.is_f64() => {
+            Some("DECIMAL_VALUE cannot be converted to String")
+        }
+        Some(Value::Number(_)) => Some("NUMBER_VALUE cannot be converted to String"),
+        Some(Value::Bool(true)) => Some("TRUE_VALUE cannot be converted to String"),
+        Some(Value::Bool(false)) => Some("FALSE_VALUE cannot be converted to String"),
+        Some(Value::Object(_)) => Some("Start of structure or map found where not expected"),
+        Some(Value::Array(_)) => None,
+        _ => return Ok(()),
+    };
+    Err(serialization_error(message))
+}
+
+fn batch_write_wire_error(body: &Bytes, error: DynamoError) -> DynamoError {
+    // Only malformed batches reach this path. Inspect just the RequestItems
+    // token, without decoding a second copy of valid items or unrelated request
+    // fields.
+    #[derive(serde::Deserialize)]
+    struct Fields<'a> {
+        #[serde(borrow, rename = "RequestItems")]
+        request_items: Option<&'a serde_json::value::RawValue>,
+    }
+    let Ok(fields) = serde_json::from_slice::<Fields>(body) else {
+        return error;
+    };
+    match fields
+        .request_items
+        .and_then(|value| value.get().as_bytes().first())
+    {
+        Some(b'[') => serialization_error(None),
+        Some(b'"' | b'0'..=b'9' | b'-' | b't' | b'f') => {
+            serialization_error(Some("Unexpected field type"))
+        }
+        _ => error,
+    }
+}
+
+fn serialization_error(message: Option<&str>) -> DynamoError {
+    with_empty_error_headers((
+        StatusCode::BAD_REQUEST,
+        Json(ErrorResponse {
+            error_type: "com.amazon.coral.service#SerializationException".to_owned(),
+            transaction_message: message.map(str::to_owned),
+            ..Default::default()
+        }),
+    ))
+}
+
 fn parse_try_into_request_timed<T>(
     body: &Bytes,
     timer: &DynamoRouteTimer,
+    check_wire_shape: impl FnOnce(&serde_json::Value) -> Result<(), DynamoError>,
 ) -> Result<T, DynamoError>
 where
     T: TryFrom<serde_json::Value, Error = String>,
@@ -368,9 +356,11 @@ where
     timer.record_stage(JSON_DECODE_STAGE, status_label_for_parse(&payload), started);
     let payload = payload?;
     let started = Instant::now();
-    let result = payload
-        .try_into()
-        .map_err(|message| with_empty_error_headers(validation_error(message)));
+    let result = check_wire_shape(&payload).and_then(|()| {
+        payload
+            .try_into()
+            .map_err(|message| with_empty_error_headers(validation_error(message)))
+    });
     timer.record_stage(
         REQUEST_CONVERT_STAGE,
         status_label_for_parse(&result),
@@ -384,12 +374,13 @@ where
 fn parse_dynamo_json_request_timed<T>(
     body: &Bytes,
     timer: &DynamoRouteTimer,
+    explain_capacity_error: impl FnOnce(&Bytes) -> Option<String>,
 ) -> Result<T, DynamoError>
 where
-    T: serde::de::DeserializeOwned + TryFrom<serde_json::Value, Error = String>,
+    T: serde::de::DeserializeOwned,
 {
     let started = Instant::now();
-    let result = parse_json_request_format(body);
+    let result = parse_json_request_format(body, explain_capacity_error);
     timer.record_stage(JSON_DECODE_STAGE, status_label_for_parse(&result), started);
     result
 }
@@ -432,17 +423,21 @@ where T: serde::de::DeserializeOwned {
     serde_json::from_slice(body).map_err(|error| strip_error_headers(invalid_json_error(&error)))
 }
 
-pub(crate) fn parse_json_request_format<T>(body: &Bytes) -> Result<T, DynamoError>
-where T: serde::de::DeserializeOwned + TryFrom<serde_json::Value, Error = String> {
+/// A typed decode reports an unknown `ReturnConsumedCapacity` as a serde enum
+/// error; the operation's own validation text replaces it.
+pub(crate) fn parse_json_request_format<T>(
+    body: &Bytes,
+    explain_capacity_error: impl FnOnce(&Bytes) -> Option<String>,
+) -> Result<T, DynamoError>
+where
+    T: serde::de::DeserializeOwned,
+{
     serde_json::from_slice(body).map_err(|error| {
         let is_capacity_variant = error.classify() == serde_json::error::Category::Data
             && error
                 .to_string()
                 .contains("expected one of `NONE`, `TOTAL`, `INDEXES`");
-        if is_capacity_variant
-            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
-            && let Err(message) = T::try_from(value)
-        {
+        if is_capacity_variant && let Some(message) = explain_capacity_error(body) {
             return with_empty_error_headers(validation_error(message));
         }
 
@@ -459,6 +454,31 @@ where T: serde::de::DeserializeOwned + TryFrom<serde_json::Value, Error = String
     })
 }
 
+pub(crate) fn try_from_capacity_error<T>(body: &Bytes) -> Option<String>
+where T: TryFrom<serde_json::Value, Error = String> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    T::try_from(value).err()
+}
+
+/// ReadSequence has no `serde_json::Value` conversion; read only the rejected
+/// token instead of decoding the request a second time.
+fn read_sequence_capacity_error(body: &Bytes) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Fields<'a> {
+        #[serde(borrow, rename = "ReturnConsumedCapacity")]
+        return_consumed_capacity: Option<std::borrow::Cow<'a, str>>,
+    }
+    let value = serde_json::from_slice::<Fields>(body)
+        .ok()?
+        .return_consumed_capacity?;
+    Some(
+        storage_types::ReadSequenceValidationError::InvalidReturnConsumedCapacity {
+            value: value.into_owned(),
+        }
+        .to_string(),
+    )
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "test helpers and legacy route parsers use Axum JSON error tuples"
@@ -469,36 +489,33 @@ pub(crate) fn parse_json_value(
     serde_json::from_slice(body).map_err(|error| strip_error_headers(invalid_json_error(&error)))
 }
 
-pub(crate) fn response_to_http(response: ApiResponse) -> AxumResponse {
-    match response {
-        ApiResponse::CreateTable(resp) => json_response(resp),
-        ApiResponse::ListTables(resp) => json_response(resp),
-        ApiResponse::DeleteTable(resp) => json_response(resp),
-        ApiResponse::DescribeTable(resp) => json_response(resp),
-        ApiResponse::PutItem(resp) => json_response(resp),
-        ApiResponse::GetItem(resp) => crate::get_item_response::into_http_response(resp),
-        ApiResponse::DeleteItem(resp) => json_response(resp),
-        ApiResponse::Query(resp) => json_response(resp),
-        ApiResponse::QuerySourcePage(resp) => json_response(resp),
-        ApiResponse::Scan(resp) => json_response(resp),
-        ApiResponse::BatchWriteItem(resp) => json_response(resp),
-        ApiResponse::BatchGetItem(resp) => json_response(resp),
-        ApiResponse::TransactWriteItems(resp) => json_response(resp),
-        ApiResponse::TransactGetItems(resp) => json_response(resp),
-        ApiResponse::ReadSequence(resp) => json_response(resp),
-        ApiResponse::UpdateItem(resp) => json_response(resp),
-        ApiResponse::UpdateTable(resp) => json_response(resp),
-        ApiResponse::UpdateTimeToLive(resp) => json_response(resp),
-        ApiResponse::GetStreamRecords(resp) => json_response(resp),
-        ApiResponse::DescribeSystemStream(resp) => json_response(resp),
-        ApiResponse::ListStreams(resp) => json_response(resp),
-        ApiResponse::DescribeStream(resp) => json_response(resp),
-        ApiResponse::GetShardIterator(resp) => json_response(resp),
-        ApiResponse::GetRecords(resp) => json_response(resp),
-        ApiResponse::DescribeTimeToLive(resp) => json_response(resp),
-        ApiResponse::Raw(value) => json_response(value),
-    }
+macro_rules! encode_contract_response {
+    (@encode GetItem, $response:ident) => { crate::get_item_response::into_http_response($response) };
+    (@encode Query, $response:ident) => { crate::item_page_response::into_http_response($response) };
+    (@encode Scan, $response:ident) => { crate::item_page_response::into_http_response($response) };
+    (@encode BatchGetItem, $response:ident) => { crate::item_page_response::into_http_response($response) };
+    (@encode $action:ident, $response:ident) => { json_response($response) };
+    ($(
+        $action:ident: $target:literal,
+        $remote:ident, $manager:ident, $request:ident, $response:ident,
+        $decoder:ident, $metric:literal, $replay:ident, $admission:ident;
+    )+) => {
+        pub(crate) fn response_to_http(response: ApiResponse) -> AxumResponse {
+            match response {
+                $(ApiResponse::$action(resp) => encode_contract_response!(@encode $action, resp),)+
+                ApiResponse::CreateTable(resp) => json_response(resp),
+                ApiResponse::QuerySourcePage(resp) => json_response(resp),
+                ApiResponse::UpdateTable(resp) => json_response(resp),
+                ApiResponse::GetStreamRecords(resp) => json_response(resp),
+                ApiResponse::DescribeSystemStream(resp) => json_response(resp),
+                ApiResponse::Raw(value) => json_response(value),
+            }
+        }
+
+    };
 }
+
+storage_types::dynamo_operation_contract!(encode_contract_response);
 
 fn json_response<T>(payload: T) -> AxumResponse
 where T: serde::Serialize {

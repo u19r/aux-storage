@@ -407,14 +407,16 @@ pub(crate) async fn receive_page_in_attempt<A: RegionalReceiveAttempt>(
         .read_regional_progress(&table, page.pair, ProgressDirection::Receive, &lineages)
         .await?
         .into_iter();
-    let current = cursors.next().flatten();
-    if current.is_none() && !cursors.all(|parent| parent.is_some_and(|parent| parent.sealed)) {
+    let current = cursors.next().flatten().unwrap_or_default();
+    // R5: the first page of a lineage proves its parent sealed here.
+    if current.through.is_none()
+        && !cursors.all(|parent| parent.is_some_and(|parent| parent.sealed))
+    {
         return Ok((
             RegionalResponse::Rejected(RegionalRejection::ParentNotSealed),
             publications,
         ));
     }
-    let current = current.unwrap_or_default();
     let skip_through = match coverage(&current, page)? {
         Coverage::Gap => {
             return Ok((
@@ -460,8 +462,14 @@ pub(crate) async fn receive_page_in_attempt<A: RegionalReceiveAttempt>(
         )
         .await?;
     }
+    // A cursor never moves back: a sealed lineage's final head can be below a
+    // bound published while it was open.
+    let through = match offset_order(page.through.as_ref(), current.through.as_ref())? {
+        Ordering::Less => current.through,
+        _ => page.through.clone(),
+    };
     let cursor = LineageCursor {
-        through: page.through.clone(),
+        through,
         sealed: page.sealed,
     };
     attempt.stage_regional_progress(
@@ -551,10 +559,11 @@ async fn stage_received_upsert<A: ItemWriteAttempt>(
         };
         item.capture_history(attempt, route, created_at, Some(mark))
             .await?;
-        let gsi = item.prepared_gsi.finish(
+        let gsi = item.prepared_gsi.finish_with_indexers(
             &item.gsi_lifecycle,
             &item.table.info,
             item.old_item.as_deref(),
+            Some(&item.old_indexers),
         )?;
         attempt.prepare_gsi_writes(&item.table, gsi).await
     }

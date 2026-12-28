@@ -16,31 +16,8 @@ pub enum CatalogVersion {
 /// Immutable-ID authority is independent of the reusable public name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TableHistoryState {
-    Active(Arc<TableHistorySchema>),
+    Active(Arc<crate::SystemStreamSourceTableName>),
     Deleting,
-}
-
-/// The ID visibility observation supplies response keys without copying a
-/// table name or key schema into every immutable pointer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableHistorySchema {
-    pub source_table_name: crate::SystemStreamSourceTableName,
-    pub key_schema: Vec<crate::KeySchemaElement>,
-}
-
-impl TryFrom<(TableName, Vec<crate::KeySchemaElement>)> for TableHistorySchema {
-    type Error = crate::StorageError;
-
-    fn try_from(
-        (name, key_schema): (TableName, Vec<crate::KeySchemaElement>),
-    ) -> Result<Self, Self::Error> {
-        let source_table_name = crate::SystemStreamSourceTableName::try_from(&name)
-            .map_err(|_| crate::StorageError::internal("Invalid history source table name"))?;
-        Ok(Self {
-            source_table_name,
-            key_schema,
-        })
-    }
 }
 
 /// The public metadata Arc can be borrowed by shared request preparation
@@ -55,16 +32,37 @@ pub struct BoundTableInfo {
 }
 
 impl BoundTableInfo {
-    /// Item and stream reads: a hidden bootstrap target is not found (REG-0
-    /// decision 2).
+    /// An AWS table awaiting initial activation cannot serve item operations.
+    pub fn require_table_created(&self) -> crate::StorageResult<()> {
+        if self.table_status == crate::TableStatus::Creating {
+            return Err(crate::StorageError::table_not_found(&self.table_name));
+        }
+        Ok(())
+    }
+
+    /// Public reads also hide a replica while it receives its initial data.
     pub fn require_data_readable(&self) -> crate::StorageResult<()> {
+        self.require_table_created()?;
+        if self.binding.is_joining() {
+            return Err(crate::StorageError::table_not_found(&self.info.table_name));
+        }
+        Ok(())
+    }
+
+    /// Customer item writes, checked before any condition or no-op decision:
+    /// a replica receiving its initial data is hidden, and a replica being
+    /// removed refuses writes (the errors of regional write admission).
+    pub fn require_local_writes(&self) -> crate::StorageResult<()> {
+        self.require_data_readable()?;
         if self
             .binding
             .regional
             .as_deref()
-            .is_some_and(|binding| binding.state == crate::PairState::Joining)
+            .is_some_and(|binding| !binding.admits_local_writes())
         {
-            return Err(crate::StorageError::table_not_found(&self.info.table_name));
+            return Err(crate::StorageError::raw_validation(
+                "Table replica is being removed",
+            ));
         }
         Ok(())
     }
@@ -107,6 +105,9 @@ pub enum GsiPhase {
     Filling,
     Building,
     Active,
+    /// Online index registered. A worker has yet to commit its first build
+    /// page.
+    Allocating,
 }
 
 /// One SQL key column. Its physical name is `"<attr>__<kind>_<gen>"`; a new
@@ -211,6 +212,24 @@ impl TableBinding {
             stream: StreamBinding::for_info(info),
             ..Self::default()
         }
+    }
+
+    /// A replica that still receives its initial data.
+    fn is_joining(&self) -> bool {
+        self.regional
+            .as_deref()
+            .is_some_and(|binding| binding.state == PairState::Joining)
+    }
+
+    /// Membership in the catalog's ordered stream index, from which
+    /// `ListStreams` answers: an enabled stream that `require_data_readable`
+    /// admits. Keeping the index exact at each catalog change costs a listing
+    /// no per-table read.
+    #[must_use]
+    pub fn lists_stream(&self, info: &StoredTableInfo) -> bool {
+        info.has_enabled_stream()
+            && info.table_status != crate::TableStatus::Creating
+            && !self.is_joining()
     }
 
     #[must_use]
@@ -328,11 +347,9 @@ impl StreamBinding {
         info.stream_specification
             .as_ref()
             .filter(|specification| specification.stream_enabled)
-            .map(|specification| Self {
-                view: specification
-                    .stream_view_type
-                    .clone()
-                    .unwrap_or(crate::StreamViewType::NewAndOldImages),
+            .and_then(crate::StreamSpecification::effective_view)
+            .map(|view| Self {
+                view,
                 topology_revision: 0,
                 xid_bias: 0,
             })
@@ -394,8 +411,9 @@ impl std::ops::DerefMut for BoundTableInfo {
 
 /// One stream enable of one table incarnation. The enable stamp names the
 /// stream; the store issues each enable a stamp above every earlier one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableStreamIdentity {
+    pub dynamodb_identity: Option<Arc<crate::MessagingIdentity>>,
     pub history_id: TableHistoryId,
     pub enabled_at: TimestampMillis,
 }
@@ -406,6 +424,7 @@ impl BoundTableInfo {
         self.info
             .stream_enabled_at
             .map(|enabled_at| TableStreamIdentity {
+                dynamodb_identity: self.info.dynamodb_identity.clone(),
                 history_id: self.history_id,
                 enabled_at,
             })

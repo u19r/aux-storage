@@ -7,8 +7,8 @@ macro_rules! alias_fixture {
     ($name:ident, $decoder:path) => {
         #[derive(Debug, Serialize, $decoder)]
         struct $name {
-            #[serde(rename = "_v", alias = "version", default = "initial_version")]
-            version: u64,
+            #[serde(rename = "count", alias = "legacy_count", default = "initial_count")]
+            count: u64,
             #[serde(default, alias = "legacy_enabled")]
             enabled: bool,
             #[serde(alias = "message")]
@@ -28,13 +28,14 @@ impl TryFromWireItem for EntityAliases {
     }
 }
 
-fn initial_version() -> u64 {
+fn initial_count() -> u64 {
     11
 }
 
 fn legacy_item() -> AttributeMap {
     AttributeMap::from_iter([
-        ("version".into(), AttributeValue::N("7".into())),
+        ("legacy_count".into(), AttributeValue::N("7".into())),
+        ("_fv".into(), AttributeValue::N("1".into())),
         ("legacy_enabled".into(), AttributeValue::BOOL(true)),
         ("message".into(), AttributeValue::S("historical".into())),
         (
@@ -53,17 +54,17 @@ fn verify_alias_contract<T: TryFromWireItem + Serialize>() {
     assert_eq!(
         serde_json::to_value(decoded).unwrap(),
         serde_json::json!({
-            "_v":7,"enabled":true,"label":"historical","items":["persisted"]
+            "count":7,"enabled":true,"label":"historical","items":["persisted"]
         })
     );
-    attributes.insert("_v", AttributeValue::N("7".into()));
+    attributes.insert("count", AttributeValue::N("7".into()));
     assert!(
         WireItem::try_from(&attributes)
             .unwrap()
             .try_decode::<T>()
             .is_err()
     );
-    attributes.remove("_v");
+    attributes.remove("count");
     attributes.insert("legacy_enabled", AttributeValue::S("invalid".into()));
     assert!(
         WireItem::try_from(&attributes)
@@ -72,14 +73,14 @@ fn verify_alias_contract<T: TryFromWireItem + Serialize>() {
             .is_err()
     );
     attributes.remove("legacy_enabled");
-    attributes.insert("version", AttributeValue::S("invalid".into()));
+    attributes.insert("legacy_count", AttributeValue::S("invalid".into()));
     assert!(
         WireItem::try_from(&attributes)
             .unwrap()
             .try_decode::<T>()
             .is_err()
     );
-    attributes.remove("version");
+    attributes.remove("legacy_count");
     attributes.remove("legacy_items");
     let decoded = WireItem::try_from(&attributes)
         .unwrap()
@@ -88,7 +89,7 @@ fn verify_alias_contract<T: TryFromWireItem + Serialize>() {
     assert_eq!(
         serde_json::to_value(decoded).unwrap(),
         serde_json::json!({
-            "_v":11,"enabled":false,"label":"historical","items":[]
+            "count":11,"enabled":false,"label":"historical","items":[]
         })
     );
     attributes.remove("message");
@@ -137,8 +138,10 @@ impl TryFromWireItem for EntityTimestampAlias {
 
 fn verify_timestamp_alias<T: TryFromWireItem + Serialize>() {
     for name in ["c_at", "created_at"] {
-        let mut attributes =
-            AttributeMap::from_iter([(name.to_string(), AttributeValue::N("7".into()))]);
+        let mut attributes = AttributeMap::from_iter([
+            (name.to_string(), AttributeValue::N("7".into())),
+            ("_fv".into(), AttributeValue::N("1".into())),
+        ]);
         let decoded = WireItem::try_from(&attributes)
             .unwrap()
             .try_decode::<T>()
@@ -166,4 +169,21 @@ fn given_builtin_timestamp_alias_when_wire_decoding_then_one_representation_is_a
     verify_timestamp_alias::<ItemTimestampAlias>();
     verify_timestamp_alias::<ProjectionTimestampAlias>();
     verify_timestamp_alias::<EntityTimestampAlias>();
+}
+
+#[test]
+fn given_entity_without_current_format_version_when_wire_decoding_then_entity_is_rejected() {
+    let mut attributes = legacy_item();
+    for format_version in [None, Some("0"), Some("2")] {
+        attributes.remove("_fv");
+        if let Some(format_version) = format_version {
+            attributes.insert("_fv", AttributeValue::N(format_version.into()));
+        }
+        assert!(
+            WireItem::try_from(&attributes)
+                .unwrap()
+                .try_decode::<EntityAliases>()
+                .is_err()
+        );
+    }
 }

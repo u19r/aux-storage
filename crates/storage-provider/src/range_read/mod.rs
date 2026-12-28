@@ -5,6 +5,7 @@
 //! filtered page cannot lose its continuation or exceed its evaluated bound.
 
 mod budget;
+mod key_bounds;
 mod operation;
 mod page;
 
@@ -15,6 +16,7 @@ mod budget_tests;
 mod range_read_tests;
 
 pub use budget::{RangeAdmission, RangeReadBudget, RangeReadProgress};
+pub use key_bounds::{RangeKeyBounds, RangeSortBounds};
 pub use operation::{
     BoundRangeReadPage, BoundRangeReadPlan, RangeReadPlan, RangeReadTarget, RangeReadiness,
 };

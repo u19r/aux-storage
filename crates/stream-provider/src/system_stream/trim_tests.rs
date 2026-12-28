@@ -114,5 +114,8 @@ fn given_selected_records_of_two_lanes_out_of_order_then_one_frontier_per_lane_s
             SystemStreamPosition::try_new(shard, lineage, format!("{offset:020}")).unwrap()
         })
         .to_vec();
-    assert_eq!(retired_frontiers(&records).unwrap(), expected);
+    assert_eq!(
+        retired_frontiers(records.iter().map(|record| &record.position)).unwrap(),
+        expected
+    );
 }

@@ -3,19 +3,11 @@
 use std::future::Future;
 
 use futures::future::BoxFuture;
-use storage_common::partition::{
-    PartitionInfo, PartitionLoadSampleRecord, ResolvedPartitionFamily,
-};
-use storage_types::{
-    AttemptPlan, AttemptRequest, Clock, StorageError, StorageResult, StreamItemId, StreamName,
-    SystemStreamPosition,
-};
+use storage_types::{AttemptRequest, Clock, StorageResult, SystemStreamPosition};
 
 use crate::{
-    CursorName, StreamCatalogLookup, StreamCatalogRecord, StreamCursor, StreamItem, StreamReadKind,
-    StreamReadRequest, StreamReadResult, StreamRowPage, StreamRowValue, SystemStreamHistory,
-    SystemStreamHistoryRead, SystemStreamSplitOperationId, SystemStreamSplitReceipt,
-    SystemStreamTrimOperationId, SystemStreamTrimPageReceipt, SystemStreamTrimRecord,
+    StreamItem, SystemStreamHistory, SystemStreamSplitOperationId, SystemStreamSplitReceipt,
+    SystemStreamTrimPageReceipt, SystemStreamTrimRecord,
 };
 
 /// The selected physical stream layout's behavior when a caller requests
@@ -27,11 +19,105 @@ pub enum StreamPartitioningSupport {
     NormalizeToSingle,
 }
 
-/// How a single-partition user append obtains its public item ID.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum StreamItemIdAllocation {
-    AttemptAllocated,
-    CommitVersionstamped,
+// The two native adapters lower these signatures into direct, awaited, or
+// guarded calls. Their partition and topology decisions remain separate.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! stream_attempt_methods {
+    ([$($emit:tt)+] $fields:tt) => {
+        $($emit)+! {
+            $fields
+
+            fn read_stream_record(&mut self, lookup: $crate::StreamCatalogLookup<'_>)
+                -> Option<$crate::Stream>
+                => direct stream_catalog(protected, lookup);
+
+            fn insert_stream_record(&mut self, stream: &$crate::Stream) -> ()
+                => direct stream_catalog(native, stream);
+
+            fn delete_stream_record(&mut self, stream: &$crate::Stream) -> ()
+                => direct stream_catalog(native, stream);
+
+            /// None uses the native commit frontier. A supplied inclusive bound
+            /// requires a verified committed prefix of this same incarnation.
+            fn read_stream_page(&mut self,
+                stream: &::storage_types::StreamName,
+                request: &$crate::StreamReadRequest,
+                through: Option<::storage_types::StreamItemId>,
+            ) -> $crate::StreamRowPage
+                => guarded stream_read(catalog, stream, request, through);
+
+            /// Return the exact target or, without a target, the latest visible ID.
+            /// Use the same committed prefix as a page without loading its payload.
+            fn read_stream_position(&mut self,
+                stream: &::storage_types::StreamName,
+                mode: $crate::StreamPartitioningMode,
+                target: Option<::storage_types::StreamItemId>,
+                through: Option<::storage_types::StreamItemId>,
+            ) -> Option<::storage_types::StreamItemId>
+                => guarded stream_read(catalog, stream, mode, target, through);
+
+            /// Read one addressed Single user row only when its ID is within the
+            /// caller's verified inclusive bound; ordinary native frontiers differ.
+            fn read_user_item_through(&mut self,
+                stream: &::storage_types::StreamName,
+                id: ::storage_types::StreamItemId,
+                through: ::storage_types::StreamItemId,
+            ) -> Option<$crate::StreamItem>
+                => guarded stream_read(catalog, stream, id, through);
+
+            /// Persist the shared split decision and all physical topology rows on
+            /// this attempt. A partial publication must abort with the attempt.
+            fn write_system_split(&mut self, receipt: &$crate::SystemStreamSplitPlan) -> ()
+                => direct stream_split::write_split(native, receipt);
+
+            /// Allocate an ID and write its row in this native attempt. Readers must
+            /// protect cursors from earlier IDs whose transactions can still commit.
+            fn append_stream_row(&mut self, row: $crate::StreamRowValue)
+                -> $crate::StreamAppendAllocation
+                => direct stream_write(native, row);
+
+            fn cleanup_user_streams(&mut self, request: &$crate::UserStreamCleanupRequest)
+                -> $crate::UserStreamCleanupPage
+                => direct stream_write(native, request);
+
+            fn read_cursor(&mut self,
+                stream: &::storage_types::StreamName,
+                cursor_name: &$crate::CursorName,
+            ) -> Option<$crate::StreamCursor>
+                => direct stream_cursor(protected, stream, cursor_name);
+
+            fn write_cursor(&mut self,
+                cursor: $crate::StreamCursor,
+                expected_position: Option<::storage_types::StreamItemId>,
+            ) -> ()
+                => direct stream_cursor(native, cursor, expected_position);
+
+            fn delete_cursor(&mut self,
+                stream: &::storage_types::StreamName,
+                cursor_name: &$crate::CursorName,
+            ) -> ()
+                => direct stream_cursor(native, stream, cursor_name);
+
+            fn read_system_history_pages(&mut self, reads: &[$crate::SystemStreamHistoryRead])
+                -> Vec<$crate::SystemStreamHistoryReadPage>
+                => guarded stream_read(protected, reads);
+
+            /// Load the stored receipts of `operation` at each sequence, in order, in
+            /// one protected (conflict) batch. Physical decode only.
+            fn load_trim_receipts(&mut self,
+                operation: &$crate::SystemStreamTrimOperationId,
+                sequences: &[u64],
+            ) -> ::storage_types::Exact<Option<$crate::SystemStreamTrimPageReceipt>>
+                => direct stream_trim::load_receipts(native, operation, sequences);
+
+            /// Scan the ordered exclusive lower bounds, one per remaining lineage.
+            /// Each bound includes its retirement frontier observed in this attempt.
+            fn scan_trim_records(&mut self, starts: &[::storage_types::SystemStreamPosition])
+                -> (Vec<$crate::SystemStreamTrimRecord>, bool)
+                => direct stream_trim::scan_records(native, starts);
+        }
+    };
 }
 
 /// Logical source observations remain in the caller's native attempt.
@@ -42,54 +128,7 @@ pub enum StreamItemIdAllocation {
 pub trait StreamAttempt:
     Send + infrastructure_provider::physical_attempt::PhysicalRecordAttempt
 {
-    /// The physical layout is a property of the attempt family, not a flag
-    /// supplied by a domain caller or stored on each request.
-    const PARTITIONING_SUPPORT: StreamPartitioningSupport;
-
-    fn store_append_receipt(
-        &mut self,
-        receipt: &crate::StreamAppendReceipt,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    fn load_append_receipt(
-        &mut self,
-        key: crate::TableAppendReceiptKey,
-    ) -> impl Future<Output = StorageResult<Option<crate::StreamAppendReceipt>>> + Send;
-
-    fn read_stream_record(
-        &mut self,
-        lookup: StreamCatalogLookup<'_>,
-    ) -> impl Future<Output = StorageResult<Option<StreamCatalogRecord>>> + Send;
-
-    fn write_stream_record(
-        &mut self,
-        name: &str,
-        record: StreamCatalogRecord,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    fn read_stream(
-        &mut self,
-        request: StreamReadKind<'_>,
-    ) -> impl Future<Output = StorageResult<StreamReadResult>> + Send;
-
-    /// Read the Single user-row layout through an inclusive caller-owned
-    /// bound, with an exclusive continuation. The caller must resolve the
-    /// exact fresh stream incarnation and verify its committed prefix.
-    fn read_user_page_through(
-        &mut self,
-        stream: &StreamName,
-        request: &StreamReadRequest,
-        through: StreamItemId,
-    ) -> impl Future<Output = StorageResult<StreamRowPage>> + Send;
-
-    /// Read one addressed Single user row only when its ID is within the
-    /// caller's verified inclusive bound; ordinary native frontiers differ.
-    fn read_user_item_through(
-        &mut self,
-        stream: &StreamName,
-        id: StreamItemId,
-        through: StreamItemId,
-    ) -> impl Future<Output = StorageResult<Option<StreamItem>>> + Send;
+    stream_attempt_methods!([infrastructure_provider::declare_native_attempt_methods]());
 
     /// Protect the topology and read an optional idempotency receipt in one
     /// native attempt before the shared split decision.
@@ -100,114 +139,11 @@ pub trait StreamAttempt:
     ) -> impl Future<Output = StorageResult<(SystemStreamHistory, Option<SystemStreamSplitReceipt>)>>
     + Send;
 
-    /// Persist the shared split decision and all physical topology rows on
-    /// this attempt. A partial publication must abort with the attempt.
-    fn write_system_split(
-        &mut self,
-        receipt: &crate::SystemStreamSplitPlan,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
     /// Store the caller's fully addressed row in this native attempt. The
     /// caller owns its ID and a fresh compatible stream generation.
     fn store_user_item(
         &mut self,
         row: StreamItem,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    /// Initialize the existing per-stream sequence in this attempt. The
-    /// caller must own a fresh generation; this does not adopt existing rows.
-    fn initialize_user_sequence(
-        &mut self,
-        stream: &StreamName,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    /// Delete only this stream generation's physical sequence.
-    fn delete_user_sequence(
-        &mut self,
-        stream: &StreamName,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    /// Allocate an ID and write its row in this native attempt. Readers must
-    /// protect cursors from earlier IDs whose transactions can still commit.
-    fn append_attempt_allocated_user_item(
-        &mut self,
-        row: StreamRowValue,
-    ) -> impl Future<Output = StorageResult<StreamItemId>> + Send;
-
-    fn load_partition_family(
-        &mut self,
-        _stream: &storage_types::StreamName,
-    ) -> impl Future<Output = StorageResult<ResolvedPartitionFamily>> + Send {
-        // Single-only families do not have ordered partition authority.
-        self.reject_settlement();
-        std::future::ready(Err(StorageError::internal(
-            "stream backend has no partition family",
-        )))
-    }
-
-    fn store_partition_sample(
-        &mut self,
-        _stream: &storage_types::StreamName,
-        _sample: &PartitionLoadSampleRecord,
-    ) -> impl Future<Output = StorageResult<()>> + Send {
-        // Single-only families do not record ordered partition samples.
-        self.reject_settlement();
-        std::future::ready(Err(StorageError::internal(
-            "stream backend has no partition samples",
-        )))
-    }
-
-    /// Only a catalog whose family reports KeyOrdered can reach this call.
-    /// Families that normalize to Single reject a persisted KeyOrdered row.
-    fn append_partitioned_user_item(
-        &mut self,
-        _partition: &PartitionInfo,
-        _row: StreamRowValue,
-    ) -> impl Future<Output = StorageResult<[u8; 2]>> + Send {
-        self.reject_settlement();
-        std::future::ready(Err(StorageError::internal(
-            "stream catalog requests unsupported key-ordered partitioning",
-        )))
-    }
-
-    fn append_attempt_allocated_partitioned_user_item(
-        &mut self,
-        _partition: &PartitionInfo,
-        _row: StreamRowValue,
-    ) -> impl Future<Output = StorageResult<StreamItemId>> + Send {
-        self.reject_settlement();
-        std::future::ready(Err(StorageError::internal(
-            "stream backend cannot allocate a keyed item ID in its attempt",
-        )))
-    }
-
-    fn append_versionstamped_user_item(
-        &mut self,
-        _row: StreamRowValue,
-    ) -> impl Future<Output = StorageResult<[u8; 2]>> + Send {
-        // Attempt-allocated families have no native commit versionstamp.
-        self.reject_settlement();
-        std::future::ready(Err(StorageError::internal(
-            "stream backend cannot append a versionstamped user item",
-        )))
-    }
-
-    fn read_cursor(
-        &mut self,
-        stream: &storage_types::StreamName,
-        cursor_name: &CursorName,
-    ) -> impl Future<Output = StorageResult<Option<StreamCursor>>> + Send;
-
-    fn write_cursor(
-        &mut self,
-        cursor: StreamCursor,
-        expected_position: Option<StreamItemId>,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    fn delete_cursor(
-        &mut self,
-        stream: &storage_types::StreamName,
-        cursor_name: &CursorName,
     ) -> impl Future<Output = StorageResult<()>> + Send;
 
     fn load_table_history_states(
@@ -232,32 +168,46 @@ pub trait StreamAttempt:
         self.read_system_page_start()
     }
 
+    /// A first page starts at each lineage's oldest retained position.
+    /// Ordered KV stores can read both bounded ranges concurrently.
+    fn read_retained_history(
+        &mut self,
+    ) -> impl Future<Output = StorageResult<(SystemStreamHistory, Vec<SystemStreamPosition>)>> + Send
+    {
+        async move {
+            let history = self.read_system_page_start_snapshot().await?;
+            let origins = history
+                .retirement_origins()
+                .map_err(|_| storage_types::StorageEnum::HistoryUnavailable)?;
+            let retired = self.load_system_retired_frontiers(&origins).await?;
+            Ok((history, retired.into_iter().flatten().collect()))
+        }
+    }
+
     fn load_system_retired_frontiers(
         &mut self,
         origins: &[SystemStreamPosition],
     ) -> impl Future<Output = StorageResult<storage_types::Exact<Option<SystemStreamPosition>>>> + Send;
 
-    fn read_system_history_pages(
+    /// Store lineage floors without a trim receipt. Each is strictly after the
+    /// floor observed in this attempt. A backend whose trim owns physical feed
+    /// rows drops the ones at or below the floor, because a later trim starts
+    /// after it.
+    fn store_system_retired_frontiers(
         &mut self,
-        reads: &[SystemStreamHistoryRead],
-    ) -> impl Future<Output = StorageResult<Vec<crate::SystemStreamHistoryReadPage>>> + Send;
+        frontiers: &[SystemStreamPosition],
+    ) -> impl Future<Output = StorageResult<()>> + Send;
 
-    /// Load the stored receipts of `operation` at each sequence, in order, in
-    /// one protected (conflict) batch. Physical decode only.
-    fn load_trim_receipts(
+    /// Raise each lane's floor to its `frontiers` position (one per lane)
+    /// unless the stored floor is already higher. An adapter with an atomic
+    /// maximum overrides this so that overlapping cleanups neither read nor
+    /// conflict.
+    fn raise_system_retired_frontiers(
         &mut self,
-        operation: &SystemStreamTrimOperationId,
-        sequences: &[u64],
-    ) -> impl Future<
-        Output = StorageResult<storage_types::Exact<Option<SystemStreamTrimPageReceipt>>>,
-    > + Send;
-
-    /// Scan the ordered exclusive lower bounds, one per remaining lineage.
-    /// Each bound includes its retirement frontier observed in this attempt.
-    fn scan_trim_records(
-        &mut self,
-        starts: &[SystemStreamPosition],
-    ) -> impl Future<Output = StorageResult<(Vec<SystemStreamTrimRecord>, bool)>> + Send;
+        frontiers: Vec<SystemStreamPosition>,
+    ) -> impl Future<Output = StorageResult<()>> + Send {
+        crate::system_stream::compare_and_raise_frontiers(self, frontiers)
+    }
 
     /// Delete or retire `selected`, store each lane's retired frontier from
     /// `frontiers` (one per `(shard_id, lineage_id)`, ordered by that pair,
@@ -276,35 +226,15 @@ pub trait StreamPort: Clock + storage_types::AttemptDeadlineSource + Send + Sync
     type Attempt<'native>: StreamAttempt
     where Self: 'native;
 
-    type AppendCapture: for<'native> TableAppendCapture<Self::Attempt<'native>>;
-
-    fn table_append_capture(&self) -> Self::AppendCapture;
-
     fn partitioning_support(&self) -> StreamPartitioningSupport;
 
-    fn item_id_allocation(&self) -> StreamItemIdAllocation {
-        StreamItemIdAllocation::AttemptAllocated
-    }
-
-    /// One native attempt under this store value's admission lane.
-    fn with_attempt<R, F>(
-        &self,
-        request: AttemptRequest,
-        step: F,
-    ) -> impl Future<Output = StorageResult<R>> + Send
-    where
-        R: Send + 'static,
-        F: for<'native, 'borrow> FnOnce(
-                &'borrow mut Self::Attempt<'native>,
-            ) -> BoxFuture<'borrow, StorageResult<R>>
-            + Send
-            + 'static;
+    storage_common::domain_attempt_methods!();
 
     fn with_committed_stream_attempt<R, F>(
         &self,
         request: AttemptRequest,
         operation: F,
-    ) -> impl Future<Output = StorageResult<(R, Option<[u8; 10]>)>> + Send
+    ) -> impl Future<Output = StorageResult<(R, storage_types::NativeCommit)>> + Send
     where
         R: Send + 'static,
         F: for<'native, 'borrow> FnOnce(
@@ -313,105 +243,6 @@ pub trait StreamPort: Clock + storage_types::AttemptDeadlineSource + Send + Sync
             + Send
             + 'static,
     {
-        async move {
-            self.with_attempt(request, operation)
-                .await
-                .map(|value| (value, None))
-        }
-    }
-
-    /// Retry known aborts with a fresh try; return an unknown outcome
-    /// unchanged. Never overridden.
-    fn run<I, R, S>(
-        &self,
-        plan: AttemptPlan,
-        input: std::sync::Arc<I>,
-        step: S,
-    ) -> impl Future<Output = StorageResult<R>> + Send
-    where
-        I: Send + Sync + 'static,
-        R: Send + 'static,
-        S: for<'native, 'borrow> Fn(
-                &'borrow mut Self::Attempt<'native>,
-                &'borrow I,
-                storage_types::AttemptTry,
-            ) -> BoxFuture<'borrow, StorageResult<R>>
-            + Copy
-            + Send
-            + Sync
-            + 'static,
-    {
-        storage_common::retry::retry_tries(
-            self,
-            self.attempt_deadlines(),
-            plan,
-            move |attempt_request, attempt_try| {
-                let input = std::sync::Arc::clone(&input);
-                self.with_attempt(attempt_request, move |attempt| {
-                    Box::pin(async move { step(attempt, &input, attempt_try).await })
-                })
-            },
-        )
-    }
-}
-
-/// Owned capture capability travels into the same native attempt as the append.
-/// It can outlive a canceled waiter without retaining a borrowed provider.
-pub trait TableAppendCapture<A: StreamAttempt>: Clone + Send + Sync + 'static {
-    type Captured: Send;
-
-    fn capture(
-        &self,
-        attempt: &mut A,
-        request: &crate::TableAppendRequest,
-        append: &crate::UserStreamAppend,
-        table: &storage_types::BoundTableInfo,
-    ) -> impl Future<Output = StorageResult<Option<Self::Captured>>> + Send;
-
-    fn store_response(
-        &self,
-        attempt: &mut A,
-        captured: Self::Captured,
-        response: crate::StreamAppendAllocation,
-    ) -> impl Future<Output = StorageResult<()>> + Send;
-
-    fn reconcile(
-        &self,
-        attempt: &mut A,
-        request: &crate::TableAppendRequest,
-    ) -> impl Future<Output = StorageResult<crate::TableAppendReconciliation>> + Send;
-}
-
-#[derive(Clone, Copy)]
-pub struct NoTableAppendCapture;
-
-impl<A: StreamAttempt> TableAppendCapture<A> for NoTableAppendCapture {
-    type Captured = std::convert::Infallible;
-
-    async fn capture(
-        &self,
-        _attempt: &mut A,
-        _request: &crate::TableAppendRequest,
-        _append: &crate::UserStreamAppend,
-        _table: &storage_types::BoundTableInfo,
-    ) -> StorageResult<Option<Self::Captured>> {
-        Ok(None)
-    }
-
-    async fn store_response(
-        &self,
-        _attempt: &mut A,
-        captured: Self::Captured,
-        _response: crate::StreamAppendAllocation,
-    ) -> StorageResult<()> {
-        match captured {}
-    }
-
-    async fn reconcile(
-        &self,
-        _attempt: &mut A,
-        _request: &crate::TableAppendRequest,
-    ) -> StorageResult<crate::TableAppendReconciliation> {
-        Ok(crate::TableAppendReconciliation::Unresolved)
+        async move { self.with_committed_attempt(request, operation).await }
     }
 }

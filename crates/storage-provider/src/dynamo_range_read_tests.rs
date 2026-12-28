@@ -31,6 +31,7 @@ fn table() -> Arc<StoredTableInfo> {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: StreamRetentionDuration::DEFAULT_TABLE_STREAM_DURATION,
         deletion_protection_enabled: false,
@@ -260,4 +261,21 @@ fn finish_page_filter_and_projection_match_full_decode() {
         Some(&string_value("zb"))
     );
     assert_eq!(cursor_names(&cursor_only), ["a", "b", "c"]);
+}
+
+#[test]
+fn given_compiled_key_when_table_type_changes_then_type_error_precedes_filter_error() {
+    let mut request = query(None, None);
+    assert!(request.0.prepare_range(&table(), &request.1).is_ok());
+
+    let mut changed = table();
+    Arc::get_mut(&mut changed).unwrap().attribute_definitions[0].attribute_type =
+        KeyAttributeType::N;
+    request.1.filter = Err(StorageError::validation("filter-parse-marker"));
+    let error = request
+        .0
+        .prepare_range(&changed, &request.1)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(storage_types::condition::KEY_CONDITION_TYPE_MISMATCH));
 }

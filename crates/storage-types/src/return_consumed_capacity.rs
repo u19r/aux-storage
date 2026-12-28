@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use utoipa::ToSchema;
 
 pub(crate) fn deserialize_request_value<T: DeserializeOwned>(
     mut value: serde_json::Value,
@@ -18,7 +17,8 @@ pub(crate) fn deserialize_request_value<T: DeserializeOwned>(
 }
 
 /// Capacity detail requested from a DynamoDB-compatible operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReturnConsumedCapacity {
     None,

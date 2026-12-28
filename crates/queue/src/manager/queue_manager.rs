@@ -14,26 +14,41 @@ use queue_provider::{
     ReceiveMessageRequest, ReceiveMessageResponse, ReceivedMessages, SendMessageBatchRequest,
     SendMessageBatchResponse, SendMessageBatchResultEntry, SendMessageRequest, SendMessageResponse,
     SetQueueAttributesRequest, SetQueueAttributesResponse, TagQueueRequest, UntagQueueRequest,
-    UpdateMessageSnapshotRequest, ValidatedQueueRequest, validated_u32,
+    UpdateMessageSnapshotRequest, ValidatedQueueRequest, ValidatedReceive, validated_u32,
 };
-use storage_types::{DurationSeconds, TimestampMillis};
 use tokio::time::Instant;
 use tracing::instrument;
 
 use super::{
     receive_wait::{Observed, QueueWaitState, ReceiveWaiters, instant_now},
-    wake_handle::QueueWakeHandle,
+    wake_handle::ReceiveWakeHandle,
 };
 use crate::{
-    constants::{
-        DEFAULT_MAX_WAITING_RECEIVES, EMPTY_CLAIM_BACKOFF, MAX_RECEIVE_WAIT_TIME_SECS,
-        RECEIVE_PROBE_INTERVAL,
-    },
+    constants::{DEFAULT_MAX_WAITING_RECEIVES, EMPTY_CLAIM_BACKOFF, RECEIVE_PROBE_INTERVAL},
     operation_metrics::record_queue_operation,
 };
 
+/// Carry checked wire requests and validate direct calls within their spans.
+pub(super) enum QueueRequestInput<T> {
+    Raw(T),
+    Checked(ValidatedQueueRequest<T>),
+}
+
+impl<T> QueueRequestInput<T> {
+    fn validate(
+        self,
+        validate: impl FnOnce(T) -> QueueResult<ValidatedQueueRequest<T>>,
+    ) -> QueueResult<ValidatedQueueRequest<T>> {
+        match self {
+            Self::Raw(request) => validate(request),
+            Self::Checked(request) => Ok(request),
+        }
+    }
+}
+
 pub struct QueueManager {
     storage: Arc<dyn QueueOperations>,
+    local_work: Option<tokio::sync::Semaphore>,
     /// Partition, region and account of queue ARNs (review C2).
     pub(crate) identity: storage_types::MessagingIdentity,
     /// Shared by managers of one process so that a commit through any of
@@ -61,6 +76,9 @@ impl QueueManager {
     pub fn new(storage: Arc<dyn QueueOperations>) -> Self {
         let wake = storage.queue_wake_board();
         Self {
+            local_work: storage
+                .waits_with_local_probe()
+                .then(|| tokio::sync::Semaphore::new(crate::constants::MESSAGE_SLOTS)),
             storage,
             identity: storage_types::MessagingIdentity::default(),
             waiters: Arc::new(ReceiveWaiters::new(
@@ -70,6 +88,30 @@ impl QueueManager {
             )),
             endpoint: None,
         }
+    }
+
+    /// Keep a burst of clients outside the shared storage attempt queue.
+    /// Sleeping long polls and remote calls do not occupy local slots.
+    async fn admit_messages(
+        &self,
+        messages: usize,
+    ) -> QueueResult<Option<tokio::sync::SemaphorePermit<'_>>> {
+        let Some(capacity) = &self.local_work else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        let slots = crate::constants::message_slots(messages);
+        let permit = capacity
+            .acquire_many(slots as u32)
+            .await
+            .map_err(|_| storage_types::StorageError::internal("queue message capacity closed"))?;
+        metrics_facade::histogram!(
+            metrics_facade::HistogramMetric::StorageProviderStageLatencyMsMetric,
+            "operation" => "queue",
+            "stage" => "message_wait",
+        )
+        .record(started.elapsed().as_secs_f64() * 1_000.0);
+        Ok(Some(permit))
     }
 
     /// Queue URLs become `{public_base_url}/{account}/{name}`.
@@ -113,8 +155,8 @@ impl QueueManager {
     /// after `with_max_waiting_receives` and `with_receive_probe_interval`:
     /// those replace the waiter set.
     #[must_use]
-    pub fn wake_handle(&self) -> QueueWakeHandle {
-        QueueWakeHandle::new(Arc::clone(&self.waiters))
+    pub fn wake_handle(&self) -> ReceiveWakeHandle {
+        ReceiveWakeHandle::new(Arc::clone(&self.waiters))
     }
 
     /// Bound the receives that wait at the same time. A receive over the bound
@@ -149,19 +191,19 @@ impl QueueManager {
 
     /// Create a queue. With a `QueueEndpoint` its URL is
     /// `{base}/{account}/{name}`; without one the URL is the name.
-    #[instrument(skip_all, fields(feature = "queue"))]
-    pub async fn create_queue(
+    #[instrument(name = "create_queue", skip_all, fields(feature = "queue"))]
+    pub(super) async fn create_queue_checked(
         &self,
-        request: CreateQueueRequest,
+        request: QueueRequestInput<CreateQueueRequest>,
     ) -> QueueResult<CreateQueueResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.validate(ValidatedQueueRequest::new)?.into_inner();
         let queue_url = self
             .queue_url(&request.queue_name)
             .unwrap_or_else(|| request.queue_name.clone());
         Queue::validate_url(&queue_url)?;
         let attributes = request.attributes.unwrap_or_default();
         queue_provider::check_redrive_identity(&attributes, &self.identity)?;
-        let now = TimestampMillis::now();
+        let now = self.storage.current_time();
         let queue = Queue {
             queue_name: request.queue_name,
             queue_url,
@@ -180,11 +222,11 @@ impl QueueManager {
         })
     }
 
-    pub async fn delete_queue(
+    pub(super) async fn delete_queue_checked(
         &self,
-        request: DeleteQueueRequest,
+        request: ValidatedQueueRequest<DeleteQueueRequest>,
     ) -> QueueResult<DeleteQueueResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.into_inner();
         self.storage.delete_queue(&request.queue_url).await?;
         self.waiters.forget(&request.queue_url);
         Ok(DeleteQueueResponse::default())
@@ -192,8 +234,11 @@ impl QueueManager {
 
     /// One page of queue URLs in name order. `NextToken` is returned only
     /// when `MaxResults` was given and more queues remain (AWS documentation).
-    pub async fn list_queues(&self, request: ListQueuesRequest) -> QueueResult<ListQueuesResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+    pub(super) async fn list_queues_checked(
+        &self,
+        request: ValidatedQueueRequest<ListQueuesRequest>,
+    ) -> QueueResult<ListQueuesResponse> {
+        let request = request.into_inner();
         let prefix = request.queue_name_prefix.as_deref();
         let after = page_token_name(request.next_token.as_deref(), prefix)?;
         let limit = request
@@ -216,27 +261,33 @@ impl QueueManager {
     }
 
     /// `TagQueue`: add or replace tags under the shared tag rule.
-    pub async fn tag_queue(&self, request: TagQueueRequest) -> QueueResult<()> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+    pub(super) async fn tag_queue_checked(
+        &self,
+        request: ValidatedQueueRequest<TagQueueRequest>,
+    ) -> QueueResult<()> {
+        let request = request.into_inner();
         self.storage
             .change_queue_tags(&request.queue_url, request.tags, Vec::new())
             .await
     }
 
     /// `UntagQueue`: an unknown key is not an error.
-    pub async fn untag_queue(&self, request: UntagQueueRequest) -> QueueResult<()> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+    pub(super) async fn untag_queue_checked(
+        &self,
+        request: ValidatedQueueRequest<UntagQueueRequest>,
+    ) -> QueueResult<()> {
+        let request = request.into_inner();
         self.storage
             .change_queue_tags(&request.queue_url, BTreeMap::new(), request.tag_keys)
             .await
     }
 
     /// `ListQueueTags`: one catalog read.
-    pub async fn list_queue_tags(
+    pub(super) async fn list_queue_tags_checked(
         &self,
-        request: ListQueueTagsRequest,
+        request: ValidatedQueueRequest<ListQueueTagsRequest>,
     ) -> QueueResult<ListQueueTagsResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.into_inner();
         let tags = self
             .storage
             .list_queue_tags(&request.queue_url)
@@ -245,11 +296,11 @@ impl QueueManager {
         Ok(ListQueueTagsResponse { tags })
     }
 
-    pub async fn get_queue_url(
+    pub(super) async fn get_queue_url_checked(
         &self,
-        request: GetQueueUrlRequest,
+        request: ValidatedQueueRequest<GetQueueUrlRequest>,
     ) -> QueueResult<GetQueueUrlResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.into_inner();
         // Not probed: another owner account names no queue of this deployment.
         if request
             .queue_owner_aws_account_id
@@ -271,11 +322,11 @@ impl QueueManager {
         })
     }
 
-    pub async fn get_queue_attributes(
+    pub(super) async fn get_queue_attributes_checked(
         &self,
-        request: GetQueueAttributesRequest,
+        request: ValidatedQueueRequest<GetQueueAttributesRequest>,
     ) -> QueueResult<GetQueueAttributesResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.into_inner();
         let names = request.attribute_names.as_deref().unwrap_or_default();
         // Probe 7: no names select no attributes, after one catalog read
         // that proves the queue exists; only count names add the count scan.
@@ -315,11 +366,11 @@ impl QueueManager {
         Ok(GetQueueAttributesResponse { attributes })
     }
 
-    pub async fn set_queue_attributes(
+    pub(super) async fn set_queue_attributes_checked(
         &self,
-        request: SetQueueAttributesRequest,
+        request: ValidatedQueueRequest<SetQueueAttributesRequest>,
     ) -> QueueResult<SetQueueAttributesResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.into_inner();
         queue_provider::check_redrive_identity(&request.attributes, &self.identity)?;
         self.storage
             .set_queue_attributes(&request.queue_url, request.attributes)
@@ -331,11 +382,11 @@ impl QueueManager {
     /// The queues whose redrive policy names this queue (SQS
     /// `ListDeadLetterSourceQueues`). Each call reads a bounded part of the
     /// catalog; `NextToken` continues after the last row that it read.
-    pub async fn list_dead_letter_source_queues(
+    pub(super) async fn list_dead_letter_source_queues_checked(
         &self,
-        request: ListDeadLetterSourceQueuesRequest,
+        request: ValidatedQueueRequest<ListDeadLetterSourceQueuesRequest>,
     ) -> QueueResult<ListDeadLetterSourceQueuesResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.into_inner();
         let max_results = request
             .max_results
             .and_then(|max| NonZeroU32::new(validated_u32(max)))
@@ -356,8 +407,11 @@ impl QueueManager {
         Ok(response)
     }
 
-    pub async fn purge_queue(&self, request: PurgeQueueRequest) -> QueueResult<PurgeQueueResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+    pub(super) async fn purge_queue_checked(
+        &self,
+        request: ValidatedQueueRequest<PurgeQueueRequest>,
+    ) -> QueueResult<PurgeQueueResponse> {
+        let request = request.into_inner();
         self.storage.purge_queue(&request.queue_url).await?;
         self.waiters.forget(&request.queue_url);
         Ok(PurgeQueueResponse::default())
@@ -365,22 +419,26 @@ impl QueueManager {
 
     /// Publish one stable identity without disturbing an existing pending
     /// delivery.
-    #[instrument(skip_all, fields(feature = "queue"))]
-    pub async fn publish_message(
+    #[instrument(name = "publish_message", skip_all, fields(feature = "queue"))]
+    pub(super) async fn publish_message_checked(
         &self,
-        request: PublishMessageRequest,
+        request: QueueRequestInput<PublishMessageRequest>,
     ) -> QueueResult<SendMessageResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.validate(ValidatedQueueRequest::new)?;
+        let _work = self.admit_messages(1).await?;
         let queue_url = request.message.queue_url.clone();
         let delay = message_delay(request.message.delay_seconds);
-        let mut message =
-            queue_provider::queue_message_for_send(request.message, TimestampMillis::now());
-        message.message_id = request.message_id;
+        let message = request.into_message(self.storage.current_time());
         let mut response = Self::prepare_message_integrity(&message);
-        response.message_id =
-            record_queue_operation("publish_message", self.storage.publish_message(message))
+        let published =
+            record_queue_operation("publish_message", self.storage.publish_validated(message))
                 .await?;
-        self.waiters.signal(&queue_url, delay);
+        response.message_id = published.message_id;
+        // A pending message keeps its own due time, which the next probe
+        // observes: this request's delay says nothing about it.
+        if published.is_written {
+            self.waiters.signal(&queue_url, delay);
+        }
         Ok(response)
     }
 
@@ -399,23 +457,24 @@ impl QueueManager {
         }
     }
 
-    #[instrument(skip_all, fields(feature = "queue", delay_seconds = tracing::field::Empty, message_body_size = tracing::field::Empty))]
-    pub async fn send_message(
+    #[instrument(name = "send_message", skip_all, fields(feature = "queue", delay_seconds = tracing::field::Empty, message_body_size = tracing::field::Empty))]
+    pub(super) async fn send_message_checked(
         &self,
-        request: SendMessageRequest,
+        request: QueueRequestInput<SendMessageRequest>,
     ) -> QueueResult<SendMessageResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
-        let now = TimestampMillis::now();
+        let request = request.validate(ValidatedQueueRequest::new)?;
+        let _work = self.admit_messages(1).await?;
+        let now = self.storage.current_time();
 
         tracing::Span::current().record("delay_seconds", request.delay_seconds.unwrap_or(0));
         tracing::Span::current().record("message_body_size", request.message_body.len());
 
         let queue_url = request.queue_url.clone();
         let delay = message_delay(request.delay_seconds);
-        let message = queue_provider::queue_message_for_send(request, now);
+        let message = request.into_message(now);
         let mut response = Self::prepare_message_integrity(&message);
         let assigned_id =
-            record_queue_operation("send_message", self.storage.send_message(message))
+            record_queue_operation("send_message", self.storage.send_validated(message))
                 .await
                 .inspect_err(|_| {
                     tracing::error!("queue.message.send.failed");
@@ -426,55 +485,45 @@ impl QueueManager {
         Ok(response)
     }
 
-    pub async fn send_message_batch(
+    pub(super) async fn send_message_batch_checked(
         &self,
-        request: SendMessageBatchRequest,
+        request: ValidatedQueueRequest<SendMessageBatchRequest>,
     ) -> QueueResult<SendMessageBatchResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
-        let now = TimestampMillis::now();
-        let mut entry_ids = Vec::with_capacity(request.entries.len());
-        let mut response_metadata = Vec::with_capacity(request.entries.len());
+        let request = request.into_inner();
+        let _work = self.admit_messages(request.entries.len()).await?;
+        let now = self.storage.current_time();
+        let mut metadata = Vec::with_capacity(request.entries.len());
         let mut messages = Vec::with_capacity(request.entries.len());
-        let mut delays = Vec::with_capacity(request.entries.len());
         let mut failed = Vec::new();
-        for (index, entry) in request.entries.into_iter().enumerate() {
-            // A malformed entry fails alone; the others are sent.
-            if let Err(error) = entry.validate(index + 1) {
-                failed.push(batch_error_entry(entry.id, &error));
-                continue;
+        for (index, mut entry) in request.entries.into_iter().enumerate() {
+            let id = std::mem::take(&mut entry.id);
+            let delay = message_delay(entry.delay_seconds);
+            match entry.into_message(index + 1, &request.queue_url, now) {
+                Ok(message) => {
+                    metadata.push((id, Self::prepare_message_integrity(&message), delay));
+                    messages.push(message);
+                }
+                Err(error) => failed.push(batch_error_entry(id, &error)),
             }
-            delays.push(message_delay(entry.delay_seconds));
-            let message = queue_provider::queue_message_for_send(
-                SendMessageRequest {
-                    queue_url: request.queue_url.clone(),
-                    message_body: entry.message_body,
-                    delay_seconds: entry.delay_seconds,
-                    message_attributes: entry.message_attributes,
-                    message_system_attributes: entry.message_system_attributes,
-                    message_deduplication_id: None,
-                },
-                now,
-            );
-            response_metadata.push(Self::prepare_message_integrity(&message));
-            entry_ids.push(entry.id);
-            messages.push(message);
         }
 
         let send_results = if messages.is_empty() {
+            self.storage
+                .get_queue(&request.queue_url)
+                .await?
+                .ok_or_else(|| queue_not_found(&request.queue_url))?;
             Vec::new()
         } else {
-            record_queue_operation("send_message_batch", self.storage.send_messages(messages))
-                .await?
+            record_queue_operation(
+                "send_message_batch",
+                self.storage.send_batch_validated(messages),
+            )
+            .await?
         };
 
         let mut successful = Vec::with_capacity(send_results.len());
         let mut earliest_delay = None::<Duration>;
-        for (((id, integrity), result), delay) in entry_ids
-            .into_iter()
-            .zip(response_metadata)
-            .zip(send_results)
-            .zip(delays)
-        {
+        for ((id, integrity, delay), result) in metadata.into_iter().zip(send_results) {
             match result {
                 Ok(message_id) => {
                     earliest_delay = Some(earliest_delay.map_or(delay, |other| other.min(delay)));
@@ -506,60 +555,47 @@ impl QueueManager {
 
     /// Receive and call `on_wait` once when the receive starts to wait, so
     /// that a host can release capacity that it holds only for active work.
-    #[instrument(skip_all, fields(feature = "queue", max_messages = tracing::field::Empty, visibility_timeout = tracing::field::Empty, messages_received = tracing::field::Empty))]
     pub async fn receive_message_with_wait_hook(
         &self,
         request: ReceiveMessageRequest,
         on_wait: impl FnOnce(),
     ) -> QueueResult<ReceiveMessageResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
-        let max_messages = request
-            .max_number_of_messages
-            .map_or(queue_provider::DEFAULT_RECEIVE_MAX_MESSAGES, validated_u32);
-        // Omitted values take the queue attribute observed by storage.
-        let visibility_timeout = request
-            .visibility_timeout
-            .map(|seconds| DurationSeconds::from(validated_u32(seconds)));
-        let wait_time_seconds = request
-            .wait_time_seconds
-            .map(|seconds| validated_u32(seconds).min(MAX_RECEIVE_WAIT_TIME_SECS));
+        self.check_queue_url(&request.queue_url)?;
+        self.receive_message_checked(QueueRequestInput::Raw(request), on_wait)
+            .await
+    }
 
-        tracing::Span::current().record("max_messages", i64::from(max_messages));
-        if let Some(visibility_timeout) = request.visibility_timeout {
-            tracing::Span::current().record("visibility_timeout", visibility_timeout);
+    #[instrument(name = "receive_message_with_wait_hook", skip_all, fields(feature = "queue", max_messages = tracing::field::Empty, visibility_timeout = tracing::field::Empty, messages_received = tracing::field::Empty))]
+    pub(super) async fn receive_message_checked(
+        &self,
+        request: QueueRequestInput<ReceiveMessageRequest>,
+        on_wait: impl FnOnce(),
+    ) -> QueueResult<ReceiveMessageResponse> {
+        let request = Arc::new(request.validate(ValidatedQueueRequest::new)?);
+        tracing::Span::current().record("max_messages", i64::from(request.max_messages()));
+        if let Some(seconds) = request.visibility_timeout {
+            tracing::Span::current().record("visibility_timeout", seconds);
         }
-
-        let messages = if self.storage.waits_with_local_probe() {
-            self.receive_with_local_wait(
-                &request.queue_url,
-                max_messages,
-                visibility_timeout,
-                wait_time_seconds,
-                on_wait,
-            )
-            .await?
+        let messages = if self.local_work.is_some() {
+            self.receive_with_local_wait(&request, on_wait).await?
         } else {
-            self.claim_messages(
-                &request.queue_url,
-                max_messages,
-                visibility_timeout,
-                wait_time_seconds.map(DurationSeconds::from),
-            )
-            .await?
-            .messages
+            // The remote server waits inside this call, also by its queue's
+            // default when the request gives no wait time.
+            if request.wait_time_seconds != Some(0) {
+                on_wait();
+            }
+            self.claim_messages(&request, false).await?.messages
         };
-
-        let messages = project_received_messages(
-            messages,
-            request.attribute_names.as_deref(),
-            request.message_attribute_names.as_deref(),
-        );
         tracing::Span::current().record("messages_received", messages.len());
         Ok(ReceiveMessageResponse { messages })
     }
 
-    pub async fn delete_message(&self, request: DeleteMessageRequest) -> QueueResult<()> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+    pub(super) async fn delete_message_checked(
+        &self,
+        request: ValidatedQueueRequest<DeleteMessageRequest>,
+    ) -> QueueResult<()> {
+        let request = request.into_inner();
+        let _work = self.admit_messages(1).await?;
         let receipt_handle = request.receipt_handle;
         record_queue_operation(
             "delete_message",
@@ -570,11 +606,12 @@ impl QueueManager {
         .map_err(|error| receipt_handle_error_with_value(error, &receipt_handle))
     }
 
-    pub async fn delete_message_batch(
+    pub(super) async fn delete_message_batch_checked(
         &self,
-        request: DeleteMessageBatchRequest,
+        request: ValidatedQueueRequest<DeleteMessageBatchRequest>,
     ) -> QueueResult<DeleteMessageBatchResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.into_inner();
+        let _work = self.admit_messages(request.entries.len()).await?;
         let mut successful = Vec::with_capacity(request.entries.len());
         let mut failed = Vec::new();
 
@@ -602,11 +639,12 @@ impl QueueManager {
         Ok(DeleteMessageBatchResponse { successful, failed })
     }
 
-    pub async fn change_message_visibility(
+    pub(super) async fn change_message_visibility_checked(
         &self,
-        request: ChangeMessageVisibilityRequest,
+        request: ValidatedQueueRequest<ChangeMessageVisibilityRequest>,
     ) -> QueueResult<()> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.into_inner();
+        let _work = self.admit_messages(1).await?;
         record_queue_operation(
             "change_message_visibility",
             self.storage.change_message_visibility(
@@ -624,15 +662,22 @@ impl QueueManager {
         Ok(())
     }
 
-    pub async fn change_message_visibility_batch(
+    pub(super) async fn change_message_visibility_batch_checked(
         &self,
-        request: ChangeMessageVisibilityBatchRequest,
+        request: ValidatedQueueRequest<ChangeMessageVisibilityBatchRequest>,
     ) -> QueueResult<ChangeMessageVisibilityBatchResponse> {
-        let request = ValidatedQueueRequest::new(request)?.into_inner();
+        let request = request.into_inner();
+        let _work = self.admit_messages(request.entries.len()).await?;
         let mut successful = Vec::with_capacity(request.entries.len());
         let mut failed = Vec::new();
 
-        let entries = request.entries;
+        let mut entries = Vec::with_capacity(request.entries.len());
+        for entry in request.entries {
+            match entry.validate() {
+                Ok(()) => entries.push(entry),
+                Err(error) => failed.push(batch_error_entry(entry.id, &error)),
+            }
+        }
         let visibility_entries = entries
             .iter()
             .map(|entry| {
@@ -642,12 +687,22 @@ impl QueueManager {
                 )
             })
             .collect();
-        let results = record_queue_operation(
-            "change_message_visibility_batch",
+        let results = if entries.is_empty() {
+            // A missing queue remains a whole-request failure even when every
+            // entry fails its own value checks. Valid batches use one attempt.
             self.storage
-                .change_message_visibilities(&request.queue_url, visibility_entries),
-        )
-        .await?;
+                .get_queue(&request.queue_url)
+                .await?
+                .ok_or_else(|| queue_not_found(&request.queue_url))?;
+            Vec::new()
+        } else {
+            record_queue_operation(
+                "change_message_visibility_batch",
+                self.storage
+                    .change_message_visibilities(&request.queue_url, visibility_entries),
+            )
+            .await?
+        };
 
         let mut earliest_delay = None::<Duration>;
         for (entry, result) in entries.into_iter().zip(results) {
@@ -669,10 +724,12 @@ impl QueueManager {
         Ok(ChangeMessageVisibilityBatchResponse { successful, failed })
     }
 
-    pub async fn update_message_snapshot(
+    pub(super) async fn update_message_snapshot_checked(
         &self,
-        request: UpdateMessageSnapshotRequest,
+        request: ValidatedQueueRequest<UpdateMessageSnapshotRequest>,
     ) -> QueueResult<()> {
+        let request = request.into_inner();
+        let _work = self.admit_messages(1).await?;
         let UpdateMessageSnapshotRequest {
             queue_url,
             receipt_handle,
@@ -687,61 +744,44 @@ impl QueueManager {
             .await
     }
 
-    /// Receive from a store that this process probes while it waits.
-    ///
-    /// A write (claim) attempt opens only when this process believes a
-    /// message is due: a fresh observation or this request's own probe or
-    /// claim (of any age) says so, a local commit signalled it, or the latest
-    /// claim filled its page. Otherwise the queue's shared
-    /// read-only probe decides; it also supplies the queue's wait default. A
-    /// short poll can therefore return empty for a message that another node
-    /// committed within the latest probe interval.
+    /// Short polls claim directly so another node's changes are visible.
+    /// Waiting receives share probes and claim gates while idle.
     async fn receive_with_local_wait(
         &self,
-        queue_url: &str,
-        max_messages: u32,
-        visibility_timeout: Option<DurationSeconds>,
-        requested_wait: Option<u32>,
+        request: &ValidatedReceive,
         on_wait: impl FnOnce(),
     ) -> QueueResult<Vec<MessageResponse>> {
         let started = instant_now();
         let interval = self.waiters.probe_interval();
+        let queue_url = request.queue_url.as_str();
+        let requested_wait = request.wait_time_seconds.map(validated_u32);
         let queue = self.waiters.queue(queue_url);
         // Subscribe before the first read so that no later commit is missed.
         let mut observed = queue.subscribe();
-        let first = *observed.borrow_and_update();
         let mut wake = queue.subscribe_wake();
-        let mut mark = wake.as_mut().map(|receiver| *receiver.borrow_and_update());
-        // The start of the latest probe or claim that this request ran; its
-        // result counts whatever its age (a slow store still delivers).
-        let mut own = None;
-        if first.needs_probe(started, interval, mark) {
-            own = self.probe_observed(&queue, queue_url).await?;
-        }
-        let observation = *observed.borrow_and_update();
-        mark = queue.wake_mark();
-        let now = instant_now();
-        if observation.is_gone(now, interval, mark) {
-            return Err(queue_not_found(queue_url));
-        }
-        let mut wait_time = requested_wait.or(observation.wait_time_seconds(now, interval, mark));
-        if observation.is_due(now, interval, own)
-            && let Some((claimed, received)) = self
-                .claim_gated(&queue, queue_url, max_messages, visibility_timeout, own)
-                .await?
-        {
+        let mut own;
+        let wait_time = if requested_wait.is_none_or(|seconds| seconds == 0) {
+            let (claimed, received) = self.claim_observed(&queue, request).await?;
             own = Some(claimed);
-            wait_time = wait_time.or(Some(received.wait_time_seconds));
             if !received.messages.is_empty() {
                 return Ok(received.messages);
             }
-        }
-        let wait_time = match wait_time {
-            Some(seconds) => seconds,
-            None => queue
-                .current()
-                .wait_time_seconds(instant_now(), interval, queue.wake_mark())
-                .unwrap_or_default(),
+            requested_wait.unwrap_or(received.wait_time_seconds)
+        } else {
+            own = self
+                .probe_observed(&queue, queue_url, started, None)
+                .await?;
+            let observation = queue.current();
+            if observation.is_gone(instant_now(), interval, queue.wake_mark()) {
+                return Err(queue_not_found(queue_url));
+            }
+            if let Some((claimed, received)) = self.claim_gated(&queue, request, own).await? {
+                own = Some(claimed);
+                if !received.messages.is_empty() {
+                    return Ok(received.messages);
+                }
+            }
+            requested_wait.unwrap_or_default()
         };
         if wait_time == 0 {
             return Ok(Vec::new());
@@ -764,10 +804,7 @@ impl QueueManager {
                 // A claim that is empty but not drained records a short
                 // jittered backoff as its next due time, so the loop does not
                 // spin.
-                if let Some((claimed, received)) = self
-                    .claim_gated(&queue, queue_url, max_messages, visibility_timeout, own)
-                    .await?
-                {
+                if let Some((claimed, received)) = self.claim_gated(&queue, request, own).await? {
                     own = Some(claimed);
                     if !received.messages.is_empty() {
                         return Ok(received.messages);
@@ -779,10 +816,22 @@ impl QueueManager {
                 continue;
             }
             if now >= deadline {
-                return Ok(Vec::new());
+                // A lost notification must not hide a send until after a
+                // short wait. Share one last observation across waiters.
+                if !observation.confirm_at_deadline(deadline, mark) {
+                    return Ok(Vec::new());
+                }
+                own = self
+                    .probe_observed(&queue, queue_url, started, Some(deadline))
+                    .await?
+                    .or(own);
+                continue;
             }
             if observation.needs_probe(now, interval, mark) {
-                own = self.probe_observed(&queue, queue_url).await?.or(own);
+                own = self
+                    .probe_observed(&queue, queue_url, started, None)
+                    .await?
+                    .or(own);
                 continue;
             }
             tokio::select! {
@@ -807,9 +856,7 @@ impl QueueManager {
     async fn claim_gated(
         &self,
         queue: &QueueWaitState,
-        queue_url: &str,
-        max_messages: u32,
-        visibility_timeout: Option<DurationSeconds>,
+        request: &ValidatedReceive,
         own: Option<Instant>,
     ) -> QueueResult<Option<(Instant, ReceivedMessages)>> {
         let interval = self.waiters.probe_interval();
@@ -822,9 +869,7 @@ impl QueueManager {
         if observation.is_deep(now, interval, own) {
             drop(gate);
         }
-        self.claim_observed(queue, queue_url, max_messages, visibility_timeout)
-            .await
-            .map(Some)
+        self.claim_observed(queue, request).await.map(Some)
     }
 
     /// Claim and record what the claim observed (decisions D15 and D16): a
@@ -835,15 +880,15 @@ impl QueueManager {
     async fn claim_observed(
         &self,
         queue: &QueueWaitState,
-        queue_url: &str,
-        max_messages: u32,
-        visibility_timeout: Option<DurationSeconds>,
+        request: &ValidatedReceive,
     ) -> QueueResult<(Instant, ReceivedMessages)> {
+        let _work = self.admit_messages(request.max_messages() as usize).await?;
         let start = queue.start();
         let started = QueueWaitState::started_at(start);
-        let received = self
-            .claim_messages(queue_url, max_messages, visibility_timeout, None)
-            .await;
+        let backlogged = queue
+            .current()
+            .is_deep(started, self.waiters.probe_interval(), None);
+        let received = self.claim_messages(request, backlogged).await;
         match &received {
             Ok(received) => queue.record(
                 start,
@@ -852,7 +897,6 @@ impl QueueManager {
                     drained: received.drained,
                     next_due: received.next_due_in.map(|due_in| started + due_in),
                     backoff: empty_claim_backoff(started),
-                    wait_time_seconds: received.wait_time_seconds,
                 },
             ),
             Err(QueueError::ResourceNotFound {
@@ -864,23 +908,27 @@ impl QueueManager {
         received.map(|received| (started, received))
     }
 
-    /// Refresh a stale observation with one read-only probe per queue. A new
-    /// probe starts no earlier than one interval after the previous one
-    /// completed; waiters that queue behind it reuse its result as a hint.
-    /// Returns the probe's start when this caller ran the probe.
+    /// Share a probe among waiting requests. Another node can create the
+    /// queue immediately after a miss, so an earlier miss cannot reject a
+    /// new request.
     async fn probe_observed(
         &self,
         queue: &QueueWaitState,
         queue_url: &str,
+        request_started: Instant,
+        deadline: Option<Instant>,
     ) -> QueueResult<Option<Instant>> {
         let interval = self.waiters.probe_interval();
         let _probe = queue.probe_lock().lock().await;
-        if !queue
-            .current()
-            .needs_probe(instant_now(), interval, queue.wake_mark())
+        let observed = queue.current();
+        let mark = queue.wake_mark();
+        if !observed.absent_before(request_started)
+            && !deadline.is_some_and(|at| observed.confirm_at_deadline(at, mark))
+            && !observed.needs_probe(instant_now(), interval, mark)
         {
             return Ok(None);
         }
+        let _work = self.admit_messages(1).await?;
         let start = queue.start();
         let started = QueueWaitState::started_at(start);
         let probe = record_queue_operation("probe_receive", self.storage.probe_receive(queue_url))
@@ -893,7 +941,6 @@ impl QueueManager {
             match probe {
                 Some(probe) => Observed::Probe {
                     next_due: probe.next_due_in.map(|due_in| started + due_in),
-                    wait_time_seconds: probe.wait_time_seconds,
                 },
                 None => Observed::Gone,
             },
@@ -905,19 +952,13 @@ impl QueueManager {
     /// them returns an empty, undrained receive.
     async fn claim_messages(
         &self,
-        queue_url: &str,
-        max_messages: u32,
-        visibility_timeout: Option<DurationSeconds>,
-        wait_time_seconds: Option<DurationSeconds>,
+        request: &ValidatedReceive,
+        backlogged: bool,
     ) -> QueueResult<ReceivedMessages> {
         let received = record_queue_operation(
             "receive_message",
-            self.storage.receive_messages(
-                queue_url,
-                max_messages,
-                visibility_timeout,
-                wait_time_seconds,
-            ),
+            self.storage
+                .receive_validated(Arc::clone(request), backlogged),
         )
         .await
         .inspect_err(|_| {
@@ -996,55 +1037,8 @@ fn receipt_handle_error_with_value(
     }
 }
 
-fn project_received_messages(
-    mut messages: Vec<queue_provider::MessageResponse>,
-    attribute_names: Option<&[String]>,
-    message_attribute_names: Option<&[String]>,
-) -> Vec<queue_provider::MessageResponse> {
-    for message in &mut messages {
-        message.attributes =
-            project_named_attributes(message.attributes.take(), attribute_names, false);
-        message.message_attributes = project_named_attributes(
-            message.message_attributes.take(),
-            message_attribute_names,
-            true,
-        );
-        message.md5_of_message_attributes = message
-            .message_attributes
-            .as_ref()
-            .and_then(queue_provider::md5_of_message_attributes);
-    }
-    messages
-}
-
-fn project_named_attributes<T>(
-    attributes: Option<std::collections::HashMap<String, T>>,
-    requested: Option<&[String]>,
-    allow_prefix: bool,
-) -> Option<std::collections::HashMap<String, T>> {
-    let attributes = attributes?;
-    let requested = requested.filter(|names| !names.is_empty())?;
-    let requested_all = requested
-        .iter()
-        .any(|name| name == "All" || allow_prefix && name == ".*");
-    let projected = attributes
-        .into_iter()
-        .filter(|(name, _)| {
-            requested_all
-                || requested.iter().any(|requested| {
-                    requested == name
-                        || (allow_prefix
-                            && requested
-                                .strip_suffix('*')
-                                .is_some_and(|prefix| name.starts_with(prefix)))
-                })
-        })
-        .collect::<std::collections::HashMap<_, _>>();
-    (!projected.is_empty()).then_some(projected)
-}
-
 /// SQS timestamps are whole seconds since the epoch.
-fn epoch_seconds(timestamp: TimestampMillis) -> String {
+fn epoch_seconds(timestamp: storage_types::TimestampMillis) -> String {
     (timestamp.timestamp_millis() / 1_000).to_string()
 }
 
@@ -1060,13 +1054,24 @@ pub(crate) fn selected_queue_attributes(
     requested: &[String],
 ) -> std::collections::HashMap<String, String> {
     let is_requested = |name: &str| is_requested_attribute(requested, name);
-    stored.retain(|name, _| is_requested(name));
-    for (name, value) in queue_provider::QUEUE_ATTRIBUTE_DEFAULTS {
-        if is_requested(name) {
+    let kms_reuse_default =
+        queue_provider::default_queue_attribute("KmsDataKeyReusePeriodSeconds", &stored);
+    for (name, _) in queue_provider::QUEUE_ATTRIBUTE_DEFAULTS {
+        if is_requested(name)
+            && let Some(value) = queue_provider::default_queue_attribute(name, &stored)
+        {
             stored
                 .entry(name.to_owned())
                 .or_insert_with(|| value.to_owned());
         }
+    }
+    stored.retain(|name, _| is_requested(name));
+    if is_requested("KmsDataKeyReusePeriodSeconds")
+        && let Some(value) = kms_reuse_default
+    {
+        stored
+            .entry("KmsDataKeyReusePeriodSeconds".to_owned())
+            .or_insert_with(|| value.to_owned());
     }
     for (name, value) in [
         ("ApproximateNumberOfMessages", counts.visible),
@@ -1081,9 +1086,7 @@ pub(crate) fn selected_queue_attributes(
 }
 
 /// Resolves when the slot mark changes; never without a board.
-async fn wake_changed(
-    wake: &mut Option<tokio::sync::watch::Receiver<queue_provider::QueueWakeMark>>,
-) {
+async fn wake_changed(wake: &mut Option<tokio::sync::watch::Receiver<queue_provider::WakeMark>>) {
     if let Some(receiver) = wake
         && receiver.changed().await.is_ok()
     {

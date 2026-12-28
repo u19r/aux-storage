@@ -1,16 +1,11 @@
 //! Waiting receives share one observation, one probe schedule, and one claim
 //! gate per queue in this process.
 //!
-//! What a process knows about a queue is a hint: another node can send,
-//! purge, delete, or change attributes at any time. A queue with waiters is
-//! therefore probed again one interval after the latest observation completed,
-//! whatever that observation said, and shared due evidence older than one
-//! interval opens a probe, not a write claim. A request that ran a probe or
-//! claim itself uses its result whatever its age. The rules follow
-//! `quint/queue_wake.qnt` (configuration `probeFixed`, with the claim's next
-//! due time). A local commit advances the queue's generation through a `watch`
-//! channel. A waiter subscribes before it reads the observation, so a commit
-//! after that read always marks its receiver changed and cannot be missed.
+//! Another process may change the queue without advancing this process's wake
+//! board. Waiters share a bounded refresh and confirm stale observations at
+//! the deadline. Short polls always claim directly.
+//! A waiter subscribes before reading the observation so a later local commit
+//! cannot be missed.
 
 use std::{
     collections::HashMap,
@@ -21,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use queue_provider::{QueueWakeBoard, QueueWakeInterest, QueueWakeMark, QueueWakeSlot};
+use queue_provider::{QueueSlot as _, WakeBoard, WakeInterest, WakeMark, WakeSlot};
 use tokio::{sync::watch, time::Instant};
 
 use crate::constants::{RECEIVE_WAIT_RETENTION, RECEIVE_WAIT_SWEEP_FLOOR, RECEIVE_WAKE_SPACING};
@@ -55,18 +50,15 @@ pub(super) struct QueueObservation {
     deep: bool,
     /// The latest observation found no queue.
     gone: bool,
-    /// The queue's `ReceiveMessageWaitTimeSeconds` from the latest observation.
-    wait_time_seconds: Option<u32>,
     /// The slot mark when the recorded probe or claim started; `None`
     /// without a board.
-    wake: Option<QueueWakeMark>,
+    wake: Option<WakeMark>,
 }
 
 /// What one probe or claim observed.
 pub(super) enum Observed {
     Probe {
         next_due: Option<Instant>,
-        wait_time_seconds: u32,
     },
     Claim {
         /// The claim returned at least one message.
@@ -78,9 +70,29 @@ pub(super) enum Observed {
         /// Pause before the next claim when the claim was empty but not
         /// drained (a lost conflict, a skipped lock).
         backoff: Duration,
-        wait_time_seconds: u32,
     },
     Gone,
+}
+
+impl Observed {
+    fn resolve_next_state(
+        self,
+        started: Instant,
+        completed: Instant,
+        later_known: Option<Instant>,
+    ) -> (Option<Instant>, bool, bool) {
+        match self {
+            Self::Probe { next_due }
+            | Self::Claim {
+                drained: true,
+                next_due,
+                ..
+            } => (earliest(next_due, later_known), false, false),
+            Self::Claim { took: true, .. } => (Some(started), true, false),
+            Self::Claim { backoff, .. } => (Some(completed + backoff), false, false),
+            Self::Gone => (None, false, true),
+        }
+    }
 }
 
 /// The generation, epoch, and sequence a probe or claim started in.
@@ -90,41 +102,38 @@ pub(super) struct ObservationStart {
     epoch: u64,
     sequence: u64,
     started: Instant,
-    mark: Option<QueueWakeMark>,
+    mark: Option<WakeMark>,
 }
 
 impl QueueObservation {
-    /// Valid without a time limit: covered when it started and the slot has
-    /// not changed or lost coverage since.
-    fn is_covered(&self, mark: Option<QueueWakeMark>) -> bool {
-        self.completed_at.is_some()
-            && matches!((self.wake, mark), (Some(seen), Some(mark)) if seen == mark && mark.covered)
-    }
-
     pub(super) fn is_fresh(
         &self,
         now: Instant,
         interval: Duration,
-        mark: Option<QueueWakeMark>,
+        mark: Option<WakeMark>,
     ) -> bool {
-        self.is_covered(mark)
-            || self
-                .completed_at
-                .is_some_and(|completed| now < completed + self.fresh_for(interval, mark))
+        self.completed_at
+            .is_some_and(|completed| now < completed + self.fresh_for(interval, mark))
     }
 
-    /// After the slot of an observation that is covered now, or was when it
-    /// started, changed: re-probe no sooner than `RECEIVE_WAKE_SPACING` after
-    /// it (hot-slot bound), but not later either, whatever the probe interval.
-    /// An observation taken before coverage began is therefore replaced by a
-    /// covered one as soon as the slot is covered.
-    fn fresh_for(&self, interval: Duration, mark: Option<QueueWakeMark>) -> Duration {
+    /// A native watch observes committed versionstamps. Local boards miss
+    /// other processes and a notifier can fail after commit, so recheck
+    /// those hints sooner. Bound the cost of hot, shared slots as well.
+    fn fresh_for(&self, interval: Duration, mark: Option<WakeMark>) -> Duration {
         match (self.wake, mark) {
-            (Some(seen), Some(now)) if seen.covered || now.covered => {
+            (Some(seen), Some(now)) if seen == now && now.watched() => Duration::from_secs(5),
+            (Some(seen), Some(now)) if seen == now && now.covered() => Duration::from_secs(1),
+            (Some(seen), Some(now)) if seen.covered() || now.covered() => {
                 interval.min(RECEIVE_WAKE_SPACING)
             }
             _ => interval,
         }
+    }
+
+    pub(super) fn confirm_at_deadline(&self, deadline: Instant, mark: Option<WakeMark>) -> bool {
+        self.started_at.is_none_or(|start| {
+            start < deadline && (self.wake != mark || start + RECEIVE_WAKE_SPACING <= deadline)
+        })
     }
 
     fn has_fresh_evidence(&self, now: Instant, interval: Duration) -> bool {
@@ -159,7 +168,7 @@ impl QueueObservation {
         &self,
         now: Instant,
         interval: Duration,
-        mark: Option<QueueWakeMark>,
+        mark: Option<WakeMark>,
     ) -> bool {
         !self.is_fresh(now, interval, mark)
             || (self.is_due_known(now) && !self.has_fresh_evidence(now, interval))
@@ -171,25 +180,15 @@ impl QueueObservation {
         self.deep && self.is_due(now, interval, own)
     }
 
-    pub(super) fn is_gone(
-        &self,
-        now: Instant,
-        interval: Duration,
-        mark: Option<QueueWakeMark>,
-    ) -> bool {
-        self.gone && self.is_fresh(now, interval, mark)
+    pub(super) fn absent_before(&self, request_started: Instant) -> bool {
+        self.gone
+            && self
+                .started_at
+                .is_some_and(|start| start <= request_started)
     }
 
-    /// The queue's wait default when a fresh observation knows it.
-    pub(super) fn wait_time_seconds(
-        &self,
-        now: Instant,
-        interval: Duration,
-        mark: Option<QueueWakeMark>,
-    ) -> Option<u32> {
-        self.is_fresh(now, interval, mark)
-            .then_some(self.wait_time_seconds)
-            .flatten()
+    pub(super) fn is_gone(&self, now: Instant, interval: Duration, mark: Option<WakeMark>) -> bool {
+        self.gone && self.is_fresh(now, interval, mark)
     }
 
     /// The earliest of the deadline, the next probe, and the next due time.
@@ -197,12 +196,10 @@ impl QueueObservation {
         &self,
         deadline: Instant,
         interval: Duration,
-        mark: Option<QueueWakeMark>,
+        mark: Option<WakeMark>,
     ) -> Instant {
         let mut wake = deadline;
-        if !self.is_covered(mark)
-            && let Some(completed) = self.completed_at
-        {
+        if let Some(completed) = self.completed_at {
             wake = wake.min(completed + self.fresh_for(interval, mark));
         }
         if let Some(due) = self.next_due {
@@ -221,7 +218,7 @@ pub(super) struct QueueWaitState {
     /// Outside a deep queue, one claim at a time; the others reuse its
     /// observation instead of opening empty write attempts.
     claim: tokio::sync::Mutex<()>,
-    wake: Option<(Arc<QueueWakeBoard>, QueueWakeSlot)>,
+    wake: Option<(Arc<WakeBoard>, WakeSlot)>,
 }
 
 impl QueueWaitState {
@@ -230,7 +227,7 @@ impl QueueWaitState {
         Self::new(None)
     }
 
-    fn new(wake: Option<(Arc<QueueWakeBoard>, QueueWakeSlot)>) -> Self {
+    fn new(wake: Option<(Arc<WakeBoard>, WakeSlot)>) -> Self {
         Self {
             wake,
             observation: watch::Sender::new(QueueObservation::default()),
@@ -240,19 +237,19 @@ impl QueueWaitState {
         }
     }
 
-    pub(super) fn wake_mark(&self) -> Option<QueueWakeMark> {
+    pub(super) fn wake_mark(&self) -> Option<WakeMark> {
         self.wake.as_ref().map(|(board, slot)| board.mark(*slot))
     }
 
     /// Subscribe before the first read of the mark, like `subscribe`.
-    pub(super) fn subscribe_wake(&self) -> Option<watch::Receiver<QueueWakeMark>> {
+    pub(super) fn subscribe_wake(&self) -> Option<watch::Receiver<WakeMark>> {
         self.wake
             .as_ref()
             .map(|(board, slot)| board.subscribe(*slot))
     }
 
     /// Only a receive that waits registers (no arming for short polls).
-    pub(super) fn register_wake(&self) -> Option<QueueWakeInterest> {
+    pub(super) fn register_wake(&self) -> Option<WakeInterest> {
         self.wake
             .as_ref()
             .map(|(board, slot)| board.register(*slot))
@@ -303,17 +300,7 @@ impl QueueWaitState {
                 return false;
             }
             if observation.sequence > start.sequence {
-                let due = match observed {
-                    Observed::Probe { next_due, .. }
-                    | Observed::Claim {
-                        drained: true,
-                        next_due,
-                        ..
-                    } => next_due,
-                    Observed::Claim { took: true, .. } => Some(start.started),
-                    Observed::Claim { backoff, .. } => Some(completed + backoff),
-                    Observed::Gone => None,
-                };
+                let (due, _, _) = observed.resolve_next_state(start.started, completed, None);
                 let Some(due) =
                     due.filter(|due| observation.next_due.is_none_or(|known| *due < known))
                 else {
@@ -327,33 +314,9 @@ impl QueueWaitState {
             // Due times learned after this work started are still pending.
             let later_known = observation
                 .next_due
-                .filter(|due| commits_during && *due > start.started);
-            let (next_due, deep, gone, wait_time_seconds) = match observed {
-                Observed::Probe {
-                    next_due,
-                    wait_time_seconds,
-                } => (
-                    earliest(next_due, later_known),
-                    false,
-                    false,
-                    Some(wait_time_seconds),
-                ),
-                Observed::Claim {
-                    took,
-                    drained,
-                    next_due,
-                    backoff,
-                    wait_time_seconds,
-                } => {
-                    let next_due = match (drained, took) {
-                        (true, _) => earliest(next_due, later_known),
-                        (false, true) => Some(start.started),
-                        (false, false) => Some(completed + backoff),
-                    };
-                    (next_due, !drained && took, false, Some(wait_time_seconds))
-                }
-                Observed::Gone => (None, false, true, observation.wait_time_seconds),
-            };
+                .filter(|due| commits_during && *due >= start.started);
+            let (next_due, deep, gone) =
+                observed.resolve_next_state(start.started, completed, later_known);
             let became_due = next_due.is_some() && next_due != observation.next_due;
             let became_gone = gone && !observation.gone;
             let evidence_at = if commits_during {
@@ -369,7 +332,6 @@ impl QueueWaitState {
             observation.evidence_at = evidence_at;
             observation.deep = deep;
             observation.gone = gone;
-            observation.wait_time_seconds = wait_time_seconds;
             became_due || became_gone
         });
     }
@@ -408,7 +370,7 @@ pub(crate) struct ReceiveWaiters {
     waiting: AtomicUsize,
     max_waiting: usize,
     probe_interval: Duration,
-    wake: Option<Arc<QueueWakeBoard>>,
+    wake: Option<Arc<WakeBoard>>,
 }
 
 /// Keyed by queue name, so every URL form of one queue shares one state.
@@ -421,7 +383,7 @@ impl ReceiveWaiters {
     pub(crate) fn new(
         max_waiting: usize,
         probe_interval: Duration,
-        wake: Option<Arc<QueueWakeBoard>>,
+        wake: Option<Arc<WakeBoard>>,
     ) -> Self {
         Self {
             queues: Mutex::new(WaitStates {
@@ -435,7 +397,7 @@ impl ReceiveWaiters {
         }
     }
 
-    pub(super) fn wake_board(&self) -> Option<Arc<QueueWakeBoard>> {
+    pub(super) fn wake_board(&self) -> Option<Arc<WakeBoard>> {
         self.wake.clone()
     }
 
@@ -467,7 +429,7 @@ impl ReceiveWaiters {
         let state = Arc::new(QueueWaitState::new(
             self.wake
                 .as_ref()
-                .map(|board| (Arc::clone(board), QueueWakeSlot::of_queue(name))),
+                .map(|board| (Arc::clone(board), WakeSlot::of_queue(name))),
         ));
         queues.by_name.insert(name.to_owned(), Arc::clone(&state));
         state

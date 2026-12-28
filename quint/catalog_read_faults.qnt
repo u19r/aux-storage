@@ -86,7 +86,10 @@ module catalog_read_faults_model {
     s' = s.with("unknownAttempt", s.attempt).with("phase", if (BROKEN == "unknown") "retry" else "failed") }
   action idle = all { Set("done", "failed").contains(s.phase), s' = s }
   action step = { nondet target = 0.to(4).oneOf()
-    any { baselineSetup, baselineBegin, baselineCall, baselineAcknowledge, baselinePublish, prepare(target), remotePublish, writeData, begin, readCall, acknowledge, publish, unknown, idle } }
+    // Unknown outcomes remain possible at every read. Sample their availability
+    // so surviving both complete read attempts is common enough to cover retries.
+    nondet allowUnknown = Set(true, false).oneOf()
+    any { baselineSetup, baselineBegin, baselineCall, baselineAcknowledge, baselinePublish, prepare(target), remotePublish, writeData, begin, readCall, acknowledge, publish, all { allowUnknown, unknown }, idle } }
   val coverage = s.phase != "done" or (s.fired == 1 and s.attempt == 2)
   val completeSnapshot = s.phase != "done" or (s.left == s.snapshotData and s.right == s.snapshotData)
   val freshSnapshot = s.attempt < 2 or (s.snapshot >= s.previousSnapshot and s.snapshotData == s.data)

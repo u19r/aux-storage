@@ -77,6 +77,8 @@ fn claim(destination: &DestinationKey, count: usize, next_due: Option<i64>) -> D
             ClaimedDelivery {
                 fence: DeliveryFence::of(&state).unwrap(),
                 payload: DeliveryPayload {
+                    message_group_id: None,
+                    publication_bytes: 0,
                     id: state.id.clone(),
                     kind: pubsub_provider::DeliveryRecordKind::Notification,
                     message_id: pubsub_provider::PubsubMessageId::new(),
@@ -158,6 +160,7 @@ fn given_open_breaker_when_healthy_destination_materialized_then_next_claim_asks
     open_breaker(&mut core, &dead, 0);
     core.on_sweep(
         &SweepPage {
+            unnamed: Vec::new(),
             heads: vec![DestinationHead {
                 destination: dead.clone(),
                 head_due: at(0),
@@ -256,6 +259,7 @@ fn given_open_breaker_and_expired_head_when_claimed_then_deadline_only_with_free
     open_breaker(&mut core, &dead, 0);
     core.on_sweep(
         &SweepPage {
+            unnamed: Vec::new(),
             heads: vec![DestinationHead {
                 destination: dead.clone(),
                 head_due: at(0),
@@ -323,6 +327,7 @@ fn given_evicted_destination_when_sweep_returns_it_then_it_is_asked() {
     assert_eq!((cursor, limit.get()), (SweepCursor::from_start(None), 256));
     core.on_sweep(
         &SweepPage {
+            unnamed: Vec::new(),
             heads: vec![DestinationHead {
                 destination: evicted.clone(),
                 head_due: at(5_000),
@@ -347,6 +352,7 @@ fn given_retry_and_next_due_when_waiting_then_the_core_wakes_at_the_earliest() {
     let destination = http("timer.example");
     core.on_sweep(
         &SweepPage {
+            unnamed: Vec::new(),
             heads: Vec::new(),
             next: None,
         },
@@ -426,12 +432,38 @@ fn given_open_interval_passed_when_head_is_later_then_next_wake_is_the_head() {
     open_breaker(&mut core, &dead, 0);
     core.on_sweep(
         &SweepPage {
+            unnamed: Vec::new(),
             heads: Vec::new(),
             next: None,
         },
-        at(0),
+        at(6_900),
     );
     // The breaker opened at 0 for 4 s (jitter 0); the head is due at 7 s.
     core.on_claimed(&[claim(&dead, 0, Some(7_000))], at(6_900));
     assert_eq!(core.next_wake(at(6_950)), Some(at(7_000)));
+}
+
+/// Specular CR-D-24: a head past its retry deadline gets its final attempt
+/// when it is due, although the breaker stays open for longer. An overdue
+/// sweep is due now.
+#[test]
+fn given_open_breaker_when_head_is_due_after_its_deadline_then_next_wake_is_the_head() {
+    let mut core = scheduler();
+    let dead = http("dead.example");
+    open_breaker(&mut core, &dead, 0);
+    core.on_claimed(&[claim(&dead, 0, None)], at(100));
+    core.on_sweep(
+        &SweepPage {
+            unnamed: Vec::new(),
+            heads: vec![pubsub_provider::DestinationHead {
+                destination: dead,
+                head_due: at(1_000),
+                head_retry_deadline: at(500),
+            }],
+            next: None,
+        },
+        at(100),
+    );
+    assert_eq!(core.next_wake(at(200)), Some(at(1_000)));
+    assert_eq!(core.next_wake(at(2_000)), Some(at(2_000)));
 }

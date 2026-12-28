@@ -57,14 +57,18 @@ fn given_next_cursor_or_none_when_outcome_built_then_now_or_interval_and_checkpo
     let JobOutcome::Continue {
         not_before,
         checkpoint,
-    } = sweep_outcome(HOUR, Some(cursor.clone()), Timestamp::ZERO).unwrap()
+    } = sweep_outcome(
+        HOUR,
+        Some(SweepCheckpoint::Pending(cursor.clone())),
+        Timestamp::ZERO,
+    )
+    .unwrap()
     else {
         panic!("a sweep turn continues");
     };
     assert!(not_before == Timestamp::ZERO);
-    let decoded: PendingSubscriptionCursor =
-        storage_serde::from_bytes(checkpoint.as_ref()).unwrap();
-    assert!(decoded == cursor);
+    let decoded: SweepCheckpoint = storage_serde::from_bytes(checkpoint.as_ref()).unwrap();
+    assert!(matches!(decoded, SweepCheckpoint::Pending(value) if value == cursor));
 
     let JobOutcome::Continue {
         not_before,
@@ -75,4 +79,25 @@ fn given_next_cursor_or_none_when_outcome_built_then_now_or_interval_and_checkpo
     };
     assert!(not_before == Timestamp::ZERO.checked_add(HOUR).unwrap());
     assert!(checkpoint.is_empty());
+}
+
+#[test]
+fn given_window_phase_when_checkpoint_saved_then_cleanup_resumes_without_waiting_an_hour() {
+    for cursor in [None, Some(row(1).subscription_arn)] {
+        let JobOutcome::Continue {
+            not_before,
+            checkpoint,
+        } = sweep_outcome(
+            HOUR,
+            Some(SweepCheckpoint::Windows(cursor.clone())),
+            Timestamp::ZERO,
+        )
+        .unwrap()
+        else {
+            panic!("window cleanup continues");
+        };
+        assert_eq!(not_before, Timestamp::ZERO);
+        let decoded: SweepCheckpoint = storage_serde::from_bytes(checkpoint.as_ref()).unwrap();
+        assert!(matches!(decoded, SweepCheckpoint::Windows(value) if value == cursor));
+    }
 }

@@ -190,7 +190,7 @@ async fn given_prior_read_or_write_when_item_or_catalog_locks_then_saved_xid_mat
                             } else {
                                 catalog
                                     .query_with_catalog_lock(
-                                        &[&table.info.table_name],
+                                        [&table.info.table_name],
                                         vec![],
                                         storage_provider::CATALOG_READ_BYTES,
                                     )
@@ -296,7 +296,7 @@ async fn given_write_after_item_lock_when_window_adds_an_item_then_attempt_is_re
                     let mut catalog = SqlCatalogAttempt::new(attempt, SqlEngine::Postgres, request);
                     catalog
                         .query_with_catalog_lock(
-                            &[&table.info.table_name],
+                            [&table.info.table_name],
                             vec![],
                             storage_provider::CATALOG_READ_BYTES,
                         )

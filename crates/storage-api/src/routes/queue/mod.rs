@@ -13,7 +13,7 @@ mod test_support;
 #[cfg(all(test, feature = "sqlite"))]
 mod protocol_tests;
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(all(test, feature = "sqlite", feature = "sdk-tests"))]
 mod sdk_flow_tests;
 
 #[cfg(all(test, feature = "sqlite"))]

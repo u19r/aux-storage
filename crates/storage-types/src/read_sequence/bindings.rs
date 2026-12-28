@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use super::inputs::bind_get_request;
 use crate::{
-    AttributeValue, KeyAttributes, ReadSequenceInputReference, ReadSequenceNode,
+    AttributeValue, GetItemRequest, KeyAttributes, ReadSequenceInputReference, ReadSequenceNode,
     ReadSequenceNodeOperation, ReadSequenceValidationError, ResolvedInput, ResolvedInputs,
-    bind_operation, canonical_dynamodb_number,
+    canonical_dynamodb_number, dynamodb_binary::canonical_binary_text,
 };
 
 /// Every bound value carries the source reference used in the wire response.
@@ -13,9 +14,22 @@ use crate::{
 /// needed.
 pub struct InvocationBindings {
     values: BTreeMap<String, ResolvedInput>,
+    get_request: Option<Box<GetItemRequest>>,
 }
 
 impl InvocationBindings {
+    /// Reuse the Get request already bound for deduplication. Other invocations
+    /// bind when they execute, preserving their validation order.
+    pub fn bind_operation(
+        &mut self,
+        operation: &ReadSequenceNodeOperation,
+    ) -> Result<ReadSequenceNodeOperation, ReadSequenceValidationError> {
+        match self.get_request.take() {
+            Some(request) => Ok(ReadSequenceNodeOperation::Get(request)),
+            None => super::inputs::bind_operation(operation, &self.values),
+        }
+    }
+
     pub fn resolved_inputs(&self) -> &BTreeMap<String, ResolvedInput> {
         &self.values
     }
@@ -48,7 +62,10 @@ pub fn invocation_bindings(
             .iter()
             .filter_map(|(name, values)| values.first().map(|value| (name.clone(), value.clone())))
             .collect();
-        vec![InvocationBindings { values }]
+        vec![InvocationBindings {
+            values,
+            get_request: None,
+        }]
     };
     deduplicate_get_bindings(node, bindings)
 }
@@ -57,7 +74,7 @@ fn iterated_bindings(
     resolved: &ResolvedInputs,
     iterate: &str,
 ) -> Result<Vec<InvocationBindings>, ReadSequenceValidationError> {
-    let iterations = resolved.get(iterate).cloned().unwrap_or_default();
+    let iterations = resolved.get(iterate).map_or(&[][..], Vec::as_slice);
     if resolved
         .iter()
         .any(|(name, values)| name != iterate && values.is_empty())
@@ -69,7 +86,7 @@ fn iterated_bindings(
         let mut values = BTreeMap::new();
         for (name, inputs) in resolved {
             let input = if name == iterate {
-                &iteration
+                iteration
             } else {
                 inputs
                     .first()
@@ -77,7 +94,10 @@ fn iterated_bindings(
             };
             values.insert(name.clone(), input.clone());
         }
-        invocations.push(InvocationBindings { values });
+        invocations.push(InvocationBindings {
+            values,
+            get_request: None,
+        });
     }
     Ok(invocations)
 }
@@ -86,21 +106,22 @@ fn deduplicate_get_bindings(
     node: &ReadSequenceNode,
     bindings: Vec<InvocationBindings>,
 ) -> Result<Vec<InvocationBindings>, ReadSequenceValidationError> {
-    if !matches!(node.operation, ReadSequenceNodeOperation::Get(_)) || bindings.len() < 2 {
+    let ReadSequenceNodeOperation::Get(request) = &node.operation else {
+        return Ok(bindings);
+    };
+    if bindings.len() < 2 {
         return Ok(bindings);
     }
-    let mut keys = Vec::with_capacity(bindings.len());
     let mut unique = Vec::with_capacity(bindings.len());
-    for binding in bindings {
-        let operation = bind_operation(&node.operation, binding.resolved_inputs())?;
-        let ReadSequenceNodeOperation::Get(request) = operation else {
-            return Err(ReadSequenceValidationError::InvalidOperation {
-                node: node.name.clone(),
-                message: "Get binding produced another operation".to_string(),
-            });
-        };
-        if keys.iter().all(|key| !same_key(key, &request.key)) {
-            keys.push(request.key);
+    for mut binding in bindings {
+        let request = bind_get_request(request, binding.resolved_inputs())?;
+        if unique.iter().all(|binding: &InvocationBindings| {
+            binding
+                .get_request
+                .as_ref()
+                .is_none_or(|previous| !same_key(&previous.key, &request.key))
+        }) {
+            binding.get_request = Some(Box::new(request));
             unique.push(binding);
         }
     }
@@ -125,6 +146,9 @@ fn same_value(left: &AttributeValue, right: &AttributeValue) -> bool {
             (Ok(left), Ok(right)) => left == right,
             _ => left == right,
         },
+        (AttributeValue::B(left), AttributeValue::B(right)) => {
+            canonical_binary_text(left) == canonical_binary_text(right)
+        }
         _ => left == right,
     }
 }

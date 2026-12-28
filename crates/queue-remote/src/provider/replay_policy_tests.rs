@@ -121,12 +121,10 @@ async fn cutting_server() -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) 
 
 fn message(queue_url: String) -> QueueMessage {
     QueueMessage {
-        receive_count: 0,
         message_id: MessageId::default(),
         queue_url,
         body: "body".to_string(),
         message_attributes: None,
-        receipt_handle: None,
         created_at: storage_types::TimestampMillis::now(),
         visibility_timestamp: None,
         ..Default::default()

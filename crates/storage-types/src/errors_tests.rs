@@ -194,6 +194,8 @@ fn one_error_per_variant_with_label() -> Vec<(StorageError, &'static str)> {
         ),
         (StorageEnum::HistoryUnavailable, "history_unavailable"),
         (StorageEnum::HistoryExpired, "history_expired"),
+        (StorageEnum::ExpiredIterator, "expired_iterator"),
+        (StorageEnum::TableIndexInProgress, "table_index_in_progress"),
         (StorageEnum::TrimmedDataAccess, "trimmed_data_access"),
         (
             StorageEnum::ConditionalCheckFailed,
@@ -327,7 +329,7 @@ fn one_error_per_variant_with_label() -> Vec<(StorageError, &'static str)> {
 #[test]
 fn given_every_variant_when_labelled_then_fixed_snake_case_label() {
     let mut cases = one_error_per_variant_with_label();
-    assert_eq!(cases.len(), 35, "one value per StorageEnum variant");
+    assert_eq!(cases.len(), 37, "one value per StorageEnum variant");
     cases.extend([
         (StorageError::logical_conflict("test conflict"), "conflict"),
         (
@@ -366,6 +368,31 @@ fn given_every_variant_when_labelled_then_fixed_snake_case_label() {
     assert_eq!(ErrorClass::CommitUnknown.as_str(), "commit_unknown");
     assert_eq!(ErrorClass::Client.as_str(), "client");
     assert_eq!(ErrorClass::Internal.as_str(), "internal");
+}
+
+#[test]
+fn given_condition_failure_with_item_when_debugged_then_only_attribute_count_is_shown() {
+    let error = StorageEnum::ConditionalCheckFailedWithItem {
+        item: AttributeMap::from_iter([("field".to_owned(), AttributeValue::S("value".into()))]),
+    };
+    assert_eq!(
+        format!("{error:?}"),
+        "ConditionalCheckFailedWithItem { item: <1 attributes> }"
+    );
+    assert_eq!(
+        format!("{error:#?}"),
+        "ConditionalCheckFailedWithItem {\n    item: <1 attributes>,\n}"
+    );
+}
+
+#[test]
+fn given_serialization_error_when_displayed_then_json_cause_supplies_text_and_source() {
+    let cause = serde_json::from_str::<u8>("invalid").unwrap_err();
+    let expected = format!("Serialization error: {cause}");
+    let error = StorageEnum::from(cause);
+
+    assert_eq!(error.to_string(), expected);
+    assert!(std::error::Error::source(&error).is_some_and(|cause| cause.is::<serde_json::Error>()));
 }
 
 #[test]

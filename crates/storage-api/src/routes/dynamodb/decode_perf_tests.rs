@@ -10,7 +10,9 @@ use crate::{
         DYNAMODB_DECODE_GET_BODY as GET_BODY, DYNAMODB_DECODE_PERF_ITERATIONS as ITERATIONS,
         DYNAMODB_DECODE_PUT_BODY as PUT_BODY,
     },
-    routes::dynamodb::{parse_json_request_format, parse_try_into_request},
+    routes::dynamodb::{
+        parse_json_request_format, parse_try_into_request, try_from_capacity_error,
+    },
 };
 
 fn direct<T>(body: &[u8]) -> T
@@ -84,9 +86,10 @@ fn given_small_requests_when_decoding_directly_then_allocations_are_reduced() {
 
 #[test]
 fn given_duplicate_fields_when_decoding_directly_then_request_is_rejected() {
-    let error = parse_json_request_format::<GetItemRequest>(&Bytes::from_static(
-        br#"{"TableName":"one","TableName":"two","Key":{"pk":{"S":"value"}}}"#,
-    ))
+    let error = parse_json_request_format::<GetItemRequest>(
+        &Bytes::from_static(br#"{"TableName":"one","TableName":"two","Key":{"pk":{"S":"value"}}}"#),
+        try_from_capacity_error::<GetItemRequest>,
+    )
     .expect_err("duplicate field must fail");
 
     assert!(error.body.0.message.contains("duplicate field `TableName`"));

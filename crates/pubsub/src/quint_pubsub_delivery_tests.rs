@@ -157,6 +157,14 @@ impl<P: MbtStore> Clock for MbtNode<P> {
     }
 }
 
+struct NodeClock(Arc<AtomicI64>);
+
+impl Clock for NodeClock {
+    fn now(&self) -> TimestampMillis {
+        TimestampMillis::from_timestamp(self.0.load(Ordering::SeqCst))
+    }
+}
+
 impl<P: MbtStore> AttemptDeadlineSource for MbtNode<P> {
     fn attempt_deadlines(&self) -> storage_types::AttemptDeadlines {
         AttemptDeadlineSource::attempt_deadlines(&*self.store)
@@ -186,6 +194,10 @@ impl<P: MbtStore> QueuePort for MbtNode<P> {
     type Attempt<'native>
         = <P as QueuePort>::Attempt<'native>
     where Self: 'native;
+
+    fn shared_clock(&self) -> Arc<dyn Clock> {
+        Arc::new(NodeClock(Arc::clone(&self.now_ms)))
+    }
 
     async fn with_attempt<R, F>(&self, request: AttemptRequest, operation: F) -> StorageResult<R>
     where
@@ -222,6 +234,8 @@ struct DeliveryDriver<P: MbtStore> {
     messages: BTreeMap<i64, PubsubMessageId>,
     /// The message waiting for materialization (model `pending`).
     pending: i64,
+    /// A publication with no confirmed subscriptions stores no intent.
+    pending_has_subscriptions: bool,
     /// Real nonce -> model nonce, and model nonce -> claimed delivery and its
     /// key.
     nonces: Vec<(uuid::Uuid, i64)>,
@@ -261,6 +275,7 @@ impl<P: MbtStore> DeliveryDriver<P> {
             dlq_name: String::new(),
             messages: BTreeMap::new(),
             pending: 0,
+            pending_has_subscriptions: false,
             nonces: Vec::new(),
             flights: BTreeMap::new(),
             results: BTreeMap::new(),
@@ -312,7 +327,6 @@ impl<P: MbtStore> DeliveryDriver<P> {
                 .runtime
                 .block_on(PubsubProvider::materialize_publish_intents(self.node(), 16))
                 .map_err(|error| anyhow!("drain materialize_publish_intents: {error}"))?;
-            ensure!(report.failed_chunks == 0, "drain: a chunk failed");
             if report.chunks == 0 {
                 return Ok(());
             }
@@ -328,6 +342,7 @@ impl<P: MbtStore> DeliveryDriver<P> {
         self.results.clear();
         self.unsubscribed.clear();
         self.pending = 0;
+        self.pending_has_subscriptions = false;
         self.next_nonce = 1;
         self.now_ms.store(BASE_MS, Ordering::SeqCst);
         self.queue_name = format!("{}-q{}", self.prefix, self.trace);
@@ -397,7 +412,10 @@ impl<P: MbtStore> DeliveryDriver<P> {
             subscription.confirmation = SubscriptionConfirmation::Confirmed;
             let created = self
                 .runtime
-                .block_on(PubsubProvider::create_subscription(node, subscription))
+                .block_on(PubsubProvider::create_subscription(
+                    node,
+                    pubsub_provider::SubscriptionAcceptanceInput::capture(subscription).unwrap(),
+                ))
                 .map_err(|error| anyhow!("create_subscription: {error}"))?;
             subscriptions.push((
                 created.subscription_arn,
@@ -412,6 +430,7 @@ impl<P: MbtStore> DeliveryDriver<P> {
     fn publish(&mut self, m: i64) -> Result<AnswerView> {
         let id = PubsubMessageId::new();
         let request = PublishRequest {
+            message_group_id: None,
             topic_arn: self.topic.clone().ok_or_else(|| anyhow!("no topic"))?,
             message: format!("m{m}"),
             subject: None,
@@ -427,6 +446,7 @@ impl<P: MbtStore> DeliveryDriver<P> {
             .map_err(|error| anyhow!("accept_publish: {error}"))?;
         self.messages.insert(m, id);
         self.pending = m;
+        self.pending_has_subscriptions = self.unsubscribed.len() < self.subscriptions.len();
         Ok(AnswerView::of("published"))
     }
 
@@ -435,11 +455,14 @@ impl<P: MbtStore> DeliveryDriver<P> {
             .runtime
             .block_on(PubsubProvider::materialize_publish_intents(self.node(), 1))
             .map_err(|error| anyhow!("materialize_publish_intents: {error}"))?;
+        // Both subscriptions fit in one audience page. Consuming that page
+        // still counts as a chunk when every subscription filters out the
+        // message. Later unsubscribe calls do not change its accepted audience.
         ensure!(
-            report.failed_chunks == 0 && report.chunks == 1,
-            "materialize: {} chunks, {} failed",
+            report.chunks == usize::from(self.pending_has_subscriptions),
+            "materialize: {} chunks for {} records",
             report.chunks,
-            report.failed_chunks
+            report.records
         );
         let mut keys = BTreeSet::new();
         for (destination, _) in &report.written {
@@ -452,7 +475,12 @@ impl<P: MbtStore> DeliveryDriver<P> {
                 }
             }
         }
+        ensure!(
+            keys.len() == report.records,
+            "materialized destinations differ"
+        );
         self.pending = 0;
+        self.pending_has_subscriptions = false;
         Ok(AnswerView::with_keys("materialized", keys))
     }
 
@@ -524,6 +552,8 @@ impl<P: MbtStore> DeliveryDriver<P> {
                 fence: claimed.fence,
                 message_id: claimed.payload.message_id,
                 message: RenderedQueueMessage {
+                    message_group_id: None,
+                    publication_bytes: 0,
                     body: format!("m{m}"),
                     attributes: None,
                 },
@@ -567,11 +597,18 @@ impl<P: MbtStore> DeliveryDriver<P> {
             .remove(&nonce)
             .ok_or_else(|| anyhow!("model nonce {nonce} has no HTTP result"))?;
         let input = SettleInput {
+            http_policy: claimed
+                .payload
+                .subscription
+                .as_ref()
+                .and_then(|subscription| subscription.effective_http_policy.clone()),
             claimed: claimed.state,
             fence: claimed.fence,
             message_id: claimed.payload.message_id,
             result,
             dead_letter: Some(RenderedQueueMessage {
+                message_group_id: None,
+                publication_bytes: 0,
                 body: format!("m{m}"),
                 attributes: None,
             }),
@@ -826,17 +863,13 @@ async fn open_sqlite() -> sql_backend::SqlStore<sql_backend::sqlite::SqliteBacke
     )
     .await
     .expect("open SQLite");
-    let store = sql_backend::SqlStore::initialize_schema(
+    sql_backend::SqlStore::initialize_schema(
         driver,
         storage_types::InitialStreamLineages::ONE,
         false,
     )
     .await
-    .expect("SQLite schema");
-    PubsubProvider::initialize(&store)
-        .await
-        .expect("pubsub initialize");
-    store
+    .expect("SQLite schema")
 }
 
 /// Replays `samples` traces from `dInit` on `store`; returns the coverage.
@@ -932,17 +965,13 @@ fn given_delivery_model_when_traces_replay_on_selected_backend_then_records_queu
                 let driver = sql_backend::turso::TursoBackend::initialize(":memory:", deadlines)
                     .await
                     .expect("open Turso");
-                let store = sql_backend::SqlStore::initialize_schema(
+                sql_backend::SqlStore::initialize_schema(
                     driver,
                     storage_types::InitialStreamLineages::ONE,
                     false,
                 )
                 .await
-                .expect("Turso schema");
-                PubsubProvider::initialize(&store)
-                    .await
-                    .expect("pubsub initialize");
-                store
+                .expect("Turso schema")
             });
             replay(runtime, store, 30, "turso")
         }
@@ -959,17 +988,13 @@ fn given_delivery_model_when_traces_replay_on_selected_backend_then_records_queu
                     sql_backend::postgres::PostgresBackend::initialize(&dsn, 16, false, deadlines)
                         .await
                         .expect("open Postgres");
-                let store = sql_backend::SqlStore::initialize_schema(
+                sql_backend::SqlStore::initialize_schema(
                     driver,
                     storage_types::InitialStreamLineages::ONE,
                     false,
                 )
                 .await
-                .expect("Postgres schema");
-                PubsubProvider::initialize(&store)
-                    .await
-                    .expect("pubsub initialize");
-                store
+                .expect("Postgres schema")
             });
             replay(runtime, store, 30, "postgres")
         }
@@ -987,16 +1012,12 @@ fn given_delivery_model_when_traces_replay_on_selected_backend_then_records_queu
                 // pubsub crate has no storage-provider dependency.
                 let driver = kv_backend::rocksdb::RocksDbBackend::initialize(path, deadlines, 256)
                     .expect("open RocksDB");
-                let store = kv_backend::KvStore::initialize_format(
+                kv_backend::KvStore::initialize_format(
                     driver,
                     storage_types::InitialStreamLineages::ONE,
                 )
                 .await
-                .expect("RocksDB format");
-                PubsubProvider::initialize(&store)
-                    .await
-                    .expect("pubsub initialize");
-                store
+                .expect("RocksDB format")
             });
             replay(runtime, store, 30, "rocksdb")
         }
@@ -1015,16 +1036,12 @@ fn given_delivery_model_when_traces_replay_on_selected_backend_then_records_queu
                 )
                 .await
                 .expect("open FoundationDB");
-                let store = kv_backend::KvStore::initialize_format(
+                kv_backend::KvStore::initialize_format(
                     driver,
                     storage_types::InitialStreamLineages::ONE,
                 )
                 .await
-                .expect("FoundationDB format");
-                PubsubProvider::initialize(&store)
-                    .await
-                    .expect("pubsub initialize");
-                store
+                .expect("FoundationDB format")
             });
             replay(runtime, store, 30, "foundationdb")
         }

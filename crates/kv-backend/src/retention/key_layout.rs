@@ -9,9 +9,8 @@ use crate::{
     table_key_layout::{TableStreamFamily, table_stream_prefix},
 };
 
-/// The KV table that owns a retention scope; `None` for a scope no KV table
-/// owns.
-fn scope_table_id(scope: &StreamTrimScope) -> Option<u32> {
+/// The complete table history in a canonical retention scope.
+fn scope_history_id(scope: &StreamTrimScope) -> Option<TableHistoryId> {
     let hex = scope.scope_id.strip_prefix("table:")?;
     if hex.len() != 32 {
         return None;
@@ -20,7 +19,11 @@ fn scope_table_id(scope: &StreamTrimScope) -> Option<u32> {
     if storage_provider::table_retention_scope_id(history) != scope.scope_id {
         return None;
     }
-    crate::catalog::table_id_from_history(history).ok()
+    Some(history)
+}
+
+fn scope_table_id(scope: &StreamTrimScope) -> Option<u32> {
+    crate::catalog::table_id_from_history(scope_history_id(scope)?).ok()
 }
 
 /// `root | table_id | TrimState`; `None` for a scope that no KV table owns (it
@@ -49,10 +52,22 @@ pub(crate) fn due_key(marker: &StreamTrimDueMarker) -> StorageResult<Vec<u8>> {
     Ok(key)
 }
 
-/// The entry value: the table name, so discovery builds the marker from one
-/// range read.
+/// The entry value keeps the unique identity prefix and table name, so
+/// discovery builds the marker from one range read. Old zero-prefix histories
+/// retain their name-only values.
 pub(crate) fn due_value(marker: &StreamTrimDueMarker) -> Vec<u8> {
-    marker.scope.table_name.as_ref().as_bytes().to_vec()
+    let name = marker.scope.table_name.as_ref().as_bytes();
+    let mut value = Vec::with_capacity(13 + name.len());
+    if let Some(history) = scope_history_id(&marker.scope)
+        && history.as_ref()[..12] != [0; 12]
+    {
+        // NUL cannot occur in table names; old name-only values remain
+        // unambiguous.
+        value.push(0);
+        value.extend_from_slice(&history.as_ref()[..12]);
+    }
+    value.extend_from_slice(name);
+    value
 }
 
 /// The due entry a stored state schedules; `None` when it schedules nothing.
@@ -86,6 +101,15 @@ pub(super) fn decode_due_marker(key: &[u8], value: &[u8]) -> StorageResult<Strea
     let ordered = u64::from_be_bytes(key[1..9].try_into().map_err(|_| invalid())?);
     let table_id = u32::from_be_bytes(key[9..13].try_into().map_err(|_| invalid())?);
     let policy_version = u64::from_be_bytes(key[13..21].try_into().map_err(|_| invalid())?);
+    let mut history_bytes = [0; 16];
+    history_bytes[12..].copy_from_slice(&table_id.to_be_bytes());
+    let value = if value.first() == Some(&0) {
+        let (prefix, name) = value[1..].split_at_checked(12).ok_or_else(invalid)?;
+        history_bytes[..12].copy_from_slice(prefix);
+        name
+    } else {
+        value
+    };
     let table_name = std::str::from_utf8(value)
         .ok()
         .and_then(|name| TableName::try_from(name).ok())
@@ -93,7 +117,9 @@ pub(super) fn decode_due_marker(key: &[u8], value: &[u8]) -> StorageResult<Strea
     Ok(StreamTrimDueMarker {
         due_at: TimestampMillis::from_timestamp((ordered ^ (1u64 << 63)) as i64),
         scope: StreamTrimScope {
-            scope_id: storage_provider::table_retention_scope_id(TableHistoryId::from(table_id)),
+            scope_id: storage_provider::table_retention_scope_id(TableHistoryId::from(
+                history_bytes,
+            )),
             table_name,
         },
         policy_version,

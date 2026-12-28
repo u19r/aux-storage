@@ -42,8 +42,8 @@ pub(super) fn record_capacity<B: KvBackend>(
 }
 
 pub(crate) async fn initialize_layout<A: KvAttempt>(attempt: &mut A) -> StorageResult<[u8; 16]> {
-    if let Some(identity) = load_identity(attempt, ReadProtection::Conflict).await? {
-        return Ok(identity);
+    if let Some(bytes) = load_format(attempt, ReadProtection::Conflict).await? {
+        return decode_identity(&bytes);
     }
     let range = KvRange::try_for_prefix(
         INFRASTRUCTURE_PREFIX.to_vec(),
@@ -70,6 +70,16 @@ pub(crate) async fn load_identity<A: KvAttempt>(
     attempt: &A,
     protection: ReadProtection,
 ) -> StorageResult<Option<[u8; 16]>> {
+    load_format(attempt, protection)
+        .await?
+        .map(|bytes| decode_identity(&bytes))
+        .transpose()
+}
+
+async fn load_format<A: KvAttempt>(
+    attempt: &A,
+    protection: ReadProtection,
+) -> StorageResult<Option<Vec<u8>>> {
     let budget =
         NonZeroUsize::new(1 + std::mem::size_of::<[u8; 16]>()).ok_or_else(invalid_layout)?;
     let mut values = attempt
@@ -78,14 +88,10 @@ pub(crate) async fn load_identity<A: KvAttempt>(
     if values.len() != 1 {
         return Err(invalid_layout());
     }
-    values
-        .pop()
-        .ok_or_else(invalid_layout)?
-        .map(|bytes| decode_identity(&bytes))
-        .transpose()
+    values.pop().ok_or_else(invalid_layout)
 }
 
-fn decode_identity(bytes: &[u8]) -> StorageResult<[u8; 16]> {
+pub(crate) fn decode_identity(bytes: &[u8]) -> StorageResult<[u8; 16]> {
     let Some((&version, identity)) = bytes.split_first() else {
         return Err(invalid_layout());
     };

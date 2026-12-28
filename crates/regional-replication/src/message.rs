@@ -36,6 +36,9 @@ pub enum RegionalRequest {
     Finish(FinishPair),
     /// Declared loss: end the pair at once (REG-11).
     Force(PairTable),
+    /// Idle member → peer: does the peer still carry this pair? An idle member
+    /// makes no other call, so this is how it learns of a Force it missed.
+    Probe(PairTable),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,6 +59,8 @@ pub enum RegionalResponse {
     /// Finish: the receiver's cursors do not yet cover the final heads.
     Pending,
     Forced,
+    /// Probe: the peer carries the pair (any state).
+    Paired,
     Rejected(RegionalRejection),
 }
 

@@ -69,18 +69,20 @@ pub(super) async fn read_standard(
             let page = store
                 .operations
                 .get_records(GetRecordsRequest {
-                    shard_iterator: token,
+                    shard_iterator: token.clone(),
                     limit: Some(2),
                 })
                 .await?;
             let empty = page.records.is_empty();
             records.extend(page.records);
-            if empty {
-                break;
-            }
             let Some(next) = page.next_shard_iterator else {
                 break;
             };
+            // The fixture clock is fixed. A page can be empty while its
+            // cursor advances past writes hidden from the standard stream.
+            if empty && next == token {
+                break;
+            }
             token = next;
         }
     }
@@ -483,6 +485,239 @@ async fn given_unpaired_stream_table_when_cleanup_runs_then_no_regional_family_r
                 .all(|statement| !(statement.contains("regional_markers")
                     || statement.contains("regional_progress"))),
             "unpaired cleanup ran a regional statement"
+        );
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
+}
+
+/// The system stream shares these rows. A checkpoint that has not read a row
+/// which table cleanup deletes must learn that history is gone.
+#[tokio::test]
+async fn given_a_held_system_checkpoint_when_table_cleanup_deletes_unread_rows_then_history_is_unavailable()
+-> anyhow::Result<()> {
+    let store = TestStore::new().await;
+    let outcome = async {
+        let (table, _) = create_stream_table(&store, "NEW_AND_OLD_IMAGES").await;
+        change_duration(&store, &table, 24).await?;
+        let (peer, _) = create_stream_table(&store, "NEW_AND_OLD_IMAGES").await;
+        let scope = store.stream_operations.system_stream_scope().await?;
+        let read = async |token| {
+            let request =
+                stream_provider::SystemStreamPageRequest::try_new(scope.clone(), token, 100)?;
+            anyhow::Ok(
+                store
+                    .stream_operations
+                    .get_system_stream_page(request)
+                    .await
+                    .map_err(stream_provider::StreamError::into_storage_enum),
+            )
+        };
+        let page = |result: Result<stream_provider::SystemStreamPage, _>| {
+            result.map_err(|_: storage_types::StorageEnum| anyhow::anyhow!("page failed"))
+        };
+        let held = page(read(None).await?)?.issued_checkpoint().token().clone();
+        put_value(&store, &peer, "peer", "old").await;
+        put_value(&store, &table, "item", "old").await;
+        store.wait_until_changes_are_readable().await;
+        store.advance_time(Duration::from_secs(23 * 3600));
+        put_value(&store, &table, "item", "recent").await;
+        put_value(&store, &peer, "peer", "recent").await;
+        store.wait_until_changes_are_readable().await;
+        // One millisecond inside the window nothing can be deleted.
+        store.advance_time(Duration::from_secs(3600) - Duration::from_millis(1));
+        anyhow::ensure!(cleanup_page(&store, 100).await?.rows_deleted == 0);
+        store.advance_time(Duration::from_millis(1));
+        anyhow::ensure!(cleanup_page(&store, 100).await?.rows_deleted == 1);
+        let lost = read(Some(held)).await?;
+        anyhow::ensure!(
+            matches!(lost, Err(storage_types::StorageEnum::HistoryUnavailable)),
+            "a held checkpoint skipped a deleted record"
+        );
+        let mut records = Vec::new();
+        let mut token = None;
+        loop {
+            let next = page(read(token).await?)?;
+            records.extend_from_slice(next.records());
+            if next.terminal() {
+                break;
+            }
+            token = Some(next.issued_checkpoint().token().clone());
+        }
+        anyhow::ensure!(
+            records.len() == 2
+                && records.iter().all(|record| {
+                    record.item.as_ref().and_then(|item| item.get("value"))
+                        == Some(&storage_types::AttributeValue::S("recent".into()))
+                }),
+            "a fresh reader keeps every record inside the window"
+        );
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
+}
+
+#[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
+async fn due_wave(
+    store: &TestStore,
+    tables: &[TableName],
+) -> anyhow::Result<storage_provider::maintenance::StreamRetentionWave> {
+    let now = store.now();
+    let markers = store
+        .maintenance
+        .list_due_stream_trim_markers(now, 100)
+        .await?;
+    // A changed duration leaves the marker of its previous policy behind.
+    let markers = tables
+        .iter()
+        .filter_map(|table| {
+            markers
+                .iter()
+                .filter(|marker| marker.scope.table_name == *table)
+                .max_by_key(|marker| marker.policy_version)
+                .cloned()
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(markers.len() == tables.len(), "a table has no due marker");
+    Ok(storage_provider::maintenance::StreamRetentionWave::try_new(
+        markers,
+        now,
+        now,
+        StreamTrimPageLimit::try_from(100_usize)?,
+    )?)
+}
+
+/// The hold of every due table is read in one wave.
+#[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
+#[tokio::test]
+#[cfg_attr(feature = "foundationdb", ignore = "requires native fixture")]
+async fn given_more_due_tables_when_one_cleanup_page_runs_then_it_takes_no_more_waves()
+-> anyhow::Result<()> {
+    let census = super::native_census_test_support::NativeCensus::new();
+    let store = TestStore::new_with_census(std::sync::Arc::clone(&census)).await;
+    let outcome = async {
+        let mut tables = Vec::new();
+        for _ in 0..10 {
+            let (table, _) = create_stream_table(&store, "KEYS_ONLY").await;
+            put_value(&store, &table, "item", "old").await;
+            tables.push(table);
+        }
+        store.wait_until_changes_are_readable().await;
+        store.advance_time(Duration::from_secs(49 * 3600));
+        let mut measured = Vec::new();
+        for tables in [&tables[..2], &tables[2..]] {
+            let wave = due_wave(&store, tables).await?;
+            census.reset();
+            let stats = store.maintenance.trim_stream_marker_wave(wave).await?;
+            let counts = census.snapshot();
+            println!("CLEANUP_PAGE tables={} {counts}", tables.len());
+            anyhow::ensure!(stats.rows_deleted == tables.len(), "a table kept its row");
+            measured.push(counts);
+        }
+        anyhow::ensure!(
+            measured[0].waves == measured[1].waves,
+            "{} / {}",
+            measured[0],
+            measured[1]
+        );
+        if TestStore::selected_backend() == "foundationdb" {
+            for counts in measured {
+                anyhow::ensure!(
+                    !counts.touched_read.contains("0:system-retired")
+                        && counts.touched_written.contains("0:system-retired"),
+                    "a floor is raised without a read: {counts}"
+                );
+            }
+        }
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
+}
+
+/// Two cleanups raise the floors of the same lanes at once. Both commit on
+/// their first attempt, and the later commit does not lower a floor.
+#[cfg(feature = "foundationdb")]
+#[tokio::test]
+#[ignore = "requires native fixture"]
+async fn given_overlapping_cleanups_on_shared_lanes_when_both_commit_then_the_higher_floor_stays()
+-> anyhow::Result<()> {
+    if TestStore::selected_backend() != "foundationdb" {
+        return Ok(());
+    }
+    let census = super::native_census_test_support::NativeCensus::new();
+    let store = TestStore::new_with_census(std::sync::Arc::clone(&census)).await;
+    let outcome = async {
+        let (low, _) = create_stream_table(&store, "KEYS_ONLY").await;
+        let (high, _) = create_stream_table(&store, "KEYS_ONLY").await;
+        let scope = store.stream_operations.system_stream_scope().await?;
+        let read = async |token| {
+            let request =
+                stream_provider::SystemStreamPageRequest::try_new(scope.clone(), token, 100)?;
+            anyhow::Ok(
+                store
+                    .stream_operations
+                    .get_system_stream_page(request)
+                    .await
+                    .map_err(stream_provider::StreamError::into_storage_enum),
+            )
+        };
+        // Enough keys that the tables share every lane that either uses.
+        for key in 0..16 {
+            put_value(&store, &low, &key.to_string(), "old").await;
+        }
+        store.wait_until_changes_are_readable().await;
+        let mut between = None;
+        loop {
+            let page = read(between)
+                .await?
+                .map_err(|_| anyhow::anyhow!("page failed"))?;
+            let terminal = page.terminal();
+            between = Some(page.issued_checkpoint().token().clone());
+            if terminal {
+                break;
+            }
+        }
+        for key in 0..16 {
+            put_value(&store, &high, &key.to_string(), "old").await;
+        }
+        store.wait_until_changes_are_readable().await;
+        store.advance_time(Duration::from_secs(49 * 3600));
+        let low_wave = due_wave(&store, &[low]).await?;
+        let high_wave = due_wave(&store, &[high]).await?;
+        census.reset();
+        let held = census.hold(|wave| {
+            matches!(
+                wave,
+                super::native_census_test_support::CensusWave::Kv(wave)
+                    if wave.kind == kv_backend::KvWaveKind::Commit
+            )
+        });
+        let maintenance = std::sync::Arc::clone(&store.maintenance);
+        let lower =
+            tokio::spawn(async move { maintenance.trim_stream_marker_wave(low_wave).await });
+        held.reached().await;
+        let higher = store.maintenance.trim_stream_marker_wave(high_wave).await;
+        held.release();
+        let lower = lower.await?;
+        anyhow::ensure!(higher?.rows_deleted == 16 && lower?.rows_deleted == 16);
+        let counts = census.snapshot();
+        anyhow::ensure!(
+            counts.write_begins == 2 && counts.rollbacks == 0,
+            "a cleanup conflicted: {counts}"
+        );
+        // The checkpoint lies above the lower floors and below the higher.
+        anyhow::ensure!(
+            matches!(
+                read(between).await?,
+                Err(storage_types::StorageEnum::HistoryUnavailable)
+            ),
+            "the later commit lowered a floor"
         );
         Ok(())
     }

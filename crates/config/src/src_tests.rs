@@ -946,14 +946,12 @@ fn storage_admission_defaults_and_environment_override_are_stable() {
 
 #[test]
 fn storage_admission_environment_rejects_zero_except_queue_capacity() {
-    let error = collect_storage_admission_environment_overrides(|name| {
-        if name == "AUX_STORAGE_INITIAL_SUSTAINABLE_THROUGHPUT_RPS" {
-            Ok("0".to_string())
-        } else {
-            Err(std::env::VarError::NotPresent)
-        }
+    let error = collect_storage_admission_environment_overrides(|name| match name {
+        "AUX_STORAGE_INITIAL_SUSTAINABLE_THROUGHPUT_RPS" => Ok("0".to_string()),
+        "AUX_STORAGE_ADMISSION_INITIAL_SUSTAINABLE_THROUGHPUT_RPS" => Ok("456".to_string()),
+        _ => Err(std::env::VarError::NotPresent),
     })
-    .expect_err("zero throughput must fail");
+    .expect_err("zero throughput must fail even when superseded");
     assert!(
         error
             .to_string()
@@ -1247,5 +1245,50 @@ fn committed_profiles_load() {
     ] {
         let result = load(std::path::Path::new(path));
         assert!(result.is_ok(), "{path} must load: {:?}", result.err());
+    }
+}
+
+#[test]
+fn discovery_address_accepts_only_host_and_optional_port() {
+    for (authority, valid) in [
+        ("dynamo.example.test", true),
+        ("[::1]:443", true),
+        ("localhost:1234", true),
+        ("https://example.test", false),
+        ("u@example.test", false),
+        ("example.test/path", false),
+        ("example.test?route=storage", false),
+        ("example.test:65536", false),
+        ("example.test:", false),
+        ("example.test:0", false),
+    ] {
+        let result = load_optional_with_overrides(
+            None,
+            &[(
+                "http.dynamodb_discovery_authority".to_owned(),
+                authority.to_owned(),
+            )],
+        );
+        assert_eq!(result.is_ok(), valid, "{authority}");
+    }
+}
+
+#[test]
+fn given_unknown_nested_fields_when_loading_then_configuration_is_rejected() {
+    for value in [
+        json!({"unexpected": true}),
+        json!({"queue": {"unexpected": true}}),
+        json!({"pubsub": {"delivery": {"unexpected": true}}}),
+        json!({"features": {"backends": {"sqlite": {"unexpected": true}}}}),
+        json!({"features": {"storage_connections": {
+            "default_connection": "one",
+            "connections": {"one": {"sqlite": {}, "rocksdb": {}}}
+        }}}),
+    ] {
+        let file = write_config(value);
+        assert!(matches!(
+            load(file.path()),
+            Err(ConfigError::Validation { .. })
+        ));
     }
 }

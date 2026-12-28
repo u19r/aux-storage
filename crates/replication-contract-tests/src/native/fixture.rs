@@ -277,7 +277,7 @@ pub async fn put_item_in_catalog<A: storage_provider::ItemWriteAttempt>(
     catalog.flush_dynamo_write().await
 }
 
-/// Execute the existing shared UpdateItem stages on the caller's borrowed
+/// Run a fixture update that produces a postimage on the caller's borrowed
 /// catalog.
 pub async fn update_item_in_catalog<A: storage_provider::ItemWriteAttempt>(
     catalog: &mut A,
@@ -295,6 +295,9 @@ pub async fn update_item_in_catalog<A: storage_provider::ItemWriteAttempt>(
     let bound = shape.bind_table(table)?;
     let (observed, lifecycle) = catalog.observe_for_write(&bound.table, &bound.key).await?;
     let (accepted, _) = bound.accept_old(observed, lifecycle)?.into_result()?;
+    let accepted = accepted.ok_or_else(|| {
+        storage_types::StorageError::internal("fixture update produced no postimage")
+    })?;
     let images = prepare_accepted_upsert(catalog, accepted, captured_at).await?;
     catalog.flush_dynamo_write().await?;
     Ok((*images.new_item).clone())

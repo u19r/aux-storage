@@ -16,47 +16,114 @@ use crate::{
     queue_name_of,
 };
 
-#[derive(Clone, Serialize, Deserialize)]
 pub struct QueueMessageRecord {
-    pub incarnation: QueueIncarnation,
-    pub message: QueueMessage,
-    pub expires_at: TimestampMillis,
-    pub checkpoint_data: Option<String>,
-    /// The ARN of the queue that a dead-letter move took this message from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dead_letter_source_arn: Option<String>,
+    pub state: QueueMessageState,
+    pub body: QueueMessageBody,
 }
 
-/// The part of a stored message that claims, receipt actions and cleanup read
-/// and change (W7 P6). Backends compare it to detect a concurrent change; it
-/// holds no map, so its serialized bytes are deterministic.
-#[derive(Clone, Serialize, Deserialize)]
+impl QueueMessageRecord {
+    #[must_use]
+    pub fn identity(&self) -> (QueueIncarnation, MessageId) {
+        self.state.identity()
+    }
+}
+
+/// Protected delivery state. A store may keep a small, immutable encoded
+/// body in the same row. Lease changes preserve it without re-encoding it.
+#[derive(Clone)]
 pub struct QueueMessageState {
     pub incarnation: QueueIncarnation,
     pub message_id: MessageId,
-    /// The queue URL or name of the send; cleanup reads its queue name.
-    pub queue_url: String,
+    pub delivery: QueueDelivery,
+    pub inline_body: Option<Arc<[u8]>>,
+}
+
+/// The state key already contains the incarnation and message ID.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct QueueDelivery {
+    #[serde(rename = "g", skip_serializing_if = "Option::is_none")]
+    pub message_group_id: Option<crate::MessageGroupId>,
+    #[serde(rename = "v")]
+    pub retention_version: u64,
+    #[serde(rename = "q")]
+    pub queue_name: String,
+    #[serde(rename = "s")]
     pub created_at: TimestampMillis,
-    pub expires_at: TimestampMillis,
+    #[serde(rename = "n")]
     pub receive_count: u32,
-    pub receipt_handle: Option<ReceiptHandle>,
-    pub visibility_timestamp: Option<TimestampMillis>,
+    #[serde(rename = "f", skip_serializing_if = "Option::is_none")]
+    pub first_received_at: Option<TimestampMillis>,
+    #[serde(rename = "l", skip_serializing_if = "Option::is_none")]
+    pub lease: Option<QueueLease>,
+    #[serde(rename = "d")]
+    pub visible_at: TimestampMillis,
+    #[serde(rename = "c", skip_serializing_if = "Option::is_none")]
     pub checkpoint_data: Option<String>,
+    #[serde(rename = "a", skip_serializing_if = "Option::is_none")]
     pub dead_letter_source_arn: Option<String>,
 }
 
-/// The immutable part of a stored message, written once and never compared.
-#[derive(Clone, Serialize, Deserialize)]
+impl QueueDelivery {
+    /// A new send has no receipt, checkpoint or delivery history. A covering
+    /// ready index uses these same defaults on its first claim.
+    #[must_use]
+    pub fn new(
+        queue_name: &str,
+        message_group_id: Option<crate::MessageGroupId>,
+        created_at: TimestampMillis,
+        visible_at: TimestampMillis,
+        retention_version: u64,
+    ) -> Self {
+        Self {
+            queue_name: queue_name.to_owned(),
+            message_group_id,
+            created_at,
+            visible_at,
+            retention_version,
+            receive_count: 0,
+            lease: None,
+            first_received_at: None,
+            checkpoint_data: None,
+            dead_letter_source_arn: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueLease {
+    #[serde(rename = "i")]
+    pub id: uuid::Uuid,
+    #[serde(rename = "t")]
+    pub received_at: TimestampMillis,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct QueueMessageBody {
+    #[serde(rename = "b")]
     pub body: String,
+    #[serde(rename = "a", skip_serializing_if = "Option::is_none")]
     pub message_attributes: Option<HashMap<String, MessageAttributeValue>>,
+    #[serde(rename = "t", skip_serializing_if = "Option::is_none")]
     pub trace_header: Option<String>,
 }
 
 impl QueueMessageState {
+    pub fn decode(
+        incarnation: QueueIncarnation,
+        message_id: MessageId,
+        bytes: &[u8],
+    ) -> StorageResult<Self> {
+        Ok(Self {
+            incarnation,
+            message_id,
+            delivery: storage_types::storage_serde::from_bytes(bytes)?,
+            inline_body: None,
+        })
+    }
+
     #[must_use]
-    pub fn visible_at(&self) -> TimestampMillis {
-        self.visibility_timestamp.unwrap_or(self.created_at)
+    pub fn identity(&self) -> (QueueIncarnation, MessageId) {
+        (self.incarnation, self.message_id)
     }
 
     #[must_use]
@@ -71,8 +138,12 @@ impl QueueMessageState {
 /// One claim attempt's selection rule. The provider owns every decision here;
 /// a backend only reads the rows or index entries that the rule names.
 #[derive(Clone)]
-pub struct QueueDueRequest {
+pub struct QueueDueRequest<'a> {
+    pub queue_name: &'a str,
+    pub backlogged: bool,
+    pub has_message_groups: bool,
     pub incarnation: QueueIncarnation,
+    pub retention: crate::QueueRetentionBounds,
     /// Fixed for the operation, also across its retries.
     pub captured_at: TimestampMillis,
     /// Largest clock difference between nodes (decision D14). A row with a
@@ -84,10 +155,6 @@ pub struct QueueDueRequest {
     /// Due-index entries that an ordered-key store reads with a snapshot read
     /// before it selects (SQL ignores it and claims the head).
     pub window: NonZeroU32,
-    /// Marks after `captured_at` that a claim reads to report the next due
-    /// time.
-    pub head: NonZeroU32,
-    pub first_attempt: bool,
     /// The caller's random value for the slot choice.
     pub rotation: u32,
     /// The name of a catalog row (the dead-letter target, design D10) that
@@ -97,16 +164,27 @@ pub struct QueueDueRequest {
 }
 
 /// The visibility time of one stored message and whether it has a receipt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueDueMark {
     pub due_at: TimestampMillis,
     pub leased: bool,
+}
+
+impl QueueDueMark {
+    fn eligible_at(self, skew_millis: i64) -> TimestampMillis {
+        if self.leased {
+            self.due_at + skew_millis
+        } else {
+            self.due_at
+        }
+    }
 }
 
 /// What one claim attempt read: the selected rows, whether a due message
 /// that this attempt did not select remains, and the earliest known due time
 /// after the attempt (decisions D15 and D16).
 pub struct QueueDueBatch {
+    pub expired: Vec<QueueMessageState>,
     pub records: Vec<QueueMessageRecord>,
     pub drained: bool,
     pub next_due: Option<TimestampMillis>,
@@ -114,16 +192,14 @@ pub struct QueueDueBatch {
     pub dead_letter_target: Option<crate::QueueCatalogRecord>,
 }
 
-/// The positions in an observed window that one claim reads with conflict
-/// protection, and the facts that the claim reports.
-#[derive(Debug, PartialEq, Eq)]
+/// The due rows to protect and hydrate from a snapshot of queue heads.
 pub struct QueueDueSelection {
-    pub positions: Vec<usize>,
+    pub selected: Vec<crate::QueueDueHead>,
     pub drained: bool,
     pub next_due: Option<TimestampMillis>,
 }
 
-impl QueueDueRequest {
+impl QueueDueRequest<'_> {
     /// The lease guard: a row with a receipt waits `clock_skew_millis` more.
     #[must_use]
     pub fn is_due(&self, mark: QueueDueMark) -> bool {
@@ -137,41 +213,56 @@ impl QueueDueRequest {
         self.captured_at - self.clock_skew_millis
     }
 
-    /// Select from a snapshot window of due-index entries at or before
-    /// `captured_at`, ordered by `(due_at, id)`, plus the first `head`
-    /// entries after `captured_at` (`after`). Returns window positions.
+    /// Each range supplies at least one more head than the request can
+    /// take, unless it is exhausted. A skipped tail cannot hide due work.
     #[must_use]
     pub fn select(
         &self,
-        window: &[QueueDueMark],
-        window_full: bool,
-        after: &[QueueDueMark],
+        mut heads: Vec<crate::QueueDueHead>,
+        noisy: &[crate::MessageGroupId],
     ) -> QueueDueSelection {
-        let eligible = window
-            .iter()
-            .enumerate()
-            .filter(|(_, mark)| self.is_due(**mark))
-            .map(|(position, _)| position)
-            .collect::<Vec<_>>();
-        let positions = storage_types::ClaimSlot {
-            limit: self.limit,
-            first_attempt: self.first_attempt,
-            rotation: self.rotation,
+        let mut next_due = None;
+        heads.retain(|head| {
+            let at = head.mark.eligible_at(self.clock_skew_millis);
+            if at <= self.captured_at {
+                return true;
+            }
+            next_due = Some(next_due.map_or(at, |next: TimestampMillis| next.min(at)));
+            false
+        });
+        let limit = self.limit.get() as usize;
+        if heads.len() < 2 * limit {
+            heads.sort_unstable_by_key(|head| (head.mark.due_at, head.message_id));
         }
-        .positions(eligible.len(), window_full)
-        .into_iter()
-        .map(|index| eligible[index])
-        .collect::<Vec<_>>();
-        let more_due = window_full || eligible.len() > positions.len();
-        let later = window
-            .iter()
-            .filter(|mark| !self.is_due(**mark))
-            .chain(after);
-        let (drained, next_due) = self.outcome(more_due, later);
+        let drained = heads.len() <= limit;
+        // Choose a random full batch within each class. A quiet tenant
+        // should not have to wait for a busy tenant to drain, and spare
+        // capacity can still process that tenant's messages.
+        let quiet = if noisy.is_empty() {
+            heads.len()
+        } else {
+            heads.sort_by_key(|head| !head.is_quiet(noisy));
+            heads.partition_point(|head| head.is_quiet(noisy))
+        };
+        let mut selected = Vec::with_capacity(limit.min(heads.len()));
+        for candidates in [&heads[..quiet], &heads[quiet..]] {
+            let Some(remaining) = NonZeroU32::new(self.limit.get() - selected.len() as u32) else {
+                break;
+            };
+            let slot = storage_types::ClaimSlot {
+                limit: remaining,
+                rotation: self.rotation,
+            };
+            selected.extend_from_slice(&candidates[slot.positions(candidates.len())]);
+        }
         QueueDueSelection {
-            positions,
+            selected,
             drained,
-            next_due,
+            next_due: if drained {
+                next_due
+            } else {
+                Some(self.captured_at)
+            },
         }
     }
 
@@ -184,18 +275,10 @@ impl QueueDueRequest {
         due_count: u64,
         after: &[QueueDueMark],
     ) -> (bool, Option<TimestampMillis>) {
-        self.outcome(due_count > taken as u64, after.iter())
-    }
-
-    fn outcome<'a>(
-        &self,
-        more_due: bool,
-        later: impl Iterator<Item = &'a QueueDueMark>,
-    ) -> (bool, Option<TimestampMillis>) {
-        if more_due {
+        if due_count > taken as u64 {
             return (false, Some(self.captured_at));
         }
-        (true, earliest_due(later, self.clock_skew_millis))
+        (true, earliest_due(after.iter(), self.clock_skew_millis))
     }
 }
 
@@ -204,15 +287,7 @@ pub(crate) fn earliest_due<'a>(
     marks: impl Iterator<Item = &'a QueueDueMark>,
     clock_skew_millis: i64,
 ) -> Option<TimestampMillis> {
-    marks
-        .map(|mark| {
-            if mark.leased {
-                mark.due_at + clock_skew_millis
-            } else {
-                mark.due_at
-            }
-        })
-        .min()
+    marks.map(|mark| mark.eligible_at(clock_skew_millis)).min()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -262,83 +337,10 @@ impl QueueCleanupPage {
     }
 }
 
-impl QueueMessageRecord {
-    #[must_use]
-    pub fn visible_at(&self) -> TimestampMillis {
-        self.message
-            .visibility_timestamp
-            .unwrap_or(self.message.created_at)
-    }
-
-    #[must_use]
-    pub fn cleanup_cursor(&self) -> QueueCleanupCursor {
-        QueueCleanupCursor {
-            incarnation: self.incarnation,
-            message_id: self.message.message_id,
-        }
-    }
-
-    #[must_use]
-    pub fn state(&self) -> QueueMessageState {
-        QueueMessageState {
-            incarnation: self.incarnation,
-            message_id: self.message.message_id,
-            queue_url: self.message.queue_url.clone(),
-            created_at: self.message.created_at,
-            expires_at: self.expires_at,
-            receive_count: self.message.receive_count,
-            receipt_handle: self.message.receipt_handle.clone(),
-            visibility_timestamp: self.message.visibility_timestamp,
-            checkpoint_data: self.checkpoint_data.clone(),
-            dead_letter_source_arn: self.dead_letter_source_arn.clone(),
-        }
-    }
-
-    /// Moves the body out without copying it.
-    #[must_use]
-    pub fn into_parts(self) -> (QueueMessageState, QueueMessageBody) {
-        let state = self.state();
-        let QueueMessage {
-            body,
-            message_attributes,
-            trace_header,
-            ..
-        } = self.message;
-        (
-            state,
-            QueueMessageBody {
-                body,
-                message_attributes,
-                trace_header,
-            },
-        )
-    }
-
-    #[must_use]
-    pub fn from_parts(state: QueueMessageState, body: QueueMessageBody) -> Self {
-        Self {
-            incarnation: state.incarnation,
-            expires_at: state.expires_at,
-            checkpoint_data: state.checkpoint_data,
-            dead_letter_source_arn: state.dead_letter_source_arn,
-            message: QueueMessage {
-                receive_count: state.receive_count,
-                message_id: state.message_id,
-                queue_url: state.queue_url,
-                body: body.body,
-                message_attributes: body.message_attributes,
-                receipt_handle: state.receipt_handle,
-                created_at: state.created_at,
-                visibility_timestamp: state.visibility_timestamp,
-                trace_header: body.trace_header,
-            },
-        }
-    }
-}
-
 /// The captured time and page bounds of one cleanup page.
 struct CleanupInput {
-    cursor: Option<QueueCleanupCursor>,
+    cursor: Option<crate::QueueCountCheckpoint>,
+    count_threshold: NonZeroU32,
     limit: NonZeroU32,
     captured_at: TimestampMillis,
 }
@@ -349,12 +351,40 @@ pub async fn cleanup_queue_messages_page<P: QueuePort>(
     cursor: Option<QueueCleanupCursor>,
     limit: NonZeroU32,
 ) -> QueueResult<Option<QueueCleanupCursor>> {
+    let cursor = cursor.map(|cursor| crate::QueueCountCheckpoint {
+        cursor,
+        partial: None,
+    });
+    Ok(
+        refresh_queue_page(port, cursor, limit, crate::QUEUE_COUNT_SCAN_ENTRIES)
+            .await?
+            .map(|checkpoint| checkpoint.cursor),
+    )
+}
+
+#[cfg(feature = "test-support")]
+pub async fn refresh_queue_counts_with_bound<P: QueuePort>(
+    port: &P,
+    cursor: Option<crate::QueueCountCheckpoint>,
+    page: NonZeroU32,
+    threshold: NonZeroU32,
+) -> QueueResult<Option<crate::QueueCountCheckpoint>> {
+    refresh_queue_page(port, cursor, page, threshold).await
+}
+
+async fn refresh_queue_page<P: QueuePort>(
+    port: &P,
+    cursor: Option<crate::QueueCountCheckpoint>,
+    limit: NonZeroU32,
+    count_threshold: NonZeroU32,
+) -> QueueResult<Option<crate::QueueCountCheckpoint>> {
     if limit.get() > 100 {
         return Err(QueueError::validation(
             QueueValidationKind::InvalidParameterValue,
         ));
     }
     let input = Arc::new(CleanupInput {
+        count_threshold,
         cursor,
         limit,
         captured_at: port.now(),
@@ -369,43 +399,152 @@ pub async fn cleanup_queue_messages_page<P: QueuePort>(
 async fn cleanup_in_attempt<A: QueueAttempt>(
     attempt: &mut A,
     input: &CleanupInput,
-) -> StorageResult<Option<QueueCleanupCursor>> {
+) -> StorageResult<Option<crate::QueueCountCheckpoint>> {
+    let changes = attempt
+        .read_expired_queue_retention_changes(
+            input.captured_at - i64::from(crate::constants::MAX_MESSAGE_RETENTION_SECONDS) * 1_000,
+            input.limit,
+        )
+        .await?;
+    attempt.delete_queue_retention_changes(changes).await?;
+    let cooldowns = attempt.read_queue_name_cooldown_page(input.limit).await?;
+    let expired = cooldowns
+        .into_iter()
+        .filter(|cooldown| cooldown.reuse_after <= input.captured_at)
+        .collect();
+    attempt.delete_queue_name_cooldowns(expired).await?;
     let request = QueueCleanupRequest {
-        exclusive_start: input.cursor,
+        exclusive_start: input.cursor.as_ref().map(|c| c.cursor),
         limit: input.limit,
     };
     let (rows, next) = attempt
-        .read_message_cleanup_page(&request)
+        .read_message_cleanup_page(&request, ReadProtection::Snapshot)
         .await?
         .finish(&request)?;
-    let mut names = Vec::new();
-    for record in &rows {
-        let name = queue_name_of(&record.queue_url);
-        if record.expires_at > input.captured_at && !names.iter().any(|known| known == name) {
-            names.push(name.to_owned());
+    let mut partial = input.cursor.as_ref().and_then(|c| c.partial.clone());
+    let mut previous = input.cursor.as_ref().map(|c| c.cursor.incarnation);
+    let mut names: Vec<_> = partial
+        .iter()
+        .map(|p| p.name.clone())
+        .chain(rows.iter().map(|row| row.delivery.queue_name.clone()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    // A foreground redrive may hold two catalogs in delivery order. Maintenance
+    // skips busy catalogs so it never waits for a consumer while holding
+    // another.
+    let locked = attempt
+        .read_queues_by_name(names.clone(), ReadProtection::Claim)
+        .await?;
+    let unavailable: Vec<_> = names
+        .iter()
+        .zip(locked.iter())
+        .filter(|(_, record)| record.is_none())
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut busy = std::collections::HashSet::new();
+    if !unavailable.is_empty() {
+        let observed = attempt
+            .read_queues_by_name(unavailable.clone(), ReadProtection::Snapshot)
+            .await?;
+        busy.extend(
+            unavailable
+                .into_iter()
+                .zip(observed)
+                .filter_map(|(name, record)| record.map(|_| name)),
+        );
+    }
+    let queues = locked.keyed_by(names);
+    let mut retentions = std::collections::HashMap::new();
+    for (name, queue) in queues.iter() {
+        if let Some(queue) = queue {
+            let retention = crate::queue_retention::QueueRetention::load(
+                attempt,
+                queue,
+                rows.iter()
+                    .filter(|row| row.incarnation == queue.incarnation)
+                    .map(|row| row.delivery.retention_version),
+            )
+            .await?;
+            retentions.insert(name.to_owned(), retention);
         }
     }
-    let queues = attempt
-        .read_queues_by_name(names.clone(), ReadProtection::Conflict)
-        .await?;
-    let queues = queues.keyed_by(names);
-    let mut stale = Vec::new();
+    let mut candidates = Vec::new();
     for record in rows {
-        if record.expires_at <= input.captured_at {
-            stale.push(record);
+        let name = record.delivery.queue_name.as_str();
+        let current = queues.get(name).and_then(Option::as_ref);
+        if previous != Some(record.incarnation) {
+            if let Some(completed) = partial.take() {
+                let owner = queues.get(&completed.name).and_then(Option::as_ref);
+                completed
+                    .finish(attempt, owner, input.count_threshold)
+                    .await?;
+            }
+            partial = current
+                .filter(|q| q.incarnation == record.incarnation)
+                .map(|q| {
+                    crate::queue_count_refresh::PartialQueueCount::start(q, input.captured_at)
+                });
+            previous = Some(record.incarnation);
+        }
+        if busy.contains(name) {
+            // Drop the partial so a later page cannot publish an incomplete
+            // count.
+            partial = None;
             continue;
         }
-        let name = queue_name_of(&record.queue_url);
-        if queues
+        if let (Some(count), Some(retention)) = (partial.as_mut(), retentions.get(name)) {
+            count.add(&record, retention);
+        }
+        let is_retired = queues
             .get(name)
             .and_then(Option::as_ref)
-            .is_none_or(|queue| queue.incarnation != record.incarnation)
+            .is_none_or(|queue| queue.incarnation != record.incarnation);
+        if is_retired {
+            candidates.push((record, true));
+        } else if retentions.get(name).is_some_and(|retention| {
+            retention.is_expired(
+                record.delivery.created_at,
+                record.delivery.retention_version,
+                input.captured_at,
+            )
+        }) {
+            candidates.push((record, false));
+        }
+    }
+    // Catalog locks protect retention and incarnation. Delete the indexes of
+    // the current lease. Revisit locked rows and replacement messages on the
+    // next sweep.
+    let addresses = candidates
+        .iter()
+        .map(|(state, _)| QueueCleanupCursor {
+            incarnation: state.incarnation,
+            message_id: state.message_id,
+        })
+        .collect();
+    let current = attempt
+        .read_cleanup_states(addresses, ReadProtection::Claim)
+        .await?;
+    let mut stale = Vec::new();
+    for ((snapshot, is_retired), observed) in candidates.into_iter().zip(current) {
+        if let Some(state) = observed
+            && (is_retired
+                || (state.delivery.created_at == snapshot.delivery.created_at
+                    && state.delivery.retention_version == snapshot.delivery.retention_version))
         {
-            stale.push(record);
+            stale.push(state);
         }
     }
     attempt.delete_messages(stale).await?;
-    Ok(next)
+    if next.is_none()
+        && let Some(completed) = partial.take()
+    {
+        let owner = queues.get(&completed.name).and_then(Option::as_ref);
+        completed
+            .finish(attempt, owner, input.count_threshold)
+            .await?;
+    }
+    Ok(next.map(|cursor| crate::QueueCountCheckpoint { cursor, partial }))
 }
 
 /// The scheduler calls the same bounded queue cleanup operation as a concrete
@@ -417,6 +556,19 @@ pub trait QueueMessageCleanupRepository: Send + Sync {
         cursor: Option<QueueCleanupCursor>,
         limit: NonZeroU32,
     ) -> QueueResult<Option<QueueCleanupCursor>>;
+    async fn refresh_queue_counts_and_cleanup(
+        &self,
+        checkpoint: Option<crate::QueueCountCheckpoint>,
+        limit: NonZeroU32,
+    ) -> QueueResult<Option<crate::QueueCountCheckpoint>> {
+        let next = self
+            .cleanup_queue_messages_page(checkpoint.map(|c| c.cursor), limit)
+            .await?;
+        Ok(next.map(|cursor| crate::QueueCountCheckpoint {
+            cursor,
+            partial: None,
+        }))
+    }
 }
 
 #[async_trait]
@@ -427,6 +579,13 @@ impl<P: QueuePort> QueueMessageCleanupRepository for P {
         limit: NonZeroU32,
     ) -> QueueResult<Option<QueueCleanupCursor>> {
         cleanup_queue_messages_page(self, cursor, limit).await
+    }
+    async fn refresh_queue_counts_and_cleanup(
+        &self,
+        checkpoint: Option<crate::QueueCountCheckpoint>,
+        limit: NonZeroU32,
+    ) -> QueueResult<Option<crate::QueueCountCheckpoint>> {
+        refresh_queue_page(self, checkpoint, limit, crate::QUEUE_COUNT_SCAN_ENTRIES).await
     }
 }
 
@@ -452,14 +611,7 @@ struct SendInput {
     messages: Vec<QueueMessage>,
 }
 
-pub(crate) async fn send_messages<P: QueuePort>(
-    port: &P,
-    messages: Vec<QueueMessage>,
-) -> QueueResult<Vec<QueueResult<MessageId>>> {
-    send_messages_as(port, messages, true).await
-}
-
-async fn send_messages_as<P: QueuePort>(
+pub(crate) async fn send_messages_as<P: QueuePort>(
     port: &P,
     mut messages: Vec<QueueMessage>,
     batch: bool,
@@ -477,10 +629,23 @@ async fn send_messages_as<P: QueuePort>(
             "All messages of one batch must address the same queue.",
         ));
     }
-    for message in &mut messages {
-        message.validate_for_send()?;
-        if message.message_id == MessageId::default() {
-            message.message_id = MessageId::random();
+    // An SQS batch fits in the low four bits. The other 118 random
+    // UUIDv4 bits identify the batch across nodes and across retries.
+    for entries in messages.chunks_mut(16) {
+        let single = entries.len() == 1;
+        let mut base = None;
+        for (index, message) in (0u8..).zip(entries) {
+            if message.message_id != MessageId::default() {
+                continue;
+            }
+            message.message_id = if single {
+                MessageId::random()
+            } else {
+                let mut id =
+                    *base.get_or_insert_with(|| storage_types::ambient::uuid_v4().into_bytes());
+                id[15] = (id[15] & 0xf0) | index;
+                MessageId::from_bytes(id)
+            };
         }
     }
     let request = message_request(messages.len(), AttemptDurability::Durable);
@@ -508,7 +673,14 @@ async fn send_in_attempt<A: QueueAttempt>(
         return Ok(None);
     };
     queue
-        .send_messages(input.messages.clone(), input.batch)
+        .send_messages(
+            input.messages.clone(),
+            if input.batch {
+                crate::QueueSendOrigin::DirectBatch
+            } else {
+                crate::QueueSendOrigin::DirectSingle
+            },
+        )
         .await
         .map(Some)
 }
@@ -552,11 +724,7 @@ pub(crate) async fn change_message_visibility<P: QueuePort>(
         port,
         queue_url,
         receipt,
-        QueueReceiptAction::Visibility(visibility_end(
-            port.now(),
-            timeout,
-            port.max_clock_skew_millis(),
-        )),
+        QueueReceiptAction::Visibility(timeout),
     )
     .await
 }
@@ -574,22 +742,12 @@ pub(crate) async fn change_message_visibilities<P: QueuePort>(
             QueueValidationKind::InvalidParameterValue,
         ));
     }
-    let captured_at = port.now();
     apply_receipts(
         port,
         queue_url,
         entries
             .into_iter()
-            .map(|(receipt, timeout)| {
-                (
-                    receipt,
-                    QueueReceiptAction::Visibility(visibility_end(
-                        captured_at,
-                        timeout,
-                        port.max_clock_skew_millis(),
-                    )),
-                )
-            })
+            .map(|(receipt, timeout)| (receipt, QueueReceiptAction::Visibility(timeout)))
             .collect(),
     )
     .await
@@ -601,14 +759,7 @@ pub(crate) async fn update_message_snapshot_checkpoint<P: QueuePort>(
     receipt: ReceiptHandle,
     checkpoint_data: String,
 ) -> QueueResult<()> {
-    if checkpoint_data.len() > crate::constants::MAX_CHECKPOINT_DATA_BYTES
-        || serde_json::to_string(&checkpoint_data).map_or(usize::MAX, |json| json.len())
-            > crate::constants::MAX_CHECKPOINT_JSON_BYTES
-    {
-        return Err(QueueError::validation(
-            QueueValidationKind::InvalidParameterValue,
-        ));
-    }
+    crate::request_validation::validate_checkpoint(&checkpoint_data)?;
     apply_receipt(
         port,
         queue_url,
@@ -650,6 +801,8 @@ async fn apply_receipt<P: QueuePort>(
 }
 
 struct ReceiptsInput {
+    clock: Arc<dyn storage_types::Clock>,
+    clock_skew_millis: i64,
     queue_url: String,
     entries: Vec<(ReceiptHandle, QueueReceiptAction)>,
 }
@@ -664,6 +817,8 @@ async fn apply_receipts<P: QueuePort>(
     }
     let count = entries.len();
     let input = Arc::new(ReceiptsInput {
+        clock: port.shared_clock(),
+        clock_skew_millis: port.max_clock_skew_millis(),
         queue_url: queue_url.to_owned(),
         entries,
     });
@@ -685,7 +840,11 @@ async fn receipts_in_attempt<A: QueueAttempt>(
     let Some(queue) = QueueOperation::load_for_messages(attempt, &input.queue_url).await? else {
         return Ok(None);
     };
-    Ok(Some(queue.apply_receipts(input.entries.clone()).await?))
+    Ok(Some(
+        queue
+            .apply_receipts(&input.entries, &*input.clock, input.clock_skew_millis)
+            .await?,
+    ))
 }
 
 pub(super) fn queue_not_found(queue_url: String) -> QueueError {

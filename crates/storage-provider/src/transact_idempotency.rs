@@ -6,7 +6,10 @@ use storage_types::{
     TransactWriteItemsResponse,
 };
 
-use crate::{ReceiptSlot, SemanticDecision, transact_request_identity::TransactRequestIdentity};
+use crate::{
+    ReceiptSlot, SemanticDecision,
+    transact_request_identity::{CallerRequestIdentity, TransactRequestIdentity},
+};
 
 /// Idempotency window for completed transact-write token receipts.
 pub const TRANSACT_WRITE_IDEMPOTENCY_WINDOW_MILLIS: i64 = 10 * 60 * 1000;
@@ -23,6 +26,10 @@ pub const TRANSACT_RECEIPT_TRIM_DELAY_MILLIS: i64 = 5 * 60 * 1000;
 struct TransactReceipt<I> {
     request_identity: I,
     response: Vec<u8>,
+    /// The latest instant at which the writing attempt could still commit:
+    /// its clock reading plus the rest of its budget and commit grace. The
+    /// real commit is never later, so the idempotency window measured from
+    /// here never ends early; it is at most one budget longer than AWS's.
     completed_at: TimestampMillis,
 }
 
@@ -131,6 +138,7 @@ pub(crate) struct TransactTokenRequest {
 impl TransactTokenRequest {
     pub(crate) fn try_from_request(
         request: &TransactWriteItemsRequest,
+        caller: Option<CallerRequestIdentity>,
     ) -> StorageResult<Option<Self>> {
         request
             .client_request_token
@@ -138,7 +146,10 @@ impl TransactTokenRequest {
             .map(|token| {
                 Ok(Self {
                     token: token.clone(),
-                    identity: TransactRequestIdentity::try_from_request(request)?,
+                    identity: match caller {
+                        Some(caller) => caller.0,
+                        None => TransactRequestIdentity::try_from_request(request)?,
+                    },
                     job_effect_key: None,
                 })
             })

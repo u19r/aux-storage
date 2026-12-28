@@ -5,7 +5,8 @@ use crate::{
     KeyType, StorageError, StorageResult, VecMap,
     condition::{
         AttributePath, Condition,
-        parser_impl::{ExpressionNameLookup, Lexer, Parser, visit_key_condition_operands},
+        key_operands::validate_key_operands,
+        parser_impl::{ConditionBindings, ExpressionNameLookup, Lexer, Parser},
     },
 };
 
@@ -17,16 +18,13 @@ pub fn parse_condition_expression_opt(
     let Some(condition_expression) = condition_expression else {
         return Ok(None);
     };
-    let attribute_names = expression_attribute_names.unwrap_or_default();
-    let attribute_values = expression_attribute_values.unwrap_or_default();
-
-    let lexer = Lexer::new(&condition_expression);
-    let mut parser = Parser::new(lexer).map_err(|error| invalid_condition_parse_error(&error))?;
-
-    parser
-        .parse(&attribute_names, &attribute_values)
-        .map(Some)
-        .map_err(|error| invalid_condition_parse_error(&error))
+    parse_condition_expression_typed(
+        &condition_expression,
+        expression_attribute_names.as_ref(),
+        expression_attribute_values.as_ref(),
+    )
+    .map(Some)
+    .map_err(|error| invalid_condition_parse_error(&error))
 }
 
 /// Returns an error if the condition expression cannot be parsed.
@@ -59,13 +57,15 @@ fn parse_condition_expression_with_lookups(
     expression_attribute_names: Option<&dyn ExpressionNameLookup>,
     expression_attribute_values: Option<&dyn AttributeValueLookup>,
 ) -> Result<Condition, String> {
-    let empty_names = VecMap::new();
-    let empty_values = AttributeMap::new();
-    let attribute_names = expression_attribute_names.unwrap_or(&empty_names);
-    let attribute_values = expression_attribute_values.unwrap_or(&empty_values);
-    let lexer = Lexer::new(condition_expression);
-    let mut parser = Parser::new(lexer)?;
-    parser.parse(attribute_names, attribute_values)
+    Parser::new(
+        Lexer::new(condition_expression),
+        ConditionBindings {
+            names: expression_attribute_names,
+            values: expression_attribute_values,
+        },
+        (),
+    )?
+    .parse()
 }
 
 /// Rejects a key-condition operand whose type differs from the type of the
@@ -77,32 +77,15 @@ pub fn validate_key_condition_operand_types(
     expression_attribute_values: Option<&AttributeMap>,
     key_type: impl Fn(&str) -> Option<KeyAttributeType>,
 ) -> StorageResult<()> {
-    let empty_names = VecMap::new();
-    let empty_values = AttributeMap::new();
-    visit_key_condition_operands(
+    validate_key_operands(
         key_condition_expression,
-        expression_attribute_names.unwrap_or(&empty_names),
-        expression_attribute_values.unwrap_or(&empty_values),
-        |attribute, value| {
-            let matches = match key_type(attribute) {
-                None => true,
-                Some(KeyAttributeType::S) => matches!(value, AttributeValue::S(_)),
-                Some(KeyAttributeType::N) => matches!(value, AttributeValue::N(_)),
-                Some(KeyAttributeType::B) => matches!(value, AttributeValue::B(_)),
-            };
-            if matches {
-                Ok(())
-            } else {
-                Err(KEY_CONDITION_TYPE_MISMATCH.to_owned())
-            }
+        ConditionBindings {
+            names: expression_attribute_names.map(|names| names as &dyn ExpressionNameLookup),
+            values: expression_attribute_values.map(|values| values as &dyn AttributeValueLookup),
         },
+        key_type,
     )
-    .map_err(StorageError::validation)
 }
-
-/// Shared by every check of a key-condition operand against the key schema.
-pub const KEY_CONDITION_TYPE_MISMATCH: &str = "One or more parameter values were invalid: \
-                                               Condition parameter type does not match schema type";
 
 /// Validates the subset of condition expressions accepted as a DynamoDB
 /// `KeyConditionExpression`.
@@ -114,15 +97,24 @@ pub fn validate_key_condition(
     condition: &Condition,
     key_schema: &[KeySchemaElement],
 ) -> Result<(), String> {
-    reject_nested_key_paths(condition)?;
-    let mut validator = KeyConditionValidator::new(key_schema, leaf_count(condition))?;
+    let count = count_key_conditions(condition)?;
+    let partition_count = key_schema
+        .iter()
+        .filter(|key| key.key_type == KeyType::Hash)
+        .count();
+    if partition_count > 1 || key_schema.len() - partition_count > 1 {
+        return validate_multi_attribute_key_condition(condition, key_schema);
+    }
+    let mut validator = KeyConditionValidator::new(key_schema, count)?;
     validator.visit(condition)?;
     validator.finish()
 }
 
-fn reject_nested_key_paths(condition: &Condition) -> Result<(), String> {
+fn count_key_conditions(condition: &Condition) -> Result<usize, String> {
     match condition {
-        Condition::And { conditions } => conditions.iter().try_for_each(reject_nested_key_paths),
+        Condition::And { conditions } => conditions
+            .iter()
+            .try_fold(0, |count, clause| Ok(count + count_key_conditions(clause)?)),
         Condition::Equal { field, .. }
         | Condition::LessThan { field, .. }
         | Condition::LessThanEqual { field, .. }
@@ -134,14 +126,7 @@ fn reject_nested_key_paths(condition: &Condition) -> Result<(), String> {
         {
             Err("KeyConditionExpressions cannot have conditions on nested attributes".to_string())
         }
-        _ => Ok(()),
-    }
-}
-
-fn leaf_count(condition: &Condition) -> usize {
-    match condition {
-        Condition::And { conditions } => conditions.iter().map(leaf_count).sum(),
-        _ => 1,
+        _ => Ok(1),
     }
 }
 
@@ -269,4 +254,100 @@ impl<'a> KeyConditionValidator<'a> {
 #[inline(never)]
 fn invalid_condition_parse_error(_: &str) -> StorageError {
     StorageError::validation("Invalid condition string")
+}
+
+fn validate_multi_attribute_key_condition(
+    condition: &Condition,
+    schema: &[KeySchemaElement],
+) -> Result<(), String> {
+    let mut comparisons = vec![None; schema.len()];
+    collect_key_comparisons(condition, schema, &mut comparisons)?;
+    for (field, comparison) in schema.iter().zip(&comparisons) {
+        if field.key_type != KeyType::Hash {
+            continue;
+        }
+        match comparison {
+            Some(true) => {}
+            None => {
+                let missing = schema
+                    .iter()
+                    .zip(&comparisons)
+                    .filter(|(key, comparison)| {
+                        key.key_type == KeyType::Hash && comparison.is_none()
+                    })
+                    .map(|(key, _)| key.attribute_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "HASH key attributes {missing} must have equality conditions specified in the \
+                     query"
+                ));
+            }
+            Some(false) => return Err("Query key condition not supported".into()),
+        }
+    }
+    let mut has_gap = false;
+    let mut has_terminal_condition = false;
+    for (position, (field, comparison)) in schema.iter().zip(&comparisons).enumerate() {
+        if field.key_type != KeyType::Range {
+            continue;
+        }
+        match comparison {
+            None => has_gap = true,
+            Some(_) if has_gap || has_terminal_condition => {
+                let required = schema[..position]
+                    .iter()
+                    .zip(&comparisons[..position])
+                    .filter(|(key, comparison)| {
+                        key.key_type == KeyType::Range && **comparison != Some(true)
+                    })
+                    .map(|(key, _)| key.attribute_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "RANGE key attributes {required} must have equality conditions specified in \
+                     the query because a condition is present on key attribute {}",
+                    field.attribute_name
+                ));
+            }
+            Some(is_equality) => has_terminal_condition = !is_equality,
+        }
+    }
+    Ok(())
+}
+
+fn collect_key_comparisons(
+    condition: &Condition,
+    schema: &[KeySchemaElement],
+    comparisons: &mut [Option<bool>],
+) -> Result<(), String> {
+    let (field, is_equality) = match condition {
+        Condition::And { conditions } => {
+            if conditions.is_empty() {
+                return Err("Invalid key condition expression: empty AND condition".into());
+            }
+            return conditions
+                .iter()
+                .try_for_each(|condition| collect_key_comparisons(condition, schema, comparisons));
+        }
+        Condition::Equal { field, .. } => (field, true),
+        Condition::LessThan { field, .. }
+        | Condition::LessThanEqual { field, .. }
+        | Condition::GreaterThan { field, .. }
+        | Condition::GreaterThanEqual { field, .. }
+        | Condition::Between { field, .. }
+        | Condition::BeginsWith { field, .. } => (field, false),
+        Condition::Size { .. } | Condition::SizeCompare { .. } => {
+            return Err(NESTED_OPERATIONS.into());
+        }
+        _ => return Err(INVALID_OPERATOR.into()),
+    };
+    let position = schema
+        .iter()
+        .position(|key| field == key.attribute_name.as_str())
+        .ok_or_else(|| "Query key condition not supported".to_string())?;
+    if comparisons[position].replace(is_equality).is_some() {
+        return Err(ONE_CONDITION_PER_KEY.into());
+    }
+    Ok(())
 }

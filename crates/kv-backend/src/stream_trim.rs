@@ -25,29 +25,76 @@ pub(crate) async fn apply_page<A: KvAttempt>(
 ) -> StorageResult<()> {
     let mut mutations = Vec::with_capacity(selected.len() + frontiers.len() + 1);
     for record in selected {
-        mutations.push(KvMutation::Delete {
+        // A feed row is a fixed-size reference and never has chunks.
+        mutations.push(KvMutation::DeleteUnchunked {
             key: record_key(&record.position)?,
         });
     }
     // Selection starts strictly after the frontiers observed in this same
     // protected attempt, so each lane's maximum advances its marker.
     for position in frontiers {
-        let offset = match position.offset().versionstamp() {
-            Some(stamp) => stamp.to_vec(),
-            None => position
-                .offset()
-                .order()
-                .map_err(|_| invalid_record())?
-                .to_be_bytes()
-                .to_vec(),
-        };
-        mutations.push(KvMutation::Put {
-            key: crate::stream_write::key_layout::retired_key(position),
-            value: offset,
-        });
+        let (key, value) = frontier_row(position)?;
+        mutations.push(KvMutation::PutUnchunked { key, value });
     }
     attempt.stage(mutations)?;
     write_receipt(attempt, receipt)
+}
+
+/// Raise lineage floors for records that table retention deletes. A feed row
+/// of any table at or below the floor is unreadable, and a later trim starts
+/// after the floor, so nothing else would delete it. FoundationDB orders equal
+/// length floors by their bytes, so an atomic maximum keeps a higher stored
+/// floor without a read; the other engines first compare under conflict.
+pub(crate) fn raise_frontiers<A: KvAttempt>(
+    attempt: &mut A,
+    frontiers: &[SystemStreamPosition],
+) -> StorageResult<()> {
+    let mut mutations = Vec::with_capacity(frontiers.len() * 2);
+    let mut maxima = Vec::new();
+    for position in frontiers {
+        let mut end = record_key(position)?;
+        end.push(0);
+        // A feed row is a fixed-size reference and never has value chunks.
+        mutations.push(KvMutation::ClearPhysicalRange {
+            begin: crate::stream_write::key_layout::record_prefix(position),
+            end,
+        });
+        let (key, value) = frontier_row(position)?;
+        if crate::stream_history::is_versionstamped(attempt) {
+            if position.offset().versionstamp().is_none() {
+                return Err(invalid_record());
+            }
+            maxima.push((key, value));
+        } else {
+            mutations.push(KvMutation::PutUnchunked { key, value });
+        }
+    }
+    attempt.stage(mutations)?;
+    let limit = attempt.native_value_limit();
+    for (key, value) in maxima {
+        // The atomic bypasses the mutation lowerer: encode the stored head
+        // here.
+        let (head, _) =
+            crate::value_encoding::PreparedValue::prepare_inline(value, limit)?.encode()?;
+        attempt.root_attempt().native_stage_byte_max(key, head)?;
+    }
+    Ok(())
+}
+
+fn frontier_row(position: &SystemStreamPosition) -> StorageResult<(Vec<u8>, Vec<u8>)> {
+    let offset = match position.offset().versionstamp() {
+        Some(stamp) => stamp.to_vec(),
+        None => position
+            .offset()
+            .order()
+            .map_err(|_| invalid_record())?
+            .to_be_bytes()
+            .to_vec(),
+    };
+    Ok((
+        crate::stream_write::key_layout::retired_key(position),
+        offset,
+    ))
 }
 
 pub(crate) async fn load_receipts<A: KvAttempt>(
@@ -117,15 +164,13 @@ pub(crate) async fn scan_records<A: KvAttempt>(
         let remaining = MAX_SYSTEM_STREAM_TRIM_SCAN_ROWS + 1 - records.len();
         let page = attempt
             .scan(
-                KvRange {
-                    entry_bounds: None,
+                KvRange::forward(
                     begin,
                     end,
-                    reverse: false,
-                    limit: NonZeroU32::new(u32::try_from(remaining).map_err(|_| invalid_record())?)
+                    NonZeroU32::new(u32::try_from(remaining).map_err(|_| invalid_record())?)
                         .ok_or_else(invalid_record)?,
-                    max_bytes: STREAM_READ_BYTES,
-                },
+                    STREAM_READ_BYTES,
+                ),
                 ReadProtection::Snapshot,
             )
             .await?;

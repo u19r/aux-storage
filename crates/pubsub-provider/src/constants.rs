@@ -10,8 +10,6 @@ pub(crate) const SNS_RESOURCE_NOT_FOUND_ERROR_TYPE: &str = "ResourceNotFound";
 pub(crate) const SNS_INVALID_PARAMETER_ERROR_TYPE: &str = "InvalidParameter";
 pub(crate) const SNS_INTERNAL_ERROR_TYPE: &str = "InternalError";
 
-pub const PUBLISH_INTENT_LEASE_MILLIS: i64 = 30_000;
-
 pub(crate) const PUBSUB_PAGE_LIMIT: NonZeroU32 = NonZeroU32::MIN.saturating_add(100 - 1);
 pub(crate) const PUBSUB_SNAPSHOT_CHUNK_SIZE: usize = 10;
 /// Due-index entries that an ordered-key store reads with a snapshot read
@@ -27,12 +25,6 @@ pub(crate) const CATALOG_WRITE: AttemptPlan =
 /// One topic or subscription row.
 pub(crate) const CATALOG_POINT_READ: AttemptPlan =
     AttemptPlan::new(AttemptMode::ReadOnly, DeadlineClass::PointRead).retrying(PUBSUB_WRITE_RETRY);
-/// GetTopicAttributes: the topic row and every subscription page of it. The
-/// point-read budget of today; admitted as the range read it is.
-pub(crate) const TOPIC_ATTRIBUTES_READ: AttemptPlan =
-    AttemptPlan::new(AttemptMode::ReadOnly, DeadlineClass::PointRead)
-        .retrying(PUBSUB_WRITE_RETRY)
-        .work(NativeWork::RangeRead);
 /// ListTopics and ListSubscriptions pages.
 pub(crate) const CATALOG_RANGE_READ: AttemptPlan =
     AttemptPlan::new(AttemptMode::ReadOnly, DeadlineClass::RangeRead)
@@ -56,12 +48,8 @@ pub(crate) const STALE_SUBSCRIPTION_DELETE: AttemptPlan =
 /// acceptance).
 pub(crate) const PUBLISH_WRITE: AttemptPlan =
     AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write).retrying(PUBSUB_WRITE_RETRY);
-/// The chunk claim and the chunk commit are `Relaxed` (decision D7): a lost
-/// claim makes the intent due again; a lost commit leaves the intent at the
-/// old chunk (written Durable at publish) and the chunk is materialized
-/// again with the same record IDs. They read intents and chunks, which the
-/// Durable publish and these Relaxed attempts write; no Durable reader
-/// depends on them (rule DUR-F6).
+/// Converting a durable publication to pending deliveries is atomic.
+/// Recovery either sees the pending chunk or the complete delivery set.
 pub(crate) const CHUNK_ITEMS: AttemptPlan =
     AttemptPlan::new(AttemptMode::ReadWriteItems, DeadlineClass::BackgroundPage)
         .retrying(PUBSUB_WRITE_RETRY)
@@ -98,6 +86,7 @@ pub(crate) const DELIVERY_SETTLE: AttemptPlan =
         .with_durability(AttemptDurability::Relaxed);
 
 pub const SNS_DEFAULT_MAX_MESSAGE_SIZE_BYTES: usize = 256 * 1024;
+pub const SNS_MAX_MESSAGE_SIZE_BYTES: usize = 1024 * 1024;
 pub(crate) const SNS_SUBJECT_CHARACTER_LIMIT: usize = 100;
 /// The most characters of a topic `DisplayName`.
 pub(crate) const DISPLAY_NAME_MAX_CHARS: usize = 100;
@@ -108,5 +97,6 @@ pub(crate) const SNS_MAX_ATTRIBUTE_NAME_BYTES: usize = 256;
 pub(crate) const POISON_DEFERRAL: Duration = Duration::from_secs(3_600);
 /// The most records of one local SQS batch (finding 4).
 pub const LOCAL_BATCH_MAX_RECORDS: usize = 32;
-/// The most body bytes of one local SQS batch (finding 4).
+/// The most body and attribute bytes of a multi-message local SQS batch.
+/// Retain the public constant name for existing callers.
 pub const LOCAL_BATCH_MAX_BODY_BYTES: usize = 1024 * 1024;

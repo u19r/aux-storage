@@ -1,11 +1,9 @@
-//! Provider-neutral TransactGetItems plan owner (phase 5, §3.1).
-//!
-//! `TransactGetPlan` performs pure request validation and normalization;
-//! `PreparedTransactGet` binds per-table metadata observations and builds the
-//! ordered response. The existing `DatabaseManager` fallback migrates onto
-//! this owner in P5-S; the native Postgres operation consumes it in P5-I.
+//! TransactGetPlan validates the request and indexes its distinct tables.
+//! PreparedTransactGet binds their metadata and builds the ordered response.
 
 pub(crate) mod plan;
+#[cfg(test)]
+mod plan_tests;
 mod prepared;
 
 pub use plan::TransactGetPlan;

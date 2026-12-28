@@ -44,6 +44,23 @@ fn default_request_and_root_node_omit_optional_fields_tests() {
 }
 
 #[test]
+fn request_digest_uses_the_original_json_without_the_continuation() {
+    let mut request = ReadSequenceRequest::new(vec![get("root")]);
+    let payload = serde_json::to_vec(&request).unwrap();
+    let expected = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, &payload).to_string();
+
+    assert_eq!(
+        crate::read_sequence_request_digest(&request).unwrap(),
+        expected
+    );
+    request.next_sequence_token = Some("continuation".to_string());
+    assert_eq!(
+        crate::read_sequence_request_digest(&request).unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn node_builder_sets_only_present_optional_fields_tests() {
     let input = ReadSequenceNodeInput {
         from: ReadSequenceFromInput {
@@ -77,7 +94,7 @@ fn given_late_declared_parent_when_planning_then_graph_is_valid() {
         after: Some(vec!["parent".to_string()]),
         ..get("child")
     };
-    let plan = plan_read_sequence(&request(vec![child, get("parent")], None)).unwrap();
+    let plan = plan_read_sequence(request(vec![child, get("parent")], None)).unwrap();
     assert_eq!(
         plan.graph
             .topological_order
@@ -105,7 +122,7 @@ fn given_diamond_when_planning_then_waves_are_stable_and_merge_waits() {
             ..get("merge")
         },
     ];
-    let plan = plan_read_sequence(&request(nodes, None)).unwrap();
+    let plan = plan_read_sequence(request(nodes, None)).unwrap();
     assert_eq!(plan.graph.waves.len(), 3);
     assert_eq!(plan.graph.waves[0], vec![ReadSequenceNodeId::from_index(0)]);
     assert_eq!(
@@ -125,7 +142,7 @@ fn given_cycle_when_planning_then_cycle_is_rejected() {
     let mut b = get("b");
     b.after = Some(vec!["a".to_string()]);
     assert!(matches!(
-        plan_read_sequence(&request(vec![a, b], None)),
+        plan_read_sequence(request(vec![a, b], None)),
         Err(ReadSequenceValidationError::DependencyCycle { cycle })
             if cycle == vec!["a", "b", "a"]
     ));
@@ -136,7 +153,7 @@ fn given_self_dependency_when_planning_then_it_is_rejected_before_reads() {
     let mut node = get("self");
     node.after = Some(vec!["self".to_string()]);
     assert!(matches!(
-        plan_read_sequence(&request(vec![node], None)),
+        plan_read_sequence(request(vec![node], None)),
         Err(ReadSequenceValidationError::SelfDependency { node }) if node == "self"
     ));
 }
@@ -146,7 +163,7 @@ fn given_unknown_after_node_when_planning_then_it_is_rejected() {
     let mut node = get("child");
     node.after = Some(vec!["missing".to_string()]);
     assert!(matches!(
-        plan_read_sequence(&request(vec![node], None)),
+        plan_read_sequence(request(vec![node], None)),
         Err(ReadSequenceValidationError::UnknownNode { referenced, .. })
             if referenced == "missing"
     ));
@@ -155,7 +172,7 @@ fn given_unknown_after_node_when_planning_then_it_is_rejected() {
 #[test]
 fn given_unselected_node_when_planning_then_unreachable_is_rejected() {
     assert!(matches!(
-        plan_read_sequence(&request(vec![get("a"), get("b")], Some(vec!["a"]))),
+        plan_read_sequence(request(vec![get("a"), get("b")], Some(vec!["a"]))),
         Err(ReadSequenceValidationError::UnreachableNode { node }) if node == "b"
     ));
 }
@@ -165,7 +182,7 @@ fn given_node_count_above_configured_step_limit_when_planning_then_limit_is_reje
     let mut request = request(vec![get("a"), get("b")], None);
     request.max_sequence_steps = Some(1);
     assert!(matches!(
-        plan_read_sequence(&request),
+        plan_read_sequence(request),
         Err(ReadSequenceValidationError::NodeLimitExceeded {
             actual: 2,
             limit: 1
@@ -319,7 +336,7 @@ fn given_multi_parent_string_template_when_planning_then_both_inputs_are_depende
     }))
     .unwrap();
 
-    let plan = plan_read_sequence(&request).unwrap();
+    let plan = plan_read_sequence(request).unwrap();
     assert_eq!(
         plan.graph.dependencies[2],
         vec![
@@ -341,7 +358,7 @@ fn given_undeclared_string_template_input_when_planning_then_it_is_rejected() {
     )]);
 
     assert!(matches!(
-        plan_read_sequence(&request(vec![child], None)),
+        plan_read_sequence(request(vec![child], None)),
         Err(ReadSequenceValidationError::UnknownInput { input, .. }) if input == "missing"
     ));
 }
@@ -358,7 +375,7 @@ fn given_invalid_string_template_when_planning_then_it_is_rejected() {
     )]);
 
     assert!(matches!(
-        plan_read_sequence(&request(vec![child], None)),
+        plan_read_sequence(request(vec![child], None)),
         Err(ReadSequenceValidationError::InvalidStringTemplate { .. })
     ));
 }
@@ -401,4 +418,84 @@ fn given_literal_input_marker_string_when_round_tripping_then_it_is_not_bound() 
     assert!(read_sequence_input_marker_name(request.key.get("id").unwrap()).is_none());
     let encoded = serde_json::to_value(node).unwrap();
     assert_eq!(encoded, value);
+}
+
+#[test]
+fn get_fanout_retains_first_numeric_key_and_its_input_reference() {
+    let mut node = get("child");
+    node.iterate = Some("id".to_string());
+    let ReadSequenceNodeOperation::Get(request) = &mut node.operation else {
+        unreachable!();
+    };
+    request.key = KeyAttributes::from([("id".to_string(), read_sequence_input_marker("id"))]);
+    let resolved = BTreeMap::from([(
+        "id".to_string(),
+        ["1", "1.0", "2"]
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, value)| crate::ResolvedInput {
+                value: AttributeValue::N(value.to_string()),
+                reference: crate::ReadSequenceInputReference {
+                    node: "source".to_string(),
+                    invocation_ordinal: 0,
+                    item_ordinal: Some(ordinal as u32),
+                },
+            })
+            .collect(),
+    )]);
+    let bindings = crate::invocation_bindings(&node, &resolved).unwrap();
+    assert_eq!(bindings.len(), 2);
+    for (mut binding, (value, ordinal)) in bindings.into_iter().zip([("1", 0), ("2", 2)]) {
+        let ReadSequenceNodeOperation::Get(request) =
+            binding.bind_operation(&node.operation).unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(
+            request.key.get("id"),
+            Some(&AttributeValue::N(value.to_string()))
+        );
+        assert_eq!(binding.into_input_refs()["id"].item_ordinal, Some(ordinal));
+    }
+}
+
+#[test]
+fn read_sequence_token_keeps_legacy_bytes_and_checksums() {
+    let fixtures = [
+        (
+            concat!(
+                r#"{"version":1,"requestDigest":"request","metadataDigest":"graph","#,
+                r#""consistency":"EVENTUAL","nextNodeOrdinal":0,"completedNodes":[],"#,
+                r#""issuedAtEpochSeconds":10,"expiresAtEpochSeconds":20,"integrity":""}"#,
+            ),
+            "9167547c-5313-5311-b2b3-0719f6816d68",
+        ),
+        (
+            concat!(
+                r#"{"version":1,"requestDigest":"req\"uest","metadataDigest":"g\\raph","#,
+                r#""consistency":"STRONG","nextNodeOrdinal":2,"invocationOrdinal":1,"#,
+                r#""queryCursor":{"sk":{"S":"a"}},"queryContinuations":[{"nodeOrdinal":2,"#,
+                r#""invocationOrdinal":1,"queryCursor":"cursor\\one"}],"#,
+                r#""replayPages":[{"nodeOrdinal":0,"startInvocationOrdinal":4,"#,
+                r#""startCursor":"cursor-two","itemLimit":7,"nextInvocationOrdinal":null,"#,
+                r#""nextCursor":{"sk":{"S":"b"}}}],"providerContinuation":"provider\"tail","#,
+                r#""completedNodes":[0,1],"issuedAtEpochSeconds":10,"expiresAtEpochSeconds":20,"#,
+                r#""integrity":""}"#,
+            ),
+            "dd5acb32-e809-5b28-842a-b698dd8d4dfd",
+        ),
+    ];
+    for (checksum_input, checksum) in fixtures {
+        let token: crate::ReadSequenceToken = serde_json::from_str(checksum_input).unwrap();
+        assert_eq!(crate::token_integrity(&token), checksum);
+        let json =
+            checksum_input.replace(r#""integrity":"""#, &format!(r#""integrity":"{checksum}""#));
+        let legacy_token = crate::encode_hex(json.as_bytes());
+        assert_eq!(
+            crate::encode_read_sequence_token(&token).unwrap(),
+            legacy_token
+        );
+        let decoded = crate::decode_read_sequence_token(&legacy_token).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+    }
 }

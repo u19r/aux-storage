@@ -11,238 +11,19 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use futures::future::BoxFuture;
 use queue_provider::{
     MessageResponse, Queue, QueueError, QueueValidationKind, ReceiptHandle, ReceivedMessages,
     SendMessageRequest, queue_message_for_send,
 };
-use storage_types::{DurationSeconds, StorageResult};
-use tokio::sync::Notify;
+use storage_rewrite_conformance::transaction_test_support::probed_store;
+use storage_types::DurationSeconds;
 
 use super::test_support::TestStore;
-
-/// Counts claim attempts and native calls, and can fail or hold commits.
-#[derive(Default)]
-pub(super) struct ClaimProbe {
-    claims: AtomicUsize,
-    calls: AtomicUsize,
-    /// Message point reads: SQL reads by `message_id`, KV batched gets.
-    point_reads: AtomicUsize,
-    /// Native transactions that reached their commit. `calls` counts SQL
-    /// statements and KV read waves; KV staged writes are not round trips.
-    commits: AtomicUsize,
-    /// Delivery state rows written: SQL write statements on the state table;
-    /// KV logical mutations / 2 (a state change deletes and puts one key).
-    state_writes: AtomicUsize,
-    /// SQL write statements on the payload table (W3S R1).
-    payload_writes: AtomicUsize,
-    /// KV logical mutations of all staged writes.
-    mutations: AtomicUsize,
-    fail_commits: AtomicBool,
-    /// The next native read fails with a native conflict, as a FoundationDB
-    /// read with a read version that is too old or in the future does.
-    fail_next_read: AtomicBool,
-    /// When set to `n + 1`, the commit after `n` more commits fails with
-    /// `NativeCapacityRejected` (finding 4); 0 is off.
-    pub(super) reject_capacity_after: AtomicUsize,
-    pub(super) hold_next_commit: AtomicBool,
-    pub(super) held: Notify,
-    pub(super) release: Notify,
-    /// Commits wait here until this many attempts reach their commit.
-    commit_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
-}
-
-impl ClaimProbe {
-    pub(super) fn reset(&self) {
-        self.claims.store(0, Ordering::SeqCst);
-        self.calls.store(0, Ordering::SeqCst);
-        self.point_reads.store(0, Ordering::SeqCst);
-        self.commits.store(0, Ordering::SeqCst);
-        self.state_writes.store(0, Ordering::SeqCst);
-        self.payload_writes.store(0, Ordering::SeqCst);
-        self.mutations.store(0, Ordering::SeqCst);
-    }
-
-    pub(super) fn state_writes(&self) -> usize {
-        self.state_writes.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn payload_writes(&self) -> usize {
-        self.payload_writes.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn mutations(&self) -> usize {
-        self.mutations.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn commits(&self) -> usize {
-        self.commits.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn point_reads(&self) -> usize {
-        self.point_reads.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn claims(&self) -> usize {
-        self.claims.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-
-    async fn at_commit(&self) -> StorageResult<()> {
-        self.commits.fetch_add(1, Ordering::SeqCst);
-        if self.fail_commits.load(Ordering::SeqCst) {
-            return Err(storage_types::StorageEnum::Attempt(
-                storage_types::AttemptFailure::Conflict(storage_types::ConflictCause::Logical(
-                    "test conflict at commit",
-                )),
-            )
-            .into());
-        }
-        let countdown = self.reject_capacity_after.load(Ordering::SeqCst);
-        if countdown > 0 {
-            self.reject_capacity_after
-                .store(countdown - 1, Ordering::SeqCst);
-            if countdown == 1 {
-                return Err(storage_types::AttemptFailure::CAPACITY.into());
-            }
-        }
-        let barrier = self.commit_barrier.lock().unwrap().clone();
-        if let Some(barrier) = barrier {
-            tokio::time::timeout(Duration::from_secs(5), barrier.wait())
-                .await
-                .map_err(|_| storage_types::StorageError::internal("commits did not overlap"))?;
-        }
-        if self.hold_next_commit.swap(false, Ordering::SeqCst) {
-            self.held.notify_one();
-            tokio::time::timeout(Duration::from_secs(20), self.release.notified())
-                .await
-                .map_err(|_| storage_types::StorageError::internal("held commit timed out"))?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(any(feature = "sqlite", feature = "postgres", feature = "turso"))]
-impl sql_backend::SqlFaultProbe for ClaimProbe {
-    fn fail(&self, call: sql_backend::SqlFaultCall<'_>) -> Option<storage_types::StorageError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        // The written table: `UPDATE t`, `INSERT INTO t`, `DELETE FROM t`.
-        let target = match call.sql.split_whitespace().next() {
-            Some("UPDATE") => call.sql.split_whitespace().nth(1),
-            Some("INSERT" | "DELETE") => call.sql.split_whitespace().nth(2),
-            _ => None,
-        };
-        if target.is_some_and(|table| table.contains("sys_pubsub_delivery_state")) {
-            self.state_writes.fetch_add(1, Ordering::SeqCst);
-        }
-        if target.is_some_and(|table| table.contains("sys_pubsub_delivery_payload")) {
-            self.payload_writes.fetch_add(1, Ordering::SeqCst);
-        }
-        if call.operation == sql_backend::SqlFaultOperation::Query
-            && call.sql.starts_with("SELECT incarnation")
-            && call.sql.contains("receipt_handle IS NULL OR due_at <=")
-        {
-            self.claims.fetch_add(1, Ordering::SeqCst);
-        }
-        if call.operation == sql_backend::SqlFaultOperation::Query
-            && call.sql.starts_with("SELECT incarnation, message_id")
-            && call.sql.contains("AND message_id =")
-        {
-            self.point_reads.fetch_add(1, Ordering::SeqCst);
-        }
-        if call.operation == sql_backend::SqlFaultOperation::Query
-            && self.fail_next_read.swap(false, Ordering::SeqCst)
-        {
-            return Some(read_conflict());
-        }
-        None
-    }
-
-    fn at_commit_boundary(
-        &self,
-        boundary: sql_backend::SqlCommitBoundary,
-        _mode: storage_types::AttemptMode,
-    ) -> BoxFuture<'_, StorageResult<()>> {
-        Box::pin(async move {
-            if boundary == sql_backend::SqlCommitBoundary::BeforeCommit {
-                self.at_commit().await?;
-            }
-            Ok(())
-        })
-    }
-}
-
-#[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
-impl kv_backend::KvFaultProbe for ClaimProbe {
-    fn fail(&self, call: kv_backend::KvFaultCall) -> Option<storage_types::StorageError> {
-        // A staged mutation is local until the commit; only reads are
-        // sequential round trips (waves).
-        if !matches!(
-            call.operation,
-            kv_backend::KvFaultOperation::Stage | kv_backend::KvFaultOperation::StageVersionstamped
-        ) {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-        } else {
-            self.mutations.fetch_add(call.mutations, Ordering::SeqCst);
-            self.state_writes
-                .fetch_add(call.mutations / 2, Ordering::SeqCst);
-        }
-        if call.operation == kv_backend::KvFaultOperation::ScanBatch {
-            self.claims.fetch_add(1, Ordering::SeqCst);
-        }
-        if call.operation == kv_backend::KvFaultOperation::GetBatch {
-            self.point_reads.fetch_add(1, Ordering::SeqCst);
-        }
-        if !matches!(
-            call.operation,
-            kv_backend::KvFaultOperation::Stage | kv_backend::KvFaultOperation::StageVersionstamped
-        ) && self.fail_next_read.swap(false, Ordering::SeqCst)
-        {
-            return Some(read_conflict());
-        }
-        None
-    }
-
-    fn at_commit_boundary(
-        &self,
-        boundary: kv_backend::KvCommitBoundary,
-        _mode: storage_types::AttemptMode,
-    ) -> BoxFuture<'_, StorageResult<()>> {
-        Box::pin(async move {
-            if boundary == kv_backend::KvCommitBoundary::BeforeCommit {
-                self.at_commit().await?;
-            }
-            Ok(())
-        })
-    }
-}
-
-fn read_conflict() -> storage_types::StorageError {
-    storage_types::StorageEnum::Attempt(storage_types::AttemptFailure::Conflict(
-        storage_types::ConflictCause::Logical("test conflict at a native read"),
-    ))
-    .into()
-}
-
-pub(super) async fn probed_store() -> (TestStore, Arc<ClaimProbe>) {
-    let probe = Arc::new(ClaimProbe::default());
-    let store = TestStore::new_with_native_probes(
-        #[cfg(any(feature = "sqlite", feature = "postgres", feature = "turso"))]
-        probe.clone(),
-        #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
-        probe.clone(),
-    )
-    .await;
-    (store, probe)
-}
 
 async fn queue(store: &TestStore, label: &str) -> String {
     let name = format!("{label}_{}", uuid::Uuid::new_v4().simple());
@@ -375,11 +156,11 @@ async fn given_200_messages_when_16_receivers_drain_then_each_is_delivered_once_
     assert_eq!(ids.len(), 200, "a message was not delivered");
     assert!(receive(&store, &queue_url, 10).await.messages.is_empty());
     let receives = receives.load(Ordering::SeqCst) + 1;
-    let retries = probe.claims().saturating_sub(receives);
+    let retries = probe.attempts().saturating_sub(receives);
     eprintln!(
         "claim counters: backend={} receives={receives} claims={} retries={retries}",
         TestStore::selected_backend(),
-        probe.claims()
+        probe.attempts()
     );
     let backend = TestStore::selected_backend();
     if backend != "foundationdb" {
@@ -439,16 +220,16 @@ async fn given_deep_queue_when_16_receivers_claim_then_conflict_retries_are_unde
     }
     let receives = 16 * receives_each;
     assert_eq!(ids.len(), receives, "a receive of a deep queue was empty");
-    let retries = probe.claims().saturating_sub(receives);
+    let retries = probe.attempts().saturating_sub(receives);
     eprintln!(
         "deep claim counters: backend={} receives={receives} claims={} retries={retries}",
         TestStore::selected_backend(),
-        probe.claims()
+        probe.attempts()
     );
     assert!(
-        retries * 2 < probe.claims(),
+        retries * 2 < probe.attempts(),
         "{retries} conflict retries for {} claims",
-        probe.claims()
+        probe.attempts()
     );
     Arc::into_inner(store).unwrap().finish().await;
 }
@@ -470,14 +251,15 @@ async fn given_one_message_when_received_then_one_attempt_claims_it_and_reports_
         Some(Duration::from_secs(20)),
         "the delayed message is due before the 30 s lease that this claim gave"
     );
-    assert_eq!(probe.claims(), 1);
+    assert_eq!(probe.attempts(), 1);
     // Catalog read, the claim wave, and the claim write (SQL: 1 + 3 + 1
-    // statements; KV: catalog reads, one scan batch, message reads, staging).
+    // statements; KV: catalog, sampled shard and remaining heads, message
+    // reads).
     let calls = probe.calls();
     eprintln!(
         "one receive: backend={} attempts={} native_calls={calls}",
         TestStore::selected_backend(),
-        probe.claims()
+        probe.attempts()
     );
     let again = receive(&store, &queue_url, 1).await;
     assert!(again.messages.is_empty() && again.drained);
@@ -486,8 +268,72 @@ async fn given_one_message_when_received_then_one_attempt_claims_it_and_reports_
         Some(Duration::from_secs(20)),
         "an empty claim keeps the known due time"
     );
-    assert_eq!(probe.claims(), 2);
+    assert_eq!(probe.attempts(), 2);
     assert!(calls <= 8, "{calls} native calls for one receive");
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_1025_guarded_leases_when_a_fresh_message_arrives_then_probe_and_receive_find_it() {
+    let store = TestStore::new().await;
+    let queue_url = queue(&store, "claim_guarded_head").await;
+    let created_at = store.now();
+    // Fill one physical range with real leases. Keep the clock fixed
+    // until all 1,025 messages have the same expiry.
+    let deadline = created_at + DurationSeconds::from(30);
+    for start in (1..=1025).step_by(250) {
+        let messages = (start..(start + 250).min(1026))
+            .map(|index| queue_provider::QueueMessage {
+                message_id: queue_provider::MessageId::from_uuid(uuid::Uuid::from_u128(index << 8)),
+                queue_url: queue_url.clone(),
+                body: "held".to_owned(),
+                created_at,
+                ..Default::default()
+            })
+            .collect();
+        for result in store
+            .queue_operations
+            .send_messages(messages)
+            .await
+            .unwrap()
+        {
+            result.unwrap();
+        }
+    }
+    for offset in (0..1025).step_by(10) {
+        assert_eq!(
+            receive(&store, &queue_url, 10).await.messages.len(),
+            (1025 - offset).min(10)
+        );
+    }
+    store.advance_time(Duration::from_millis(30_100));
+    assert!(
+        deadline < store.now(),
+        "raw lease deadlines precede the fresh row"
+    );
+    let guarded_wait = Duration::from_millis(
+        u64::try_from(queue_provider::DEFAULT_MAX_CLOCK_SKEW_MILLIS - 100).unwrap(),
+    );
+    let guarded = receive(&store, &queue_url, 1).await;
+    assert!(guarded.messages.is_empty() && guarded.drained);
+    assert_eq!(guarded.next_due_in, Some(guarded_wait));
+
+    send(&store, &queue_url, "fresh", None).await;
+    let probe = store
+        .queue_operations
+        .probe_receive(&queue_url)
+        .await
+        .expect("probe past guarded leases")
+        .expect("queue exists");
+    assert_eq!(probe.next_due_in, Some(Duration::ZERO));
+    let received = receive(&store, &queue_url, 1).await;
+    assert_eq!(received.messages.len(), 1);
+    assert_eq!(received.messages[0].body, "fresh");
+    assert!(received.drained, "all remaining rows are guarded leases");
+    assert_eq!(received.next_due_in, Some(guarded_wait));
+    let guarded = receive(&store, &queue_url, 1).await;
+    assert!(guarded.messages.is_empty() && guarded.drained);
+    assert_eq!(guarded.next_due_in, Some(guarded_wait));
     store.finish().await;
 }
 
@@ -564,7 +410,27 @@ async fn given_stale_and_malformed_receipts_when_used_then_sqs_answers_and_curre
     let store = TestStore::new().await;
     let queue_url = queue(&store, "claim_receipts").await;
     send(&store, &queue_url, "held", None).await;
+    let malformed = ReceiptHandle::from("not-a-receipt");
+    let malformed_delete = store
+        .queue_operations
+        .delete_message(&queue_url, malformed.clone())
+        .await
+        .unwrap_err();
+    assert!(is_receipt_handle_invalid(&malformed_delete));
+    let malformed_visibility = store
+        .queue_operations
+        .change_message_visibility(&queue_url, malformed.clone(), DurationSeconds::from(0))
+        .await
+        .unwrap_err();
+    assert!(is_receipt_handle_invalid(&malformed_visibility));
+
     let first = receive(&store, &queue_url, 1).await.messages;
+    assert_eq!(
+        first.len(),
+        1,
+        "malformed requests preserve the visible message"
+    );
+    assert_eq!(first[0].body, "held");
     store
         .queue_operations
         .change_message_visibility(
@@ -576,8 +442,9 @@ async fn given_stale_and_malformed_receipts_when_used_then_sqs_answers_and_curre
         .unwrap();
     let second: Vec<MessageResponse> = receive(&store, &queue_url, 1).await.messages;
     assert_eq!(second.len(), 1, "visibility zero redelivers at once");
+    assert_eq!(second[0].message_id, first[0].message_id);
+    assert_ne!(second[0].receipt_handle, first[0].receipt_handle);
     let stale = ReceiptHandle::from(first[0].receipt_handle.as_str());
-    let malformed = ReceiptHandle::from("not-a-receipt");
 
     store
         .queue_operations
@@ -593,14 +460,29 @@ async fn given_stale_and_malformed_receipts_when_used_then_sqs_answers_and_curre
     assert_eq!(visibility.aws_query_status_code(), 400);
     assert_eq!(
         visibility.aws_query_message(),
-        "Message does not exist or is not available for visibility timeout change"
+        format!(
+            "Value {stale} for parameter ReceiptHandle is invalid. Reason: Message does not exist \
+             or is not available for visibility timeout change."
+        )
     );
-    let malformed_delete = store
+    assert!(receive(&store, &queue_url, 1).await.messages.is_empty());
+    store
         .queue_operations
-        .delete_message(&queue_url, malformed.clone())
+        .change_message_visibility(
+            &queue_url,
+            ReceiptHandle::from(second[0].receipt_handle.as_str()),
+            DurationSeconds::from(0),
+        )
         .await
-        .unwrap_err();
-    assert!(is_receipt_handle_invalid(&malformed_delete));
+        .unwrap();
+    let current_claim = receive(&store, &queue_url, 1).await.messages;
+    assert_eq!(
+        current_claim.len(),
+        1,
+        "invalid handles preserve the current claim"
+    );
+    assert_eq!(current_claim[0].message_id, first[0].message_id);
+    assert_eq!(current_claim[0].body, "held");
 
     let batch = store
         .queue_operations
@@ -609,32 +491,43 @@ async fn given_stale_and_malformed_receipts_when_used_then_sqs_answers_and_curre
         .unwrap();
     assert!(batch[0].is_ok());
     assert!(is_receipt_handle_invalid(batch[1].as_ref().unwrap_err()));
+    let current = ReceiptHandle(current_claim[0].receipt_handle.clone());
+    let suffixed = ReceiptHandle(format!("{}YWJj", current.0));
     let batch = store
         .queue_operations
         .change_message_visibilities(
             &queue_url,
             vec![
-                (stale, DurationSeconds::from(5)),
+                (stale.clone(), DurationSeconds::from(5)),
                 (malformed, DurationSeconds::from(5)),
+                (current.clone(), DurationSeconds::from(10)),
+                (suffixed.clone(), DurationSeconds::from(60)),
+                (stale.clone(), DurationSeconds::from(0)),
             ],
         )
         .await
         .unwrap();
-    assert_eq!(
-        batch[0].as_ref().unwrap_err().aws_query_error_type(),
-        "InvalidParameterValue"
-    );
+    assert_eq!(batch.len(), 5);
+    for index in [0, 4] {
+        assert_eq!(
+            batch[index].as_ref().unwrap_err().aws_query_error_type(),
+            "InvalidParameterValue"
+        );
+    }
     assert!(is_receipt_handle_invalid(batch[1].as_ref().unwrap_err()));
-
-    // The current claim is untouched: its own receipt still deletes it.
-    store
+    assert!(batch[2].is_ok() && batch[3].is_ok());
+    store.advance_time(Duration::from_secs(15));
+    assert!(
+        receive(&store, &queue_url, 1).await.messages.is_empty(),
+        "last visibility wins"
+    );
+    let deleted = store
         .queue_operations
-        .delete_message(
-            &queue_url,
-            ReceiptHandle::from(second[0].receipt_handle.as_str()),
-        )
+        .delete_messages(&queue_url, vec![stale, suffixed, current])
         .await
         .unwrap();
+    assert_eq!(deleted.len(), 3);
+    assert!(deleted.into_iter().all(|entry| entry.is_ok()));
     let counts = (store.bounded_queue_counts)(queue_url, NonZeroU32::new(100).unwrap())
         .await
         .unwrap()
@@ -675,7 +568,11 @@ async fn given_claim_held_at_commit_when_a_send_commits_then_the_claim_commits_w
     probe.release.notify_one();
     let claimed = claim.await.unwrap();
     assert_eq!(claimed.messages.len(), 1);
-    assert_eq!(probe.claims(), 1, "the send aborted the claim");
+    assert_eq!(
+        probe.attempts(),
+        2,
+        "one send and one claim without retries"
+    );
     Arc::into_inner(store).unwrap().finish().await;
 }
 
@@ -790,7 +687,7 @@ async fn given_message_with_attributes_when_received_repeatedly_then_each_claim_
             .unwrap();
         assert_eq!(received.messages.len(), 1);
     }
-    assert_eq!(probe.claims(), 10, "a claim retried a conflict");
+    assert_eq!(probe.attempts(), 10, "a claim retried a conflict");
     store.finish().await;
 }
 

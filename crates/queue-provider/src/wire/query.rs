@@ -104,7 +104,12 @@ pub(super) fn decode(body: &[u8], queue_url: Option<&str>) -> Result<QueueReques
         .find_map(|(key, value)| (key == "Action").then_some(value.as_str()));
     let action = name
         .and_then(QueueAction::from_name)
-        .filter(|action| *action != QueueAction::PublishMessage)
+        .filter(|action| {
+            !matches!(
+                action,
+                QueueAction::PublishMessage | QueueAction::UpdateMessageSnapshot
+            )
+        })
         .ok_or_else(|| invalid_action(name))?;
     QueueRequest::decode(action, query_to_value(action, fields)?)
 }

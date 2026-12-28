@@ -67,3 +67,52 @@ impl AwsQueryAnswer {
         }
     }
 }
+
+/// Define the serialized and Query representations of a service's validation
+/// kinds.
+#[macro_export]
+macro_rules! query_validation_catalog {
+    (@error_type $default:expr) => { $default };
+    (@error_type $default:expr, $wire:expr) => { $wire };
+    (
+        $visibility:vis enum $kind:ident;
+        default_error_type $default:expr;
+        $message_visibility:vis fn $message:ident $(($detail:ident))?;
+        $(
+            $(#[$doc:meta])*
+            $variant:ident, $code:literal $(, $wire:expr)? => $text:expr;
+        )+
+    ) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, ::serde::Deserialize, ::serde::Serialize)]
+        $visibility enum $kind {
+            $(
+                $(#[$doc])*
+                #[serde(rename = $code)]
+                $variant,
+            )+
+        }
+
+        impl $kind {
+            #[must_use]
+            pub const fn as_code(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code,)+
+                }
+            }
+
+            #[must_use]
+            pub const fn aws_query_error_type(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $crate::query_validation_catalog!(@error_type $default $(, $wire)?),)+
+                }
+            }
+
+            #[must_use]
+            $message_visibility fn $message(self $(, $detail: Option<&str>)?) -> String {
+                match self {
+                    $(Self::$variant => $text,)+
+                }
+            }
+        }
+    };
+}

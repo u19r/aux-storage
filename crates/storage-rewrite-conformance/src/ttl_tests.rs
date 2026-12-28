@@ -19,6 +19,66 @@ use super::test_support::{ConformanceFixtures, TestStore, assert_dynamo_error_re
 
 static FIXTURES: ConformanceFixtures = ConformanceFixtures::new();
 
+#[tokio::test]
+async fn given_saved_expiry_page_when_policy_changes_are_refused_then_candidates_and_progress_survive()
+ {
+    use storage_common::{TtlSweepPageCommand, TtlSweepPageInput};
+
+    let store = TestStore::new().await;
+    let outcome = AssertUnwindSafe(async {
+        let table = store.create_standard_table().await;
+        store.operations.update_time_to_live(serde_json::from_value(json!({
+            "TableName": table, "TimeToLiveSpecification": {"AttributeName": "ttl", "Enabled": true}
+        })).unwrap()).await.unwrap();
+        super::gsi_lifecycle_tests::finish_backfill(&store, 1).await.unwrap();
+        for (key, expiry) in [("a", "1"), ("b", "2"), ("c", "3"), ("live", "4102444800")] {
+            store.operations.put_item(PutItemRequest::try_from(json!({
+                "TableName": table, "Item": {"pk": {"S": key}, "ttl": {"N": expiry}}
+            })).unwrap()).await.unwrap();
+        }
+        let cutoff = store.now();
+        let policy = store.maintenance.read_ttl_sweep_policy(&table).await.unwrap().unwrap();
+        let first = TtlSweepPageCommand::try_new(
+            policy.clone(), TtlSweepPageInput::try_new("ttl", cutoff, 1, None).unwrap(), cutoff,
+        ).unwrap();
+        let page = store.maintenance.execute_ttl_sweep_page(first).await.unwrap();
+        assert_eq!(page.deleted_items, 1);
+        assert!(page.next_cursor.is_some());
+        let before = store.maintenance.read_ttl_sweep_policy(&table).await.unwrap().unwrap();
+        let original = storage_types::storage_serde::to_bytes(&before.config).unwrap();
+        for (attribute, enabled, message) in [
+            ("ttl", false, "Time to live has been modified multiple times within a fixed interval"),
+            ("ttl", true, "Time to live has been modified multiple times within a fixed interval"),
+            ("other", false, "TimeToLive is active on a different AttributeName: current AttributeName is ttl"),
+        ] {
+            let result = store.operations.update_time_to_live(serde_json::from_value(json!({
+                "TableName": table, "TimeToLiveSpecification": {"AttributeName": attribute, "Enabled": enabled}
+            })).unwrap()).await;
+            let error = result.expect_err("policy change inside interval must fail");
+            assert!(error.to_string().contains(message), "{error}");
+            let after = store.maintenance.read_ttl_sweep_policy(&table).await.unwrap().unwrap();
+            assert_eq!(after.target.history_id, before.target.history_id);
+            assert_eq!(storage_types::storage_serde::to_bytes(&after.config).unwrap(), original);
+        }
+        // Resume the accepted page's exact cursor after every refusal. Both
+        // remaining native candidates must still be discoverable and deleted.
+        let command = TtlSweepPageCommand::try_new(
+            before, TtlSweepPageInput::try_new("ttl", cutoff, 10, page.next_cursor).unwrap(), cutoff,
+        ).unwrap();
+        assert_eq!(store.maintenance.execute_ttl_sweep_page(command).await.unwrap().deleted_items, 2);
+        for (key, present) in [("a", false), ("b", false), ("c", false), ("live", true)] {
+            let item = store.operations.get_item(GetItemRequest::try_from(json!({
+                "TableName": table, "Key": {"pk": {"S": key}}, "ConsistentRead": true
+            })).unwrap()).await.unwrap();
+            assert_eq!(item.item.is_some(), present, "item {key}");
+        }
+    }).catch_unwind().await;
+    store.finish().await;
+    if let Err(panic) = outcome {
+        resume_unwind(panic);
+    }
+}
+
 // Business rule: TTL configuration changes are visible without hiding a live
 // item.
 #[tokio::test]
@@ -39,6 +99,16 @@ async fn given_table_with_item_when_ttl_is_enabled_then_disabled_then_state_and_
                 "TimeToLiveSpecification": {"AttributeName": "ttl", "Enabled": enabled}
             }))
             .unwrap();
+            if !enabled {
+                store.advance_time(std::time::Duration::from_millis(3_599_999));
+                let Err(error) = store.operations.update_time_to_live(update.clone()).await else {
+                    panic!("early TTL disable succeeded");
+                };
+                assert!(error.to_string().contains(
+                    "Time to live has been modified multiple times within a fixed interval"
+                ));
+                store.advance_time(std::time::Duration::from_millis(1));
+            }
             let changed = observe(store.operations.update_time_to_live(update)).await;
             changed.assert_no_warning_or_error();
             let span =
@@ -206,6 +276,35 @@ async fn given_expired_and_replaced_items_when_expiration_runs_then_only_expired
             json!({"Item": due_item})
         );
 
+        // check_ttl_expired_item_auto_deletion.py
+        for filtered in [false, true] {
+            let mut request = json!({"TableName":table,"ConsistentRead":true});
+            if filtered {
+                request["FilterExpression"] =
+                    json!("attribute_not_exists(#expiry) OR #expiry > :now");
+                request["ExpressionAttributeNames"] = json!({"#expiry":"ttl"});
+                request["ExpressionAttributeValues"] =
+                    json!({":now":{"N":now_seconds.to_string()}});
+            }
+            let page = store
+                .operations
+                .scan(storage_types::ScanRequest::try_from(request).unwrap())
+                .await
+                .unwrap();
+            let body = serde_json::to_value(page).unwrap();
+            let mut names: Vec<_> = body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["pk"]["S"].as_str().unwrap())
+                .collect();
+            names.sort_unstable();
+            if filtered {
+                assert_eq!(names, ["replaced"]);
+            } else {
+                assert_eq!(names, ["due", "replaced"]);
+            }
+        }
         let request = ExpirationRequest {
             destination: Namespace::try_new("rewrite-conformance-expiration").unwrap(),
             job: JobId::from([8; 16]),
@@ -467,6 +566,7 @@ async fn direct_ttl_sweep_pages_and_rejects_stale_commands() {
                 .unwrap();
             assert_eq!(response.item.is_some(), key == "live");
         }
+        store.advance_time(std::time::Duration::from_secs(3600));
         let disable = serde_json::from_value(json!({
             "TableName": table.as_ref(),
             "TimeToLiveSpecification": {"AttributeName": "ttl", "Enabled": false}
@@ -531,6 +631,103 @@ async fn given_ttl_metadata_named_customer_keys_when_items_are_written_then_quer
             assert_eq!(serde_json::to_value(read).unwrap(), json!({}));
         }
     }).catch_unwind().await;
+    store.finish().await;
+    if let Err(panic) = outcome {
+        resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn given_ttl_reenabled_before_old_index_is_reclaimed_when_reclaimed_then_new_rows_still_expire()
+ {
+    let store = TestStore::new().await;
+    let outcome = AssertUnwindSafe(async {
+        let table = store.create_standard_table().await;
+        let policy = |attribute: &str, enabled: bool| -> UpdateTimeToLiveRequest {
+            serde_json::from_value(json!({
+                "TableName": table.as_ref(),
+                "TimeToLiveSpecification": {"AttributeName": attribute, "Enabled": enabled}
+            }))
+            .unwrap()
+        };
+        let put = |item: serde_json::Value| {
+            PutItemRequest::try_from(json!({"TableName": table.as_ref(), "Item": item})).unwrap()
+        };
+        // A valid number that is not whole seconds, under the second policy.
+        store
+            .operations
+            .put_item(put(json!({
+                "pk": {"S": "fraction"}, "first": {"N": "1"}, "second": {"N": "100.5"}
+            })))
+            .await
+            .unwrap();
+        store
+            .operations
+            .update_time_to_live(policy("first", true))
+            .await
+            .unwrap();
+        super::gsi_lifecycle_tests::finish_backfill(&store, 8)
+            .await
+            .unwrap();
+        store.advance_time(std::time::Duration::from_secs(3600));
+        store
+            .operations
+            .update_time_to_live(policy("first", false))
+            .await
+            .unwrap();
+        store.advance_time(std::time::Duration::from_secs(3600));
+        store
+            .operations
+            .update_time_to_live(policy("second", true))
+            .await
+            .unwrap();
+        super::gsi_lifecycle_tests::finish_backfill(&store, 8)
+            .await
+            .unwrap();
+        store
+            .operations
+            .put_item(put(json!({"pk": {"S": "due"}, "second": {"N": "1"}})))
+            .await
+            .unwrap();
+        // The first policy's index is retired only now.
+        let mut reclaimed = false;
+        for _ in 0..200 {
+            if store.maintenance.reclaim_table_page().await.unwrap()
+                == storage_provider::TableReclaimStep::Complete
+            {
+                reclaimed = true;
+                break;
+            }
+        }
+        assert!(reclaimed);
+        let swept = store
+            .maintenance
+            .execute_ttl_sweep_request(storage_common::TtlSweepRequest {
+                table_name: table.clone(),
+                input: storage_common::TtlSweepPageInput::try_new("second", store.now(), 10, None)
+                    .unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(swept.deleted_items, 1);
+        assert!(swept.next_cursor.is_none());
+        for (key, present) in [("fraction", true), ("due", false)] {
+            let item = store
+                .operations
+                .get_item(
+                    GetItemRequest::try_from(json!({
+                        "TableName": table.as_ref(), "Key": {"pk": {"S": key}},
+                        "ConsistentRead": true
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(item.item.is_some(), present, "item {key}");
+        }
+    })
+    .catch_unwind()
+    .await;
     store.finish().await;
     if let Err(panic) = outcome {
         resume_unwind(panic);

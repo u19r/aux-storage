@@ -6,6 +6,8 @@ use stream_provider::{
     SystemStreamSplitOperationId, SystemStreamSplitRequest,
 };
 
+#[cfg(feature = "postgres")]
+use super::sql_statements;
 use super::{StatefulTestBackend, models::StreamReclamationFixtureTarget};
 use crate::{AdmissionClass, database_manager::ROUTED_DEFAULT_CONNECTION_ID};
 
@@ -29,6 +31,8 @@ impl StatefulTestBackend {
                 .await?;
         }
         self.drive_gsi_until_idle().await?;
+        #[cfg(feature = "postgres")]
+        self.wait_for_postgres_stream_frontier().await?;
         let scope = database.get_system_stream_scope_for_control().await?;
         // A multi-lineage stream gives the page quota to the least-advanced
         // lane; a drained lane legally returns an empty non-terminal page and
@@ -87,6 +91,27 @@ impl StatefulTestBackend {
             cutoff_timestamp,
         });
         Ok(())
+    }
+
+    /// Postgres stream readers and trims pass only transaction IDs below the
+    /// server-wide snapshot xmin. An open transaction of another test, in any
+    /// schema or database of the server, therefore hides committed records.
+    /// Later reads see every record written before this call.
+    #[cfg(feature = "postgres")]
+    async fn wait_for_postgres_stream_frontier(&self) -> Result<(), StorageError> {
+        let Some(settings) = &self.config.postgres else {
+            return Ok(());
+        };
+        let (client, connection) = tokio_postgres::connect(&settings.dsn, tokio_postgres::NoTls)
+            .await
+            .map_err(|error| StorageError::internal(&error))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .batch_execute(sql_statements::stream_frontier_barrier())
+            .await
+            .map_err(|error| StorageError::internal(&error))
     }
 
     pub async fn race_stream_trim_and_split(&self) -> Result<usize, StorageError> {

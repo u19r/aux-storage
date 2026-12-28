@@ -18,12 +18,9 @@ impl<A: KvAttempt> DynamoStreamWriteAttempt for KvCatalogAttempt<'_, A> {
         table: &BoundTableInfo,
         writes: GsiProjectionWriteBatch,
     ) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = (|| {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, sync {
             let mut prepared =
-                std::mem::replace(&mut catalog.prepared_writes, Ok(Default::default()))?;
+                std::mem::replace(&mut catalog.pending_items().prepared, Ok(Default::default()))?;
             prepare_gsi_writes(
                 catalog,
                 GsiWriteInput {
@@ -32,10 +29,9 @@ impl<A: KvAttempt> DynamoStreamWriteAttempt for KvCatalogAttempt<'_, A> {
                     prepared: &mut prepared.gsi,
                 },
             )?;
-            catalog.prepared_writes = Ok(prepared);
+            catalog.pending_items().prepared = Ok(prepared);
             Ok(())
-        })();
-        settlement.complete(result)
+        })
     }
 
     async fn prepare_logical_stream_write(
@@ -44,10 +40,7 @@ impl<A: KvAttempt> DynamoStreamWriteAttempt for KvCatalogAttempt<'_, A> {
         entry: StreamEntryInput<'_>,
         routing_key: &[u8],
     ) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let root = catalog.attempt.root_attempt();
             let routes = root.writer_routes().ok_or_else(|| {
                 storage_types::StorageError::internal("KV writer routes were not prepared")
@@ -97,16 +90,14 @@ impl<A: KvAttempt> DynamoStreamWriteAttempt for KvCatalogAttempt<'_, A> {
                 value,
             )?)?;
             Ok(())
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn flush_dynamo_write(&mut self) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = std::future::ready(catalog.flush_dynamo_mutations()).await;
-        settlement.complete(result)
+        infrastructure_provider::with_physical_record_attempt!(
+            self,
+            catalog,
+            await std::future::ready(catalog.flush_dynamo_mutations())
+        )
     }
 }

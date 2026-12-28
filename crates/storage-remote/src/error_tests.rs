@@ -28,6 +28,46 @@ fn resource_in_use_exception_maps_to_table_already_exists() {
 }
 
 #[test]
+fn table_transition_errors_retain_the_status_and_name_on_remote_round_trip() {
+    for (verb, expected_code) in [
+        ("created", "table_being_created"),
+        ("deleted", "table_being_deleted"),
+    ] {
+        let message = format!(
+            "Attempt to change a resource which is still in use: Table is being {verb}: orders"
+        );
+        let (error, retryable, code) = classify_error_response(
+            StatusCode::BAD_REQUEST,
+            RemoteErrorResponse {
+                error_type: Some("ResourceInUseException".into()),
+                message: Some(message.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(!retryable);
+        assert_eq!(code.as_deref(), Some("ResourceInUseException"));
+        assert_eq!(error.to_enum().to_string(), message);
+        assert_eq!(error.label(), expected_code);
+    }
+}
+
+#[test]
+fn table_delete_busy_response_preserves_public_error() {
+    let (error, retryable, _) = classify_error_response(
+        StatusCode::BAD_REQUEST,
+        RemoteErrorResponse {
+            error_type: Some("ResourceInUseException".into()),
+            code: None,
+            message: Some(storage_types::DYNAMODB_TABLE_INDEX_BUSY_MESSAGE.into()),
+            item: None,
+            cancellation_reasons: None,
+        },
+    );
+    assert!(!retryable);
+    assert!(matches!(error.to_enum(), StorageEnum::TableIndexInProgress));
+}
+
+#[test]
 fn resource_in_use_message_does_not_duplicate_table_already_exists_prefix() {
     let (error, _, _) = classify_error_response(
         StatusCode::BAD_REQUEST,
@@ -249,7 +289,6 @@ fn transaction_cancellation_preserves_conditional_reason_without_retrying_transp
 fn transaction_cancellation_is_never_retryable_for_any_reason() {
     for code in [
         "ItemCollectionSizeLimitExceeded",
-        "TransactionConflict",
         "ProvisionedThroughputExceeded",
         "ThrottlingError",
         "ValidationError",
@@ -474,4 +513,47 @@ fn given_reason_item_not_attribute_map_when_classified_then_item_dropped() {
         StorageEnum::TransactionCanceled { reasons }
             if reasons.as_slice() == [CancellationReason::conditional_check_failed(None)]
     ));
+}
+
+#[test]
+fn given_expired_iterator_response_when_classified_then_typed_error_is_not_retryable() {
+    let (error, retryable, code) = classify_error_response(
+        StatusCode::BAD_REQUEST,
+        RemoteErrorResponse {
+            error_type: Some("com.amazonaws.dynamodb.v20120810#ExpiredIteratorException".into()),
+            code: None,
+            message: Some("The provided iterator exceeds the maximum age allowed.".into()),
+            item: None,
+            cancellation_reasons: None,
+        },
+    );
+    assert!(!retryable);
+    assert_eq!(code.as_deref(), Some("ExpiredIteratorException"));
+    assert!(matches!(error.to_enum(), StorageEnum::ExpiredIterator));
+}
+
+#[test]
+fn given_cancellation_with_only_conflicts_when_classified_then_it_is_retryable() {
+    let reason = |code: &str| RemoteCancellationReason {
+        code: Some(code.to_string()),
+        message: None,
+        item: None,
+    };
+    for (codes, expected) in [
+        (vec!["TransactionConflict", "TransactionConflict"], true),
+        (vec!["None", "TransactionConflict"], true),
+        (vec!["ConditionalCheckFailed", "TransactionConflict"], false),
+    ] {
+        let (_, retryable, _) = classify_error_response(
+            StatusCode::BAD_REQUEST,
+            RemoteErrorResponse {
+                error_type: Some("TransactionCanceledException".to_string()),
+                code: None,
+                message: None,
+                item: None,
+                cancellation_reasons: Some(codes.iter().map(|code| reason(code)).collect()),
+            },
+        );
+        assert_eq!(retryable, expected, "{codes:?}");
+    }
 }

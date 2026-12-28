@@ -76,7 +76,7 @@ pub(super) async fn observe_expiration_item_deletes<A: ItemWriteAttempt>(
 )> {
     for item in &mut items {
         storage_types::validate_transact_key(&table.info, &item.key)?;
-        item.key.normalize_numbers_for_write();
+        item.key.normalize_for_write();
     }
     let reads = items
         .iter()

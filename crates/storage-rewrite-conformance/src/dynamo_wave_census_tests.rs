@@ -17,8 +17,9 @@
 //! `READ ONLY`, see `DurableMeter::apply`; the printed row also shows
 //! `wal_b`, which is not pinned), SQLite WAL frames, Turso logical log bytes
 //! (`log_b`), RocksDB write batch bytes (`batch_b`), FoundationDB mutation
-//! bytes (`mut_b`). Durable bytes match within a small band; Postgres WAL
-//! records are an upper bound (`tolerate_durable_bytes`).
+//! bytes (`mut_b`). Durable bytes match within a small band. Postgres WAL
+//! records and bytes are reported alongside exact logical work, but are not
+//! pinned: unrelated snapshots change page pruning and physical WAL work.
 
 use std::{sync::Arc, time::Duration};
 
@@ -29,13 +30,18 @@ use storage_types::{
 };
 
 use super::{
-    native_census_test_support::{CensusCounts, NativeCensus},
+    native_census_test_support::{CensusCounts, DurableMeter, NativeCensus, measure},
     test_support::TestStore,
 };
 
 /// (provider, case, counts as `CensusCounts` displays them). Postgres cold
 /// prepares are left out: they depend on which pooled connection serves the
 /// attempt.
+// Ordinary GSIs now store independent ordered entries: changing a key deletes
+// the old entry and inserts the new one. SQL writes therefore include those
+// rows; reads name ordered_entries (SQLite/Turso) or ordered_edges (Postgres).
+// Postgres also stores one primary leaf per short base key. Its batched native
+// function keeps customer writes at two waves while returning a counted row.
 #[rustfmt::skip]
 const CENSUS: &[(&str, &str, &str)] = &[
     ("sqlite", "plain/GetItem", "waves=2 stmts=2 read=2 begin=1 commit=1 r=item"),
@@ -49,13 +55,13 @@ const CENSUS: &[(&str, &str, &str)] = &[
     ("sqlite", "plain/QueryPage1MB", "waves=3 stmts=3 read=301 begin=1 commit=1 r=item"),
     ("sqlite", "gsi1_stream/GetItem", "waves=2 stmts=2 read=2 begin=1 commit=1 r=item"),
     ("sqlite", "gsi1_stream/Query", "waves=2 stmts=2 read=2 begin=1 commit=1 r=item"),
-    ("sqlite", "gsi1_stream/QueryGsi", "waves=2 stmts=2 read=4 begin=1 commit=1 r=item"),
-    ("sqlite", "gsi1_stream/PutItem", "waves=4 stmts=6 read=3 written=3 begin=1 commit=1 barrier=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ss_sequences+stream_entries wal_frames=5"),
-    ("sqlite", "gsi1_stream/UpdateItem", "waves=4 stmts=6 read=3 written=3 begin=1 commit=1 barrier=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ss_sequences+stream_entries wal_frames=8"),
-    ("sqlite", "gsi1_stream/DeleteItem", "waves=4 stmts=6 read=3 written=3 begin=1 commit=1 barrier=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ss_sequences+stream_entries wal_frames=5"),
+    ("sqlite", "gsi1_stream/QueryGsi", "waves=2 stmts=2 read=4 begin=1 commit=1 r=ordered_entries"),
+    ("sqlite", "gsi1_stream/PutItem", "waves=4 stmts=8 read=3 written=5 begin=1 commit=1 barrier=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ordered_entries+ss_sequences+stream_entries wal_frames=5"),
+    ("sqlite", "gsi1_stream/UpdateItem", "waves=4 stmts=8 read=3 written=5 begin=1 commit=1 barrier=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ordered_entries+ss_sequences+stream_entries wal_frames=8"),
+    ("sqlite", "gsi1_stream/DeleteItem", "waves=4 stmts=7 read=3 written=4 begin=1 commit=1 barrier=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ordered_entries+ss_sequences+stream_entries wal_frames=5"),
     ("sqlite", "gsi1_stream/ConditionalPutFails", "waves=3 stmts=3 read=3 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences"),
-    ("sqlite", "gsi1_stream/BatchWrite25", "waves=4 stmts=30 read=27 written=51 begin=1 commit=1 barrier=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ss_sequences+stream_entries wal_frames=14"),
-    ("sqlite", "gsi1_stream/TransactWrite10", "waves=4 stmts=15 read=12 written=21 begin=1 commit=1 barrier=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ss_sequences+stream_entries wal_frames=12"),
+    ("sqlite", "gsi1_stream/BatchWrite25", "waves=4 stmts=32 read=27 written=101 begin=1 commit=1 barrier=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ordered_entries+ss_sequences+stream_entries wal_frames=16"),
+    ("sqlite", "gsi1_stream/TransactWrite10", "waves=4 stmts=17 read=12 written=41 begin=1 commit=1 barrier=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ordered_entries+ss_sequences+stream_entries wal_frames=15"),
     // A local item stores an empty provenance blob (was the 23-byte unreplicated marker).
     ("turso", "plain/GetItem", "waves=4 stmts=2 read=2 begin=1 commit=1 r=item"),
     ("turso", "plain/Query", "waves=4 stmts=2 read=2 begin=1 commit=1 r=item"),
@@ -68,31 +74,31 @@ const CENSUS: &[(&str, &str, &str)] = &[
     ("turso", "plain/QueryPage1MB", "waves=5 stmts=3 read=301 begin=1 commit=1 r=item"),
     ("turso", "gsi1_stream/GetItem", "waves=4 stmts=2 read=2 begin=1 commit=1 r=item"),
     ("turso", "gsi1_stream/Query", "waves=4 stmts=2 read=2 begin=1 commit=1 r=item"),
-    ("turso", "gsi1_stream/QueryGsi", "waves=4 stmts=2 read=4 begin=1 commit=1 r=item"),
-    ("turso", "gsi1_stream/PutItem", "waves=8 stmts=6 read=3 written=3 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ss_sequences+stream_entries log_b=924"),
-    ("turso", "gsi1_stream/UpdateItem", "waves=8 stmts=6 read=3 written=3 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ss_sequences+stream_entries log_b=951"),
-    ("turso", "gsi1_stream/DeleteItem", "waves=8 stmts=6 read=3 written=3 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ss_sequences+stream_entries log_b=728"),
+    ("turso", "gsi1_stream/QueryGsi", "waves=4 stmts=2 read=4 begin=1 commit=1 r=ordered_entries"),
+    ("turso", "gsi1_stream/PutItem", "waves=10 stmts=8 read=3 written=5 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ordered_entries+ss_sequences+stream_entries log_b=1157"),
+    ("turso", "gsi1_stream/UpdateItem", "waves=10 stmts=8 read=3 written=5 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ordered_entries+ss_sequences+stream_entries log_b=1208"),
+    ("turso", "gsi1_stream/DeleteItem", "waves=9 stmts=7 read=3 written=4 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ordered_entries+ss_sequences+stream_entries log_b=779"),
     ("turso", "gsi1_stream/ConditionalPutFails", "waves=5 stmts=3 read=3 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences"),
-    ("turso", "gsi1_stream/BatchWrite25", "waves=32 stmts=30 read=27 written=51 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ss_sequences+stream_entries log_b=21697"),
-    ("turso", "gsi1_stream/TransactWrite10", "waves=17 stmts=15 read=12 written=21 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ss_sequences+stream_entries log_b=8922"),
+    ("turso", "gsi1_stream/BatchWrite25", "waves=34 stmts=32 read=27 written=101 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ordered_entries+ss_sequences+stream_entries log_b=28122"),
+    ("turso", "gsi1_stream/TransactWrite10", "waves=19 stmts=17 read=12 written=41 begin=1 commit=1 r=item+ss_lineage+ss_scope+ss_sequences w=item+ordered_entries+ss_sequences+stream_entries log_b=11472"),
     ("postgres", "plain/GetItem", "waves=1 stmts=1 read=1 begin=1 commit=1 r=item"),
     ("postgres", "plain/Query", "waves=1 stmts=2 read=2 begin=1 commit=1 r=item"),
-    ("postgres", "plain/PutItem", "waves=2 stmts=5 read=5 written=1 begin=1 commit=1 r=item w=item adv_cat_sh=1 adv_item=1 lock_table=1 wal_rec=3"),
-    ("postgres", "plain/UpdateItem", "waves=2 stmts=5 read=5 written=1 begin=1 commit=1 r=item w=item adv_cat_sh=1 adv_item=1 lock_table=1 wal_rec=3"),
-    ("postgres", "plain/DeleteItem", "waves=2 stmts=5 read=5 written=1 begin=1 commit=1 r=item w=item adv_cat_sh=1 adv_item=1 lock_table=1 wal_rec=2"),
+    ("postgres", "plain/PutItem", "waves=2 stmts=6 read=6 written=2 begin=1 commit=1 r=item+ordered_edges w=item+ordered_edges adv_cat_sh=1 adv_item=1 lock_table=1"),
+    ("postgres", "plain/UpdateItem", "waves=2 stmts=6 read=6 written=2 begin=1 commit=1 r=item+ordered_edges w=item+ordered_edges adv_cat_sh=1 adv_item=1 lock_table=1"),
+    ("postgres", "plain/DeleteItem", "waves=2 stmts=6 read=6 written=2 begin=1 commit=1 r=item+ordered_edges w=item+ordered_edges adv_cat_sh=1 adv_item=1 lock_table=1"),
     ("postgres", "plain/ConditionalPutFails", "waves=2 stmts=4 read=4 begin=1 commit=1 r=item adv_cat_sh=1 adv_item=1 lock_table=1"),
-    ("postgres", "plain/BatchWrite25", "waves=2 stmts=5 read=29 written=25 begin=1 commit=1 r=item w=item adv_cat_sh=1 adv_item=1 lock_table=1 wal_rec=52"),
-    ("postgres", "plain/TransactWrite10", "waves=2 stmts=5 read=14 written=10 begin=1 commit=1 r=item w=item adv_cat_sh=1 adv_item=1 lock_table=1 wal_rec=22"),
+    ("postgres", "plain/BatchWrite25", "waves=2 stmts=6 read=30 written=50 begin=1 commit=1 r=item+ordered_edges w=item+ordered_edges adv_cat_sh=1 adv_item=1 lock_table=1"),
+    ("postgres", "plain/TransactWrite10", "waves=2 stmts=6 read=15 written=20 begin=1 commit=1 r=item+ordered_edges w=item+ordered_edges adv_cat_sh=1 adv_item=1 lock_table=1"),
     ("postgres", "plain/QueryPage1MB", "waves=1 stmts=2 read=301 begin=1 commit=1 r=item"),
     ("postgres", "gsi1_stream/GetItem", "waves=1 stmts=1 read=1 begin=1 commit=1 r=item"),
     ("postgres", "gsi1_stream/Query", "waves=1 stmts=2 read=2 begin=1 commit=1 r=item"),
-    ("postgres", "gsi1_stream/QueryGsi", "waves=1 stmts=2 read=4 begin=1 commit=1 r=item"),
-    ("postgres", "gsi1_stream/PutItem", "waves=2 stmts=7 read=10 written=2 begin=1 commit=1 r=item+ss_lineage+ss_scope w=item+stream_entries adv_cat_sh=1 adv_item=1 lock_table=1 wal_rec=8"),
-    ("postgres", "gsi1_stream/UpdateItem", "waves=2 stmts=7 read=10 written=2 begin=1 commit=1 r=item+ss_lineage+ss_scope w=item+stream_entries adv_cat_sh=1 adv_item=1 lock_table=1 wal_rec=8"),
-    ("postgres", "gsi1_stream/DeleteItem", "waves=2 stmts=7 read=10 written=2 begin=1 commit=1 r=item+ss_lineage+ss_scope w=item+stream_entries adv_cat_sh=1 adv_item=1 lock_table=1 wal_rec=5"),
+    ("postgres", "gsi1_stream/QueryGsi", "waves=1 stmts=2 read=5 begin=1 commit=1 r=ordered_edges"),
+    ("postgres", "gsi1_stream/PutItem", "waves=2 stmts=8 read=11 written=5 begin=1 commit=1 r=item+ordered_edges+ss_lineage+ss_scope w=item+ordered_edges+stream_entries adv_cat_sh=1 adv_item=1 lock_table=1"),
+    ("postgres", "gsi1_stream/UpdateItem", "waves=2 stmts=8 read=11 written=5 begin=1 commit=1 r=item+ordered_edges+ss_lineage+ss_scope w=item+ordered_edges+stream_entries adv_cat_sh=1 adv_item=1 lock_table=1"),
+    ("postgres", "gsi1_stream/DeleteItem", "waves=2 stmts=8 read=11 written=4 begin=1 commit=1 r=item+ordered_edges+ss_lineage+ss_scope w=item+ordered_edges+stream_entries adv_cat_sh=1 adv_item=1 lock_table=1"),
     ("postgres", "gsi1_stream/ConditionalPutFails", "waves=2 stmts=5 read=8 begin=1 commit=1 r=item+ss_lineage+ss_scope adv_cat_sh=1 adv_item=1 lock_table=1"),
-    ("postgres", "gsi1_stream/BatchWrite25", "waves=2 stmts=31 read=58 written=50 begin=1 commit=1 r=item+ss_lineage+ss_scope w=item+stream_entries adv_cat_sh=1 adv_item=1 lock_table=1 wal_rec=181"),
-    ("postgres", "gsi1_stream/TransactWrite10", "waves=2 stmts=16 read=28 written=20 begin=1 commit=1 r=item+ss_lineage+ss_scope w=item+stream_entries adv_cat_sh=1 adv_item=1 lock_table=1 wal_rec=72"),
+    ("postgres", "gsi1_stream/BatchWrite25", "waves=2 stmts=32 read=59 written=125 begin=1 commit=1 r=item+ordered_edges+ss_lineage+ss_scope w=item+ordered_edges+stream_entries adv_cat_sh=1 adv_item=1 lock_table=1"),
+    ("postgres", "gsi1_stream/TransactWrite10", "waves=2 stmts=17 read=29 written=50 begin=1 commit=1 r=item+ordered_edges+ss_lineage+ss_scope w=item+ordered_edges+stream_entries adv_cat_sh=1 adv_item=1 lock_table=1"),
     // BatchWrite and TransactWrite bytes dropped by a constant per item: a local item no longer stores a provenance value (REG-2, off-cost rule).
     ("rocksdb", "plain/GetItem", "waves=3 keys=2 read=2 begin=1 commit=1 r=item+~m/catalog-version"),
     ("rocksdb", "plain/Query", "waves=3 keys=1 ranges=1 read=2 begin=1 commit=1 r=item+~m/catalog-version"),
@@ -100,7 +106,7 @@ const CENSUS: &[(&str, &str, &str)] = &[
     ("rocksdb", "plain/UpdateItem", "waves=3 keys=2 read=2 written=1 begin=1 commit=1 barrier=1 r=item+~m/catalog-version w=item wck=1 batch_b=151"),
     ("rocksdb", "plain/DeleteItem", "waves=3 keys=2 read=2 written=1 begin=1 commit=1 barrier=1 r=item+~m/catalog-version w=item wck=1 batch_b=23"),
     ("rocksdb", "plain/ConditionalPutFails", "waves=3 keys=2 read=2 begin=1 commit=1 r=item+~m/catalog-version batch_b=12"),
-    ("rocksdb", "plain/BatchWrite25", "waves=3 keys=26 read=26 written=25 begin=1 commit=1 barrier=1 r=item+~m/catalog-version w=item wck=25 batch_b=2837"),
+    ("rocksdb", "plain/BatchWrite25", "waves=3 keys=26 read=26 written=25 begin=1 commit=1 barrier=1 r=item+~m/catalog-version w=item wck=25 batch_b=2937"),
     ("rocksdb", "plain/TransactWrite10", "waves=3 keys=11 read=11 written=10 begin=1 commit=1 barrier=1 r=item+~m/catalog-version w=item wck=10 batch_b=1182"),
     ("rocksdb", "plain/QueryPage1MB", "waves=4 keys=1 ranges=2 read=301 begin=1 commit=1 r=item+~m/catalog-version"),
     ("rocksdb", "gsi1_stream/GetItem", "waves=3 keys=2 read=2 begin=1 commit=1 r=item+~m/catalog-version"),
@@ -112,7 +118,7 @@ const CENSUS: &[(&str, &str, &str)] = &[
     ("rocksdb", "gsi1_stream/ConditionalPutFails", "waves=3 keys=2 read=2 begin=1 commit=1 r=item+~m/catalog-version batch_b=12"),
     ("rocksdb", "gsi1_stream/BatchWrite25", "waves=3 keys=26 read=26 written=125 begin=1 commit=1 barrier=1 r=item+~m/catalog-version w=gsi+item+stream_entry+~s/r wck=125 batch_b=22837"),
     ("rocksdb", "gsi1_stream/TransactWrite10", "waves=3 keys=11 read=11 written=50 begin=1 commit=1 barrier=1 r=item+~m/catalog-version w=gsi+item+stream_entry+~s/r wck=50 batch_b=9302"),
-    ("rocksdb", "gsi1_build/BackfillPage", "waves=7 keys=5 ranges=3 read=7 written=4 begin=1 commit=1 barrier=1 r=gsi_runnable+item+lookup+meta+~m/i+~m/p w=gsi+gsi_build+gsi_runnable+~m/p wck=4 batch_b=1688"),
+    ("rocksdb", "gsi1_build/BackfillPage", "waves=7 keys=5 ranges=3 read=7 written=4 begin=1 commit=1 barrier=1 r=gsi_runnable+item+lookup+meta+~m/i+~m/p w=gsi+gsi_build+gsi_runnable+~m/p wck=4"),
     // PERF-FDB-1: the \xff/metadataVersion snapshot read rides in the first data wave; writes
     // conflict on the table lookup (and the route scope key and lineage range) instead.
     ("foundationdb", "plain/GetItem", "waves=2 keys=2 read=2 begin=1 r=item+xff"),
@@ -121,19 +127,21 @@ const CENSUS: &[(&str, &str, &str)] = &[
     ("foundationdb", "plain/UpdateItem", "waves=3 keys=2 read=2 written=1 begin=1 commit=1 r=item+xff w=item rck=2 wck=1 mut_b=185"),
     ("foundationdb", "plain/DeleteItem", "waves=3 keys=2 read=2 written=1 begin=1 commit=1 r=item+xff w=item rck=2 wck=1 mut_b=58"),
     ("foundationdb", "plain/ConditionalPutFails", "waves=3 keys=2 read=2 begin=1 commit=1 r=item+xff rck=2"),
-    ("foundationdb", "plain/BatchWrite25", "waves=3 keys=26 read=26 written=25 begin=1 commit=1 r=item+xff w=item rck=26 wck=25 mut_b=3975"),
-    ("foundationdb", "plain/TransactWrite10", "waves=3 keys=11 read=11 written=10 begin=1 commit=1 r=item+xff w=item rck=11 wck=10 mut_b=1630"),
+    // Native tuple heads retain mapper slots. Stream writes below also clear the
+    // chunk range when the attempt has no previous layout for that stream key.
+    ("foundationdb", "plain/BatchWrite25", "waves=3 keys=26 read=26 written=25 begin=1 commit=1 r=item+xff w=item rck=26 wck=25 mut_b=5425"),
+    ("foundationdb", "plain/TransactWrite10", "waves=3 keys=11 read=11 written=10 begin=1 commit=1 r=item+xff w=item rck=11 wck=10 mut_b=2210"),
     ("foundationdb", "plain/QueryPage1MB", "waves=5 keys=1 ranges=2 read=301 begin=1 r=item+xff"),
     ("foundationdb", "gsi1_stream/GetItem", "waves=2 keys=2 read=2 begin=1 r=item+xff"),
     ("foundationdb", "gsi1_stream/Query", "waves=2 keys=1 ranges=1 read=2 begin=1 r=item+xff"),
     ("foundationdb", "gsi1_stream/QueryGsi", "waves=3 keys=1 ranges=1 read=4 begin=1 r=gsi+xff"),
-    ("foundationdb", "gsi1_stream/PutItem", "waves=3 keys=2 read=2 written=5 begin=1 commit=1 r=item+xff w=gsi+item+stream_entry+~s/r rck=3 rcr=1 wck=3 mut_b=1144"),
-    ("foundationdb", "gsi1_stream/UpdateItem", "waves=3 keys=2 read=2 written=5 begin=1 commit=1 r=item+xff w=gsi+item+stream_entry+~s/r rck=3 rcr=1 wck=3 mut_b=1168"),
-    ("foundationdb", "gsi1_stream/DeleteItem", "waves=3 keys=2 read=2 written=4 begin=1 commit=1 r=item+xff w=gsi+item+stream_entry+~s/r rck=3 rcr=1 wck=2 mut_b=763"),
+    ("foundationdb", "gsi1_stream/PutItem", "waves=3 keys=2 read=2 written=7 begin=1 commit=1 r=item+xff w=chunk+gsi+item+stream_entry+~s/r rck=3 rcr=1 wck=3 wcr=2 mut_b=1620"),
+    ("foundationdb", "gsi1_stream/UpdateItem", "waves=3 keys=2 read=2 written=7 begin=1 commit=1 r=item+xff w=chunk+gsi+item+stream_entry+~s/r rck=3 rcr=1 wck=3 wcr=2 mut_b=1644"),
+    ("foundationdb", "gsi1_stream/DeleteItem", "waves=3 keys=2 read=2 written=5 begin=1 commit=1 r=item+xff w=chunk+gsi+item+stream_entry+~s/r rck=3 rcr=1 wck=2 wcr=1 mut_b=963"),
     ("foundationdb", "gsi1_stream/ConditionalPutFails", "waves=3 keys=2 read=2 begin=1 commit=1 r=item+xff rck=3 rcr=1"),
-    ("foundationdb", "gsi1_stream/BatchWrite25", "waves=3 keys=26 read=26 written=125 begin=1 commit=1 r=item+xff w=gsi+item+stream_entry+~s/r rck=27 rcr=1 wck=75 mut_b=28081"),
-    ("foundationdb", "gsi1_stream/TransactWrite10", "waves=3 keys=11 read=11 written=50 begin=1 commit=1 r=item+xff w=gsi+item+stream_entry+~s/r rck=12 rcr=1 wck=30 mut_b=11386"),
-    ("foundationdb", "gsi1_build/BackfillPage", "waves=8 keys=5 ranges=3 read=7 written=7 begin=1 commit=1 r=gsi_runnable+item+lookup+meta+~m/i+~m/p w=0:chunk+chunk+gsi+gsi_build+gsi_runnable+~m/p rck=5 rcr=1 wck=4 wcr=3 mut_b=3874"),
+    ("foundationdb", "gsi1_stream/BatchWrite25", "waves=3 keys=26 read=26 written=175 begin=1 commit=1 r=item+xff w=chunk+gsi+item+stream_entry+~s/r rck=27 rcr=1 wck=75 wcr=50 mut_b=40456"),
+    ("foundationdb", "gsi1_stream/TransactWrite10", "waves=3 keys=11 read=11 written=70 begin=1 commit=1 r=item+xff w=chunk+gsi+item+stream_entry+~s/r rck=12 rcr=1 wck=30 wcr=20 mut_b=16296"),
+    ("foundationdb", "gsi1_build/BackfillPage", "waves=8 keys=5 ranges=3 read=7 written=7 begin=1 commit=1 r=gsi_runnable+item+lookup+meta+~m/i+~m/p w=0:chunk+chunk+gsi+gsi_build+gsi_runnable+~m/p rck=5 rcr=1 wck=4 wcr=3 mut_b=3940"),
 ];
 
 struct Config {
@@ -198,120 +206,6 @@ async fn put_ok(store: &TestStore, table: &str, key: &str, version: &str) {
         .put_item(put(table, key, version))
         .await
         .expect("census put");
-}
-
-/// Durable work that the census reads outside the drivers: the WAL
-/// statistics of the Postgres pool backends (the store tags them with its
-/// schema as `application_name`), and the size of the Turso logical log.
-pub(crate) enum DurableMeter {
-    None,
-    #[cfg(feature = "postgres")]
-    Postgres(tokio_postgres::Client),
-    #[cfg(feature = "turso")]
-    Turso(std::path::PathBuf),
-}
-
-impl DurableMeter {
-    #[cfg_attr(
-        not(any(feature = "postgres", feature = "turso")),
-        expect(unused_variables)
-    )]
-    pub(crate) async fn open(store: &TestStore, provider: &str) -> Self {
-        match provider {
-            #[cfg(feature = "postgres")]
-            "postgres" => {
-                let (client, connection) =
-                    tokio_postgres::connect(&store.postgres_dsn(), tokio_postgres::NoTls)
-                        .await
-                        .expect("census statistics connection");
-                tokio::spawn(async move {
-                    let _ = connection.await;
-                });
-                Self::Postgres(client)
-            }
-            #[cfg(feature = "turso")]
-            "turso" => Self::Turso(
-                format!("{}-log", store.turso_path().expect("Turso database path")).into(),
-            ),
-            _ => Self::None,
-        }
-    }
-
-    /// Postgres: WAL records, full-page images and bytes; Turso: log bytes.
-    pub(crate) async fn read(&self) -> [u64; 3] {
-        match self {
-            Self::None => [0; 3],
-            #[cfg(feature = "postgres")]
-            Self::Postgres(client) => {
-                let row = client
-                    .query_one(
-                        "SELECT coalesce(sum(w.wal_records), 0)::bigint, coalesce(sum(w.wal_fpi), \
-                         0)::bigint, coalesce(sum(w.wal_bytes), 0)::bigint FROM pg_stat_activity \
-                         AS a CROSS JOIN LATERAL pg_stat_get_backend_wal(a.pid) AS w WHERE \
-                         a.application_name = current_setting('application_name') AND a.pid <> \
-                         pg_backend_pid()",
-                        &[],
-                    )
-                    .await
-                    .expect("backend WAL statistics");
-                [0, 1, 2].map(|column| u64::try_from(row.get::<_, i64>(column)).unwrap_or(0))
-            }
-            #[cfg(feature = "turso")]
-            Self::Turso(path) => [0, 0, std::fs::metadata(path).map_or(0, |file| file.len())],
-        }
-    }
-
-    #[cfg_attr(
-        not(any(feature = "postgres", feature = "turso")),
-        expect(unused_variables)
-    )]
-    pub(crate) fn apply(&self, before: [u64; 3], after: [u64; 3], counts: &mut CensusCounts) {
-        match self {
-            Self::None => {}
-            // Every attempt began `READ ONLY`, where Postgres rejects any data
-            // write: WAL in that window is page maintenance (on-access heap
-            // pruning, hint-bit full-page images after a checkpoint), not work
-            // of the operation, and it varies with the cluster horizon and
-            // checkpoint timing. Writes stay visible in `written=` and `w=`.
-            #[cfg(feature = "postgres")]
-            Self::Postgres(_) if counts.write_begins == 0 => {}
-            #[cfg(feature = "postgres")]
-            Self::Postgres(_) => {
-                counts.durable.wal_records = after[0].saturating_sub(before[0]);
-                counts.durable.wal_full_pages = after[1].saturating_sub(before[1]);
-                counts.durable.wal_bytes = after[2].saturating_sub(before[2]);
-            }
-            #[cfg(feature = "turso")]
-            Self::Turso(_) => counts.durable.log_bytes = after[2].saturating_sub(before[2]),
-        }
-    }
-}
-
-/// Runs one operation for the warm-up (`version` 0) and once measured
-/// (`version` 1), and returns the measured counts.
-pub(crate) async fn measure<F, Fut>(
-    census: &NativeCensus,
-    meter: &DurableMeter,
-    operation: F,
-) -> CensusCounts
-where
-    F: Fn(u8) -> Fut,
-    Fut: Future<Output = ()>,
-{
-    operation(0).await;
-    census.reset();
-    let before = meter.read().await;
-    census.start_native_trace();
-    operation(1).await;
-    let mut counts = census.finish_native_trace("original_census");
-    println!(
-        "N9_CENSUS_TRANSFER returned={:?} chunk_keys={} cold_prepares={}",
-        census.returned_data(),
-        census.chunk_key_reads(),
-        counts.cold_prepares
-    );
-    meter.apply(before, meter.read().await, &mut counts);
-    counts
 }
 
 /// Items of the 1 MB page case: about 3.5 KB each, 300 of them.
@@ -583,9 +477,12 @@ async fn run_config(
                 .collect::<Vec<_>>();
             let response = store
                 .operations
-                .transact_write_items(request::<TransactWriteItemsRequest>(
-                    json!({"TransactItems": items}),
-                ))
+                .transact_write_items(
+                    serde_json::from_value::<TransactWriteItemsRequest>(
+                        json!({"TransactItems": items}),
+                    )
+                    .unwrap(),
+                )
                 .await
                 .expect("census transact write");
             assert_eq!(serde_json::to_value(response).unwrap(), json!({}));
@@ -639,6 +536,9 @@ async fn audit_census_data(store: &TestStore) {
                 Some(value) => expected.insert(key.to_owned(), value.clone()),
                 None => expected.remove(key),
             };
+            if previous == next {
+                return;
+            }
             events.push(json!({"key": {"pk": {"S": key}},
                 "event": if next.is_none() { "REMOVE" } else if previous.is_none() { "INSERT" } else { "MODIFY" },
                 "old": previous, "new": next}));
@@ -750,14 +650,12 @@ async fn audit_census_data(store: &TestStore) {
     }
 }
 
-/// Durable work varies a little between runs. Stream rows encode time values
-/// with different lengths, so the Turso, RocksDB and FoundationDB durable bytes
-/// match within 1% (at least 64 bytes). Postgres WAL records vary between
-/// runs with page pruning (prune-on-access) and hint-bit and lock records, so
-/// the measured `wal_rec` must not exceed its pin, which is the highest value
-/// seen in three serial runs of that row; the census does not pin Postgres
-/// WAL bytes or full-page images.
-fn tolerate_durable_bytes(provider: &str, counts: &CensusCounts, expected: &str) -> Option<String> {
+/// Stream timestamps and the encoded identities in the GSI build, runnable
+/// and progress records vary in length. Turso, RocksDB and FoundationDB bytes
+/// match within 1% (at least 64 bytes). Postgres physical WAL is reported
+/// separately: retaining an unrelated read snapshot changes its record count
+/// without changing this operation's logical work.
+fn tolerate_durable_bytes(counts: &CensusCounts, expected: &str) -> Option<String> {
     let pinned = |name: &str| {
         expected
             .split(' ')
@@ -767,13 +665,6 @@ fn tolerate_durable_bytes(provider: &str, counts: &CensusCounts, expected: &str)
     let close = |measured: u64, pinned: u64| measured.abs_diff(pinned) <= (pinned / 100).max(64);
     let mut pinned_counts = counts.clone();
     let durable = &mut pinned_counts.durable;
-    if provider == "postgres" {
-        let records = pinned("wal_rec")?;
-        if durable.wal_records > records {
-            return None;
-        }
-        durable.wal_records = records;
-    }
     for (name, value) in [
         ("log_b", &mut durable.log_bytes),
         ("batch_b", &mut durable.write_batch_bytes),
@@ -842,7 +733,32 @@ async fn given_warm_table_when_each_dynamo_operation_runs_then_wave_census_match
                 "source range is protected: {counts}"
             );
         }
+        #[cfg(feature = "rocksdb")]
+        if provider == "rocksdb" {
+            // Generated history and stream IDs change the JSON byte lengths.
+            // The batch contains the build record twice, progress once, and
+            // 180 bytes of fixed keys, projection and RocksDB framing.
+            let (build, progress) = store.native_gsi_build_sizes.as_ref().unwrap()()
+                .await
+                .unwrap();
+            assert!(
+                (500..=575).contains(&build),
+                "GSI build record size: {build}"
+            );
+            assert!(
+                (400..=500).contains(&progress),
+                "GSI progress record size: {progress}"
+            );
+            assert_eq!(
+                counts.durable.write_batch_bytes,
+                (180 + 2 * build + progress) as u64
+            );
+        }
         actual.push(("gsi1_build/BackfillPage".to_owned(), counts));
+    }
+    // Keep measured work visible even if a later data audit fails.
+    for (case, counts) in &actual {
+        println!("N9_CENSUS_ROW provider={provider} case={case} {counts}");
     }
     // All primary, index and stream audits follow the last measured window.
     audit_census_data(&store).await;
@@ -856,21 +772,26 @@ async fn given_warm_table_when_each_dynamo_operation_runs_then_wave_census_match
     let actual = actual
         .into_iter()
         .map(|(case, counts)| {
-            println!("N9_CENSUS_ROW provider={provider} case={case} {counts}");
             let mut counts = CensusCounts {
                 cold_prepares: 0,
                 ..counts
             };
             if provider == "postgres" {
+                counts.durable.wal_records = 0;
                 counts.durable.wal_bytes = 0;
                 counts.durable.wal_full_pages = 0;
+            }
+            if provider == "rocksdb" && case == "gsi1_build/BackfillPage" {
+                // This value is checked exactly against the two persisted
+                // records above.
+                counts.durable.write_batch_bytes = 0;
             }
             let measured = counts.to_string();
             let row = expected
                 .iter()
                 .find(|(expected_case, _)| *expected_case == case)
                 .filter(|(_, pinned)| *pinned != measured)
-                .and_then(|(_, pinned)| tolerate_durable_bytes(&provider, &counts, pinned))
+                .and_then(|(_, pinned)| tolerate_durable_bytes(&counts, pinned))
                 .unwrap_or(measured);
             (case, row)
         })
@@ -1158,27 +1079,40 @@ async fn given_active_gsi_when_query_and_sequence_run_then_native_reads_are_coun
         let query = json!({"TableName": table, "IndexName": "by_g",
             "KeyConditionExpression": "g = :g", "ExpressionAttributeValues": {":g": {"S": "g_seed"}},
             "Limit": 2, "ReturnConsumedCapacity": "INDEXES"});
-        for sequence in [false, true] {
-            let mut expected = None;
-            for run in 0..2 {
-                census.reset();
-                let result = if sequence {
-                    serde_json::to_value(store.operations.read_sequence(request(json!({
-                        "Nodes": [{"Name": "page", "Operation": {"Query": query}}], "Outputs": ["page"]
-                    }))).await.unwrap()).unwrap()
-                } else {
-                    serde_json::to_value(store.operations.query(request::<QueryRequest>(query.clone())).await.unwrap()).unwrap()
-                };
-                if let Some(expected) = &expected { assert_eq!(&result, expected); }
-                else { expected = Some(result.clone()); }
-                if run == 1 {
-                    let counts = census.snapshot();
-                    assert_eq!(counts.begins, 1, "one customer attempt: {counts}");
-                    assert_eq!(counts.rows_written, 0);
-                    println!("N7_GSI_READ provider={} sequence={sequence} {counts} result={result}", TestStore::selected_backend());
-                }
-            }
-        }
+        let check_reads = |sequence| {
+            let counts = census.snapshot();
+            assert_eq!(counts.begins, 1, "one customer attempt: {counts}");
+            assert_eq!(counts.rows_written, 0);
+            println!("N7_GSI_READ provider={} sequence={sequence} {counts}", TestStore::selected_backend());
+        };
+        let sequence = serde_json::from_value::<storage_types::ReadSequenceRequest>(json!({
+            "Nodes": [{"Name": "page", "Operation": {"Query": query}}], "Outputs": ["page"]
+        })).expect("valid census request");
+        let query = request::<QueryRequest>(query);
+        let cold = store.operations.query(query.clone()).await.unwrap();
+        census.reset();
+        let warm = store.operations.query(query).await.unwrap();
+        check_reads(false);
+        assert_eq!(warm.count, 2);
+        assert_eq!(json!(cold), json!(warm));
+
+        let cold = store.operations.read_sequence(sequence.clone()).await.unwrap();
+        census.reset();
+        let warm = store.operations.read_sequence(sequence.clone()).await.unwrap();
+        check_reads(true);
+
+        // Tokens carry an issue time. Compare what each resumes, outside the measured read.
+        let pages = async |mut first: storage_types::ReadSequenceResponse| {
+            let mut next = sequence.clone();
+            next.next_sequence_token = first.next_sequence_token.take();
+            assert!(next.next_sequence_token.is_some());
+            let last = store.operations.read_sequence(next).await.unwrap();
+            assert_eq!(first.nodes[0].invocations[0].result.item_count(), 2);
+            assert_eq!(last.nodes[0].invocations[0].result.item_count(), 1);
+            assert!(last.next_sequence_token.is_none());
+            json!([first, last])
+        };
+        assert_eq!(pages(cold).await, pages(warm).await);
     }).catch_unwind().await;
     store.finish().await;
     if let Err(panic) = outcome {
@@ -1310,10 +1244,10 @@ async fn given_unfinished_gsi_when_filling_or_building_then_query_rejects_before
         store.operations.update_table(request(json!({"TableName": table,
             "AttributeDefinitions": [{"AttributeName": "g", "AttributeType": "S"}],
             "GlobalSecondaryIndexUpdates": [{"Create": index}]}))).await.unwrap();
-        assert_eq!((store.catalog_gsi_phase)(table.clone()).await.unwrap(), storage_types::GsiPhase::Filling);
+        assert_eq!((store.catalog_gsi_phase)(table.clone()).await.unwrap(), storage_types::GsiPhase::Allocating);
         let query = || request::<QueryRequest>(json!({"TableName": table, "IndexName": "by_g",
             "KeyConditionExpression": "g = :g", "ExpressionAttributeValues": {":g": {"S": "g_seed"}}}));
-        for phase in [storage_types::GsiPhase::Filling, storage_types::GsiPhase::Building] {
+        for phase in [storage_types::GsiPhase::Allocating, storage_types::GsiPhase::Building] {
             let mut reached = false;
             for _ in 0..16 {
                 let current = (store.catalog_gsi_phase)(table.clone()).await.unwrap();
@@ -2022,7 +1956,7 @@ async fn given_warm_bulk_write_observations_when_public_mutations_run_then_two_w
                             {"DeleteRequest": {"Key": {"pk": {"S": "b"}}}}
                         ]}}))).await.unwrap()).unwrap()
                     } else {
-                        serde_json::to_value(store.operations.transact_write_items(request::<TransactWriteItemsRequest>(transaction.clone())).await.unwrap()).unwrap()
+                        serde_json::to_value(store.operations.transact_write_items(serde_json::from_value::<TransactWriteItemsRequest>(transaction.clone()).unwrap()).await.unwrap()).unwrap()
                     };
                     let counts = census.snapshot();
                     assert_eq!(response, if operation == "batch" { json!({"UnprocessedItems": {}}) } else { json!({}) });
@@ -2032,7 +1966,7 @@ async fn given_warm_bulk_write_observations_when_public_mutations_run_then_two_w
                         assert_eq!(actual, expected);
                     }
                     if operation == "transact" {
-                        let replay = serde_json::to_value(store.operations.transact_write_items(request::<TransactWriteItemsRequest>(transaction)).await.unwrap()).unwrap();
+                        let replay = serde_json::to_value(store.operations.transact_write_items(serde_json::from_value::<TransactWriteItemsRequest>(transaction).unwrap()).await.unwrap()).unwrap();
                         assert_eq!(replay, response);
                     }
                     if run == 1 {

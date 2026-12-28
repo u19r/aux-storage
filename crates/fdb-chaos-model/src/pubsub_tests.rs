@@ -19,6 +19,8 @@ fn make_intent(attempt: &PublishAttempt) -> PublishIntentAudit {
         message_id: attempt.message_id.clone(),
         message_body: attempt.message_body.clone(),
         subscription_arns: attempt.subscription_arns.clone(),
+        pending_subscription_arns: attempt.subscription_arns.clone(),
+        cursor_after: 0,
     }
 }
 
@@ -187,7 +189,7 @@ fn given_unknown_attempt_when_duplicate_delivery_exists_then_rejects() {
 }
 
 #[test]
-fn given_unknown_attempt_when_intent_and_deliveries_coexist_then_rejects() {
+fn given_unconsumed_audience_when_deliveries_overlap_pending_members_then_rejects() {
     let attempt = make_attempt(PublishOutcome::Unknown);
     let intents = [make_intent(&attempt)];
     let deliveries = make_deliveries(&attempt);
@@ -602,4 +604,57 @@ fn given_drained_publication_when_effects_audited_then_one_copy_for_delivered_su
     );
     let rejected = make_attempt(PublishOutcome::Rejected);
     assert!(check_terminal_effects(&[rejected], &[], &[], &delivered, &one).is_err());
+}
+
+#[test]
+fn given_partial_materialization_when_pending_and_deliveries_partition_audience_then_accepts() {
+    let attempt = make_attempt(PublishOutcome::Acknowledged);
+    let mut intent = make_intent(&attempt);
+    intent.pending_subscription_arns = vec![attempt.subscription_arns[1].clone()];
+    let deliveries = make_deliveries(&attempt);
+    assert!(
+        check_publish_attempts(
+            std::slice::from_ref(&attempt),
+            std::slice::from_ref(&intent),
+            &deliveries[..1],
+            PublishAuditPhase::Accepted,
+        )
+        .is_ok()
+    );
+    for records in [&deliveries[..0], &deliveries[1..], &deliveries[..]] {
+        assert!(
+            check_publish_attempts(
+                std::slice::from_ref(&attempt),
+                std::slice::from_ref(&intent),
+                records,
+                PublishAuditPhase::Accepted,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn given_pending_audience_when_corrupt_or_consumed_then_rejects() {
+    let attempt = make_attempt(PublishOutcome::Acknowledged);
+    for pending in [
+        vec![],
+        vec!["unknown".into()],
+        vec![
+            attempt.subscription_arns[0].clone(),
+            attempt.subscription_arns[0].clone(),
+        ],
+    ] {
+        let mut intent = make_intent(&attempt);
+        intent.pending_subscription_arns = pending;
+        assert!(
+            check_publish_attempts(
+                std::slice::from_ref(&attempt),
+                &[intent],
+                &[],
+                PublishAuditPhase::Accepted,
+            )
+            .is_err()
+        );
+    }
 }

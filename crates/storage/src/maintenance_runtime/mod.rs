@@ -9,7 +9,7 @@ pub(crate) use runtime::{MaintenanceDriver, MaintenanceRuntime, SeededMaintenanc
         feature = "sqlite",
         feature = "turso",
         feature = "rocksdb",
-        feature = "postgres",
+        all(feature = "postgres", feature = "test-support"),
         feature = "foundationdb"
     )
 ))]

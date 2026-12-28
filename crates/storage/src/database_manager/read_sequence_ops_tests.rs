@@ -40,6 +40,11 @@ async fn seed_database(db: &DatabaseManager) {
     )
     .await
     .expect("row");
+
+    // Table lifecycle jobs share the admission controller even with optional
+    // maintenance disabled. Join them before measuring the test's reads.
+    db.stop_database_jobs_for_test().await.unwrap();
+    assert_eq!(db.default_admission_controller().snapshot().in_flight, 0);
 }
 
 fn build_request() -> ReadSequenceRequest {
@@ -64,7 +69,6 @@ fn build_request() -> ReadSequenceRequest {
 #[tokio::test]
 async fn given_transactional_graph_when_manager_reads_then_order_and_absence_are_preserved() {
     let db = create_database().await;
-    let before = db.default_admission_controller().snapshot();
     let response = db.read_sequence(build_request()).await.expect("graph");
     assert_eq!(
         response.read_consistency,
@@ -90,8 +94,8 @@ async fn given_transactional_graph_when_manager_reads_then_order_and_absence_are
     );
     assert_eq!(response.nodes[1].invocations[0].result.item_count(), 0);
     let after = db.default_admission_controller().snapshot();
-    assert_eq!(after.in_flight, before.in_flight);
-    assert_eq!(after.queue_depth, before.queue_depth);
+    assert_eq!(after.in_flight, 0);
+    assert_eq!(after.queue_depth, 0);
 }
 
 #[tokio::test]
@@ -150,6 +154,7 @@ async fn given_native_storage_when_public_read_apis_run_then_transaction_and_seq
                 .read_sequence(build_request())
                 .await
                 .expect("native read graph");
+            assert_eq!(db.default_admission_controller().snapshot().in_flight, 0);
             let atomic = db
                 .transact_get_items(storage_types::TransactGetItemsRequest {
                     transact_items: ["present", "absent"]
@@ -323,5 +328,25 @@ fn assert_equal_generations(rows: impl Iterator<Item = Option<storage_types::Wir
     assert_eq!(
         generations[0], generations[1],
         "one response cannot mix committed generations"
+    );
+}
+
+#[tokio::test]
+async fn given_a_read_sequence_when_only_one_node_returns_an_item_then_only_it_contributes_bytes() {
+    let db = create_database().await;
+    let snapshot = metrics_facade::begin_request_cost_collection(None, || async {
+        let response = db.read_sequence(build_request()).await.unwrap();
+        assert_eq!(response.nodes.len(), 2);
+        metrics_facade::finish_request_cost_collection(None, 0.0, None).await
+    })
+    .await;
+    assert_eq!(snapshot.db_calls, 1);
+    assert_eq!(snapshot.db_read_ops, 1);
+    assert!(snapshot.db_read_bytes > 0);
+    assert_eq!(snapshot.db_write_ops, 0);
+    assert_eq!(snapshot.storage_breakdown.entries.len(), 1);
+    assert_eq!(
+        snapshot.storage_breakdown.entries[0].ddb_op,
+        "read_sequence"
     );
 }

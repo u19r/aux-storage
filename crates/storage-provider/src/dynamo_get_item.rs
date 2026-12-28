@@ -11,6 +11,7 @@ use storage_types::{
 use crate::{
     BoundRangeReadPage, BoundRangeReadPlan, CachePublication, CatalogAttempt, CatalogStamp,
     GsiReadinessSnapshot, RangeReadItem, RangeReadPage, TableMetadataCache,
+    dynamo_pipelined_authority::{begin_pipelined_authority, observe_catalog_authority},
     read_range_observation_default,
 };
 
@@ -33,11 +34,32 @@ pub struct ReadObservationResult<T> {
     pub result: StorageResult<T>,
 }
 
+/// A hint bound to candidate table incarnations. The normal Get still
+/// resolves its table and constructs the only key allowed to match.
+pub struct MappedQueryGet {
+    pub source_history_id: storage_types::TableHistoryId,
+    pub target_history_id: storage_types::TableHistoryId,
+    pub index_name: Option<IndexName>,
+    pub indexer: u8,
+    pub sort: Option<String>,
+    /// A second direct Get in the same partition, at a distinct fixed sort.
+    pub sibling_sort: Option<String>,
+}
+
 /// Only physical point lookup belongs to the SQL or KV family.
 ///
 /// The family lowerer checks index publication and reads a bounded physical
 /// page. It does not parse Dynamo expressions or shape the API response.
 pub trait ItemReadAttempt: CatalogAttempt {
+    /// Whether every committed primary write is visible in its active indexes
+    /// at this attempt's snapshot.
+    fn has_immediate_gsi_consistency(&self) -> bool;
+
+    /// Supplies an optional physical read plan without performing I/O.
+    fn map_query_get(&mut self, _plan: Option<MappedQueryGet>) -> StorageResult<()> {
+        Ok(())
+    }
+
     /// Last physical read of a complete operation. KV settles with its caller.
     fn finish_primary_read(
         &mut self,
@@ -80,6 +102,19 @@ pub trait ItemReadAttempt: CatalogAttempt {
         }
     }
 
+    /// Bit i covers the i-th partition, up to the inclusive sort bound. A
+    /// backend without a bounded physical lookup returns None. It must never
+    /// report a missing partition based on an incomplete observation.
+    fn find_index_partitions(
+        &mut self,
+        _table: &BoundTableInfo,
+        _index: &storage_types::GlobalSecondaryIndex,
+        _partitions: &[String],
+        _upper: Option<&str>,
+    ) -> impl Future<Output = StorageResult<Option<u64>>> + Send {
+        std::future::ready(Ok(None))
+    }
+
     /// Observe actual authority and read only the matching candidate. A missing
     /// range represents a provisional binding error, never a synthetic target.
     fn read_range_observation(
@@ -90,6 +125,16 @@ pub trait ItemReadAttempt: CatalogAttempt {
         Output = StorageResult<crate::ReadObservationResult<Option<RangeReadPage<RangeReadItem>>>>,
     > + Send {
         read_range_observation_default(self, candidate, range)
+    }
+
+    /// Native stores with independent logical lengths can skip reading images.
+    fn read_statistics_page(
+        &mut self,
+        table: &BoundTableInfo,
+        bound: &BoundRangeReadPlan<'_>,
+        page: &BoundRangeReadPage<'_>,
+    ) -> impl Future<Output = StorageResult<crate::table_statistics::StatisticsPage>> + Send {
+        crate::table_statistics::read_image_sizes(self, table, bound, page)
     }
 
     fn read_range_page(
@@ -228,77 +273,26 @@ pub async fn finish_primary_read_default<A: ItemReadAttempt + ?Sized>(
     batch: PrimaryReadBatch<'_>,
 ) -> StorageResult<ReadObservationResult<Exact<Option<WireItem>>>> {
     batch.check_pairs()?;
-    if crate::dynamo_pipelined_authority::begin_pipelined_authority(
+    let candidates = batch
+        .tables
+        .iter()
+        .map(|candidate| (&candidate.table.info.table_name, Some(*candidate)));
+    let initial = if begin_pipelined_authority(
         attempt,
         batch
             .tables
             .iter()
             .map(|candidate| candidate.catalog_version),
     )? {
-        let items = attempt.read_primary_pairs(batch.reads).await;
-        let authority = crate::dynamo_pipelined_authority::finish_pipelined_authority(
-            attempt,
-            batch
-                .tables
-                .iter()
-                .map(|candidate| (&candidate.table.info.table_name, Some(*candidate))),
-            items.is_ok(),
-        )
-        .await?;
-        return Ok(match authority {
-            crate::dynamo_pipelined_authority::PipelinedAuthority::Observed {
-                version,
-                stamps,
-                confirmed,
-            } => ReadObservationResult {
-                catalog_version: version,
-                stamps: Some(stamps),
-                result: if confirmed {
-                    items
-                } else {
-                    Err(StorageError::internal("unconfirmed point-read authority"))
-                },
-            },
-            crate::dynamo_pipelined_authority::PipelinedAuthority::ReadAgain {
-                version,
-                stamps,
-            } => ReadObservationResult {
-                catalog_version: version,
-                stamps: Some(stamps),
-                result: attempt.read_primary_pairs(batch.reads).await,
-            },
-            crate::dynamo_pipelined_authority::PipelinedAuthority::Failed => {
-                ReadObservationResult {
-                    catalog_version: None,
-                    stamps: None,
-                    result: items,
-                }
-            }
-        });
-    }
-    let version = attempt.read_catalog_version().await?;
-    let stamps = crate::dynamo_catalog::observe_catalog_stamps(
-        attempt,
-        batch
-            .tables
-            .iter()
-            .map(|candidate| (&candidate.table.info.table_name, Some(*candidate))),
-        version,
-    )
-    .await?;
-    let items = if batch
-        .tables
-        .iter()
-        .zip(&stamps)
-        .all(|(candidate, stamp)| Some(candidate.stamp) == *stamp)
-    {
-        attempt.read_primary_pairs(batch.reads).await
+        Some(attempt.read_primary_pairs(batch.reads).await)
     } else {
-        Err(StorageError::internal("unconfirmed point-read authority"))
+        None
     };
-    Ok(ReadObservationResult {
-        catalog_version: version,
-        stamps: Some(stamps),
-        result: items,
-    })
+    let observation = observe_catalog_authority(attempt, candidates, initial).await?;
+    Ok(observation
+        .read(
+            || attempt.read_primary_pairs(batch.reads),
+            || Err(StorageError::internal("unconfirmed point-read authority")),
+        )
+        .await)
 }

@@ -14,8 +14,9 @@ use super::{
 };
 use crate::constants::{GSI_PROJECTION_KEY_PREFIX_BYTES, PRIMARY_ITEM_KEY_PREFIX_BYTES};
 
-#[test]
-fn given_a_verified_gsi_image_when_physical_leaf_changes_then_complete_key_is_rejected() {
+pub(crate) fn indexed_table(
+    projection: ProjectionType,
+) -> (storage_types::BoundTableInfo, GlobalSecondaryIndex) {
     let mut table = table();
     let info = Arc::make_mut(&mut table.info);
     info.attribute_definitions.push(AttributeDefinition {
@@ -29,7 +30,7 @@ fn given_a_verified_gsi_image_when_physical_leaf_changes_then_complete_key_is_re
             key_type: KeyType::Hash,
         }],
         projection: Projection {
-            projection_type: Some(ProjectionType::All),
+            projection_type: Some(projection),
             non_key_attributes: None,
         },
     };
@@ -43,6 +44,12 @@ fn given_a_verified_gsi_image_when_physical_leaf_changes_then_complete_key_is_re
             storage_types::GsiPhase::Active,
         )
         .unwrap();
+    (table, index)
+}
+
+#[test]
+fn given_a_verified_gsi_image_when_physical_leaf_changes_then_complete_key_is_rejected() {
+    let (table, index) = indexed_table(ProjectionType::All);
     let plan = RangeReadPlan::try_from_scan(ScanTableRequest {
         table_name: table.table_name.clone(),
         index_name: Some(index.index_name.clone()),
@@ -73,9 +80,10 @@ fn given_a_verified_gsi_image_when_physical_leaf_changes_then_complete_key_is_re
     .unwrap();
     let physical = physical_item_key(&table, &bound, &key).unwrap();
     let content = || {
-        RangeContent::Projection(Box::new(crate::gsi::DecodedProjection {
-            image: image.clone(),
-        }))
+        RangeContent::Projection(storage_types::StoredWireItem {
+            item: image.clone(),
+            indexers: Vec::new(),
+        })
     };
     assert!(
         input

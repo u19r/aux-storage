@@ -28,12 +28,38 @@ pub(super) struct RouteResponse {
 }
 
 impl RouteResponse {
+    pub(super) fn assert_json_error(&self, error_type: &str) {
+        assert_eq!(self.status, StatusCode::BAD_REQUEST, "{}", self.body);
+        assert_eq!(self.json()["__type"], error_type, "{}", self.body);
+    }
+
+    pub(super) fn assert_query_error(&self, code: &str, message: &str) {
+        assert_eq!(self.status, StatusCode::BAD_REQUEST, "{}", self.body);
+        assert_eq!(self.header("content-type"), Some("text/xml; charset=utf-8"));
+        assert_eq!(
+            self.xml("ErrorResponse/Error/Type").as_deref(),
+            Some("Sender")
+        );
+        assert_eq!(self.xml("ErrorResponse/Error/Code").as_deref(), Some(code));
+        assert_eq!(
+            self.xml("ErrorResponse/Error/Message").as_deref(),
+            Some(message)
+        );
+        let request_id = self.xml("ErrorResponse/RequestId").expect("XML request ID");
+        assert!(!request_id.is_empty());
+        assert_eq!(self.header("x-amzn-requestid"), Some(request_id.as_str()));
+        assert_eq!(
+            self.header("x-amzn-query-error"),
+            Some(format!("{code};Sender").as_str())
+        );
+    }
+
     pub(super) fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|value| value.to_str().ok())
     }
 
     pub(super) fn json(&self) -> serde_json::Value {
-        serde_json::from_str(&self.body).unwrap_or(serde_json::Value::Null)
+        serde_json::from_str(&self.body).expect("JSON response body")
     }
 
     /// The text of every element at `path`, such as `ErrorResponse/Error/Code`.
@@ -102,43 +128,58 @@ impl QueueRoute {
     }
 
     pub(super) async fn start_with_base(base_url: &str) -> Self {
-        let database = Arc::new(DatabaseManager::new_for_test().await.unwrap());
-        let manager = Arc::new(
-            queue::QueueManager::new(
-                database
-                    .messaging_store(storage::messaging::MessagingLane::Customer)
-                    .map(|store| store.queue)
-                    .unwrap(),
-            )
-            .with_endpoint(queue::QueueEndpoint {
-                public_base_url: base_url.to_owned(),
-            }),
-        );
-        let state = Arc::new(AppState::new(database).with_messaging(Some(manager), None));
         Self {
-            app: server_router(state, false),
+            app: server_router(Arc::new(create_state(base_url).await), false),
         }
     }
 
     /// A router whose ingress ceiling refuses every request.
     pub(super) async fn start_without_ingress() -> Self {
-        let database = Arc::new(DatabaseManager::new_for_test().await.unwrap());
-        let manager = Arc::new(
-            queue::QueueManager::new(
-                database
-                    .messaging_store(storage::messaging::MessagingLane::Customer)
-                    .map(|store| store.queue)
-                    .unwrap(),
-            )
-            .with_endpoint(queue::QueueEndpoint {
-                public_base_url: QUEUE_BASE_URL.to_owned(),
-            }),
-        );
-        let state = AppState::new(database).with_messaging(Some(manager), None);
+        let state = create_state(QUEUE_BASE_URL).await;
         state.ingress_semaphore.close();
         Self {
             app: server_router(Arc::new(state), false),
         }
+    }
+
+    pub(super) async fn create_queue(&self, name: &str, attributes: serde_json::Value) -> String {
+        self.post_json_ok(
+            "CreateQueue",
+            &serde_json::json!({
+                "QueueName": name, "Attributes": attributes
+            }),
+        )
+        .await["QueueUrl"]
+            .as_str()
+            .expect("QueueUrl string")
+            .to_owned()
+    }
+
+    /// A successful JSON operation must have a parseable response and a request
+    /// ID.
+    pub(super) async fn post_json_ok(
+        &self,
+        action: &str,
+        body: &serde_json::Value,
+    ) -> serde_json::Value {
+        let response = self.post_json(action, body).await;
+        assert_eq!(
+            response.status,
+            StatusCode::OK,
+            "{action}: {}",
+            response.body
+        );
+        assert_eq!(
+            response.header("content-type"),
+            Some("application/x-amz-json-1.0")
+        );
+        assert!(
+            !response
+                .header("x-amzn-requestid")
+                .expect("request ID header")
+                .is_empty()
+        );
+        response.json()
     }
 
     /// Serves the router on a loopback port; returns the queue endpoint URL.
@@ -204,4 +245,20 @@ async fn read_response(response: Response<Body>) -> RouteResponse {
         headers,
         body: String::from_utf8(bytes.to_vec()).unwrap(),
     }
+}
+
+async fn create_state(base_url: &str) -> AppState {
+    let database = Arc::new(DatabaseManager::new_for_test().await.unwrap());
+    let manager = Arc::new(
+        queue::QueueManager::new(
+            database
+                .messaging_store(storage::messaging::MessagingLane::Customer)
+                .map(|store| store.queue)
+                .unwrap(),
+        )
+        .with_endpoint(queue::QueueEndpoint {
+            public_base_url: base_url.to_owned(),
+        }),
+    );
+    AppState::new(database).with_messaging(Some(manager), None)
 }

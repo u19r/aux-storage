@@ -68,6 +68,21 @@ impl MaintenanceDriver {
 }
 
 impl MaintenanceRuntime {
+    pub(crate) fn try_new_table_lifecycle(
+        destination_namespace: &str,
+        job_store: ScheduledJobStore,
+        operations: Arc<dyn storage_provider::MaintenanceOperations>,
+        intervals: DatabaseJobIntervals,
+    ) -> StorageResult<Self> {
+        let namespace = Self::namespace(&format!("table-lifecycle:{destination_namespace}"))?;
+        let catalog = MaintenanceJobCatalog::try_new_table_lifecycle(
+            operations,
+            intervals,
+            Self::wall_now(),
+        )?;
+        Self::build_runtime(namespace, job_store, catalog, None, Duration::ZERO)
+    }
+
     pub(crate) fn try_new(
         destination_namespace: &str,
         job_store: ScheduledJobStore,
@@ -76,14 +91,36 @@ impl MaintenanceRuntime {
         regional: Option<RegionalPairHandler>,
     ) -> StorageResult<Self> {
         let namespace = Self::namespace(destination_namespace)?;
+        let regional_lease = regional
+            .as_ref()
+            .map_or(Duration::ZERO, RegionalPairHandler::lease);
         let (catalog, pair_job_handle) =
             MaintenanceJobCatalog::try_new(repositories, intervals, Self::wall_now(), regional)?;
+        Self::build_runtime(
+            namespace,
+            job_store,
+            catalog,
+            pair_job_handle,
+            regional_lease,
+        )
+    }
+
+    fn build_runtime(
+        namespace: Namespace,
+        job_store: ScheduledJobStore,
+        catalog: scheduled_bg_jobs::JobCatalog,
+        pair_job_handle: Option<scheduled_bg_jobs::JobHandle<crate::regional::PairJobPayload>>,
+        regional_lease: Duration,
+    ) -> StorageResult<Self> {
         let seed_retries = catalog
             .manifest()
             .map_or(0, |manifest| manifest.seed_ids().len());
         let owner = OwnerId::generate()
             .map_err(|_| StorageError::internal("maintenance owner generation failed"))?;
-        let budget = Self::drive_profile(job_store.capabilities().max_transaction_duration())?;
+        let budget = Self::drive_profile(
+            job_store.capabilities().max_transaction_duration(),
+            regional_lease,
+        )?;
         let runtime = Arc::new(
             if job_store.capabilities().is_distributed() {
                 JobRuntime::distributed(job_store, catalog, budget, namespace, owner)
@@ -109,7 +146,13 @@ impl MaintenanceRuntime {
                 }
                 Err(
                     scheduled_bg_jobs::JobSystemError::UnknownCommit
-                    | scheduled_bg_jobs::JobSystemError::CatalogConflict,
+                    | scheduled_bg_jobs::JobSystemError::CatalogConflict
+                    // A node that starts at the same time settled this node's
+                    // journal command first.
+                    | scheduled_bg_jobs::JobSystemError::StoreContract(
+                        scheduled_bg_jobs::store::StoreContractError::RetiredCommit
+                        | scheduled_bg_jobs::store::StoreContractError::CommitOwnershipLost,
+                    ),
                 ) if self.seed_retries > 0 => {
                     // Stable seed identities let the scheduler resolve the
                     // prior result from fresh observations without taking over
@@ -147,16 +190,22 @@ impl MaintenanceRuntime {
             .map_err(|_| StorageError::validation("invalid maintenance namespace"))
     }
 
-    fn drive_profile(store_duration: Duration) -> StorageResult<DriveBudget> {
+    fn drive_profile(
+        store_duration: Duration,
+        regional_lease: Duration,
+    ) -> StorageResult<DriveBudget> {
+        let stop_claiming_after = Duration::from_millis(MAINTENANCE_DRIVER_STOP_WINDOW_MS)
+            .max(store_duration.saturating_mul(2));
         DriveBudget::try_from(DriveBudgetInput {
             queues: QueueSelection::all(),
             max_claims: MAINTENANCE_DRIVER_CLAIMS,
             max_concurrency: MAINTENANCE_DRIVER_CONCURRENCY,
             max_store_operations: MAINTENANCE_DRIVER_MAX_STORE_OPERATIONS,
-            stop_claiming_after: Duration::from_millis(MAINTENANCE_DRIVER_STOP_WINDOW_MS)
-                .max(store_duration.saturating_mul(2)),
+            stop_claiming_after,
             finish_after: Duration::from_millis(MAINTENANCE_DRIVER_FINISH_WINDOW_MS)
-                .max(store_duration.saturating_mul(4)),
+                .max(store_duration.saturating_mul(4))
+                // Late claims need the full regional turn lease.
+                .max(stop_claiming_after.saturating_add(regional_lease)),
         })
         .map_err(|_| StorageError::validation("invalid maintenance drive profile"))
     }

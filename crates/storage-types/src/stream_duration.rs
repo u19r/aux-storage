@@ -83,6 +83,7 @@ impl fmt::Display for StreamRetentionDurationError {
 
 impl std::error::Error for StreamRetentionDurationError {}
 
+#[cfg(feature = "openapi")]
 impl utoipa::PartialSchema for StreamRetentionDuration {
     fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
         use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Type};
@@ -103,6 +104,7 @@ impl utoipa::PartialSchema for StreamRetentionDuration {
     }
 }
 
+#[cfg(feature = "openapi")]
 impl utoipa::ToSchema for StreamRetentionDuration {}
 
 impl Serialize for StreamRetentionDuration {

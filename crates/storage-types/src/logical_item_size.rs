@@ -33,6 +33,11 @@ impl LogicalItemSize {
         Self::from_checked_size_with(size, UPDATE_ITEM_TOO_LARGE_MESSAGE)
     }
 
+    /// Reject oversized update operands before the stored item is read.
+    pub fn validate_update_bytes(bytes: u64) -> StorageResult<()> {
+        Self::from_checked_size_with(bytes, UPDATE_ITEM_TOO_LARGE_MESSAGE).map(|_| ())
+    }
+
     pub(crate) fn try_from_entries_with_field<'a>(
         entries: impl IntoIterator<Item = (&'a str, &'a AttributeValue)>,
         field: &str,
@@ -79,11 +84,11 @@ impl LogicalItemSize {
         field: &str,
         excluded_names: &[&str],
     ) -> StorageResult<u64> {
-        crate::wire_item::write::inspect_write_attributes::<false>(bytes, field, excluded_names)
-            .map(|(size, _)| size)
-            .map_err(|error| {
+        crate::wire_item::stored_item_size(bytes, field, excluded_names, &[], &mut []).map_err(
+            |error| {
                 StorageError::internal(&format!("decode wire item logical size failed: {error}"))
-            })
+            },
+        )
     }
 
     fn from_checked_size(size: u64) -> StorageResult<Self> {
@@ -133,7 +138,7 @@ impl From<LogicalItemSize> for i64 {
     }
 }
 
-fn attribute_value_size(value: &AttributeValue) -> StorageResult<u64> {
+pub(crate) fn attribute_value_size(value: &AttributeValue) -> StorageResult<u64> {
     match value {
         AttributeValue::S(value) => checked_len(value.len()),
         AttributeValue::N(value) => checked_len(dynamodb_number_size(value)),
@@ -166,9 +171,8 @@ fn attribute_value_size(value: &AttributeValue) -> StorageResult<u64> {
 
 // Attribute values have already passed recursive Base64 validation. Count
 // the decoded bytes from data characters, including unpadded final groups.
-fn binary_size(value: &str) -> StorageResult<u64> {
-    let digits = value.trim_end_matches('=').len();
-    checked_len(digits / 4 * 3 + digits % 4 * 3 / 4)
+pub(crate) fn binary_size(value: &str) -> StorageResult<u64> {
+    checked_len(crate::dynamodb_binary::decoded_binary_len(value))
 }
 
 fn checked_len(value: usize) -> StorageResult<u64> {

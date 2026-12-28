@@ -86,6 +86,7 @@ async fn given_two_runners_when_200_deliveries_drain_then_each_message_arrives_o
         let manager = if index % 2 == 0 { &first } else { &second };
         manager
             .publish(PublishRequest {
+                message_group_id: None,
                 topic_arn: topic.topic_arn.clone(),
                 message: format!("m-{index}"),
                 subject: None,

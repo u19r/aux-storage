@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures::{StreamExt as _, future::BoxFuture};
-use queue_provider::{QueueWakeBoard, QueueWakeSlot, QueueWakeTasks};
+use queue_provider::{WakeBoard, WakeSlot, WakeTasks};
 use storage_types::{AttemptDeadlines, StorageResult};
 use tokio_postgres::{
     Config, Socket,
@@ -13,8 +13,8 @@ use tokio_postgres::{
 const QUEUE_WAKE_CHANNEL: &str = "aux_queue_wake";
 /// Coalesces the committed slots of this node into one NOTIFY.
 const QUEUE_WAKE_NOTIFY_SPACING: Duration = Duration::from_millis(10);
-/// Bound on a NOTIFY lost between a sender's commit and its notifier.
-const QUEUE_WAKE_FALLBACK: Duration = Duration::from_secs(10);
+/// Reset reconnect delay after this much uninterrupted listening.
+const QUEUE_WAKE_STABLE_SESSION: Duration = Duration::from_secs(10);
 const QUEUE_WAKE_MIN_BACKOFF: Duration = Duration::from_millis(100);
 const QUEUE_WAKE_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -70,18 +70,18 @@ where
     })
 }
 
-pub(super) fn start(connect: WakeConnect) -> Option<QueueWakeTasks> {
+pub(super) fn start(connect: WakeConnect) -> Option<WakeTasks> {
     let handle = tokio::runtime::Handle::try_current().ok()?;
-    let board = QueueWakeBoard::feed(true);
+    let board = WakeBoard::notifications(storage_types::WakeFamily::Queue);
     let listener = handle.spawn(listen(Arc::clone(&board), Arc::clone(&connect)));
     let notifier = handle.spawn(notify(Arc::clone(&board), connect));
-    Some(QueueWakeTasks::new(
+    Some(WakeTasks::new(
         board,
         vec![listener.abort_handle(), notifier.abort_handle()],
     ))
 }
 
-async fn listen(board: Arc<QueueWakeBoard>, connect: WakeConnect) {
+async fn listen(board: Arc<WakeBoard>, connect: WakeConnect) {
     let mut backoff = QUEUE_WAKE_MIN_BACKOFF;
     while !board.is_closed() {
         // (A match guard cannot await: connect, then run LISTEN, as two steps.)
@@ -111,22 +111,17 @@ async fn listen(board: Arc<QueueWakeBoard>, connect: WakeConnect) {
             client: _client,
             mut notifications,
         } = session;
-        let mut fallback = tokio::time::interval_at(
-            tokio::time::Instant::now() + QUEUE_WAKE_FALLBACK,
-            QUEUE_WAKE_FALLBACK,
-        );
         loop {
             tokio::select! {
                 notification = notifications.recv() => match notification {
                     Some(notification) => for slot in parse_slots(notification.payload()) { board.advance(slot) },
                     None => break,
                 },
-                _ = fallback.tick() => board.advance_all(),
                 () = board.closed() => return,
             }
         }
         board.uncover_all();
-        if listened_at.elapsed() >= QUEUE_WAKE_FALLBACK {
+        if listened_at.elapsed() >= QUEUE_WAKE_STABLE_SESSION {
             backoff = QUEUE_WAKE_MIN_BACKOFF;
         } else {
             tracing::warn!("queue.wake.listen.ended");
@@ -137,14 +132,14 @@ async fn listen(board: Arc<QueueWakeBoard>, connect: WakeConnect) {
 }
 
 /// Slot numbers separated by commas; anything else is ignored (internal API).
-pub(super) fn parse_slots(payload: &str) -> impl Iterator<Item = QueueWakeSlot> + '_ {
+pub(super) fn parse_slots(payload: &str) -> impl Iterator<Item = WakeSlot> + '_ {
     payload
         .split(',')
         .filter_map(|part| part.parse::<u16>().ok())
-        .filter_map(QueueWakeSlot::from_index)
+        .filter_map(|index| WakeSlot::from_index(storage_types::WakeFamily::Queue, index))
 }
 
-pub(super) fn payload(slots: &[QueueWakeSlot]) -> String {
+pub(super) fn payload(slots: &[WakeSlot]) -> String {
     slots
         .iter()
         .map(|slot| slot.index().to_string())
@@ -152,7 +147,7 @@ pub(super) fn payload(slots: &[QueueWakeSlot]) -> String {
         .join(",")
 }
 
-async fn notify(board: Arc<QueueWakeBoard>, connect: WakeConnect) {
+async fn notify(board: Arc<WakeBoard>, connect: WakeConnect) {
     let mut session: Option<WakeSession> = None;
     let mut backoff = QUEUE_WAKE_MIN_BACKOFF;
     loop {

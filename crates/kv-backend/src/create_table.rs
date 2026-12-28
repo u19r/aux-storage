@@ -11,7 +11,7 @@ use storage_types::{
 
 use crate::{
     KvAttempt,
-    catalog::{KvCatalogAttempt, KvIndexKind, KvTableIdentity},
+    catalog::{KvCatalogAttempt, KvTableIdentity},
     gsi::register_gsi_builds,
     retention::write_stream_retention,
     stream_history::capture_high,
@@ -40,7 +40,7 @@ impl<A: KvAttempt> CreateTableAttempt for KvCatalogAttempt<'_, A> {
     }
 
     fn table_history_id(&self, identity: &Self::Identity) -> storage_types::TableHistoryId {
-        identity.table_id.into()
+        identity.history_id()
     }
 
     fn write_retention(
@@ -65,9 +65,7 @@ impl<A: KvAttempt> CreateTableAttempt for KvCatalogAttempt<'_, A> {
         let index = identity
             .indexes
             .iter()
-            .find(|candidate| {
-                candidate.index_name == *index && candidate.index_kind == KvIndexKind::UserGsi
-            })
+            .find(|candidate| candidate.index_name == *index && candidate.index_kind.is_user_gsi())
             .ok_or_else(|| StorageError::internal("KV GSI has no index identity"))?;
         Ok(TargetIncarnation::from(crate::gsi::index_incarnation(
             identity.table_id,

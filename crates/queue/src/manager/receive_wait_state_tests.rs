@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use queue_provider::{QueueWakeBoard, QueueWakeSlot};
+use queue_provider::{QueueSlot as _, WakeBoard, WakeSlot};
 use tokio::time::Instant;
 
 use super::receive_wait::{Observed, QueueWaitState, ReceiveWaiters};
@@ -11,10 +11,7 @@ use super::receive_wait::{Observed, QueueWaitState, ReceiveWaiters};
 const INTERVAL: Duration = Duration::from_secs(60);
 
 fn probe(next_due: Option<Instant>) -> Observed {
-    Observed::Probe {
-        next_due,
-        wait_time_seconds: 0,
-    }
+    Observed::Probe { next_due }
 }
 
 #[tokio::test(start_paused = true)]
@@ -52,7 +49,6 @@ async fn given_claims_when_recorded_then_reported_due_times_and_backoff_are_kept
             drained: true,
             next_due: Some(lease_end),
             backoff: Duration::from_millis(10),
-            wait_time_seconds: 0,
         },
     );
     let observation = state.current();
@@ -70,7 +66,6 @@ async fn given_claims_when_recorded_then_reported_due_times_and_backoff_are_kept
             drained: false,
             next_due: None,
             backoff: Duration::from_millis(10),
-            wait_time_seconds: 0,
         },
     );
     assert!(!state.current().is_due(Instant::now(), INTERVAL, None));
@@ -80,17 +75,22 @@ async fn given_claims_when_recorded_then_reported_due_times_and_backoff_are_kept
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_covered_observation_when_an_hour_passes_then_it_stays_fresh_until_the_slot_advances()
-{
-    let board = QueueWakeBoard::local();
-    let slot = QueueWakeSlot::of_queue("q");
+async fn given_covered_observation_when_one_second_passes_then_it_is_refreshed() {
+    let board = WakeBoard::local(storage_types::WakeFamily::Queue);
+    let slot = WakeSlot::of_queue("q");
     let waiters = ReceiveWaiters::new(10, INTERVAL, Some(board.clone()));
     let state = waiters.queue("q");
     let start = state.start();
     state.record(start, probe(None));
-    tokio::time::advance(Duration::from_secs(3_600)).await;
+    tokio::time::advance(Duration::from_millis(999)).await;
     assert!(
         !state
+            .current()
+            .needs_probe(Instant::now(), INTERVAL, state.wake_mark())
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(
+        state
             .current()
             .needs_probe(Instant::now(), INTERVAL, state.wake_mark())
     );
@@ -117,7 +117,7 @@ async fn given_covered_observation_when_an_hour_passes_then_it_stays_fresh_until
 
 #[tokio::test(start_paused = true)]
 async fn given_uncovered_slot_when_observed_then_interval_rule_applies() {
-    let board = QueueWakeBoard::feed(false);
+    let board = WakeBoard::watches(storage_types::WakeFamily::Queue);
     let waiters = ReceiveWaiters::new(10, INTERVAL, Some(board));
     let state = waiters.queue("q");
     let start = state.start();
@@ -137,48 +137,33 @@ async fn given_uncovered_slot_when_observed_then_interval_rule_applies() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_covered_observation_when_slot_loses_coverage_then_it_is_stale_after_spacing() {
-    let board = QueueWakeBoard::feed(false);
-    let slot = QueueWakeSlot::of_queue("q");
-    board.cover(slot);
-    let waiters = ReceiveWaiters::new(10, INTERVAL, Some(board.clone()));
-    let state = waiters.queue("q");
-    let start = state.start();
-    state.record(start, probe(None));
-    board.uncover(slot);
-    tokio::time::advance(Duration::from_millis(199)).await;
-    assert!(
-        !state
-            .current()
-            .needs_probe(Instant::now(), INTERVAL, state.wake_mark())
-    );
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(
-        state
-            .current()
-            .needs_probe(Instant::now(), INTERVAL, state.wake_mark())
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn given_observation_before_coverage_when_slot_is_covered_then_it_is_stale_after_spacing() {
-    let board = QueueWakeBoard::feed(false);
-    let slot = QueueWakeSlot::of_queue("q");
-    let waiters = ReceiveWaiters::new(10, INTERVAL, Some(board.clone()));
-    let state = waiters.queue("q");
-    let start = state.start();
-    state.record(start, probe(None));
-    board.cover(slot);
-    tokio::time::advance(Duration::from_millis(199)).await;
-    assert!(
-        !state
-            .current()
-            .needs_probe(Instant::now(), INTERVAL, state.wake_mark())
-    );
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(
-        state
-            .current()
-            .needs_probe(Instant::now(), INTERVAL, state.wake_mark())
-    );
+async fn given_coverage_changes_when_observed_then_probe_resumes_after_spacing() {
+    for initially_covered in [false, true] {
+        let board = WakeBoard::watches(storage_types::WakeFamily::Queue);
+        let slot = WakeSlot::of_queue("q");
+        if initially_covered {
+            board.cover(slot);
+        }
+        let waiters = ReceiveWaiters::new(10, INTERVAL, Some(board.clone()));
+        let state = waiters.queue("q");
+        let start = state.start();
+        state.record(start, probe(None));
+        if initially_covered {
+            board.uncover(slot);
+        } else {
+            board.cover(slot);
+        }
+        tokio::time::advance(Duration::from_millis(199)).await;
+        assert!(
+            !state
+                .current()
+                .needs_probe(Instant::now(), INTERVAL, state.wake_mark())
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(
+            state
+                .current()
+                .needs_probe(Instant::now(), INTERVAL, state.wake_mark())
+        );
+    }
 }

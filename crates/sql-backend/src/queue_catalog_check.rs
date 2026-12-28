@@ -1,7 +1,7 @@
 //! A SQL attempt that reads a hinted queue catalog row in the same batch as
 //! the first message read (W7 P7a).
 
-use std::{future::Future, num::NonZeroUsize};
+use std::{future::Future, num::NonZeroUsize, sync::Arc};
 
 use queue_provider::QueueCatalogRecord;
 use storage_types::{ReadProtection, StorageError, StorageResult};
@@ -17,11 +17,11 @@ pub(crate) enum CatalogCheck {
     /// No hinted row in this attempt.
     None,
     /// Not read yet.
-    Pending(QueueCatalogRecord),
-    /// Read in a batch; `current` is the row at the attempt's read version.
+    Pending(Arc<QueueCatalogRecord>),
+    /// The batch compared the hinted row with the row at its read version.
     Read {
-        expected: QueueCatalogRecord,
-        current: Option<QueueCatalogRecord>,
+        expected: Arc<QueueCatalogRecord>,
+        matches: bool,
     },
 }
 
@@ -32,7 +32,11 @@ pub(crate) struct CheckedSqlAttempt<'a, A, L> {
 }
 
 impl<'a, A: SqlAttempt, L: SqlLayout> CheckedSqlAttempt<'a, A, L> {
-    pub(crate) fn new(inner: &'a mut A, engine: L, pending: Option<QueueCatalogRecord>) -> Self {
+    pub(crate) fn new(
+        inner: &'a mut A,
+        engine: L,
+        pending: Option<Arc<QueueCatalogRecord>>,
+    ) -> Self {
         Self {
             inner,
             engine,
@@ -58,32 +62,31 @@ impl<'a, A: SqlAttempt, L: SqlLayout> CheckedSqlAttempt<'a, A, L> {
                 .await;
         };
         let requested = statements.len();
-        statements.insert(
-            0,
-            (
-                queue_catalog::queue_by_name_statement(self.engine, &expected.queue.queue_name),
-                ReadProtection::Snapshot,
-            ),
-        );
+        // Each Postgres statement has its own snapshot. The check runs last, so
+        // a catalog change that the caller's statements could see is in it.
+        statements.push((
+            queue_catalog::queue_by_name_statement(self.engine, &expected.queue.queue_name),
+            ReadProtection::Snapshot,
+        ));
         let mut pages = match self
             .inner
             .query_batch_protected_exact(statements, max_bytes.max(QUEUE_CATALOG_READ_BYTES))
             .await
         {
-            Ok(pages) => pages.into_iter(),
+            Ok(pages) => pages.into_vec(),
             Err(error) => {
                 self.check = CatalogCheck::Pending(expected);
                 return Err(error);
             }
         };
-        // The check statement answers first; the rest answer the caller's.
-        let check_page = pages.next();
-        let rest = storage_types::Exact::try_new(requested, pages.collect())?;
+        let check_page = pages.pop();
+        let rest = storage_types::Exact::try_new(requested, pages)?;
         let current = check_page
             .map(|page| queue_catalog::decode_named_page(page, &expected.queue.queue_name))
             .transpose()?
             .flatten();
-        self.check = CatalogCheck::Read { expected, current };
+        let matches = current.as_ref() == Some(expected.as_ref());
+        self.check = CatalogCheck::Read { expected, matches };
         Ok(rest)
     }
 }

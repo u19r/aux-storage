@@ -147,6 +147,24 @@ macro_rules! err_context {
                 }
             }
 
+            /// Rewrite the base failure, keeping the context frames around it.
+            #[must_use]
+            pub fn map_base(self, rewrite: impl FnOnce(&mut $enum_name)) -> Self {
+                let (_, contexts) =
+                    <$error_name as $crate::context::WrappedError<$enum_name>>::recursive_context(
+                        &self,
+                        Vec::new(),
+                    );
+                let mut base = self.into_enum();
+                rewrite(&mut base);
+                contexts
+                    .into_iter()
+                    .rev()
+                    .fold(Self::from(base), |error, context| {
+                        error.with_context(context)
+                    })
+            }
+
             #[must_use]
             pub fn into_enum(self) -> $enum_name {
                 match std::sync::Arc::try_unwrap(self.0) {

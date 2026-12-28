@@ -1,8 +1,5 @@
-/// Design-level protocol model of the receive wait path (W1, the rules being
-/// implemented in crates/queue/src/manager/{mod.rs,receive_wait.rs}) and of
-/// the N1 slot-generation wake design
-/// (docs/plans/incomplete/fable-n1-queue-wake-design.md).
-/// It checks abstract transitions, not a driver, watch delivery, or timing.
+/// Receive waiters detect changes to the generation of a shared wake slot.
+/// Driver watch delivery and wall-clock timing are outside this model.
 ///
 /// Shape: one queue (so one wake slot), two API nodes, three messages, four
 /// receive slots (waiters 1, 2, 4 on node 1, waiter 3 on node 2), one shared

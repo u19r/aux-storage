@@ -18,9 +18,9 @@ use super::{
     pubsub_contract_tests::{create_topic, queue_arn},
     pubsub_delivery_contract_tests::{claim_asks, local_item, settle, sqs_subscription, unique},
     pubsub_schedule_contract_tests::{ask, http_backlog, publish_all},
-    queue_claim_tests::{ClaimProbe, probed_store},
     queue_state_split_tests::shared_database,
     test_support::TestStore,
+    transaction_test_support::{ClaimProbe, probed_store},
 };
 
 /// (transactions, calls, state rows written, payload rows written, KV
@@ -122,6 +122,7 @@ async fn given_option_4_events_when_measured_then_costs_follow_the_plan() {
         .pubsub_provider
         .accept_publish(
             pubsub_provider::PublishRequest {
+                message_group_id: None,
                 topic_arn: topic.topic_arn.clone(),
                 message: "fan".to_owned(),
                 subject: None,
@@ -276,10 +277,10 @@ async fn given_local_delivery_when_censused_then_one_read_wave_and_commit() {
         "foundationdb" => {
             // RV, fence+catalog+absence wave, commit.
             assert_eq!(counts.waves, 3);
-            assert!(counts.keys >= 65, "keys={}", counts.keys);
-            // 32 absence reads and 32 fence reads are all conflict reads
-            // (W8-E-e).
-            assert_eq!(counts.conflicts.read_keys, 64, "counts={counts}");
+            // Each delivery protects its lease and both possible queue
+            // addresses. The queue catalog rides in the same read wave.
+            assert_eq!(counts.keys, 1 + 32 * 3);
+            assert_eq!(counts.conflicts.read_keys, 32 * 3, "counts={counts}");
         }
         "postgres" => {
             // Read pipeline with BEGIN; counted writes with COMMIT. Before: 4.
@@ -353,8 +354,7 @@ async fn given_stale_catalog_hint_when_delivered_locally_then_absence_read_falls
     if foundationdb {
         // No hint: RV, fence + catalog, absence, commit. Observes the hint.
         assert_eq!(cold.waves, 4);
-        // 32 fences + 32 absence reads, all conflict reads.
-        assert_eq!(cold.conflicts.read_keys, 64);
+        assert_eq!(cold.conflicts.read_keys, 32 * 3);
     }
 
     // Step 2: another store purges, so the hint of `a` names the old
@@ -379,8 +379,8 @@ async fn given_stale_catalog_hint_when_delivered_locally_then_absence_read_falls
         // RV, fence + catalog + absence under the old incarnation, absence
         // under the new incarnation, commit.
         assert_eq!(stale.waves, 4);
-        // Plus 32 absence reads under the old incarnation.
-        assert_eq!(stale.conflicts.read_keys, 96);
+        // Both ready and scheduled addresses under the old incarnation.
+        assert_eq!(stale.conflicts.read_keys, cold.conflicts.read_keys + 32 * 2);
     }
 
     // Step 3: the previous delivery refreshed the hint.
@@ -398,7 +398,7 @@ async fn given_stale_catalog_hint_when_delivered_locally_then_absence_read_falls
     assert_eq!(warm.commits, 1);
     if foundationdb {
         assert_eq!(warm.waves, 3);
-        assert_eq!(warm.conflicts.read_keys, 64);
+        assert_eq!(warm.conflicts.read_keys, cold.conflicts.read_keys);
     }
 
     // Step 1's messages were purged; steps 2 and 3 wrote 32 each.
@@ -417,6 +417,7 @@ async fn given_publish_when_censused_then_no_write_round_trip_before_commit() {
         .unwrap();
     sqs_subscription(&store, &topic.topic_arn, &name, &[]).await;
     let publish = |message: &str| pubsub_provider::PublishRequest {
+        message_group_id: None,
         topic_arn: topic.topic_arn.clone(),
         message: message.to_owned(),
         subject: None,
@@ -447,30 +448,23 @@ async fn given_publish_when_censused_then_no_write_round_trip_before_commit() {
     assert!(accepted.is_ok());
     assert_eq!(counts.commits, 1);
     match backend().as_str() {
-        // Read version, topic, subscription index scan (the entry holds the
-        // record, W8-E-f), commit. Before: 5 (a dependent `~p/s` point batch).
-        "foundationdb" => {
-            assert_eq!(counts.waves, 4, "{counts}");
-            assert_eq!(counts.keys, 1, "{counts}");
-            assert_eq!(counts.ranges, 1, "{counts}");
-            assert_eq!(counts.rows_read, 2, "{counts}");
-            // The topic read keeps its conflict key; the index scan is a
-            // snapshot read.
-            assert_eq!(counts.conflicts.read_keys, 1, "{counts}");
-            assert_eq!(counts.conflicts.read_ranges, 0, "{counts}");
-            assert_eq!(families(&counts.touched_read), ["~p/t", "~p/x"], "{counts}");
+        "foundationdb" | "rocksdb" => {
+            let fdb = backend() == "foundationdb";
+            assert_eq!(counts.waves, if fdb { 3 } else { 2 }, "{counts}");
+            assert_eq!(
+                (counts.keys, counts.ranges, counts.rows_read),
+                (2, 0, 1),
+                "{counts}"
+            );
+            assert_eq!(families(&counts.touched_read), ["~p/i", "~p/t"], "{counts}");
+            if fdb {
+                assert_eq!(counts.conflicts.read_keys, 2, "{counts}");
+                assert_eq!(counts.conflicts.read_ranges, 0, "{counts}");
+                assert_eq!(counts.conflicts.write_keys, 3, "{counts}");
+            }
         }
-        // Topic, subscription index scan, commit. Before: 4.
-        "rocksdb" => {
-            assert_eq!(counts.waves, 3, "{counts}");
-            assert_eq!(counts.keys, 1, "{counts}");
-            assert_eq!(counts.ranges, 1, "{counts}");
-            assert_eq!(counts.rows_read, 2, "{counts}");
-            assert_eq!(families(&counts.touched_read), ["~p/t", "~p/x"], "{counts}");
-        }
-        // Topic with BEGIN, subscription page, inserts with COMMIT. Before: 5.
         "postgres" => {
-            assert_eq!(counts.waves, 3);
+            assert_eq!(counts.waves, 2, "{counts}");
             assert_eq!(counts.lone_begins, 0);
         }
         _ => {}
@@ -479,7 +473,7 @@ async fn given_publish_when_censused_then_no_write_round_trip_before_commit() {
 }
 
 #[tokio::test]
-async fn given_subscription_attribute_change_when_censused_then_index_written_without_a_wave() {
+async fn confirmed_attribute_change_versions_only_the_changed_member() {
     let census = NativeCensus::new();
     let store = TestStore::new_with_census(Arc::clone(&census)).await;
     let name = unique("census");
@@ -507,29 +501,20 @@ async fn given_subscription_attribute_change_when_censused_then_index_written_wi
     assert!(changed.is_ok());
     assert_eq!(counts.commits, 1);
     match backend().as_str() {
-        // Read version, `~p/s` row, topic (is_active), commit: unchanged by
-        // W8-E-f. Writes: `~p/s` and `~p/x` sets, each with its chunk clear
-        // range. Before: wck=1 wcr=1.
-        "foundationdb" => {
-            assert_eq!(counts.waves, 4, "{counts}");
-            assert_eq!(counts.keys, 2, "{counts}");
-            assert_eq!(counts.conflicts.read_keys, 2, "{counts}");
-            assert_eq!(counts.conflicts.write_keys, 2, "{counts}");
-            assert_eq!(counts.conflicts.write_ranges, 2, "{counts}");
-            assert_eq!(families(&counts.touched_read), ["~p/s", "~p/t"], "{counts}");
-            assert_eq!(
-                families(&counts.touched_written),
-                ["0:chunk", "~p/s", "~p/x"],
-                "{counts}"
-            );
-        }
-        // `~p/s` row, topic, commit.
-        "rocksdb" => {
-            assert_eq!(counts.waves, 3, "{counts}");
+        "foundationdb" | "rocksdb" => {
+            let fdb = backend() == "foundationdb";
+            assert_eq!(counts.waves, if fdb { 4 } else { 3 }, "{counts}");
             assert_eq!(counts.keys, 2, "{counts}");
             assert_eq!(families(&counts.touched_read), ["~p/s", "~p/t"], "{counts}");
-            assert!(counts.touched_written.contains("~p/s"), "{counts}");
-            assert!(counts.touched_written.contains("~p/x"), "{counts}");
+            let mut writes = vec!["~p/a", "~p/r", "~p/s", "~p/t"];
+            if fdb {
+                writes.insert(0, "0:chunk");
+                assert_eq!(counts.conflicts.read_keys, 2, "{counts}");
+                // Topic, subscription, old and new settings, and retirement.
+                assert_eq!(counts.conflicts.write_keys, 5, "{counts}");
+                assert_eq!(counts.conflicts.write_ranges, 4, "{counts}");
+            }
+            assert_eq!(families(&counts.touched_written), writes, "{counts}");
         }
         _ => {}
     }
@@ -587,4 +572,178 @@ async fn given_claim_and_settle_when_censused_then_begin_rides_with_first_statem
         }
     }
     store.finish().await;
+}
+
+#[tokio::test]
+async fn given_near_limit_single_and_batch_publications_when_materialized_then_native_costs_and_chunking_are_reported()
+ {
+    use pubsub_provider::{
+        MessageAttribute, PublishBatchEntry, PublishBatchResult, PublishRequest, PubsubMessageId,
+    };
+    for entry_count in [1, 2] {
+        let census = NativeCensus::new();
+        let store = TestStore::new_with_census(Arc::clone(&census)).await;
+        let topic = create_topic(
+            &store,
+            &unique("large-cost"),
+            HashMap::from([("MaximumMessageSize".to_owned(), "1048576".to_owned())]),
+        )
+        .await
+        .unwrap();
+        for index in 0..10 {
+            sqs_subscription(
+                &store,
+                &topic.topic_arn,
+                &unique(&format!("large-cost-{index}")),
+                &[],
+            )
+            .await;
+        }
+        let binary_bytes = 1_048_576 / entry_count - 16;
+        let mut entropy = 1_u64;
+        let binary: Vec<_> = (0..binary_bytes)
+            .map(|_| {
+                entropy ^= entropy << 13;
+                entropy ^= entropy >> 7;
+                entropy ^= entropy << 17;
+                entropy as u8
+            })
+            .collect();
+        let attributes = HashMap::from([("blob".to_owned(), MessageAttribute::Binary(binary))]);
+        let request = || PublishRequest {
+            message_group_id: None,
+            topic_arn: topic.topic_arn.clone(),
+            message: "body".into(),
+            subject: None,
+            message_attributes: attributes.clone(),
+        };
+        let operation = if entry_count == 1 {
+            "Publish"
+        } else {
+            "PublishBatch"
+        };
+        let payload_bytes = request().payload_bytes() * entry_count;
+        let records_per_chunk = (1_048_576 / request().payload_bytes()).min(32);
+        census.reset();
+        census.start_native_trace();
+        let started = std::time::Instant::now();
+        if entry_count == 1 {
+            store
+                .pubsub_provider
+                .accept_publish(request(), PubsubMessageId::new(), false)
+                .await
+                .unwrap();
+        } else {
+            let entries = (0..entry_count)
+                .map(|index| PublishBatchEntry {
+                    id: index.to_string(),
+                    message_group_id: None,
+                    message_deduplication_id: None,
+                    message_structure: None,
+                    request: request(),
+                })
+                .collect();
+            let results = store
+                .pubsub_provider
+                .accept_publish_batch(topic.topic_arn.clone(), entries, false)
+                .await
+                .unwrap();
+            assert_eq!(results.len(), entry_count);
+            assert!(
+                results
+                    .iter()
+                    .all(|result| matches!(result, PublishBatchResult::Successful { .. }))
+            );
+        }
+        let accepted = census.finish_native_trace(&format!("sns_large_{operation}_acceptance"));
+        eprintln!(
+            "sns_large_cost backend={} operation={operation} phase=acceptance \
+             entries={entry_count} subscribers=10 logical_payload_bytes={payload_bytes} \
+             elapsed_us={} native={accepted} returned_rows_bytes={:?} chunk_key_reads={} \
+             durable={} sql_encoded_transaction_bytes=unavailable",
+            backend(),
+            started.elapsed().as_micros(),
+            census.returned_data(),
+            census.chunk_key_reads(),
+            accepted.durable_summary()
+        );
+        assert_eq!(accepted.commits, 1);
+        assert_eq!(accepted.rollbacks, 0);
+        let mut materialized = 0;
+        let mut turns = 0;
+        let mut waves = 0;
+        let mut commits = 0;
+        let mut mutation_bytes = 0;
+        let mut write_batch_bytes = 0;
+        let mut chunk_reads = 0;
+        for turn in 0..32 {
+            census.reset();
+            census.start_native_trace();
+            let started = std::time::Instant::now();
+            let report = store
+                .pubsub_provider
+                .materialize_publish_intents(32)
+                .await
+                .unwrap();
+            let counts =
+                census.finish_native_trace(&format!("sns_large_{operation}_materialize_{turn}"));
+            eprintln!(
+                "sns_large_cost backend={} operation={operation} phase=materialize turn={turn} \
+                 chunks={} records={} records_per_chunk_bound={records_per_chunk} elapsed_us={} \
+                 native={counts} returned_rows_bytes={:?} chunk_key_reads={} durable={} \
+                 sql_encoded_transaction_bytes=unavailable",
+                backend(),
+                report.chunks,
+                report.records,
+                started.elapsed().as_micros(),
+                census.returned_data(),
+                census.chunk_key_reads(),
+                counts.durable_summary()
+            );
+            assert!(report.records <= entry_count * records_per_chunk);
+            assert_eq!(counts.rollbacks, 0);
+            turns += 1;
+            waves += counts.waves;
+            commits += counts.commits;
+            mutation_bytes += counts.durable.mutation_bytes;
+            write_batch_bytes += counts.durable.write_batch_bytes;
+            chunk_reads += census.chunk_key_reads();
+            materialized += report.records;
+            if materialized == 10 * entry_count {
+                break;
+            }
+        }
+        assert_eq!(materialized, 10 * entry_count);
+        eprintln!(
+            "sns_large_cost backend={} operation={operation} phase=materialize_total \
+             records={materialized} turns={turns} waves={waves} commits={commits} \
+             fdb_mutation_bytes={mutation_bytes} rocks_write_batch_bytes={write_batch_bytes} \
+             kv_chunk_key_reads={chunk_reads}",
+            backend()
+        );
+        assert_eq!(
+            store
+                .pubsub_provider
+                .materialize_publish_intents(32)
+                .await
+                .unwrap()
+                .records,
+            0
+        );
+        let now = store.now() + 1_000;
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let claimed =
+                super::pubsub_delivery_contract_tests::claim_at(&store, "large-cost", now).await;
+            if claimed.is_empty() {
+                break;
+            }
+            for record in claimed {
+                assert_eq!(record.payload.message_attributes, attributes);
+                assert!(ids.insert(record.state.id.0));
+            }
+        }
+        assert_eq!(ids.len(), 10 * entry_count);
+        store.finish().await;
+    }
 }

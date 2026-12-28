@@ -6,6 +6,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
 };
 use serde_json::json;
+#[cfg(feature = "sqlite")]
 use storage::{AdmissionClass, DatabaseManager};
 #[cfg(feature = "sqlite")]
 use storage_types::SystemStreamCheckpointToken;
@@ -19,6 +20,7 @@ use crate::{
     types::AppState,
 };
 
+#[cfg(feature = "sqlite")]
 async fn system_scope_json(db: &Arc<DatabaseManager>) -> serde_json::Value {
     let scope = db
         .get_system_stream_scope_for_control()
@@ -31,6 +33,7 @@ async fn system_scope_json(db: &Arc<DatabaseManager>) -> serde_json::Value {
     })
 }
 
+#[cfg(feature = "sqlite")]
 async fn system_split_json(db: &Arc<DatabaseManager>) -> serde_json::Value {
     let scope = db
         .get_system_stream_scope_for_control()
@@ -283,6 +286,11 @@ async fn internal_clear_all_tables_route_clears_existing_tables() {
         .await
         .expect("create response");
         assert_eq!(create_response.status(), StatusCode::OK);
+        crate::dynamodb_test_support::wait_for_table_active(
+            &crate::server_router(app_state.clone(), false),
+            "clear-me",
+        )
+        .await;
 
         let clear_response = crate::router::internal_helper_router(app_state.clone())
             .oneshot(
@@ -330,6 +338,11 @@ async fn append_table_stream_record_route_accepts_payload() {
         .await
         .expect("create stream-enabled table");
         assert_eq!(create_response.status(), StatusCode::OK);
+        crate::dynamodb_test_support::wait_for_table_active(
+            &crate::server_router(app_state.clone(), false),
+            "orders",
+        )
+        .await;
 
         let created: serde_json::Value = serde_json::from_slice(
             &body::to_bytes(create_response.into_body(), usize::MAX)
@@ -395,6 +408,11 @@ async fn internal_stream_reader_returns_records_from_real_table_writes() {
         .await
         .expect("create response");
         assert_eq!(create_response.status(), StatusCode::OK);
+        crate::dynamodb_test_support::wait_for_table_active(
+            &crate::server_router(app_state.clone(), false),
+            "orders",
+        )
+        .await;
 
         let mut put_headers = HeaderMap::new();
         put_headers.insert(
@@ -548,6 +566,11 @@ async fn system_stream_reads_sqlite_logical_records_and_resumes_with_checkpoint(
     .await
     .expect("create response");
     assert_eq!(create_response.status(), StatusCode::OK);
+    crate::dynamodb_test_support::wait_for_table_active(
+        &crate::server_router(app_state.clone(), false),
+        "system-orders",
+    )
+    .await;
 
     let mut put_headers = HeaderMap::new();
     put_headers.insert(
@@ -689,6 +712,11 @@ async fn given_table_stream_when_pages_reach_the_tail_then_qualified_checkpoint_
         .await
         .expect("create response");
         assert_eq!(create_response.status(), StatusCode::OK);
+        crate::dynamodb_test_support::wait_for_table_active(
+            &crate::server_router(app_state.clone(), false),
+            "paged-orders",
+        )
+        .await;
 
         let mut put_headers = HeaderMap::new();
         put_headers.insert(
@@ -824,6 +852,11 @@ async fn public_dispatch_returns_stream_records_from_real_table_writes() {
         .await
         .expect("create response");
         assert_eq!(create_response.status(), StatusCode::OK);
+        crate::dynamodb_test_support::wait_for_table_active(
+            &crate::server_router(app_state.clone(), false),
+            "public-orders",
+        )
+        .await;
 
         let mut put_headers = HeaderMap::new();
         put_headers.insert(

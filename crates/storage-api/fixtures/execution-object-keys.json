@@ -1,0 +1,42 @@
+[
+  {
+    "key": "space+key",
+    "value": 1
+  },
+  {
+    "key": "space%20key",
+    "value": 1
+  },
+  {
+    "key": "literal%2Bkey",
+    "value": 1
+  },
+  {
+    "key": "literal+key",
+    "value": 2
+  },
+  {
+    "key": "percent%25key",
+    "value": 1
+  },
+  {
+    "key": "percent%25key",
+    "value": 2
+  },
+  {
+    "key": "snow%E9%9B%AA",
+    "value": 1
+  },
+  {
+    "key": "snow%E9%9B%AA",
+    "value": 2
+  },
+  {
+    "key": "slash%2Fkey",
+    "value": 1
+  },
+  {
+    "key": "slash%2Fkey",
+    "value": 2
+  }
+]

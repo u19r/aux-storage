@@ -10,7 +10,10 @@ fn message_id_round_trips_between_bytes_text_and_display() {
     let message_id = MessageId::from_bytes(bytes);
     let text = "abababab-abab-abab-abab-abababababab";
 
+    let guard =
+        alloc_counter::AllocationGuard::start(module_path!(), "parse", file!(), line!(), None);
     let parsed = MessageId::from_str(text).expect("message id text should parse");
+    assert_eq!(guard.finish().allocation_count, 0);
     let json = serde_json::to_string(&message_id).expect("message id should serialize");
     let from_json: MessageId = serde_json::from_str(&json).expect("message id should deserialize");
 
@@ -61,20 +64,28 @@ fn message_id_from_uuid_keeps_all_sixteen_bytes() {
 }
 
 #[test]
-fn message_id_random_is_uuid_v7() {
+fn message_id_random_is_uuid_v4() {
     let uuid = Uuid::from_bytes(*MessageId::random().as_bytes());
 
-    assert_eq!(uuid.get_version_num(), 7);
+    assert_eq!(uuid.get_version_num(), 4);
 }
 
 #[test]
-fn receipt_handle_encodes_timestamp_and_uuid_payload() {
-    let uuid = Uuid::parse_str("018f1f61-2a6f-7ac3-b9b6-7f65bb2d91fd").expect("uuid should parse");
-    let handle = ReceiptHandle::new(42, uuid, "0123456789abcdef0123456789abcdef:orders");
-
-    assert_eq!(handle.to_string(), *handle);
-    assert_eq!(
-        ReceiptHandle::from(handle.to_string().as_str()).to_string(),
-        handle.to_string()
-    );
+fn given_a_receipt_when_decoded_then_it_identifies_the_queue_and_message() {
+    let id = MessageId::random();
+    let queue = crate::QueueId::new();
+    for name in ["q", "ab", "orders"] {
+        let lease = crate::QueueLease {
+            id: Uuid::new_v4(),
+            received_at: storage_types::TimestampMillis::default(),
+        };
+        let handle = lease.receipt(id, queue, name);
+        for suffix in ["", "!", "YWJj"] {
+            let supplied = ReceiptHandle(format!("{handle}{suffix}"));
+            let decoded = supplied.decode_for(name);
+            assert!(matches!(decoded, super::newtypes::DecodedReceipt::Minted {
+                lease_id, queue_id, message_id, queue_name
+            } if lease_id == lease.id && queue_id == queue && message_id == id && queue_name == name));
+        }
+    }
 }

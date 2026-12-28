@@ -3,7 +3,21 @@
 use storage_types::{StorageError, StorageResult, StreamItemId, StreamName, SystemStreamPosition};
 use stream_provider::StreamItem;
 
-use crate::constants::{SYSTEM_STREAM_ITEM_PREFIX, SYSTEM_STREAM_RECORD_PREFIX};
+use crate::constants::{
+    STREAM_PAYLOAD_PREFIX, SYSTEM_STREAM_ITEM_PREFIX, SYSTEM_STREAM_RECORD_PREFIX,
+};
+
+pub(crate) fn stream_prefix(family: &[u8], stream: &StreamName) -> StorageResult<Vec<u8>> {
+    let mut key = family.to_vec();
+    append_segment(&mut key, stream.as_ref())?;
+    Ok(key)
+}
+
+pub(crate) fn payload_prefix(stream: &StreamName, bucket: u8) -> StorageResult<Vec<u8>> {
+    let mut prefix = stream_prefix(STREAM_PAYLOAD_PREFIX, stream)?;
+    prefix.push(bucket);
+    Ok(prefix)
+}
 
 pub(crate) fn item_row_key(row: &StreamItem) -> StorageResult<Vec<u8>> {
     let stream_name = row
@@ -26,9 +40,7 @@ pub fn item_row_prefix(stream_name: &StreamName) -> StorageResult<Vec<u8>> {
         append_segment(&mut key, &stream_name.as_ref()[namespace.len()..])?;
         return Ok(key);
     }
-    let mut key = SYSTEM_STREAM_ITEM_PREFIX.to_vec();
-    append_segment(&mut key, stream_name.as_ref())?;
-    Ok(key)
+    stream_prefix(SYSTEM_STREAM_ITEM_PREFIX, stream_name)
 }
 
 /// History identity precedes variable-length names so reclamation uses one

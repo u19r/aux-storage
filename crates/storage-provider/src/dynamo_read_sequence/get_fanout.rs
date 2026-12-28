@@ -1,10 +1,10 @@
 //! Coalesce one Get node's bound keys while retaining invocation order.
 
 use storage_types::{
-    AttributeMap, AttributeProjection, BatchGetItemRequest, GetItemRequest, GetItemResponse,
-    KeysAndAttributes, ReadSequenceInvocationPayload, ReadSequenceInvocationResult,
-    ReadSequenceNodeOperation, ReadSequenceNodeResult, StorageError, StorageResult, VecMap,
-    WireItem, bind_operation,
+    AttributeMap, AttributeProjection, AttributeValue, BatchGetItemRequest, GetItemRequest,
+    GetItemResponse, KeysAndAttributes, ReadSequenceInvocationPayload,
+    ReadSequenceInvocationResult, ReadSequenceNodeOperation, ReadSequenceNodeResult, StorageError,
+    StorageResult, VecMap, WireItem, key_attribute_values_match,
 };
 
 use super::node::{NodeExecution, NodeOutcome};
@@ -12,14 +12,15 @@ use crate::{CachePublication, ReadSequenceStepReader};
 
 impl NodeExecution<'_> {
     pub(super) async fn execute_get_fanout<R: ReadSequenceStepReader>(
-        self,
+        mut self,
         reader: &mut R,
     ) -> StorageResult<NodeOutcome> {
         let requests = self
             .bindings
-            .iter()
+            .iter_mut()
             .map(|binding| {
-                match bind_operation(&self.node.operation, binding.resolved_inputs())?
+                match binding
+                    .bind_operation(&self.node.operation)?
                     .with_consistency(self.consistency)
                 {
                     ReadSequenceNodeOperation::Get(request) => Ok(*request),
@@ -62,21 +63,16 @@ async fn read_keys<R: ReadSequenceStepReader>(
     let Some(first) = requests.first() else {
         return Ok((Vec::new(), Vec::new()));
     };
-    // Binding expansion owns Get-key deduplication.
-    let keys = requests
-        .iter()
-        .map(|request| request.key.clone())
-        .collect::<Vec<_>>();
     let mut items = Vec::new();
     let mut publications = Vec::new();
     // DynamoDB BatchGet accepts at most 100 unique keys. Keep full images until
     // each invocation is matched; a customer projection may omit its key.
-    for keys in keys.chunks(100) {
+    for requests in requests.chunks(100) {
         let request = BatchGetItemRequest {
             request_items: VecMap::from_iter([(
                 first.table_name.clone(),
                 KeysAndAttributes {
-                    keys: keys.to_vec(),
+                    keys: requests.iter().map(|request| request.key.clone()).collect(),
                     attributes_to_get: None,
                     projection_expression: None,
                     expression_attribute_names: None,
@@ -100,6 +96,11 @@ async fn read_keys<R: ReadSequenceStepReader>(
     Ok((items, publications))
 }
 
+/// A bound key can spell a number or a binary differently from the stored item.
+fn same_key_value(stored: &AttributeValue, bound: &AttributeValue) -> bool {
+    stored == bound || key_attribute_values_match(stored, bound).is_ok_and(|matches| matches)
+}
+
 fn projected_item(
     items: &[AttributeMap],
     request: &GetItemRequest,
@@ -107,10 +108,10 @@ fn projected_item(
     items
         .iter()
         .find(|item| {
-            request
-                .key
-                .iter()
-                .all(|(name, value)| item.get(name) == Some(value))
+            request.key.iter().all(|(name, value)| {
+                item.get(name)
+                    .is_some_and(|stored| same_key_value(stored, value))
+            })
         })
         .map(|item| {
             let projection = AttributeProjection::new(

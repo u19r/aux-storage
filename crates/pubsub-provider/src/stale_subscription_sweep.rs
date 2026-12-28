@@ -1,9 +1,11 @@
 //! Deletion of subscriptions still pending confirmation 48 hours after
-//! `Subscribe` (AWS behaviour), one bounded page per scheduled turn.
+//! `Subscribe` (AWS behaviour), then expired HTTP rate windows and old delivery
+//! settings. One bounded page runs per scheduled turn.
 
 use std::{error::Error, num::NonZeroU32, sync::Arc, time::Duration};
 
 use scheduled_bg_jobs::{ExecutionContext, HandlerFuture, JobHandler, JobOutcome};
+use serde::{Deserialize, Serialize};
 use storage_types::{StorageError, StorageResult, TimestampMillis, storage_serde};
 
 use crate::{
@@ -21,6 +23,113 @@ pub struct StaleSubscriptionSweep {
     pub next: Option<PendingSubscriptionCursor>,
     /// Subscriptions that this turn deleted.
     pub deleted: usize,
+}
+
+/// One bounded runtime-window cleanup page.
+pub struct HttpDeliveryWindowSweep {
+    pub next: Option<SubscriptionArn>,
+    pub deleted: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum SweepCheckpoint {
+    Pending(PendingSubscriptionCursor),
+    Windows(Option<SubscriptionArn>),
+    Audiences(Option<crate::Audience>),
+}
+
+struct WindowScanInput {
+    after: Option<SubscriptionArn>,
+    limit: NonZeroU32,
+    now: TimestampMillis,
+}
+
+/// Rate windows belong to accepted deliveries, including after catalog
+/// deletion. Scan at snapshot isolation, then protect and recheck only expired
+/// candidates.
+pub(crate) async fn sweep_http_delivery_windows<P: PubsubPort>(
+    port: &P,
+    cursor: Option<SubscriptionArn>,
+    limit: NonZeroU32,
+) -> StorageResult<HttpDeliveryWindowSweep> {
+    let input = Arc::new(WindowScanInput {
+        after: cursor,
+        limit,
+        now: storage_types::Clock::now(port),
+    });
+    port.run(STALE_SUBSCRIPTION_DELETE, input, |attempt, input, _| {
+        Box::pin(async move {
+            let page = attempt
+                .read_http_delivery_window_page(input.after.as_ref(), input.limit)
+                .await?;
+            if page.rows.len() > input.limit.get() as usize || page.more && page.rows.is_empty() {
+                return Err(StorageError::internal(
+                    "HTTP window page has invalid bounds",
+                ));
+            }
+            let next = page
+                .rows
+                .last()
+                .filter(|_| page.more)
+                .map(|row| row.0.clone());
+            let arns = page
+                .rows
+                .into_iter()
+                .filter(|(_, window)| window.is_expired(input.now))
+                .map(|(arn, _)| arn)
+                .collect::<Vec<_>>();
+            let mut expired = Vec::new();
+            if !arns.is_empty() {
+                let observed = attempt.load_http_delivery_rows(&arns).await?;
+                for (arn, window) in observed.zip(arns) {
+                    if let Some(window) = window.filter(|window| window.is_expired(input.now)) {
+                        expired.push((arn, window));
+                    }
+                }
+            }
+            let deleted = expired.len();
+            if deleted > 0 {
+                attempt.delete_http_delivery_windows(expired).await?;
+            }
+            Ok(HttpDeliveryWindowSweep { next, deleted })
+        })
+    })
+    .await
+}
+
+// A retired version cannot acquire new readers. Every publish protects the
+// topic revision, so only previously committed intents can still reference it.
+pub(crate) async fn sweep_retired_audiences<P: PubsubPort>(
+    port: &P,
+    after: Option<crate::Audience>,
+    limit: NonZeroU32,
+) -> StorageResult<Option<crate::Audience>> {
+    port.run(
+        STALE_SUBSCRIPTION_DELETE,
+        Arc::new((after, limit)),
+        |attempt, input, _| {
+            Box::pin(async move {
+                let page = attempt.read_retired_audiences(input.0, input.1).await?;
+                if page.rows.len() > input.1.get() as usize || page.more && page.rows.is_empty() {
+                    return Err(StorageError::internal(
+                        "retired subscription page has invalid bounds",
+                    ));
+                }
+                let next = page.rows.last().filter(|_| page.more).map(|row| row.key);
+                let unused = page
+                    .rows
+                    .into_iter()
+                    .filter(|row| !row.referenced)
+                    .map(|row| row.key)
+                    .collect::<Vec<_>>();
+                if !unused.is_empty() {
+                    attempt.delete_audience_members(unused).await?;
+                }
+                Ok(next)
+            })
+        },
+    )
+    .await
 }
 
 struct ScanInput {
@@ -121,12 +230,13 @@ pub async fn delete_stale_subscription_in_attempt<A: PubsubAttempt>(
     {
         return Ok(false);
     }
-    attempt.delete_subscription(record).await?;
+    crate::topic_membership::delete_subscription_record(attempt, record, now).await?;
     Ok(true)
 }
 
-/// The scheduled job of the sweep: one page per turn; the next page at once
-/// while pages remain, else after `interval`.
+/// The existing subscription maintenance job scans pending subscriptions, then
+/// HTTP rate windows. Each page continues immediately; the complete scan
+/// repeats after `interval`.
 pub struct StaleSubscriptionSweepHandler {
     provider: Arc<dyn PubsubProvider>,
     interval: Duration,
@@ -153,11 +263,11 @@ impl StaleSubscriptionSweepHandler {
 }
 
 /// The job outcome of one turn: the next page at once while pages remain
-/// (the turn moved past at least one entry, `validate_pending_page`), else
-/// after `interval`; the checkpoint holds the next cursor or is empty.
+/// or when moving to window cleanup, else after `interval`. An empty checkpoint
+/// starts again with pending subscriptions.
 pub(crate) fn sweep_outcome(
     interval: Duration,
-    next: Option<PendingSubscriptionCursor>,
+    next: Option<SweepCheckpoint>,
     wall_now: scheduled_bg_jobs::Timestamp,
 ) -> StorageResult<JobOutcome> {
     let delay = if next.is_some() {
@@ -197,12 +307,41 @@ impl JobHandler for StaleSubscriptionSweepHandler {
                     .map(storage_serde::from_bytes)
                     .transpose()
                     .map_err(storage_handler_error)?;
-                let sweep = self
-                    .provider
-                    .sweep_stale_subscriptions(cursor, self.page_limit)
-                    .await
-                    .map_err(pubsub_handler_error)?;
-                sweep_outcome(self.interval, sweep.next, context.wall_now())
+                let next = match cursor {
+                    None | Some(SweepCheckpoint::Pending(_)) => {
+                        let pending = match cursor {
+                            Some(SweepCheckpoint::Pending(cursor)) => Some(cursor),
+                            _ => None,
+                        };
+                        let sweep = self
+                            .provider
+                            .sweep_stale_subscriptions(pending, self.page_limit)
+                            .await
+                            .map_err(pubsub_handler_error)?;
+                        Some(match sweep.next {
+                            Some(next) => SweepCheckpoint::Pending(next),
+                            None => SweepCheckpoint::Windows(None),
+                        })
+                    }
+                    Some(SweepCheckpoint::Windows(cursor)) => {
+                        let sweep = self
+                            .provider
+                            .sweep_http_delivery_windows(cursor, self.page_limit)
+                            .await
+                            .map_err(pubsub_handler_error)?;
+                        Some(match sweep.next {
+                            Some(next) => SweepCheckpoint::Windows(Some(next)),
+                            None => SweepCheckpoint::Audiences(None),
+                        })
+                    }
+                    Some(SweepCheckpoint::Audiences(cursor)) => self
+                        .provider
+                        .sweep_retired_audiences(cursor, self.page_limit)
+                        .await
+                        .map_err(pubsub_handler_error)?
+                        .map(|next| SweepCheckpoint::Audiences(Some(next))),
+                };
+                sweep_outcome(self.interval, next, context.wall_now())
                     .map_err(storage_handler_error)
             },
             now,

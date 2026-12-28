@@ -567,10 +567,13 @@ async fn given_native_cached_old_snapshot_when_equal_bytes_are_set_then_result_i
     let publisher = start_transaction(&database, None);
     publisher.set(&physical, b"second");
     publisher.commit().await.unwrap();
-    backend.pin_next_read_version(version);
     let result = backend
         .with_attempt(
-            cached_plan().start(backend.attempt_deadlines()),
+            cached_plan()
+                .with_first_read_version(storage_types::ReadVersionPolicy::Pinned(
+                    storage_types::ReadVersion::try_new(version).unwrap(),
+                ))
+                .start(backend.attempt_deadlines()),
             |attempt| {
                 Box::pin(async move {
                     let observed = attempt
@@ -820,7 +823,6 @@ async fn given_matching_old_cached_snapshot_when_public_write_reads_corruption_t
     use futures::FutureExt as _;
     use storage_provider::{DynamoOperations as _, DynamoPort as _};
 
-    use crate::{KvAttempt as _, KvBackend as _};
     let namespace = storage_types::ambient::uuid_v4().to_string();
     let cluster = std::env::var("TEST_FDB_CLUSTER_FILE").expect("run just test-fdb-owned");
     let events = std::sync::Arc::new(CorruptSnapshotEvents::default());
@@ -833,7 +835,7 @@ async fn given_matching_old_cached_snapshot_when_public_write_reads_corruption_t
     .await
     .unwrap()
     .with_fault_probe(events.clone());
-    let store =
+    let mut store =
         crate::KvStore::initialize_format(backend, storage_types::InitialStreamLineages::ONE)
             .await
             .unwrap()
@@ -845,7 +847,7 @@ async fn given_matching_old_cached_snapshot_when_public_write_reads_corruption_t
             "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}]
         })).unwrap();
         store.create_table(create()).await.unwrap();
-        let put = || storage_types::PutItemRequest::try_from(serde_json::json!({"TableName":"old_corruption","Item":{"pk":{"S":"one"}}})).unwrap();
+        let put = || storage_types::PutItemRequest::try_from(serde_json::json!({"TableName":"old_corruption","Item":{"pk":{"S":"one"}},"ReturnValues":"ALL_OLD"})).unwrap();
         store.put_item(put()).await.unwrap();
         let cache = store.metadata_cache();
         let key = storage_provider::DynamoPort::with_attempt(&store, storage_types::AttemptPlan::new(storage_types::AttemptMode::ReadOnly, storage_types::DeadlineClass::PointRead).start(storage_types::AttemptDeadlineSource::attempt_deadlines(&store)), move |attempt| Box::pin(async move {
@@ -854,33 +856,42 @@ async fn given_matching_old_cached_snapshot_when_public_write_reads_corruption_t
             let request = storage_types::GetItemRequest::try_from(serde_json::json!({"TableName":"old_corruption","Key":{"pk":{"S":"one"}}})).unwrap();
             crate::item_read::primary_item_key(crate::catalog::table_id_from_history(table.history_id)?, &table, &request.key)
         })).await.unwrap();
-        store.backend.with_attempt(storage_types::AttemptPlan::new(storage_types::AttemptMode::ReadWrite, storage_types::DeadlineClass::Write).start(store.backend.attempt_deadlines()), move |attempt| Box::pin(async move {
-            attempt.stage(vec![crate::KvMutation::Put { key, value: vec![255] }])
-        })).await.unwrap();
-        let database = open_database().await;
+        // Write a valid inline value containing a truncated primary header.
+        // The normal mutation path rejects this malformed item before commit.
+        let database = std::sync::Arc::clone(&store.backend.database);
+        let corrupt = start_transaction(&database, None);
+        let mut physical_value = vec![0; storage_types::MAX_INDEXERS_CAPACITY as usize];
+        let head = [255, crate::constants::KV_VALUE_INLINE_TAG];
+        foundationdb_tuple::pack_into(
+            &(foundationdb_tuple::Bytes::from(head.as_slice()),),
+            &mut physical_value,
+        );
+        corrupt.set(&backend_key(namespace.as_bytes(), &key), &physical_value);
+        corrupt.commit().await.unwrap();
         let old = start_transaction(&database, None);
         let version = old.get_read_version().await.unwrap();
         drop(old);
+        let pinned = storage_types::ReadVersionPolicy::Pinned(
+            storage_types::ReadVersion::try_new(version).unwrap(),
+        );
+        std::sync::Arc::get_mut(&mut store.backend).unwrap().ordinary_write_read_version = pinned;
         let publisher = store.clone().with_metadata_cache_ttl(std::time::Duration::from_secs(60));
         publisher.delete_table(serde_json::from_value(serde_json::json!({"TableName":"old_corruption"})).unwrap()).await.unwrap();
         publisher.create_table(create()).await.unwrap();
         events.0.lock().unwrap().clear();
-        // Existing test hook pins an actual SDK snapshot; this proves the
-        // Cached request policy, not that the SDK's GRV cache chose this version.
-        store.backend.pin_next_read_version(version);
         let error = store.put_item(put()).await.unwrap_err();
         assert!(!error.class().is_retryable() && !error.is_commit_unknown());
         assert!(matches!(error.as_ref(), storage_types::StorageEnum::InternalServerError { message } if message == "KV primary item header is truncated"), "{:?}", error.as_ref());
         assert!(!error.attempt_kind().is_some_and(|kind| kind != storage_types::AttemptKind::CommitUnknown), "corruption must not become FreshValidationRequired: {error:?}");
         let observed = std::mem::take(&mut *events.0.lock().unwrap());
         assert_eq!(observed.iter().filter(|event| matches!(event, crate::KvNativeEvent::AttemptRequested { .. })).count(), 1, "no Fresh replay: {observed:?}");
-        assert!(observed.contains(&crate::KvNativeEvent::AttemptRequested { mode: storage_types::AttemptMode::ReadWriteItems, read_version: storage_types::ReadVersionPolicy::Cached }));
+        assert!(observed.contains(&crate::KvNativeEvent::AttemptRequested { mode: storage_types::AttemptMode::ReadWriteItems, read_version: pinned }));
         assert!(!observed.iter().any(|event| matches!(event, crate::KvNativeEvent::Commit | crate::KvNativeEvent::Mutations { .. })), "no publication or mutation acknowledgement: {observed:?}");
         let current = publisher.get_item(storage_types::GetItemRequest::try_from(serde_json::json!({
             "TableName":"old_corruption", "Key":{"pk":{"S":"one"}}
         })).unwrap()).await.unwrap();
         assert!(current.item.is_none(), "failed old-snapshot write must leave current incarnation empty");
-        println!("old_corruption public_write=true pinned_real_snapshot=true requested_policy=Cached actual_cache_hit=unclaimed permanent_failure=true attempts=1 commits=0");
+        println!("old_corruption public_write=true pinned_real_snapshot=true requested_policy=Pinned actual_cache_hit=unclaimed permanent_failure=true attempts=1 commits=0");
     }).catch_unwind().await;
     store.backend.delete_namespace_keys().await.unwrap();
     assert!(!store.backend.namespace_has_keys().await.unwrap());
@@ -888,4 +899,309 @@ async fn given_matching_old_cached_snapshot_when_public_write_reads_corruption_t
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+#[cfg(all(feature = "fault-injection", feature = "test-support"))]
+#[tokio::test]
+#[ignore = "requires owned FoundationDB: just test-fdb-owned"]
+async fn committed_attempt_reports_versions_and_rejects_stale_pinned_writes() {
+    use storage_types::{AttemptKind, AttemptMode, AttemptPlan, ReadVersionPolicy};
+
+    use crate::{KvAttempt as _, KvBackend as _, KvMutation, KvNativeEvent, KvWaveKind};
+
+    let events = std::sync::Arc::new(CorruptSnapshotEvents::default());
+    let backend = cached_backend(b"committed-pin")
+        .await
+        .with_fault_probe(events.clone());
+    let write = AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write);
+    let read = AttemptPlan::new(AttemptMode::ReadOnly, DeadlineClass::PointRead);
+    let budgets = backend.attempt_deadlines();
+    backend.trace_next_attempt("p1-fresh-read");
+    let ((), snapshot) = backend
+        .with_committed_attempt(read.start(budgets), |_| Box::pin(async { Ok(()) }))
+        .await
+        .unwrap();
+    assert_eq!(snapshot.version, None);
+    assert_eq!(snapshot.versionstamp, None);
+    let pin = snapshot.read_version.unwrap();
+    let ((), published) = backend
+        .with_committed_attempt(write.start(budgets), |attempt| {
+            Box::pin(async move {
+                attempt.native_stage(vec![KvMutation::Put {
+                    key: b"changed".to_vec(),
+                    value: vec![1],
+                }])
+            })
+        })
+        .await
+        .unwrap();
+    let committed = published.version.unwrap();
+    assert!(committed > pin);
+    assert_eq!(
+        &published.versionstamp.unwrap()[..8],
+        &committed.get().to_be_bytes()
+    );
+    let pinned_read = AttemptPlan::new(AttemptMode::ReadOnly, DeadlineClass::RangeRead)
+        .with_first_read_version(ReadVersionPolicy::Pinned(pin));
+    let (prior, snapshot) = backend
+        .with_committed_attempt(pinned_read.start(budgets), |attempt| {
+            Box::pin(async move {
+                attempt
+                    .native_get(
+                        b"changed",
+                        crate::ReadProtection::Snapshot,
+                        crate::KvValueAllowance::new(100, 100),
+                    )
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+    assert!(prior.is_none());
+    assert_eq!(snapshot.read_version, Some(pin));
+    assert_eq!(snapshot.version, None);
+    let pinned = write.with_first_read_version(ReadVersionPolicy::Pinned(pin));
+    events.0.lock().unwrap().clear();
+    backend.trace_next_attempt("p1-pinned-conflict");
+    let error = backend
+        .with_committed_attempt(pinned.start(budgets), |attempt| {
+            Box::pin(async move {
+                let old = attempt
+                    .native_get(
+                        b"changed",
+                        crate::ReadProtection::Conflict,
+                        crate::KvValueAllowance::new(100, 100),
+                    )
+                    .await?;
+                assert!(old.is_none());
+                attempt.native_stage(vec![KvMutation::Put {
+                    key: b"dependent".to_vec(),
+                    value: vec![2],
+                }])
+            })
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.attempt_kind(), Some(AttemptKind::FreshValidation));
+    assert!(!events.0.lock().unwrap().iter().any(|event| matches!(
+        event,
+        KvNativeEvent::Wave {
+            kind: KvWaveKind::ReadVersion,
+            ..
+        }
+    )));
+    for policy in [
+        ReadVersionPolicy::Cached,
+        ReadVersionPolicy::Pinned(committed),
+    ] {
+        let request = write.with_first_read_version(policy).start(budgets);
+        let error = backend
+            .with_committed_attempt(request, |_| Box::pin(async { Ok(()) }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.attempt_kind(), Some(AttemptKind::FreshValidation));
+    }
+    drop(backend);
+    super::shutdown_foundationdb_network().unwrap();
+}
+
+#[cfg(all(feature = "fault-injection", feature = "test-support"))]
+#[tokio::test]
+#[ignore = "requires owned FoundationDB: just test-fdb-owned"]
+async fn mixed_read_wave_protects_only_the_returned_prefix_and_the_whole_empty_range() {
+    use std::{num::NonZeroU32, sync::Arc};
+
+    use storage_types::{AttemptKind, AttemptMode, AttemptPlan};
+
+    use crate::{
+        KvAttempt as _, KvBackend as _, KvMutation, KvNativeEvent, KvWaveKind, NativeRead,
+        NativeReadResult, RangeConflict, ReadProtection,
+    };
+
+    let database = Arc::new(open_database().await);
+    let plan = AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write);
+    for (namespace, changed, conflict) in [
+        (b"wave-before".as_slice(), b'b', true),
+        (b"wave-last", b'c', true),
+        (b"wave-after", b'd', false),
+        (b"wave-empty", b'h', true),
+        (b"wave-end", b'j', false),
+        (b"wave-snapshot", b'p', false),
+    ] {
+        let events = Arc::new(CorruptSnapshotEvents::default());
+        let backend = cached_backend(namespace)
+            .await
+            .with_fault_probe(events.clone());
+        let seed = start_transaction(&database, None);
+        seed.clear_range(&backend_key(namespace, b"a"), &backend_key(namespace, b"z"));
+        for key in [b"c", b"e", b"p"] {
+            seed.set(&backend_key(namespace, key), key);
+        }
+        seed.commit().await.unwrap();
+        let publisher = Arc::clone(&database);
+        let result = backend
+            .with_attempt(plan.start(backend.attempt_deadlines()), move |attempt| {
+                Box::pin(async move {
+                    let prefix = |start, end| NativeRead::RangeToFirst {
+                        range: vec![start]..vec![end],
+                        limit: NonZeroU32::MIN,
+                        conflict: RangeConflict::UpToReturned,
+                    };
+                    let response = attempt
+                        .native_read_wave(&[
+                            NativeRead::Point {
+                                key: vec![b'p'],
+                                protection: ReadProtection::Snapshot,
+                            },
+                            prefix(b'a', b'f'),
+                            prefix(b'g', b'j'),
+                        ])
+                        .await?;
+                    let [
+                        NativeReadResult::Point(Some(value)),
+                        NativeReadResult::Range(head),
+                        NativeReadResult::Range(empty),
+                    ] = response.as_slice()
+                    else {
+                        panic!("read wave returned results out of order");
+                    };
+                    assert_eq!(value, b"p");
+                    assert_eq!(head.entries.len(), 1);
+                    assert_eq!(head.entries[0].key, b"c");
+                    assert!(empty.entries.is_empty());
+                    let concurrent = start_transaction(&publisher, None);
+                    concurrent.set(&backend_key(namespace, &[changed]), b"changed");
+                    concurrent.commit().await.unwrap();
+                    attempt.native_stage(vec![KvMutation::Put {
+                        key: vec![b'x'],
+                        value: vec![1],
+                    }])
+                })
+            })
+            .await;
+        if conflict {
+            assert_eq!(
+                result.unwrap_err().attempt_kind(),
+                Some(AttemptKind::Conflict)
+            );
+        } else {
+            result.unwrap();
+        }
+        let waves: Vec<_> = events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                KvNativeEvent::Wave {
+                    kind: KvWaveKind::ReadVersion | KvWaveKind::Commit | KvWaveKind::Abort,
+                    ..
+                } => None,
+                KvNativeEvent::Wave { kind, keys, .. } => Some((*kind, *keys)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(waves, [(KvWaveKind::ReadWave, 3)]);
+    }
+    drop(database);
+    super::shutdown_foundationdb_network().unwrap();
+}
+
+#[cfg(all(feature = "fault-injection", feature = "test-support"))]
+#[tokio::test]
+#[ignore = "requires owned FoundationDB: just test-fdb-owned"]
+async fn mixed_read_wave_refills_the_pipeline_and_preserves_order() {
+    use storage_types::{AttemptMode, AttemptPlan};
+
+    use crate::{
+        KvAttempt as _, KvBackend as _, KvNativeEvent, KvWaveKind, NativeRead, NativeReadResult,
+        ReadProtection,
+    };
+
+    let namespace = b"wave-pipeline";
+    let database = open_database().await;
+    let seed = start_transaction(&database, None);
+    let events = std::sync::Arc::new(CorruptSnapshotEvents::default());
+    let backend = cached_backend(namespace)
+        .await
+        .with_fault_probe(events.clone());
+    let requests = (0..128_u8)
+        .map(|index| {
+            let key = vec![b'p', index];
+            seed.set(&backend_key(namespace, &key), &[index]);
+            NativeRead::Point {
+                key,
+                protection: ReadProtection::Snapshot,
+            }
+        })
+        .collect::<Vec<_>>();
+    seed.commit().await.unwrap();
+    let plan = AttemptPlan::new(AttemptMode::ReadOnly, DeadlineClass::PointRead);
+    backend
+        .with_attempt(plan.start(backend.attempt_deadlines()), move |attempt| {
+            Box::pin(async move {
+                assert!(attempt.native_read_wave(&[]).await?.is_empty());
+                let results = attempt.native_read_wave(&requests).await?;
+                assert_eq!(results.len(), requests.len());
+                for (index, result) in results.into_iter().enumerate() {
+                    let NativeReadResult::Point(Some(value)) = result else {
+                        panic!("missing point")
+                    };
+                    assert_eq!(value, [u8::try_from(index).unwrap()]);
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    let rounds = events
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                KvNativeEvent::Wave {
+                    kind: KvWaveKind::ReadWave,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(rounds >= 4);
+    drop(backend);
+    drop(database);
+    super::shutdown_foundationdb_network().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires owned FoundationDB: just test-fdb-owned"]
+async fn consecutive_attempts_rotate_across_configured_client_threads() {
+    let cluster = std::env::var("TEST_FDB_CLUSTER_FILE").expect("run just test-fdb-owned");
+    let count = std::env::var("FDB_NETWORK_OPTION_CLIENT_THREADS_PER_VERSION")
+        .map_or(1, |s| s.parse::<usize>().unwrap());
+    let backend = super::FoundationDbBackend::initialize(super::FoundationDbOptions {
+        cluster_file: Some(&cluster),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let key = namespace_key(b"clients", b"sequence");
+    let mut threads = std::collections::BTreeSet::new();
+    for index in 0..=count {
+        let db = backend.attempt_database();
+        if count > 1 {
+            let thread = super::network::client_thread(db).await.unwrap();
+            assert_eq!(threads.insert(thread), index < count);
+        }
+        let tr = db.create_trx().unwrap();
+        if index > 0 {
+            let value = tr.get(&key, false).await.unwrap().unwrap();
+            assert_eq!(&*value, &(index - 1).to_be_bytes());
+        }
+        tr.set(&key, &index.to_be_bytes());
+        tr.commit().await.unwrap();
+    }
+    println!("verified {count} FoundationDB client threads");
 }

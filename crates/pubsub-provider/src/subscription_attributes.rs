@@ -22,9 +22,7 @@ pub struct SubscriptionRedrivePolicy {
 }
 
 impl SubscriptionRedrivePolicy {
-    /// `Ok(None)` for `{}`, which removes the policy (accepted until a probe
-    /// shows the removal form). An empty string and unknown keys are rejected.
-    fn parse(raw: &str, identity: &MessagingIdentity) -> PubsubResult<Option<Self>> {
+    fn parse(raw: &str, identity: &MessagingIdentity) -> PubsubResult<Self> {
         if raw.is_empty() {
             return Err(invalid("RedrivePolicy: missing required value"));
         }
@@ -32,11 +30,13 @@ impl SubscriptionRedrivePolicy {
             return Err(invalid("RedrivePolicy: failed to parse JSON."));
         };
         if fields.is_empty() {
-            return Ok(None);
+            return Err(invalid(
+                "RedrivePolicy: Missing deadLetterTargetArn attribute",
+            ));
         }
         if let Some(field) = fields.keys().find(|field| *field != "deadLetterTargetArn") {
             return Err(invalid(&format!(
-                "RedrivePolicy: Unrecognized field {field}"
+                "RedrivePolicy: invalid JSON. Attribute {field} is unknown."
             )));
         }
         let target = fields
@@ -54,7 +54,12 @@ impl SubscriptionRedrivePolicy {
                 invalid("RedrivePolicy: deadLetterTargetArn is an invalid arn")
             }
         })?;
-        Ok(Some(Self { target }))
+        if !target.is_in_region(identity) {
+            return Err(invalid(
+                "RedrivePolicy: deadLetterTargetArn must be in the same region as the subscription",
+            ));
+        }
+        Ok(Self { target })
     }
 }
 
@@ -72,10 +77,16 @@ impl std::fmt::Display for SubscriptionRedrivePolicy {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubscriptionAttributes {
     raw_message_delivery: Option<bool>,
-    filter_policy: Option<Option<String>>,
+    filter_policy: Option<Option<ParsedFilterPolicy>>,
     filter_policy_scope: Option<FilterPolicyScope>,
-    redrive_policy: Option<Option<SubscriptionRedrivePolicy>>,
+    redrive_policy: Option<SubscriptionRedrivePolicy>,
     delivery_policy: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedFilterPolicy {
+    raw: String,
+    policy: FilterPolicy,
 }
 
 impl SubscriptionAttributes {
@@ -90,10 +101,16 @@ impl SubscriptionAttributes {
                     parsed.raw_message_delivery = Some(parse_bool(name, value)?);
                 }
                 "FilterPolicy" => {
-                    let policy = (!value.is_empty()).then(|| value.clone());
-                    if let Some(policy) = &policy {
-                        FilterPolicy::parse(policy)?;
-                    }
+                    let policy = if value.is_empty()
+                        || crate::topic_membership::empty_filter_policy(value)
+                    {
+                        None
+                    } else {
+                        Some(ParsedFilterPolicy {
+                            raw: value.clone(),
+                            policy: FilterPolicy::parse(value)?,
+                        })
+                    };
                     parsed.filter_policy = Some(policy);
                 }
                 "FilterPolicyScope" => parsed.filter_policy_scope = Some(value.parse()?),
@@ -122,41 +139,43 @@ impl SubscriptionAttributes {
         attributes: &HashMap<String, String>,
         identity: &MessagingIdentity,
     ) -> PubsubResult<Self> {
-        Self::parse(attributes, identity).map_err(|error| match error {
-            PubsubError::Validation {
-                kind: PubsubValidationKind::UnsupportedAttribute,
-                detail,
-            } => invalid(&format!(
-                "Attributes Reason: Unknown attribute {}",
-                detail.unwrap_or_default()
-            )),
-            PubsubError::Validation {
-                kind: PubsubValidationKind::InvalidAttributeValue,
-                detail,
-            } => invalid(&format!(
-                "Attributes Reason: {}",
-                detail.unwrap_or_default()
-            )),
-            other => other,
-        })
+        Self::parse(attributes, identity).map_err(PubsubError::for_attributes_parameter)
     }
 
-    pub fn apply(self, subscription: &mut Subscription) {
+    pub(crate) fn apply_for_subscribe(self, subscription: &mut Subscription) -> PubsubResult<()> {
+        self.apply(subscription)
+            .map_err(PubsubError::for_attributes_parameter)
+    }
+
+    pub fn apply(self, subscription: &mut Subscription) -> PubsubResult<()> {
+        let scope = self
+            .filter_policy_scope
+            .unwrap_or(subscription.filter_policy_scope);
+        if let Some(Some(policy)) = &self.filter_policy {
+            policy.policy.validate_scope(scope)?;
+        } else if self.filter_policy.is_none() && self.filter_policy_scope.is_some() {
+            // A scope change alters the complexity rule of the stored policy.
+            if let Some(raw) = &subscription.filter_policy {
+                FilterPolicy::from_stored(raw)?
+                    .validate_scope_change(subscription.filter_policy_scope, scope)?;
+            }
+        }
         if let Some(raw) = self.raw_message_delivery {
             subscription.raw_message_delivery = raw;
         }
         if let Some(policy) = self.filter_policy {
-            subscription.filter_policy = policy;
+            subscription.filter_policy = policy.map(|policy| policy.raw);
         }
         if let Some(scope) = self.filter_policy_scope {
             subscription.filter_policy_scope = scope;
         }
         if let Some(policy) = self.redrive_policy {
-            subscription.redrive_policy = policy;
+            subscription.redrive_policy = Some(policy);
         }
         if let Some(policy) = self.delivery_policy {
             subscription.delivery_policy = policy;
         }
+        Ok(())
     }
 }
 
@@ -179,11 +198,15 @@ impl Subscription {
     }
 
     /// Whether a repeated `Subscribe` (`requested`) agrees with this stored
-    /// subscription of the same identity. An attribute at its default counts
-    /// as omitted and is not compared (suite script
-    /// `subscribe_same_endpoint_is_idempotent`).
+    /// subscription of the same identity. Omitted RawMessageDelivery is not
+    /// compared; an explicitly submitted false must agree with stored state
+    /// (suite script `subscribe_same_endpoint_is_idempotent`).
     #[must_use]
-    pub fn has_same_attributes(&self, requested: &Self) -> bool {
+    pub fn has_same_attributes(
+        &self,
+        requested: &Self,
+        requested_raw_message_delivery: Option<bool>,
+    ) -> bool {
         // Policies compare as JSON values, so whitespace and key order do
         // not make a repeated `Subscribe` fail (review C6).
         let normal = |subscription: &Self| {
@@ -200,23 +223,13 @@ impl Subscription {
         let stored = normal(self);
         normal(requested)
             .into_iter()
-            .filter(|(name, value)| {
-                !(*name == "RawMessageDelivery" && *value == Value::Bool(false))
+            .filter(|(name, _)| {
+                !(*name == "RawMessageDelivery" && requested_raw_message_delivery.is_none())
             })
             .all(|attribute| stored.contains(&attribute))
     }
 
-    /// Whether the policy of this subscription accepts a message. A stored
-    /// policy was validated when it was set, so an unreadable one matches.
-    #[must_use]
-    pub fn accepts(&self, request: &crate::PublishRequest) -> bool {
-        let Some(policy) = self
-            .filter_policy
-            .as_deref()
-            .and_then(|raw| FilterPolicy::parse(raw).ok())
-        else {
-            return true;
-        };
+    pub(crate) fn accepts(&self, policy: &FilterPolicy, request: &crate::PublishRequest) -> bool {
         match self.filter_policy_scope {
             FilterPolicyScope::MessageAttributes => {
                 policy.matches_attributes(&request.message_attributes)
@@ -237,15 +250,17 @@ fn parse_bool(name: &str, value: &str) -> PubsubResult<bool> {
 }
 
 /// AWS accepts and validates `DeliveryPolicy` on a subscription; `{}` is
-/// valid. It is stored and returned; its retry numbers are not applied yet.
-fn parse_delivery_policy(value: &str) -> PubsubResult<Option<String>> {
-    if value.is_empty() {
+/// valid. Effective HTTP settings are resolved against the protected topic.
+fn parse_delivery_policy(raw: &str) -> PubsubResult<Option<String>> {
+    if raw.is_empty() {
         return Ok(None);
     }
-    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(value) else {
-        return Err(invalid("DeliveryPolicy: failed to parse JSON."));
-    };
-    for (section, content) in &fields {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|_| invalid("DeliveryPolicy: failed to parse JSON."))?;
+    let fields = value
+        .as_object()
+        .ok_or_else(|| invalid("DeliveryPolicy: failed to parse JSON."))?;
+    for (section, content) in fields {
         let numeric = match section.as_str() {
             "healthyRetryPolicy" | "sicklyRetryPolicy" => &[
                 "minDelayTarget",
@@ -284,13 +299,26 @@ fn parse_delivery_policy(value: &str) -> PubsubResult<Option<String>> {
                     "DeliveryPolicy: Invalid value for {section}.{key}"
                 )));
             }
+            // SQS stores this policy without resolving HTTP retry timing.
+            // Check its independent bound here; inherited HTTP phase totals
+            // are still checked when the protected topic policy is resolved.
+            if section == "healthyRetryPolicy"
+                && key == "numRetries"
+                && entry.as_u64().is_some_and(|retries| retries > 100)
+            {
+                return Err(invalid(
+                    "DeliveryPolicy: healthyRetryPolicy.numRetries must be less than or equal to \
+                     100",
+                ));
+            }
         }
     }
+    crate::HttpDeliveryPolicy::parse_value(&value)?;
     // `{}` stays as sent: a recorded read-back of it is not known.
     if fields.is_empty() {
-        return Ok(Some(value.to_owned()));
+        return Ok(Some(raw.to_owned()));
     }
-    Ok(Some(normalize_delivery_policy(&fields).to_string()))
+    Ok(Some(normalize_delivery_policy(fields).to_string()))
 }
 
 /// The stored form of AWS (suite script

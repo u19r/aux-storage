@@ -232,7 +232,7 @@ impl HttpFixture {
         let database = Arc::new(
             DatabaseManager::from_initialized_store(
                 config,
-                InitializedStore::native(manager_store),
+                InitializedStore::initialize_native(manager_store),
                 DatabaseManagerRuntimeOptions::builder()
                     .enable_database_jobs(false)
                     .attempt_deadlines(deadlines)
@@ -249,10 +249,14 @@ impl HttpFixture {
             .await
             .unwrap(),
         );
+        // This fixture counts every transaction and can drop the next COMMIT
+        // reply on its one connection. The seeded table is already active.
+        // Drain maintenance before arming either probe for the foreground call.
+        database.stop_database_jobs_for_test().await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let state = Arc::new(
-            super::service_host::prepare_app_state(
+            super::service_setup::prepare_app_state(
                 database.clone(),
                 &config::RootConfig::default(),
                 &address.to_string(),
@@ -523,7 +527,7 @@ async fn check_lost_commit(waiter: ResponseWaiter) {
         }));
     }
     tokio::time::timeout(Duration::from_secs(10), async {
-        while proxy.commands.load(Ordering::Acquire) == 0 {
+        while proxy.forwarded_count() == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -561,7 +565,7 @@ async fn check_lost_commit(waiter: ResponseWaiter) {
         .unwrap()
         .get(0);
     assert_eq!(fixture.counter().await, "1");
-    assert_eq!(proxy.commands.load(Ordering::Acquire), 1);
+    assert_eq!(proxy.forwarded_count(), 1);
     assert_eq!(
         fixture.probe.counts()[1] - before[1],
         1,
@@ -617,7 +621,7 @@ async fn check_lost_commit(waiter: ResponseWaiter) {
     fixture.wait_admission(0, 0).await;
     assert_eq!(fixture.counter().await, "1");
     let after = fixture.probe.counts();
-    assert_eq!(proxy.commands.load(Ordering::Acquire), 1);
+    assert_eq!(proxy.forwarded_count(), 1);
     assert_eq!(
         after[1] - before[1],
         2,

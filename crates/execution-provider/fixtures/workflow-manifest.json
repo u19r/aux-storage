@@ -1,0 +1,1 @@
+{"minProtocolVersion":5,"maxProtocolVersion":9,"services":[{"name":"WireNativeCommands20261220","ty":"WORKFLOW","handlers":[{"name":"run","ty":"WORKFLOW","input":{"required":false,"contentType":"application/json"},"output":{"setContentTypeIfEmpty":false,"contentType":"application/json"}}]}],"protocolMode":"BIDI_STREAM"}

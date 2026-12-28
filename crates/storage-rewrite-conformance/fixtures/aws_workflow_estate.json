@@ -1,0 +1,87 @@
+{
+  "create": {
+    "BillingMode": "PAY_PER_REQUEST",
+    "KeySchema": [
+      {
+        "AttributeName": "id",
+        "KeyType": "HASH"
+      },
+      {
+        "AttributeName": "timestamp",
+        "KeyType": "RANGE"
+      }
+    ],
+    "AttributeDefinitions": [
+      {
+        "AttributeName": "id",
+        "AttributeType": "S"
+      },
+      {
+        "AttributeName": "timestamp",
+        "AttributeType": "S"
+      },
+      {
+        "AttributeName": "workflowId",
+        "AttributeType": "S"
+      }
+    ],
+    "GlobalSecondaryIndexes": [
+      {
+        "IndexName": "WorkflowIndex",
+        "KeySchema": [
+          {
+            "AttributeName": "workflowId",
+            "KeyType": "HASH"
+          }
+        ],
+        "Projection": {
+          "ProjectionType": "ALL"
+        }
+      }
+    ]
+  },
+  "items": [
+    {
+      "id": {
+        "S": "web-001"
+      },
+      "timestamp": {
+        "S": "2024-01-15T10:00:00Z"
+      },
+      "workflowId": {
+        "S": "wf-alpha"
+      },
+      "status": {
+        "S": "completed"
+      }
+    },
+    {
+      "id": {
+        "S": "web-002"
+      },
+      "timestamp": {
+        "S": "2024-01-15T11:30:00Z"
+      },
+      "workflowId": {
+        "S": "wf-beta"
+      },
+      "status": {
+        "S": "processing"
+      }
+    },
+    {
+      "id": {
+        "S": "web-003"
+      },
+      "timestamp": {
+        "S": "2024-01-15T12:45:00Z"
+      },
+      "workflowId": {
+        "S": "wf-alpha"
+      },
+      "status": {
+        "S": "completed"
+      }
+    }
+  ]
+}

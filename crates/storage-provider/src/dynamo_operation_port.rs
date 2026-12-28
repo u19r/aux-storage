@@ -42,6 +42,12 @@ use crate::{
 pub trait DynamoPort:
     Clock + storage_types::AttemptDeadlineSource + Send + Sync + Clone + 'static
 {
+    /// Owner assigned to newly created tables. Embedded adapters without a
+    /// configured identity retain the historical DynamoDB default.
+    fn dynamodb_identity(&self) -> Option<std::sync::Arc<storage_types::MessagingIdentity>> {
+        None
+    }
+
     fn ordinary_write_read_version_policy(&self) -> storage_types::ReadVersionPolicy {
         storage_types::ReadVersionPolicy::Fresh
     }
@@ -71,19 +77,7 @@ pub trait DynamoPort:
     /// attempt.
     fn clock(&self) -> Arc<dyn Clock>;
 
-    /// One native attempt under this store value's admission lane.
-    fn with_attempt<R, F>(
-        &self,
-        request: AttemptRequest,
-        step: F,
-    ) -> impl Future<Output = StorageResult<R>> + Send
-    where
-        R: Send + 'static,
-        F: for<'native, 'borrow> FnOnce(
-                &'borrow mut Self::Attempt<'native>,
-            ) -> BoxFuture<'borrow, StorageResult<R>>
-            + Send
-            + 'static;
+    storage_common::domain_attempt_methods!();
 
     /// Lend the concrete transaction to the shared table-update decision.
     /// A store that overrides this applies its admission lane here.
@@ -94,40 +88,6 @@ pub trait DynamoPort:
         captured_at: TimestampMillis,
         bindings: crate::RequestTableBindings,
     ) -> impl Future<Output = StorageResult<UpdateTableResponse>> + Send;
-
-    /// Retry known aborts with a fresh try; return an unknown outcome
-    /// unchanged. Never overridden.
-    fn run<I, R, S>(
-        &self,
-        plan: AttemptPlan,
-        input: std::sync::Arc<I>,
-        step: S,
-    ) -> impl Future<Output = StorageResult<R>> + Send
-    where
-        I: Send + Sync + 'static,
-        R: Send + 'static,
-        S: for<'native, 'borrow> Fn(
-                &'borrow mut Self::Attempt<'native>,
-                &'borrow I,
-                storage_types::AttemptTry,
-            ) -> BoxFuture<'borrow, StorageResult<R>>
-            + Copy
-            + Send
-            + Sync
-            + 'static,
-    {
-        storage_common::retry::retry_tries(
-            self,
-            self.attempt_deadlines(),
-            plan,
-            move |attempt_request, attempt_try| {
-                let input = std::sync::Arc::clone(&input);
-                self.with_attempt(attempt_request, move |attempt| {
-                    Box::pin(async move { step(attempt, &input, attempt_try).await })
-                })
-            },
-        )
-    }
 }
 
 /// Replay only known-aborted reads. Each try lends the operation's catalog
@@ -180,7 +140,9 @@ async fn write_item<P: DynamoPort, S: DynamoItemWriteShape>(
     ));
     crate::dynamo_write_session::run_write(
         port,
-        crate::constants::ITEM_WRITE.start(port.attempt_deadlines()),
+        crate::constants::ITEM_WRITE
+            .with_first_read_version(port.ordinary_write_read_version_policy())
+            .start(port.attempt_deadlines()),
         &session,
         plan,
     )
@@ -189,19 +151,40 @@ async fn write_item<P: DynamoPort, S: DynamoItemWriteShape>(
 
 /// A byte-rejected BatchWriteItem group halves; groups never grow again. One
 /// member over the native limit fails as TransactWriteItems does, because
-/// retrying it can never succeed.
+/// retrying it can never succeed, unless an earlier group already committed:
+/// a partly written batch answers with what is left.
 pub(crate) fn split_byte_rejected_group(
     error: storage_types::StorageError,
     members: usize,
+    has_committed_prefix: bool,
 ) -> StorageResult<usize> {
     if !crate::dynamo_transact_write_execution::is_transaction_bytes_rejected(&error) {
         return Err(error);
     }
     if members > 1 {
         Ok(members / 2)
+    } else if has_committed_prefix {
+        // Keep the attempt kind: the caller reports the suffix as unprocessed.
+        Err(error)
     } else {
         Err(crate::dynamo_transact_write_execution::transaction_size_validation())
     }
+}
+
+/// The public answer of a transaction that used up its conflict retries. The
+/// provider cannot tell which member lost, so every member carries the reason.
+/// An unknown commit outcome is not a conflict and passes through.
+fn cancel_on_conflict(
+    error: storage_types::StorageError,
+    members: usize,
+) -> storage_types::StorageError {
+    if error.attempt_kind() != Some(storage_types::AttemptKind::Conflict) {
+        return error;
+    }
+    StorageEnum::TransactionCanceled {
+        reasons: vec![storage_types::CancellationReason::transaction_conflict(); members],
+    }
+    .into()
 }
 
 async fn read_range<P: DynamoPort, S: DynamoRangeReadShape>(
@@ -236,13 +219,14 @@ impl<P: DynamoPort> DynamoOperations for P {
         &self,
         request: ListStreamsRequest,
     ) -> StorageResult<ListStreamsResponse> {
+        let now = self.now();
         let state = Arc::new(request);
         read_operation(
             self,
             crate::constants::RANGE_READ,
             move |attempt, _session| {
                 Box::pin(async move {
-                    let response = list_streams_in_attempt(attempt, &state).await?;
+                    let response = list_streams_in_attempt(attempt, &state, now).await?;
                     Ok((response, None::<crate::CachePublication>))
                 })
             },
@@ -329,35 +313,18 @@ impl<P: DynamoPort> DynamoOperations for P {
         .await
     }
 
-    #[tracing::instrument(name = "dynamo_operation", skip_all, fields(operation = "CreateTable"))]
     async fn create_table(
         &self,
         request: CreateTableRequest,
     ) -> StorageResult<CreateTableResponse> {
-        let table = request.stored_table_info_at(self.now())?;
-        let name = table.table_name.clone();
-        let response = storage_common::retry::retry_tries(
-            self,
-            self.attempt_deadlines(),
-            crate::constants::SCHEMA_CHANGE,
-            |attempt_request, _| {
-                let table = table.clone();
-                async move {
-                    self.with_attempt(
-                        attempt_request.scoped(storage_types::AttemptScope::Schema),
-                        move |attempt| {
-                            Box::pin(async move {
-                                create_table_in_attempt(attempt, table).await?.into_result()
-                            })
-                        },
-                    )
-                    .await
-                }
-            },
-        )
-        .await?;
-        self.metadata_cache().invalidate(&name);
-        Ok(response)
+        create_table_with_completion(self, request, TableCompletion::Immediate).await
+    }
+
+    async fn create_table_endpoint(
+        &self,
+        request: CreateTableRequest,
+    ) -> StorageResult<CreateTableResponse> {
+        create_table_with_completion(self, request, TableCompletion::Background).await
     }
 
     #[tracing::instrument(name = "dynamo_operation", skip_all, fields(operation = "ListTables"))]
@@ -376,40 +343,18 @@ impl<P: DynamoPort> DynamoOperations for P {
         .await
     }
 
-    #[tracing::instrument(name = "dynamo_operation", skip_all, fields(operation = "DeleteTable"))]
     async fn delete_table(
         &self,
         request: DeleteTableRequest,
     ) -> StorageResult<DeleteTableResponse> {
-        let name = request.table_name.clone();
-        let session = crate::dynamo_table_bindings::CatalogSession::new(self.metadata_cache());
-        let response = storage_common::retry::retry_tries(
-            self,
-            self.attempt_deadlines(),
-            crate::constants::SCHEMA_CHANGE,
-            |attempt_request, _| {
-                let request = request.clone();
-                let session = session.clone();
-                async move {
-                    self.with_attempt(
-                        attempt_request.scoped(storage_types::AttemptScope::Schema),
-                        move |attempt| {
-                            Box::pin(async move {
-                                let (table, _) =
-                                    session.resolve_table(attempt, &request.table_name).await?;
-                                delete_table_in_attempt(attempt, &table)
-                                    .await?
-                                    .into_result()
-                            })
-                        },
-                    )
-                    .await
-                }
-            },
-        )
-        .await?;
-        session.cache().invalidate(&name);
-        Ok(response)
+        delete_table_with_completion(self, request, TableCompletion::Immediate).await
+    }
+
+    async fn delete_table_endpoint(
+        &self,
+        request: DeleteTableRequest,
+    ) -> StorageResult<DeleteTableResponse> {
+        delete_table_with_completion(self, request, TableCompletion::Background).await
     }
 
     #[tracing::instrument(
@@ -421,14 +366,21 @@ impl<P: DynamoPort> DynamoOperations for P {
         &self,
         request: DescribeTableRequest,
     ) -> StorageResult<DescribeTableResponse> {
+        let identity = self.dynamodb_identity();
         let state = Arc::new(request);
         read_operation(
             self,
             crate::constants::POINT_READ,
             move |attempt, session| {
                 Box::pin(async move {
-                    describe_table_in_attempt(attempt, session.cache(), session.bindings(), &state)
-                        .await
+                    describe_table_in_attempt(
+                        attempt,
+                        session.cache(),
+                        session.bindings(),
+                        &state,
+                        identity.as_deref(),
+                    )
+                    .await
                 })
             },
         )
@@ -444,10 +396,19 @@ impl<P: DynamoPort> DynamoOperations for P {
         let cache = self.metadata_cache();
         let captured_at = self.now();
         let bindings = crate::RequestTableBindings::default();
+        let plan = if request
+            .stream_specification
+            .as_ref()
+            .is_some_and(|spec| !spec.stream_enabled)
+        {
+            crate::constants::CATALOG_CHANGE_AFTER_WRITERS
+        } else {
+            crate::constants::SCHEMA_CHANGE
+        };
         let response = storage_common::retry::retry_tries(
             self,
             self.attempt_deadlines(),
-            crate::constants::SCHEMA_CHANGE,
+            plan,
             |attempt_request, _| {
                 let request = request.clone();
                 let bindings = bindings.clone();
@@ -530,6 +491,22 @@ impl<P: DynamoPort> DynamoOperations for P {
             .map_err(StorageError::into_data_plane_table_not_found)
     }
 
+    #[tracing::instrument(
+        name = "dynamo_operation",
+        skip_all,
+        fields(operation = "FindIndexPartitions")
+    )]
+    async fn find_index_partitions(
+        &self,
+        table: TableName,
+        index: IndexName,
+        partitions: Arc<[String]>,
+        upper: Option<String>,
+    ) -> StorageResult<Option<u64>> {
+        crate::dynamo_index_partitions::find_index_partitions(self, table, index, partitions, upper)
+            .await
+    }
+
     #[tracing::instrument(name = "dynamo_operation", skip_all, fields(operation = "QueryPage"))]
     async fn query_page(
         &self,
@@ -588,7 +565,9 @@ impl<P: DynamoPort> DynamoOperations for P {
         request: BatchWriteItemRequest,
     ) -> StorageResult<BatchWriteItemResponse> {
         // One operation deadline for every group, started before validation.
-        let attempt_request = crate::constants::TRANSACTION_WRITE.start(self.attempt_deadlines());
+        let attempt_request = crate::constants::TRANSACTION_WRITE
+            .with_first_read_version(self.ordinary_write_read_version_policy())
+            .start(self.attempt_deadlines());
         let capacity = ConsumedCapacity::zero_for_tables(
             request.return_consumed_capacity,
             CapacityUnitField::Plain,
@@ -626,7 +605,7 @@ impl<P: DynamoPort> DynamoOperations for P {
                 Err(error) => {
                     // A known-aborted group gets a fresh attempt; committed
                     // prefix members never enter this retry owner again.
-                    let error = match split_byte_rejected_group(error, end - start) {
+                    let error = match split_byte_rejected_group(error, end - start, start > 0) {
                         Ok(members) => {
                             group_members = members;
                             continue;
@@ -672,12 +651,32 @@ impl<P: DynamoPort> DynamoOperations for P {
         &self,
         request: TransactGetItemsRequest,
     ) -> StorageResult<TransactGetItemsResponse> {
+        let members = request.transact_items.len();
         crate::dynamo_write_session::run_read(
             self,
             crate::constants::POINT_READ,
-            crate::TransactGetPlan::try_from(request)?,
+            crate::TransactGetPlan::for_endpoint(
+                request,
+                Some(
+                    self.dynamodb_identity()
+                        .as_deref()
+                        .unwrap_or_else(|| storage_types::MessagingIdentity::dynamodb_default()),
+                ),
+            )?,
         )
         .await
+        .map_err(|error| cancel_on_conflict(error, members))
+    }
+
+    async fn transact_write_items(
+        &self,
+        request: TransactWriteItemsRequest,
+    ) -> StorageResult<TransactWriteItemsResponse> {
+        self.transact_write_items_from_caller(request, None).await
+    }
+
+    fn accepts_caller_identity(&self) -> bool {
+        true
     }
 
     #[tracing::instrument(
@@ -685,9 +684,10 @@ impl<P: DynamoPort> DynamoOperations for P {
         skip_all,
         fields(operation = "TransactWriteItems")
     )]
-    async fn transact_write_items(
+    async fn transact_write_items_from_caller(
         &self,
         request: TransactWriteItemsRequest,
+        identity: Option<crate::CallerRequestIdentity>,
     ) -> StorageResult<TransactWriteItemsResponse> {
         let capacity = ConsumedCapacity::zero_for_tables(
             request.return_consumed_capacity,
@@ -697,8 +697,13 @@ impl<P: DynamoPort> DynamoOperations for P {
                 .iter()
                 .filter_map(storage_types::TransactWriteItem::table_name),
         );
-        let mut response =
-            crate::dynamo_transact_write_execution::write_transaction(self, request, None).await?;
+        let members = request.transact_items.len();
+        let mut response = crate::dynamo_transact_write_execution::write_transaction(
+            self, request, None, identity,
+        )
+        .await
+        .map_err(StorageError::into_data_plane_table_not_found)
+        .map_err(|error| cancel_on_conflict(error, members))?;
         response.consumed_capacity = capacity;
         Ok(response)
     }
@@ -714,6 +719,7 @@ impl<P: DynamoPort> DynamoOperations for P {
             Some(crate::job_write_authority::JobWriteAuthority::Effect(
                 authority,
             )),
+            None,
         )
         .await
     }
@@ -755,6 +761,7 @@ impl<P: DynamoPort> DynamoOperations for P {
             Some(crate::job_write_authority::JobWriteAuthority::Terminal(
                 authority,
             )),
+            None,
         )
         .await
     }
@@ -908,4 +915,108 @@ async fn update_time_to_live_step<
     )
     .await?
     .into_result()
+}
+
+/// Native library callers require immediate usability and name reuse. AWS
+/// routes keep a durable initial state until the required background job
+/// completes it.
+#[derive(Clone, Copy)]
+enum TableCompletion {
+    Immediate,
+    Background,
+}
+
+#[tracing::instrument(name = "dynamo_operation", skip_all, fields(operation = "CreateTable"))]
+async fn create_table_with_completion<P: DynamoPort>(
+    port: &P,
+    request: CreateTableRequest,
+    completion: TableCompletion,
+) -> StorageResult<CreateTableResponse> {
+    let mut table = request.stored_table_info_at(port.now())?;
+    table.dynamodb_identity = port.dynamodb_identity();
+    if table.table_name.as_ref().starts_with("arn:") {
+        table.table_name = request.table_name.catalog_name().into_owned();
+        if !table.matches_table_name(&request.table_name) {
+            return Err(StorageError::table_not_found(&request.table_name));
+        }
+    }
+    table.table_status = match completion {
+        TableCompletion::Immediate => storage_types::TableStatus::Active,
+        TableCompletion::Background => storage_types::TableStatus::Creating,
+    };
+    let name = table.table_name.clone();
+    let response = storage_common::retry::retry_tries(
+        port,
+        port.attempt_deadlines(),
+        crate::constants::SCHEMA_CHANGE,
+        |attempt_request, _| {
+            let table = table.clone();
+            async move {
+                port.with_attempt(
+                    attempt_request.scoped(storage_types::AttemptScope::Schema),
+                    move |attempt| {
+                        Box::pin(async move {
+                            create_table_in_attempt(attempt, table).await?.into_result()
+                        })
+                    },
+                )
+                .await
+            }
+        },
+    )
+    .await?;
+    port.metadata_cache().invalidate(&name);
+    Ok(response)
+}
+
+#[tracing::instrument(name = "dynamo_operation", skip_all, fields(operation = "DeleteTable"))]
+async fn delete_table_with_completion<P: DynamoPort>(
+    port: &P,
+    request: DeleteTableRequest,
+    completion: TableCompletion,
+) -> StorageResult<DeleteTableResponse> {
+    let name = request.table_name.clone();
+    let now = port.now();
+    let session = crate::dynamo_table_bindings::CatalogSession::new(port.metadata_cache());
+    let response = storage_common::retry::retry_tries(
+        port,
+        port.attempt_deadlines(),
+        crate::constants::CATALOG_CHANGE_AFTER_WRITERS,
+        |attempt_request, _| {
+            let request = request.clone();
+            let session = session.clone();
+            async move {
+                port.with_attempt(
+                    attempt_request.scoped(storage_types::AttemptScope::Schema),
+                    move |attempt| {
+                        Box::pin(async move {
+                            crate::CatalogAttempt::lock_catalog_for_change(
+                                attempt,
+                                &request.table_name.catalog_name(),
+                            )
+                            .await?;
+                            let (table, _) =
+                                session.resolve_table(attempt, &request.table_name).await?;
+                            match completion {
+                                TableCompletion::Immediate => {
+                                    delete_table_in_attempt(attempt, &table, now).await?
+                                }
+                                TableCompletion::Background => {
+                                    crate::dynamo_delete_table::delete_table_endpoint_in_attempt(
+                                        attempt, &table, now,
+                                    )
+                                    .await?
+                                }
+                            }
+                            .into_result()
+                        })
+                    },
+                )
+                .await
+            }
+        },
+    )
+    .await?;
+    session.cache().invalidate(&name);
+    Ok(response)
 }

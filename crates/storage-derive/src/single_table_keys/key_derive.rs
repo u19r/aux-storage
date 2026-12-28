@@ -3,11 +3,14 @@ use quote::quote;
 use syn::{DeriveInput, Expr, Lit, LitStr, parse_macro_input};
 
 use super::parse_entity_indexers;
-use crate::derive_helpers::struct_has_timestamp_millis_field;
+use crate::derive_helpers::{struct_has_timestamp_millis_field, validate_persisted_time_fields};
 
 pub(crate) fn derive_single_table_keys_impl(input: TokenStream) -> TokenStream {
     let input_ast = parse_macro_input!(input as DeriveInput);
     let name = &input_ast.ident;
+    if let Err(error) = validate_persisted_time_fields(&input_ast) {
+        return error.to_compile_error().into();
+    }
     let entity_indexers = match parse_entity_indexers(&input_ast) {
         Ok(indexers) => indexers,
         Err(error) => return error.to_compile_error().into(),
@@ -38,6 +41,10 @@ pub(crate) fn derive_single_table_keys_impl(input: TokenStream) -> TokenStream {
                     return Err(meta.error("single_table attribute key is missing"));
                 };
                 let ident = segment.ident.to_string();
+                if matches!(ident.as_str(), "pk_indexer" | "sk_indexer") {
+                    let _: syn::LitInt = meta.value()?.parse()?;
+                    return Ok(());
+                }
                 if ident == "entity_type" {
                     let expr: Expr = meta.value()?.parse()?;
                     entity_type = Some(expr);

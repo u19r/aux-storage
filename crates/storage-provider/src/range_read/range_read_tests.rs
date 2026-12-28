@@ -27,6 +27,7 @@ fn table() -> Arc<StoredTableInfo> {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: StreamRetentionDuration::DEFAULT_TABLE_STREAM_DURATION,
         deletion_protection_enabled: false,
@@ -191,7 +192,16 @@ fn given_invalid_cursor_when_scanning_then_key_validation_is_returned() {
 fn query_plan_on_gsi_rejects_consistent_read() {
     let mut target = query_target(Some("gsi"), 1);
     target.consistent_read = true;
-    let error = query_plan_with(target, true, "gsi_pk = :pk").unwrap_err();
+    let plan = query_plan_with(target, true, "gsi_pk = :pk").unwrap();
+    let missing = plan.bind(table(), RangeReadiness::GsiPending).unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .contains("The table does not have the specified index: gsi")
+    );
+    let error = plan
+        .bind(keys_only_gsi_table(), RangeReadiness::GsiPublished)
+        .unwrap_err();
     assert!(
         error
             .to_string()
@@ -271,4 +281,80 @@ fn given_inconsistent_source_progress_when_finishing_then_page_is_rejected() {
             StorageEnum::InternalServerError { .. }
         ));
     }
+}
+
+#[test]
+fn given_query_comparisons_when_binding_bounds_then_endpoints_borrow_values_and_keep_inclusivity() {
+    use std::ops::Bound;
+
+    use super::RangeSortBounds;
+
+    let mut table = (*table()).clone();
+    table.attribute_definitions.push(AttributeDefinition {
+        attribute_name: "sk".into(),
+        attribute_type: KeyAttributeType::N,
+    });
+    table.key_schema.push(KeySchemaElement {
+        attribute_name: "sk".into(),
+        key_type: KeyType::Range,
+    });
+    let table = Arc::new(table);
+    for (expression, expected) in [
+        ("sk < :pk", (None, Some(false))),
+        ("sk <= :pk", (None, Some(true))),
+        ("sk > :pk", (Some(false), None)),
+        ("sk >= :pk", (Some(true), None)),
+        ("sk BETWEEN :pk AND :pk", (Some(true), Some(true))),
+    ] {
+        // Bounds borrow the checked scalar with its DynamoDB type.
+        let values = storage_types::AttributeMap::from_iter([
+            (":hash".to_string(), AttributeValue::S("partition".into())),
+            (":pk".to_string(), AttributeValue::N("7".into())),
+        ]);
+        let condition = storage_types::condition::CompiledCondition::compile_key_condition(
+            &format!("pk = :hash AND {expression}"),
+            None,
+            Some(&values),
+        )
+        .map(Arc::new);
+        let plan = RangeReadPlan::query(query_target(None, 2), false, condition).unwrap();
+        let bound = plan
+            .bind(Arc::clone(&table), RangeReadiness::BaseTable)
+            .unwrap();
+        let page = bound.page(10).unwrap();
+        let keys = bound.key_bounds(page.condition).unwrap().unwrap();
+        assert_eq!(keys.partition, &AttributeValue::S("partition".into()));
+        let (name, RangeSortBounds::Interval { lower, upper }) = keys.sort.unwrap() else {
+            panic!("comparison did not produce interval bounds");
+        };
+        assert_eq!(name, "sk");
+        let endpoint = |value| match value {
+            Bound::Included(value) => {
+                assert_eq!(value, &AttributeValue::N("7".into()));
+                Some(true)
+            }
+            Bound::Excluded(value) => {
+                assert_eq!(value, &AttributeValue::N("7".into()));
+                Some(false)
+            }
+            Bound::Unbounded => None,
+        };
+        assert_eq!((endpoint(lower), endpoint(upper)), expected);
+        assert!(!page.forward);
+    }
+}
+
+#[test]
+fn given_a_scan_when_binding_key_bounds_then_no_partition_is_required() {
+    let plan = RangeReadPlan::try_from_scan(ScanTableRequest {
+        table_name: TableName::new("items"),
+        index_name: None,
+        limit: Some(2),
+        exclusive_start_key: None,
+        consistent_read: false,
+    })
+    .unwrap();
+    let bound = plan.bind(table(), RangeReadiness::BaseTable).unwrap();
+    let page = bound.page(10).unwrap();
+    assert!(bound.key_bounds(page.condition).unwrap().is_none());
 }

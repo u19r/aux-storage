@@ -1,13 +1,8 @@
-//! DynamoDB billing meters shared by KV and SQL backends.
-//!
-//! Metric names and `WriteCostTally` semantics are identical in both
-//! providers. This module owns billing labels, logical request-byte counts,
-//! and encoded storage-payload measurement; SQL's `Encode*` path retains
-//! pre-encoded wire-item lengths.
+//! Logical item counts and payload sizes at the shared storage boundary.
+//! Count wire payloads without decoding them. Delete keys, updates and
+//! condition checks have no returned item, so measure the request instead.
 
-use std::io;
-
-use metrics_facade::{CounterMetric, counter};
+use metrics_facade::{CounterMetric, MetricLabel, active_metrics_facade};
 use serde::Serialize;
 use storage_types::{StorageEnum, StorageResult, TransactWriteItem, WireItem, WriteRequest};
 
@@ -16,40 +11,26 @@ pub const STORAGE_BILLED_ITEM_OPS_TOTAL_METRIC: CounterMetric =
 pub const STORAGE_LOGICAL_ITEM_BYTES_TOTAL_METRIC: CounterMetric =
     CounterMetric::StorageLogicalItemBytesTotalMetric;
 
-pub fn record_billed_item_ops(ddb_op: &str, item_kind: &str, direction: &str, count: u64) {
-    counter!(
-        STORAGE_BILLED_ITEM_OPS_TOTAL_METRIC,
-        "ddb_op" => ddb_op.to_string(),
-        "item_kind" => item_kind.to_string(),
-        "direction" => direction.to_string()
-    )
-    .increment(count);
-}
-
-pub fn record_logical_item_bytes(ddb_op: &str, item_kind: &str, direction: &str, bytes: u64) {
-    counter!(
-        STORAGE_LOGICAL_ITEM_BYTES_TOTAL_METRIC,
-        "ddb_op" => ddb_op.to_string(),
-        "item_kind" => item_kind.to_string(),
-        "direction" => direction.to_string()
-    )
-    .increment(bytes);
+fn record_item_cost(ddb_op: &str, item_kind: &str, direction: &str, count: usize, bytes: u64) {
+    if count == 0 && bytes == 0 {
+        return;
+    }
+    let labels = [
+        MetricLabel::new("ddb_op", ddb_op),
+        MetricLabel::new("item_kind", item_kind),
+        MetricLabel::new("direction", direction),
+    ];
+    let metrics = active_metrics_facade();
+    metrics.increment_counter(STORAGE_BILLED_ITEM_OPS_TOTAL_METRIC, &labels, count as u64);
+    metrics.increment_counter(STORAGE_LOGICAL_ITEM_BYTES_TOTAL_METRIC, &labels, bytes);
 }
 
 pub fn record_read_cost(ddb_op: &str, item_kind: &str, count: usize, bytes: u64) {
-    if count == 0 && bytes == 0 {
-        return;
-    }
-    record_billed_item_ops(ddb_op, item_kind, "read", count as u64);
-    record_logical_item_bytes(ddb_op, item_kind, "read", bytes);
+    record_item_cost(ddb_op, item_kind, "read", count, bytes);
 }
 
 pub fn record_write_cost(ddb_op: &str, item_kind: &str, count: usize, bytes: u64) {
-    if count == 0 && bytes == 0 {
-        return;
-    }
-    record_billed_item_ops(ddb_op, item_kind, "write", count as u64);
-    record_logical_item_bytes(ddb_op, item_kind, "write", bytes);
+    record_item_cost(ddb_op, item_kind, "write", count, bytes);
 }
 
 pub fn attr_map_payload_bytes<T>(item: &T) -> u64
@@ -70,10 +51,10 @@ where T: Serialize + ?Sized {
 /// propagated to the write caller.
 pub fn storage_payload_bytes<T>(value: &T) -> StorageResult<usize>
 where T: Serialize {
-    let mut counter = PayloadByteCounter::default();
-    serde_json::to_writer(&mut counter, value).map_err(StorageEnum::from)?;
-    if counter.bytes <= storage_types::STORAGE_SERDE_RAW_JSON_LIMIT_BYTES as u64 {
-        let json_bytes = usize::try_from(counter.bytes).unwrap_or(usize::MAX);
+    let json_bytes =
+        storage_types::storage_serde::json_encoded_len(value).map_err(StorageEnum::from)?;
+    if json_bytes <= storage_types::STORAGE_SERDE_RAW_JSON_LIMIT_BYTES as u64 {
+        let json_bytes = usize::try_from(json_bytes).unwrap_or(usize::MAX);
         return Ok(json_bytes.saturating_add(storage_types::STORAGE_SERDE_ENCODED_PREFIX_LEN));
     }
     Ok(storage_types::storage_serde::to_bytes(value)?.len())
@@ -81,24 +62,7 @@ where T: Serialize {
 
 fn serialized_payload_bytes<T>(value: &T) -> u64
 where T: Serialize + ?Sized {
-    let mut counter = PayloadByteCounter::default();
-    serde_json::to_writer(&mut counter, value).map_or(0, |_| counter.bytes)
-}
-
-#[derive(Default)]
-struct PayloadByteCounter {
-    bytes: u64,
-}
-
-impl io::Write for PayloadByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    storage_types::storage_serde::json_encoded_len(value).unwrap_or(0)
 }
 
 pub fn wire_items_payload_bytes(items: &[WireItem]) -> u64 {
@@ -118,12 +82,28 @@ pub struct WriteCostTally {
 }
 
 impl WriteCostTally {
+    pub fn batch<'a>(requests: impl Iterator<Item = &'a WriteRequest>) -> Self {
+        let mut cost = Self::default();
+        for request in requests {
+            cost.record_write_request(request);
+        }
+        cost
+    }
+
+    pub fn transaction(items: &[TransactWriteItem]) -> Self {
+        let mut cost = Self::default();
+        for item in items {
+            cost.record_transact_item(item);
+        }
+        cost
+    }
+
     pub fn record_write_request(&mut self, request: &WriteRequest) {
         if let Some(put_request) = request.put_request.as_ref() {
             self.put_ops = self.put_ops.saturating_add(1);
             self.put_bytes = self
                 .put_bytes
-                .saturating_add(attr_map_payload_bytes(&put_request.item));
+                .saturating_add(put_request.item.payload_len() as u64);
         }
         if let Some(delete_request) = request.delete_request.as_ref() {
             self.delete_ops = self.delete_ops.saturating_add(1);
@@ -138,7 +118,7 @@ impl WriteCostTally {
             self.put_ops = self.put_ops.saturating_add(1);
             self.put_bytes = self
                 .put_bytes
-                .saturating_add(attr_map_payload_bytes(&put_request.item));
+                .saturating_add(put_request.item.payload_len() as u64);
         }
         if let Some(delete_request) = item.delete.as_ref() {
             self.delete_ops = self.delete_ops.saturating_add(1);

@@ -113,6 +113,16 @@ impl CancellationReason {
         }
     }
 
+    /// A member of a transaction that lost to a concurrent writer.
+    #[must_use]
+    pub fn transaction_conflict() -> Self {
+        Self {
+            code: CancellationCode::TransactionConflict,
+            message: Some("Transaction is ongoing for the item".to_string()),
+            item: None,
+        }
+    }
+
     #[must_use]
     pub fn validation_error(message: impl Into<String>) -> Self {
         Self {

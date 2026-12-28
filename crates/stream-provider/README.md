@@ -1,8 +1,7 @@
 # stream-provider
 
 `stream-provider` defines typed stream, cursor, retained-image, and logical SystemStream
-contracts. Concrete storage providers implement the
-[StreamProvider trait](src/stream_provider/provider_trait.rs).
+contracts. Storage providers implement the [stream transaction interfaces](src/stream_port.rs).
 
 ## User streams
 

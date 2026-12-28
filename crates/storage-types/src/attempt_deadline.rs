@@ -57,7 +57,8 @@ pub struct AttemptDeadlines {
 }
 
 impl AttemptDeadlines {
-    /// Budgets are in `DeadlineClass::ALL` order. Every value must be positive.
+    /// Budgets are in `DeadlineClass::ALL` order. Every value must be positive,
+    /// and every budget plus the commit grace must be a reachable instant.
     pub fn try_new(
         budgets: [Duration; DeadlineClass::COUNT],
         commit_grace: Duration,
@@ -65,6 +66,16 @@ impl AttemptDeadlines {
         if budgets.iter().any(Duration::is_zero) || commit_grace.is_zero() {
             return Err(StorageError::validation(
                 "attempt deadline budgets and commit grace must be positive",
+            ));
+        }
+        let now = deadline_instant();
+        if budgets.iter().any(|budget| {
+            now.checked_add(*budget)
+                .and_then(|expires_at| expires_at.checked_add(commit_grace))
+                .is_none()
+        }) {
+            return Err(StorageError::validation(
+                "attempt deadline budgets and commit grace are too large",
             ));
         }
         Ok(Self {
@@ -88,7 +99,7 @@ impl AttemptDeadlines {
     pub fn start(&self, class: DeadlineClass) -> AttemptDeadline {
         AttemptDeadline {
             class,
-            expires_at: deadline_instant() + self.budget(class),
+            expires_at: later(deadline_instant(), self.budget(class)),
             commit_grace: self.commit_grace,
         }
     }
@@ -157,8 +168,14 @@ impl AttemptDeadline {
     /// can still report its outcome.
     #[must_use]
     pub fn settle_by(&self) -> Instant {
-        self.expires_at + self.commit_grace
+        later(self.expires_at, self.commit_grace)
     }
+}
+
+/// `instant + wait`, never a panic. An unrepresentable sum leaves the instant
+/// unchanged, so the attempt expires instead of running unbounded.
+fn later(instant: Instant, wait: Duration) -> Instant {
+    instant.checked_add(wait).unwrap_or(instant)
 }
 
 fn deadline_instant() -> Instant {
@@ -181,12 +198,41 @@ pub enum AttemptDurability {
     Relaxed,
 }
 
-/// Whether protected observations may use a locally cached read version.
+/// A database version that can be used to start a later transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReadVersion(i64);
+
+impl ReadVersion {
+    pub fn try_new(version: i64) -> StorageResult<Self> {
+        if version < 0 {
+            return Err(StorageError::validation(
+                "read version must be non-negative",
+            ));
+        }
+        Ok(Self(version))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+/// A read-only transaction has no commit version or versionstamp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeCommit {
+    pub version: Option<ReadVersion>,
+    pub versionstamp: Option<[u8; 10]>,
+    pub read_version: Option<ReadVersion>,
+}
+
+/// The snapshot used for protected observations on the first attempt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReadVersionPolicy {
     #[default]
     Fresh,
     Cached,
+    Pinned(ReadVersion),
 }
 
 /// The admission work of one native attempt. A store in the foreground lane
@@ -276,6 +322,14 @@ impl AttemptPlan {
             durability: AttemptDurability::Durable,
             retry: WriteRetryPolicy::no_retry(),
             work: NativeWork::of_mode(mode),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_first_read_version(self, read_version: ReadVersionPolicy) -> Self {
+        Self {
+            read_version,
+            ..self
         }
     }
 

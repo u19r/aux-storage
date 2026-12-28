@@ -63,17 +63,7 @@ pub(crate) async fn load_stream_trim_states<A: SqlAttempt>(
         .await?;
     let mut states = vec![None; scopes.len()];
     for (index, page) in order.into_iter().zip(pages) {
-        if page.more || page.rows.len() > 1 {
-            return Err(StorageError::internal(
-                "SQL stream trim state identity is not unique",
-            ));
-        }
-        states[index] = page
-            .rows
-            .into_iter()
-            .next()
-            .map(|row| decode_trim_state(row, &scopes[index]))
-            .transpose()?;
+        states[index] = decode_trim_state_page(page, &scopes[index])?;
     }
     Ok(states)
 }
@@ -90,54 +80,28 @@ pub(crate) async fn load_stream_trim_observations<A: SqlAttempt>(
             .scope_id
             .cmp(&markers[*right].scope.scope_id)
     });
-    let mut statements = order
-        .iter()
-        .map(|index| sql_statements::state(engine, &markers[*index].scope.scope_id))
-        .collect::<Vec<_>>();
+    let mut statements = Vec::with_capacity(order.len() * 2);
     statements.extend(
         order
             .iter()
-            .map(|index| {
-                Ok(sql_statements::marker(
-                    engine,
-                    markers[*index].clone().try_into()?,
-                ))
-            })
-            .collect::<StorageResult<Vec<_>>>()?,
+            .map(|&index| sql_statements::state(engine, &markers[index].scope.scope_id)),
     );
+    for &index in &order {
+        statements.push(sql_statements::marker(engine, &markers[index])?);
+    }
     let pages = attempt
         .query_batch_exact(statements, ReadProtection::Conflict, RETENTION_READ_BYTES)
         .await?;
     let mut pages = pages.into_iter();
-    let mut states = vec![None; markers.len()];
-    for &index in &order {
-        let page = pages.next().ok_or_else(|| {
-            StorageError::internal("SQL stream trim state observation is missing")
-        })?;
-        if page.more || page.rows.len() > 1 {
-            return Err(StorageError::internal(
-                "SQL stream trim state identity is not unique",
-            ));
-        }
-        states[index] = page
-            .rows
-            .into_iter()
-            .next()
-            .map(|row| decode_trim_state(row, &markers[index].scope))
-            .transpose()?;
+    let mut observations = (0..markers.len())
+        .map(|_| StreamRetentionObservation::Present(None))
+        .collect::<Vec<_>>();
+    for (&index, page) in order.iter().zip(pages.by_ref()) {
+        let state = decode_trim_state_page(page, &markers[index].scope)?;
+        observations[index] = StreamRetentionObservation::Present(state);
     }
-    let mut present = vec![false; markers.len()];
-    for index in order {
-        let marker = &markers[index];
-        let page = pages.next().ok_or_else(|| {
-            StorageError::internal("SQL stream trim marker observation is missing")
-        })?;
-        if page.more || page.rows.len() > 1 {
-            return Err(StorageError::internal(
-                "SQL stream trim marker identity is not unique",
-            ));
-        }
-        if let Some(row) = page.rows.into_iter().next() {
+    for (index, page) in order.into_iter().zip(pages) {
+        if let Some(row) = page.optional_row("SQL stream trim marker identity is not unique")? {
             let [SqlValue::Blob(blob)]: [SqlValue; 1] =
                 row.into_values().try_into().map_err(|_| {
                     StorageError::internal("SQL stream trim marker has invalid columns")
@@ -147,18 +111,16 @@ pub(crate) async fn load_stream_trim_observations<A: SqlAttempt>(
                     "SQL stream trim marker payload is invalid",
                 ));
             };
-            if blob != storage_serde::to_bytes(marker)? {
+            if blob != storage_serde::to_bytes(&markers[index])? {
                 return Err(StorageError::internal(
                     "SQL stream trim marker payload differs",
                 ));
             }
-            present[index] = true;
+        } else {
+            observations[index] = StreamRetentionObservation::Absent;
         }
     }
-    storage_types::Exact::try_new(
-        markers.len(),
-        present.into_iter().zip(states).map(Into::into).collect(),
-    )
+    storage_types::Exact::try_new(markers.len(), observations)
 }
 
 fn decode_due_marker(row: SqlRow) -> StorageResult<StreamTrimDueMarker> {
@@ -185,14 +147,22 @@ fn decode_due_marker(row: SqlRow) -> StorageResult<StreamTrimDueMarker> {
     .try_into()
 }
 
+fn decode_trim_state_page(
+    page: SqlQueryPage,
+    scope: &StreamTrimScope,
+) -> StorageResult<Option<StreamTrimState>> {
+    page.optional_row("SQL stream trim state identity is not unique")?
+        .map(|row| decode_trim_state(row, scope))
+        .transpose()
+}
+
 pub(crate) fn decode_trim_state(
     row: SqlRow,
     scope: &StreamTrimScope,
 ) -> StorageResult<StreamTrimState> {
-    let values: [SqlValue; 2] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("SQL stream trim state has invalid column count"))?;
+    let values: [SqlValue; 2] = row.into_columns(|| {
+        StorageError::internal("SQL stream trim state has invalid column count")
+    })?;
     let [SqlValue::Text(scope_id), SqlValue::Blob(blob)] = values else {
         return Err(StorageError::internal(
             "SQL stream trim state has invalid columns",
@@ -219,9 +189,7 @@ pub(super) fn decode_oldest_assigned_transaction_age(page: SqlQueryPage) -> Stor
         .try_into()
         .map_err(|_| StorageError::internal("Postgres transaction age row is missing"))?;
     let [SqlValue::Integer(age_ms)]: [SqlValue; 1] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("Postgres transaction age columns are invalid"))?
+        .into_columns(|| StorageError::internal("Postgres transaction age columns are invalid"))?
     else {
         return Err(StorageError::internal(
             "Postgres transaction age is not an integer",

@@ -143,3 +143,87 @@ fn given_invalid_gsi_expression_when_parsing_then_reports_index_and_side() {
             .contains("invalid gsi3_pk_expr expression")
     );
 }
+
+#[test]
+fn given_persisted_time_fields_when_validating_then_only_millisecond_instants_pass() {
+    let cases: [(syn::DeriveInput, Option<&str>); 9] = [
+        (
+            syn::parse_quote! { struct E { created_at: TimestampMillis, ttl: TimestampSeconds } },
+            None,
+        ),
+        (
+            syn::parse_quote! { struct E { expires_at: Option<storage::types::TimestampMillis> } },
+            None,
+        ),
+        (
+            syn::parse_quote! { struct E { created_at: jiff::Timestamp } },
+            Some("jiff::Timestamp"),
+        ),
+        (
+            syn::parse_quote! { struct E { seen: Vec<Option<Timestamp>> } },
+            Some("jiff::Timestamp"),
+        ),
+        (
+            syn::parse_quote! { struct E { expires_at: TimestampSeconds } },
+            Some("epoch seconds"),
+        ),
+        (
+            syn::parse_quote! { struct E { next_attempt_at_ms: TimestampMillis } },
+            Some("unit"),
+        ),
+        (
+            syn::parse_quote! { struct E { ttl_at: TimestampMillis } },
+            Some("reserved"),
+        ),
+        (
+            syn::parse_quote! { struct E { lease_until: Option<i64> } },
+            Some("raw integer"),
+        ),
+        (
+            syn::parse_quote! { struct E { observed_at: String } },
+            Some("raw integer or string"),
+        ),
+    ];
+
+    for (input, expected) in cases {
+        let result = crate::derive_helpers::validate_persisted_time_fields(&input);
+        match expected {
+            None => assert!(result.is_ok(), "{result:?}"),
+            Some(fragment) => {
+                let message = result.expect_err("must be rejected").to_string();
+                assert!(message.contains(fragment), "{message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_partition_key_can_be_an_indexer() {
+    let input = syn::parse_quote! {
+        #[single_table(entity_type = "OM", pk_expr = "self.user_key()", pk_indexer = 1)]
+        struct Membership {
+            #[single_table(indexer = 0)]
+            org_id: String,
+        }
+    };
+    let indexers = parse_entity_indexers(&input).expect("valid partition indexer");
+    assert_eq!(indexers.len(), 2);
+    assert_eq!(indexers[1].field, "pk");
+    assert_eq!(indexers[1].attribute_name, "pk");
+    assert_eq!(indexers[1].ordinal, 1);
+}
+
+#[test]
+fn generated_partition_indexer_rejects_gaps_and_duplicates() {
+    for attributes in [
+        quote::quote!(pk_indexer = 1),
+        quote::quote!(pk_indexer = 0, pk_indexer = 0),
+    ] {
+        let input = syn::parse2(quote::quote! {
+            #[single_table(#attributes)]
+            struct Membership { user_id: String }
+        })
+        .expect("struct");
+        assert!(parse_entity_indexers(&input).is_err());
+    }
+}

@@ -245,3 +245,271 @@ async fn given_enabled_table_when_stream_read_requires_another_incarnation_then_
         resume_unwind(panic);
     }
 }
+
+async fn list_streams(
+    store: &TestStore,
+    table: Option<&storage_types::TableName>,
+    after: Option<String>,
+    limit: u32,
+) -> storage_types::StorageResult<storage_types::ListStreamsResponse> {
+    store
+        .operations
+        .list_streams(ListStreamsRequest {
+            table_name: table.cloned(),
+            limit: Some(limit),
+            exclusive_start_stream_arn: after,
+        })
+        .await
+}
+
+/// Follow continuations to the end; each continuation must be accepted.
+async fn list_all_streams(
+    store: &TestStore,
+    limit: u32,
+) -> anyhow::Result<Vec<storage_types::StreamDescriptor>> {
+    let mut streams = Vec::new();
+    let mut after = None;
+    for _ in 0..20 {
+        let page = list_streams(store, None, after.take(), limit).await?;
+        streams.extend(page.streams);
+        after = page.last_evaluated_stream_arn;
+        let Some(arn) = &after else {
+            return Ok(streams);
+        };
+        anyhow::ensure!(!arn.contains(":table/sys/"), "internal continuation");
+    }
+    anyhow::bail!("listing did not end")
+}
+
+fn is_resource_not_found(error: &storage_types::StorageError) -> bool {
+    matches!(
+        error.as_ref(),
+        storage_types::StorageEnum::ResourceNotFound { .. }
+    )
+}
+
+fn ensure_invalid_cursor(error: &storage_types::StorageError, arn: &str) -> anyhow::Result<()> {
+    let storage_types::StorageEnum::RawValidation { message } = error.as_ref() else {
+        anyhow::bail!("another error kind");
+    };
+    anyhow::ensure!(
+        *message
+            == format!(
+                "One or more parameter values were invalid: ExclusiveStartStreamArn provided is \
+                 invalid: {arn}"
+            )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn given_a_typed_stream_without_a_view_when_read_then_every_surface_reports_both_images()
+-> anyhow::Result<()> {
+    let store = TestStore::new().await;
+    let outcome = async {
+        let created = unique_table_name();
+        let mut request = super::test_support::hash_table_request(created.clone());
+        request.stream_specification = Some(storage_types::StreamSpecification {
+            stream_enabled: true,
+            stream_view_type: None,
+        });
+        store.operations.create_table(request).await?;
+        let updated = unique_table_name();
+        store
+            .operations
+            .create_table(super::test_support::hash_table_request(updated.clone()))
+            .await?;
+        store
+            .operations
+            .update_table(serde_json::from_value(json!({
+                "TableName": updated, "StreamSpecification": {"StreamEnabled": true}
+            }))?)
+            .await?;
+        for table in [created, updated] {
+            for value in ["before", "after"] {
+                super::dynamodb_stream_history_tests::put_value(&store, &table, "item", value)
+                    .await;
+            }
+            store.wait_until_changes_are_readable().await;
+            let arn = list_streams(&store, Some(&table), None, 1).await?.streams[0]
+                .stream_arn
+                .clone();
+            let described = store
+                .operations
+                .describe_stream(storage_types::DescribeStreamRequest {
+                    stream_arn: arn.clone(),
+                    exclusive_start_shard_id: None,
+                    limit: None,
+                    shard_filter: None,
+                })
+                .await?
+                .stream_description;
+            anyhow::ensure!(
+                described.stream_view_type == storage_types::StreamViewType::NewAndOldImages
+            );
+            let records = super::table_history_retention_tests::read_standard(&store, &arn).await?;
+            anyhow::ensure!(records.len() == 2);
+            let last = serde_json::to_value(&records[1])?;
+            anyhow::ensure!(last["dynamodb"]["StreamViewType"] == "NEW_AND_OLD_IMAGES");
+            anyhow::ensure!(last["dynamodb"]["OldImage"]["value"]["S"] == "before");
+            anyhow::ensure!(last["dynamodb"]["NewImage"]["value"]["S"] == "after");
+        }
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
+}
+
+#[tokio::test]
+async fn given_an_internal_table_stream_when_customers_list_or_open_it_then_it_does_not_exist()
+-> anyhow::Result<()> {
+    let store = TestStore::new().await;
+    let outcome = async {
+        let mut expected = std::collections::BTreeSet::new();
+        let mut internal = String::new();
+        // The internal names sort between these two.
+        for name in ["rab_first", "sys", "tab_last"] {
+            let mut request =
+                super::test_support::hash_table_request(storage_types::TableName::new(name));
+            request.stream_specification = Some(storage_types::StreamSpecification {
+                stream_enabled: true,
+                stream_view_type: Some(storage_types::StreamViewType::NewAndOldImages),
+            });
+            let arn = store
+                .operations
+                .create_table(request)
+                .await?
+                .table_description
+                .latest_stream_arn
+                .unwrap();
+            if name == "sys" {
+                internal = arn;
+            } else {
+                expected.insert(arn);
+            }
+        }
+        // One pass over open streams, one with every stream closed.
+        for closed in [false, true] {
+            for limit in [1, 2, 100] {
+                let listed = list_all_streams(&store, limit)
+                    .await?
+                    .into_iter()
+                    .map(|stream| stream.stream_arn)
+                    .collect::<Vec<_>>();
+                anyhow::ensure!(
+                    listed.len() == expected.len()
+                        && listed.iter().all(|arn| expected.contains(arn)),
+                    "limit {limit}"
+                );
+            }
+            let error = list_streams(&store, None, Some(internal.clone()), 1)
+                .await
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("internal cursor accepted"))?;
+            ensure_invalid_cursor(&error, &internal)?;
+            let unknown = internal.replace(":table/sys/", ":table/never_created/");
+            for (arn, name) in [(&internal, "internal"), (&unknown, "unknown")] {
+                let described = store
+                    .operations
+                    .describe_stream(storage_types::DescribeStreamRequest {
+                        stream_arn: arn.clone(),
+                        exclusive_start_shard_id: None,
+                        limit: None,
+                        shard_filter: None,
+                    })
+                    .await;
+                anyhow::ensure!(is_resource_not_found(&described.err().unwrap()), "{name}");
+                let iterator = store
+                    .operations
+                    .get_shard_iterator(storage_types::GetShardIteratorRequest {
+                        stream_arn: arn.clone(),
+                        shard_id: "shardId-00000000000000000000".into(),
+                        shard_iterator_type: "LATEST".into(),
+                        sequence_number: None,
+                    })
+                    .await;
+                anyhow::ensure!(is_resource_not_found(&iterator.err().unwrap()), "{name}");
+            }
+            if !closed {
+                for name in ["rab_first", "sys", "tab_last"] {
+                    store
+                        .operations
+                        .update_table(serde_json::from_value(json!({
+                            "TableName": name, "StreamSpecification": {"StreamEnabled": false}
+                        }))?)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
+}
+
+#[tokio::test]
+async fn given_another_tables_cursor_when_streams_are_listed_by_table_then_it_is_invalid()
+-> anyhow::Result<()> {
+    let store = TestStore::new().await;
+    let outcome = async {
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            streams.push(
+                super::dynamodb_stream_history_tests::create_stream_table(&store, "KEYS_ONLY")
+                    .await,
+            );
+        }
+        for (table, cursor) in [
+            (&streams[0].0, &streams[1].1),
+            (&streams[1].0, &streams[0].1),
+        ] {
+            let error = list_streams(&store, Some(table), Some(cursor.clone()), 10)
+                .await
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("another table's cursor accepted"))?;
+            ensure_invalid_cursor(&error, cursor)?;
+        }
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
+}
+
+#[tokio::test]
+async fn given_an_unreadable_table_when_streams_are_listed_then_it_appears_only_once_readable()
+-> anyhow::Result<()> {
+    let store = TestStore::new().await;
+    let outcome = async {
+        let creating = unique_table_name();
+        let mut request = super::test_support::hash_table_request(creating.clone());
+        request.stream_specification = Some(storage_types::StreamSpecification {
+            stream_enabled: true,
+            stream_view_type: Some(storage_types::StreamViewType::KeysOnly),
+        });
+        store.operations.create_table_endpoint(request).await?;
+        anyhow::ensure!(
+            list_streams(&store, Some(&creating), None, 10)
+                .await?
+                .streams
+                .is_empty()
+        );
+        anyhow::ensure!(list_all_streams(&store, 1).await?.is_empty());
+        store.advance_time(std::time::Duration::from_secs(5));
+        while store.maintenance.advance_table_lifecycle().await? {}
+        anyhow::ensure!(
+            list_streams(&store, Some(&creating), None, 10)
+                .await?
+                .streams
+                .len()
+                == 1
+        );
+        anyhow::ensure!(list_all_streams(&store, 1).await?.len() == 1);
+        Ok(())
+    }
+    .await;
+    store.finish().await;
+    outcome
+}

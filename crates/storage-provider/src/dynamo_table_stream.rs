@@ -15,8 +15,10 @@ use crate::{
 
 pub(crate) struct DynamoTableStreamPage {
     pub records: Vec<DynamoStreamRecord>,
-    pub checkpoint: Option<String>,
-    pub frontier: TableStreamFrontier,
+    pub checkpoint: String,
+    /// Read only for a `Snapshot` page: it costs two range reads per lane, and
+    /// a DynamoDB Streams response has no field for it.
+    pub frontier: Option<TableStreamFrontier>,
     pub sealed_end: bool,
 }
 
@@ -30,6 +32,7 @@ pub(crate) struct TableStreamReadOptions<'a> {
     pub now: TimestampMillis,
     pub selection: TableStreamImageSelection,
     pub shard_id: Option<&'a str>,
+    pub public_stream: Option<&'a crate::PublicStreamHistory>,
 }
 
 pub async fn table_stream_checkpoint_in_attempt<A: StreamRetentionPort>(
@@ -93,14 +96,16 @@ pub async fn get_table_stream_records_from_table<A: StreamRetentionPort>(
             now,
             selection: TableStreamImageSelection::Snapshot,
             shard_id: None,
+            public_stream: None,
         },
     )
     .await?;
     Ok(GetStreamRecordsResponse::table(
         table.info.table_name.clone(),
         page.records.into_iter().map(Into::into).collect(),
-        page.checkpoint,
-        page.frontier,
+        Some(page.checkpoint),
+        page.frontier
+            .ok_or_else(|| StorageError::internal("Table stream page has no frontier"))?,
     ))
 }
 
@@ -114,8 +119,14 @@ pub(crate) async fn read_table_stream_page<A: StreamRetentionPort>(
     let limit = NonZeroU32::new(request.limit().unwrap_or(100))
         .filter(|limit| limit.get() <= 1000)
         .ok_or_else(|| StorageError::raw_validation("Limit must be between 1 and 1000"))?;
-    let state = TableHistoryReadState::load(attempt, table).await?;
-    let frontier = state.frontier(attempt, table).await?;
+    let state = match options.public_stream {
+        Some(stream) => TableHistoryReadState::load_public(attempt, table, stream).await?,
+        None => TableHistoryReadState::load(attempt, table).await?,
+    };
+    let frontier = match options.selection {
+        TableStreamImageSelection::Snapshot => Some(state.frontier(attempt, table).await?),
+        TableStreamImageSelection::DynamoDbImages => None,
+    };
     let assembly = crate::table_history_page::TableHistoryPage::prepare(
         table,
         &state,

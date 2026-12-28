@@ -1,6 +1,6 @@
 //! W7 message state split and catalog hint on the provider that
 //! `STORAGE_TEST_BACKEND` selects: claims, visibility changes and deletes do
-//! not rewrite or read the body, an expired id can be reused in one attempt,
+//! not rewrite separate bodies, an expired id can be reused in one attempt,
 //! checkpoints are bounded, and a stale catalog hint costs one retried attempt.
 //!
 //! The tests assert counts of durable bytes, chunk reads, attempts and waves,
@@ -15,24 +15,9 @@ use queue_provider::{
 use storage_types::DurationSeconds;
 
 use super::{
-    dynamo_wave_census_tests::{DurableMeter, measure},
-    native_census_test_support::{CensusCounts, NativeCensus},
+    native_census_test_support::{CensusCounts, DurableMeter, NativeCensus, measure},
     test_support::TestStore,
 };
-
-/// Deterministic alphanumeric body of `len` characters that does not compress.
-fn incompressible_body(len: usize, seed: u64) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut state = seed | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            char::from(ALPHABET[(state % 62) as usize])
-        })
-        .collect()
-}
 
 /// Durable bytes of one window stay far below a 256 KiB body: the body was not
 /// rewritten.
@@ -106,7 +91,7 @@ async fn given_256_kib_message_when_claimed_changed_and_deleted_then_the_body_is
     let census = NativeCensus::new();
     let store = TestStore::new_with_census(census.clone()).await;
     let queue_url = queue(&store, "split_body").await;
-    let body = incompressible_body(262_144, 1);
+    let body = storage_types::storage_serde::incompressible_body(262_144, 1);
     // `measure` runs each step twice (warm-up, then measured), so two messages
     // are sent and the receipts of the claims feed the visibility change and
     // the delete.
@@ -158,59 +143,58 @@ async fn given_256_kib_message_when_claimed_changed_and_deleted_then_the_body_is
     if TestStore::selected_backend() == "foundationdb" {
         assert_eq!(change_chunks, 0, "visibility change read the body");
         assert_eq!(delete_chunks, 0, "delete read the body");
+        // First lease moves ready to scheduled. Later operations change just
+        // that state, even when writing an index or deleting a chunked body.
+        for (counts, keys) in [(&claim, 2), (&change, 1), (&delete, 1)] {
+            assert_eq!(counts.conflicts.write_keys, keys, "{counts}");
+            assert_eq!(counts.conflicts.write_ranges, 0, "{counts}");
+        }
     }
     store.finish().await;
 }
 
 #[tokio::test]
-async fn given_expired_row_when_a_publication_reuses_its_id_then_the_new_body_is_stored() {
+async fn stable_publication_survives_replay_and_reuses_the_id_after_expiry() {
     let store = TestStore::new().await;
-    let queue_url = queue_with(
+    let url = queue_with(
         &store,
         "split_reuse",
         HashMap::from([("MessageRetentionPeriod".to_owned(), "60".to_owned())]),
     )
     .await;
-    let mut message = queue_message_for_send(
-        SendMessageRequest {
-            queue_url: queue_url.clone(),
-            message_body: "old".into(),
+    let operations = &store.queue_operations;
+    for (index, leased) in [false, true].into_iter().enumerate() {
+        let message = || queue_provider::QueueMessage {
+            message_id: MessageId::from_bytes([7 + index as u8; MESSAGE_ID_LEN]),
+            queue_url: url.clone(),
+            body: "work".to_owned(),
+            created_at: store.now(),
             ..Default::default()
-        },
-        store.now(),
-    );
-    message.message_id = MessageId::from_bytes([7; MESSAGE_ID_LEN]);
-    store
-        .queue_operations
-        .publish_message(message.clone())
-        .await
-        .expect("first publication");
+        };
+        let id = operations.publish_message(message()).await.unwrap();
+        if leased {
+            assert_eq!(receive(&store, &url, 1).await.messages.len(), 1);
+        }
+        assert_eq!(operations.publish_message(message()).await.unwrap(), id);
+        let mut changed = message();
+        changed.body = "different".to_owned();
+        assert!(operations.publish_message(changed).await.is_err());
+        if leased {
+            assert!(receive(&store, &url, 1).await.messages.is_empty());
+        }
 
-    store.advance_time(Duration::from_secs(61));
-    let mut again = queue_message_for_send(
-        SendMessageRequest {
-            queue_url: queue_url.clone(),
-            message_body: "old".into(),
-            ..Default::default()
-        },
-        store.now(),
-    );
-    again.message_id = message.message_id;
-    store
-        .queue_operations
-        .publish_message(again)
-        .await
-        .expect("publication of the expired id");
-
-    let received = receive(&store, &queue_url, 10).await;
-    let bodies = received
-        .messages
-        .iter()
-        .map(|message| message.body.as_str())
-        .collect::<Vec<_>>();
-    // the claim deletes the expired first row, so a received message is the
-    // second insert
-    assert_eq!(bodies, ["old"]);
+        store.advance_time(Duration::from_secs(61));
+        assert_eq!(operations.publish_message(message()).await.unwrap(), id);
+        let mut received = receive(&store, &url, 10).await.messages;
+        assert_eq!(received.len(), 1);
+        let next = received.pop().unwrap();
+        assert_eq!(next.message_id, id.to_string());
+        assert_eq!(next.body, "work");
+        operations
+            .delete_message(&url, ReceiptHandle(next.receipt_handle))
+            .await
+            .unwrap();
+    }
     store.finish().await;
 }
 
@@ -338,10 +322,9 @@ async fn given_hinted_queue_when_another_node_purges_then_the_next_receive_retri
         "the hinted attempt fails the check and one retry reads the new row: {counts}"
     );
     if TestStore::selected_backend() == "foundationdb" {
-        // W7-H: the failed try reads the read version and one merged
-        // due/catalog scan; the moved row refreshes the hint, so the retry is
-        // hinted (read version, scan, state+body get, commit).
-        assert_eq!(counts.waves, 6, "{counts}");
+        // The rejected hint costs a read version and a merged scan.
+        // The retry reads a version and the complete ready row, then commits.
+        assert_eq!(counts.waves, 5, "{counts}");
         assert_eq!(counts.commits, 1, "{counts}");
     }
     drop(b);
@@ -379,7 +362,7 @@ async fn given_hinted_queue_when_another_node_raises_the_size_limit_then_a_large
         .await
         .expect("raise the size limit");
 
-    let body = incompressible_body(1_500, 3);
+    let body = storage_types::storage_serde::incompressible_body(1_500, 3);
     a.queue_operations
         .send_message(queue_message_for_send(
             SendMessageRequest {
@@ -438,9 +421,9 @@ async fn given_hinted_queue_when_another_node_changes_the_visibility_timeout_the
         "the hinted try fails the merged check, one retry: {counts}"
     );
     if TestStore::selected_backend() == "foundationdb" {
-        // Failed try: read version + mixed get[receipt, catalog]. Retry with
-        // the refreshed hint: read version, mixed get, state get, commit.
-        assert_eq!(counts.waves, 6, "{counts}");
+        // Both attempts read the version and the state with its catalog.
+        // Only the successful retry commits.
+        assert_eq!(counts.waves, 5, "{counts}");
         assert_eq!(counts.commits, 1, "{counts}");
     }
     drop(b);
@@ -501,25 +484,19 @@ async fn given_hinted_queue_when_received_then_it_uses_one_wave_fewer() {
     let census = NativeCensus::new();
     let store = TestStore::new_with_census(census.clone()).await;
     let queue_url = queue(&store, "split_waves").await;
-    let messages = ["m0", "m1"]
-        .map(|body| {
-            queue_message_for_send(
-                SendMessageRequest {
-                    queue_url: queue_url.clone(),
-                    message_body: body.to_owned(),
-                    ..Default::default()
-                },
-                store.now(),
-            )
-        })
-        .to_vec();
-    for result in store
-        .queue_operations
-        .send_messages(messages)
-        .await
-        .expect("send batch")
-    {
-        result.expect("send entry");
+    // Use different immediate-message buckets.
+    for index in [1, 2] {
+        store
+            .queue_operations
+            .send_message(queue_provider::QueueMessage {
+                message_id: MessageId::from_bytes([index; MESSAGE_ID_LEN]),
+                queue_url: queue_url.clone(),
+                body: storage_types::storage_serde::incompressible_body(1024, index.into()),
+                created_at: store.now(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
     }
     store.advance_time(Duration::from_secs(6));
 
@@ -533,17 +510,18 @@ async fn given_hinted_queue_when_received_then_it_uses_one_wave_fewer() {
     eprintln!("split waves cold: {cold}");
     eprintln!("split waves hinted: {hinted}");
     match TestStore::selected_backend().as_str() {
-        // W7-H: read version, scan[due window, due after, catalog row],
-        // state+body get, commit.
+        // Two immediate ranges and two ranges per timer class. The ready
+        // row supplies the initial state. Only the body needs a point read.
+        // A fresh catalog hint adds one range and saves one point read.
         "foundationdb" => {
             assert_eq!(
                 (cold.waves, cold.keys, cold.ranges),
-                (5, 3, 2),
+                (5, 2, 6),
                 "cold: {cold}"
             );
             assert_eq!(
                 (hinted.waves, hinted.keys, hinted.ranges),
-                (4, 2, 3),
+                (4, 1, 7),
                 "hinted: {hinted}"
             );
             assert_eq!(
@@ -641,7 +619,7 @@ async fn given_ten_1_mib_messages_when_change_visibility_batch_runs_then_all_ten
     let store = TestStore::new().await;
     let queue_url = queue(&store, "split_cmvb").await;
     let bodies = (0..10_u64)
-        .map(|seed| incompressible_body(1_048_576, seed + 1))
+        .map(|seed| storage_types::storage_serde::incompressible_body(1_048_576, seed + 1))
         .collect::<Vec<_>>();
     for body in &bodies {
         send(&store, &queue_url, body).await;

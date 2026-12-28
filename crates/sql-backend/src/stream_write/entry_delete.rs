@@ -7,10 +7,7 @@ use crate::{SqlAttempt, SqlLayout, catalog::SqlCatalogAttempt};
 
 impl<A: SqlAttempt, L: SqlLayout> StreamEntryDeleteAttempt for SqlCatalogAttempt<'_, A, L> {
     async fn delete_stream_entries(&mut self, rows: &[StreamEntryAddress]) -> StorageResult<()> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let statements = rows
                 .iter()
                 .map(|row| {
@@ -29,8 +26,6 @@ impl<A: SqlAttempt, L: SqlLayout> StreamEntryDeleteAttempt for SqlCatalogAttempt
                 ));
             }
             Ok(())
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 }

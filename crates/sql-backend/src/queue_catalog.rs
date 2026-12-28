@@ -1,7 +1,7 @@
 //! One SQL queue catalog layout for SQLite, Turso, and Postgres.
 
 use queue_provider::{QueueCatalogPage, QueueCatalogRecord, QueueCatalogRequest, QueueIncarnation};
-use storage_types::{MissExpectation, StorageError, StorageResult, storage_serde};
+use storage_types::{StorageError, StorageResult, storage_serde};
 
 use crate::{
     ReadProtection, SqlAttempt, SqlLayout, SqlQueryPage, SqlRow, SqlStatement, SqlValue,
@@ -22,6 +22,15 @@ pub(crate) async fn initialize_queue_catalog<A: SqlAttempt>(
         relation_sys_queue_catalog = engine.relation_name("sys_queue_catalog"),
     );
     attempt.execute(SqlStatement::new(sql, vec![])).await?;
+    let sql = format!(
+        "CREATE TABLE IF NOT EXISTS {} (queue_name {} PRIMARY KEY, row_blob {} NOT NULL){}",
+        engine.relation_name("sys_queue_name_cooldowns"),
+        engine.engine().text_type(),
+        engine.engine().blob_type(),
+        engine.engine().table_suffix()
+    );
+    attempt.execute(SqlStatement::new(sql, vec![])).await?;
+    crate::queue_retention::initialize(attempt, engine).await?;
     Ok(())
 }
 
@@ -54,12 +63,10 @@ pub(crate) fn decode_named_page(
     page: SqlQueryPage,
     name: &str,
 ) -> StorageResult<Option<QueueCatalogRecord>> {
-    if page.more || page.rows.len() > 1 {
-        return Err(StorageError::internal(
-            "SQL queue catalog read is not unique",
-        ));
-    }
-    let record = page.rows.into_iter().next().map(decode_row).transpose()?;
+    let record = page
+        .optional_row("SQL queue catalog read is not unique")?
+        .map(decode_row)
+        .transpose()?;
     if record
         .as_ref()
         .is_some_and(|record| record.queue.queue_name != name)
@@ -91,50 +98,30 @@ pub(crate) async fn read_queue_page<A: SqlAttempt>(
     engine: impl SqlLayout,
     request: &QueueCatalogRequest,
 ) -> StorageResult<QueueCatalogPage> {
-    let mut binds = Vec::new();
-    let mut predicates = Vec::new();
-    // A name range, so the primary key index bounds the scan (the column
-    // collation is binary on every engine).
-    if let Some(prefix) = request.prefix.as_ref().filter(|prefix| !prefix.is_empty()) {
-        binds.push(SqlValue::Text(prefix.clone()));
-        predicates.push(format!(
-            "queue_name >= {}",
-            engine.engine().placeholder(binds.len())
-        ));
-        if let Some(end) = prefix_end(prefix) {
-            binds.push(SqlValue::Text(end));
-            predicates.push(format!(
-                "queue_name < {}",
-                engine.engine().placeholder(binds.len())
-            ));
-        }
-    }
-    if let Some(start) = &request.exclusive_start {
-        binds.push(SqlValue::Text(start.clone()));
-        predicates.push(format!(
-            "queue_name > {}",
-            engine.engine().placeholder(binds.len())
-        ));
-    }
-    let where_clause = if predicates.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", predicates.join(" AND "))
-    };
-    binds.push(SqlValue::Integer(i64::from(request.limit.get()) + 1));
-    let sql = format!(
-        "SELECT queue_name, incarnation, row_blob FROM {relation_sys_queue_catalog}{} ORDER BY \
-         queue_name ASC LIMIT {}",
-        where_clause,
-        engine.engine().placeholder(binds.len()),
-        relation_sys_queue_catalog = engine.relation_name("sys_queue_catalog"),
+    // The binary primary-key collation bounds the name prefix on each engine.
+    let prefix = request.prefix.as_ref().filter(|prefix| !prefix.is_empty());
+    let select = crate::sql_template::sql_template!(
+        engine,
+        "SELECT queue_name, incarnation, row_blob FROM "["sys_queue_catalog"],
+    );
+    let statement = crate::named_blob_catalog::ordered_page_statement(
+        engine.engine(),
+        &select,
+        "queue_name ASC",
+        i64::from(request.limit.get()) + 1,
+        [
+            prefix.map(|prefix| ("queue_name >=", SqlValue::Text(prefix.clone()))),
+            prefix
+                .and_then(|prefix| prefix_end(prefix))
+                .map(|end| ("queue_name <", SqlValue::Text(end))),
+            request
+                .exclusive_start
+                .as_ref()
+                .map(|start| ("queue_name >", SqlValue::Text(start.clone()))),
+        ],
     );
     let page = native
-        .query(
-            SqlStatement::new(sql, binds),
-            ReadProtection::Snapshot,
-            CATALOG_BYTES,
-        )
+        .query(statement, ReadProtection::Snapshot, CATALOG_BYTES)
         .await?;
     let rows = page
         .rows
@@ -156,14 +143,10 @@ pub(crate) async fn write_queue_record<A: SqlAttempt>(
     let blob = storage_serde::to_bytes(&record)?;
     let (sql, binds) = if let Some(expected) = expected {
         (
-            format!(
-                "UPDATE {relation_sys_queue_catalog} SET row_blob = {}, incarnation = {} WHERE \
-                 queue_name = {} AND incarnation = {}",
-                engine.engine().placeholder(1),
-                engine.engine().placeholder(2),
-                engine.engine().placeholder(3),
-                engine.engine().placeholder(4),
-                relation_sys_queue_catalog = engine.relation_name("sys_queue_catalog"),
+            crate::sql_template::sql_template!(engine,
+                "UPDATE " ["sys_queue_catalog"], " SET row_blob = " {1},
+                ", incarnation = " {2}, " WHERE queue_name = " {3},
+                " AND incarnation = " {4},
             ),
             vec![
                 SqlValue::Blob(blob),
@@ -174,11 +157,10 @@ pub(crate) async fn write_queue_record<A: SqlAttempt>(
         )
     } else {
         (
-            format!(
-                "INSERT INTO {relation_sys_queue_catalog} (queue_name, incarnation, row_blob) \
-                 VALUES ({}) ON CONFLICT DO NOTHING",
-                engine.engine().placeholders(3),
-                relation_sys_queue_catalog = engine.relation_name("sys_queue_catalog"),
+            crate::sql_template::sql_template!(engine,
+                "INSERT INTO " ["sys_queue_catalog"],
+                " (queue_name, incarnation, row_blob) VALUES (" {1}, ", " {2}, ", " {3},
+                ") ON CONFLICT DO NOTHING",
             ),
             vec![
                 SqlValue::Text(record.queue.queue_name),
@@ -196,11 +178,9 @@ pub(crate) async fn delete_queue_record<A: SqlAttempt>(
     engine: impl SqlLayout,
     record: QueueCatalogRecord,
 ) -> StorageResult<()> {
-    let sql = format!(
-        "DELETE FROM {relation_sys_queue_catalog} WHERE queue_name = {} AND incarnation = {}",
-        engine.engine().placeholder(1),
-        engine.engine().placeholder(2),
-        relation_sys_queue_catalog = engine.relation_name("sys_queue_catalog"),
+    let sql = crate::sql_template::sql_template!(engine,
+        "DELETE FROM " ["sys_queue_catalog"], " WHERE queue_name = " {1},
+        " AND incarnation = " {2},
     );
     let changed = native
         .execute(SqlStatement::new(
@@ -215,17 +195,11 @@ pub(crate) async fn delete_queue_record<A: SqlAttempt>(
 }
 
 fn decode_row(row: SqlRow) -> StorageResult<QueueCatalogRecord> {
-    let [name, incarnation, bytes] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("SQL queue catalog row has invalid width"))?;
-    let (SqlValue::Text(name), SqlValue::Blob(incarnation), SqlValue::Blob(bytes)) =
-        (name, incarnation, bytes)
-    else {
-        return Err(StorageError::internal(
-            "SQL queue catalog row has invalid types",
-        ));
-    };
+    let (name, incarnation, bytes) = crate::named_blob_catalog::decode_row(
+        row,
+        "SQL queue catalog row has invalid width",
+        "SQL queue catalog row has invalid types",
+    )?;
     let record: QueueCatalogRecord = storage_serde::from_bytes(&bytes)?;
     if record.queue.queue_name != name
         || record.incarnation != QueueIncarnation::try_from(incarnation.as_slice())?
@@ -253,16 +227,90 @@ fn prefix_end(prefix: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn expect_one(changed: u64, record: &'static str) -> StorageResult<()> {
-    if changed == 1 {
-        Ok(())
-    } else {
-        Err(StorageError::write_miss(
-            record,
-            MissExpectation::Rows {
-                expected: 1,
-                found: changed,
-            },
+pub(crate) use crate::named_blob_catalog::expect_one;
+
+pub(crate) async fn read_queue_name_cooldown<A: SqlAttempt>(
+    native: &mut A,
+    engine: impl SqlLayout,
+    name: &str,
+) -> StorageResult<Option<queue_provider::QueueNameCooldown>> {
+    let sql = crate::sql_template::sql_template!(engine,
+        "SELECT row_blob FROM " ["sys_queue_name_cooldowns"], " WHERE queue_name = " {1},
+    );
+    let page = native
+        .query(
+            SqlStatement::new(sql, vec![SqlValue::Text(name.to_owned())]),
+            ReadProtection::Conflict,
+            CATALOG_BYTES,
+        )
+        .await?;
+    page.rows
+        .into_iter()
+        .next()
+        .map(decode_cooldown_row)
+        .transpose()
+}
+
+pub(crate) async fn read_queue_name_cooldown_page<A: SqlAttempt>(
+    native: &mut A,
+    engine: impl SqlLayout,
+    limit: std::num::NonZeroU32,
+) -> StorageResult<Vec<queue_provider::QueueNameCooldown>> {
+    let sql = crate::sql_template::sql_template!(engine,
+        "SELECT row_blob FROM " ["sys_queue_name_cooldowns"], " ORDER BY queue_name LIMIT " {1},
+    );
+    let page = native
+        .query(
+            SqlStatement::new(sql, vec![SqlValue::Integer(i64::from(limit.get()))]),
+            ReadProtection::Conflict,
+            CATALOG_BYTES,
+        )
+        .await?;
+    page.rows.into_iter().map(decode_cooldown_row).collect()
+}
+
+pub(crate) async fn write_queue_name_cooldown<A: SqlAttempt>(
+    native: &mut A,
+    engine: impl SqlLayout,
+    cooldown: queue_provider::QueueNameCooldown,
+) -> StorageResult<()> {
+    let sql = crate::sql_template::sql_template!(engine,
+        "INSERT INTO " ["sys_queue_name_cooldowns"], " (queue_name, row_blob) VALUES (" {1}, ", " {2}, ") ON CONFLICT (queue_name) DO UPDATE SET row_blob = excluded.row_blob",
+    );
+    native
+        .execute(SqlStatement::new(
+            sql,
+            vec![
+                SqlValue::Text(cooldown.queue_name.clone()),
+                SqlValue::Blob(storage_serde::to_bytes(&cooldown)?),
+            ],
         ))
-    }
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_queue_name_cooldowns<A: SqlAttempt>(
+    native: &mut A,
+    engine: impl SqlLayout,
+    cooldowns: Vec<queue_provider::QueueNameCooldown>,
+) -> StorageResult<()> {
+    let sql = crate::sql_template::sql_template!(engine,
+        "DELETE FROM " ["sys_queue_name_cooldowns"], " WHERE queue_name = " {1},
+    );
+    let statements = cooldowns
+        .into_iter()
+        .map(|cooldown| SqlStatement::new(sql.clone(), vec![SqlValue::Text(cooldown.queue_name)]))
+        .collect();
+    native.execute_batch_exact(statements).await?;
+    Ok(())
+}
+
+fn decode_cooldown_row(row: SqlRow) -> StorageResult<queue_provider::QueueNameCooldown> {
+    let mut values = row.into_values().into_iter();
+    let Some(SqlValue::Blob(bytes)) = values.next() else {
+        return Err(StorageError::internal(
+            "SQL queue name cooldown is not a blob",
+        ));
+    };
+    storage_serde::from_bytes(&bytes)
 }

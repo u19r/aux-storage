@@ -1,21 +1,72 @@
 //! Physical stream rows staged on the caller's native KV write attempt.
 
-use storage_types::{StorageError, StorageResult, StreamItemId};
-use stream_provider::{StreamItem, StreamRowValue};
+use storage_types::{StorageError, StorageResult};
+use stream_provider::{StreamAppendAllocation, StreamItem, StreamRowValue};
 
-use super::key_layout::{item_row_key, record_key};
-use crate::{KvAttempt, KvMutation};
+use super::key_layout::{item_row_key, item_row_prefix, payload_prefix, record_key, stream_prefix};
+use crate::{
+    KvAttempt, KvMutation,
+    constants::{STREAM_INLINE_BYTES, STREAM_ORDER_PREFIX},
+};
 
-pub(crate) async fn append_attempt_allocated_user_item<A: KvAttempt>(
+/// The ordered key supplies the ID for every row. Large keyed bodies use
+/// a hash prefix so they do not all land at the moving end of that range.
+pub(crate) async fn append_stream_row<A: KvAttempt>(
     attempt: &mut A,
     row: StreamRowValue,
-) -> StorageResult<StreamItemId> {
+) -> StorageResult<StreamAppendAllocation> {
     let stream = row
         .stream_name()
-        .ok_or_else(|| StorageError::internal("sequenced user stream row has no stream name"))?;
-    let id = super::counter::allocate_stream_item_id(attempt, stream).await?;
-    store_user_item(attempt, row.into_item(id))?;
-    Ok(id)
+        .ok_or_else(|| StorageError::internal("stream append has no stream name"))?;
+    let encoded = row.to_bytes()?;
+    let mut writes = Vec::with_capacity(3);
+    let placement = match row.bucket() {
+        None => {
+            writes.push((item_row_prefix(stream)?, encoded));
+            super::expiry::Placement::Single
+        }
+        Some(bucket) => {
+            let index = stream_prefix(STREAM_ORDER_PREFIX, stream)?;
+            if encoded.len() <= STREAM_INLINE_BYTES {
+                writes.push((index, encoded));
+                super::expiry::Placement::Inline
+            } else {
+                let size = u32::try_from(encoded.len())
+                    .map_err(|_| StorageError::internal("oversized stream payload"))?;
+                let mut route = vec![bucket];
+                route.extend_from_slice(&size.to_be_bytes());
+                writes.push((index, route));
+                writes.push((payload_prefix(stream, bucket)?, encoded));
+                super::expiry::Placement::External(bucket)
+            }
+        }
+    };
+    if let Some(due) = row.expires_at() {
+        writes.push(placement.marker(stream, due)?);
+    }
+
+    if attempt.backend_engine() == storage_common::diagnostics::NativeEngine::FoundationDb {
+        let suffix = [0, 0];
+        attempt.stage_versionstamped_puts(
+            writes
+                .into_iter()
+                .map(|(prefix, value)| (prefix, suffix, value))
+                .collect(),
+        )?;
+        Ok(StreamAppendAllocation::Versionstamped(suffix))
+    } else {
+        let id = super::counter::allocate_stream_item_id(attempt, stream).await?;
+        attempt.stage(
+            writes
+                .into_iter()
+                .map(|(mut key, value)| {
+                    key.extend_from_slice(id.as_bytes());
+                    KvMutation::Put { key, value }
+                })
+                .collect(),
+        )?;
+        Ok(StreamAppendAllocation::AttemptAllocated(id))
+    }
 }
 
 pub(crate) fn store_user_item<A: KvAttempt>(attempt: &mut A, row: StreamItem) -> StorageResult<()> {
@@ -24,20 +75,6 @@ pub(crate) fn store_user_item<A: KvAttempt>(attempt: &mut A, row: StreamItem) ->
         key,
         value: StreamRowValue::from(row).to_bytes()?,
     }])
-}
-
-pub(crate) fn append_versionstamped_user_item<A: KvAttempt>(
-    attempt: &mut A,
-    row: StreamRowValue,
-) -> StorageResult<[u8; 2]> {
-    let stream_name = row.stream_name().ok_or_else(|| {
-        StorageError::internal("versionstamped user stream row has no stream name")
-    })?;
-    let prefix = super::key_layout::item_row_prefix(stream_name)?;
-    let encoded = row.to_bytes()?;
-    let user_bytes = [0, 0];
-    attempt.stage_versionstamped_puts(vec![(prefix, user_bytes, encoded)])?;
-    Ok(user_bytes)
 }
 
 pub(crate) fn dynamo_stream_mutations(

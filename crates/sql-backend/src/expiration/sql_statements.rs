@@ -17,10 +17,7 @@ pub(super) fn expiration_index_page(
         .as_ref()
         .map(ExpirationCandidateCursor::try_from)
         .transpose()?;
-    let mut binds = Vec::new();
-    binds
-        .try_reserve_exact(if cursor.is_some() { 3 } else { 2 })
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut binds = storage_types::try_vec_with_capacity(if cursor.is_some() { 3 } else { 2 })?;
     let mut sql = SqlText::default();
     // Turso requires the partial-index predicate explicitly.
     sql.append(format_args!(

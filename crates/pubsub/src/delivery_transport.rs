@@ -9,7 +9,7 @@ use http_request::{HttpRequestError, HttpRequestErrorKind};
 use pubsub_provider::{
     ClaimedDelivery, DeliveryAttemptResult, DeliveryFailureCode, DeliveryPayload,
     DeliveryRecordKind, DeliveryTarget, LocalDelivery, LocalDeliveryItem, LocalOutcome,
-    PublishRequest, PubsubMessageId, PubsubResult, RenderedQueueMessage, SettleInput,
+    PublishRequest, PubsubError, PubsubMessageId, PubsubResult, RenderedQueueMessage, SettleInput,
     SettleOutcome, SettleReport, Subscription, SubscriptionProtocol,
 };
 use queue_provider::{MessageAttributeValue, QueueArn};
@@ -29,6 +29,8 @@ const MAX_RAW_QUEUE_ATTRIBUTES: usize = 10;
 
 /// The payload of a claimed notification, from the record's snapshot.
 struct ClaimedNotification {
+    published_at: storage_types::TimestampMillis,
+    publication_bytes: usize,
     message_id: PubsubMessageId,
     subscription: Subscription,
     request: PublishRequest,
@@ -41,11 +43,51 @@ pub(crate) struct LocalBatch {
 }
 
 /// The settle reports of one local batch, and its records left to lease
-/// expiry because their lease no longer covered the attempt.
-#[derive(Debug)]
+/// expiry.
+#[derive(Debug, Default)]
 pub(crate) struct LocalBatchPass {
     pub(crate) reports: Vec<SettleReport>,
+    /// Records whose lease no longer covered the attempt.
     pub(crate) lease_too_short: usize,
+    /// Records that `error` left without a report.
+    pub(crate) unsettled: usize,
+    pub(crate) error: Option<PubsubError>,
+}
+
+impl LocalBatchPass {
+    /// The earliest retry of its records, which do not back off alike.
+    pub(crate) fn retry_due(&self) -> Option<storage_types::TimestampMillis> {
+        self.reports
+            .iter()
+            .filter_map(|report| report.retry_due)
+            .min()
+    }
+}
+
+/// The result of one record, and what it says about its destination: only a
+/// request that was sent says anything.
+struct Attempted {
+    result: DeliveryAttemptResult,
+    signal: BreakerSignal,
+}
+
+impl Attempted {
+    fn sent(result: DeliveryAttemptResult) -> Self {
+        let signal = match result {
+            DeliveryAttemptResult::Delivered | DeliveryAttemptResult::Permanent(_) => {
+                BreakerSignal::Answered
+            }
+            DeliveryAttemptResult::Transient(_) => BreakerSignal::Failed,
+        };
+        Self { result, signal }
+    }
+
+    fn not_sent(result: DeliveryAttemptResult) -> Self {
+        Self {
+            result,
+            signal: BreakerSignal::NotAttempted,
+        }
+    }
 }
 
 /// One claimed record after its pass: settled, or left to lease expiry.
@@ -72,56 +114,62 @@ impl PubsubManager {
             return Ok(DeliveryPass::LeaseTooShort);
         }
         let jitter = storage_types::ambient::uuid_now_v7().as_u128() as u32;
-        let local = self.local_item(&claimed);
-        let (class, report) = match local {
+        // An error before the request (rendering, signing, a store read) is
+        // settled as transient under the fence (review D5), so the record
+        // reaches its deadline instead of being claimed again every lease.
+        let attempted = match self.local_item(&claimed) {
             Ok(Some((queue, item))) => {
-                let mut pass = self.deliver_local_batch(queue, vec![item]).await?;
-                let Some(report) = pass.reports.pop() else {
-                    return Ok(DeliveryPass::LeaseTooShort);
+                let mut pass = self.deliver_local_batch(queue, vec![item]).await;
+                return match (pass.reports.pop(), pass.error) {
+                    (Some(report), _) => Ok(DeliveryPass::Settled {
+                        class: BreakerSignal::Answered,
+                        report,
+                    }),
+                    (None, Some(error)) => Err(error),
+                    (None, None) => Ok(DeliveryPass::LeaseTooShort),
                 };
-                return Ok(DeliveryPass::Settled {
-                    class: BreakerSignal::Answered,
-                    report,
-                });
             }
-            unattempted => {
-                // An error before or while preparing the attempt (rendering,
-                // signing) is settled as transient under the fence (review
-                // D5), so the record reaches its deadline instead of being
-                // claimed again every lease.
-                let prepared = unattempted
-                    .map(|_| ())
-                    .and_then(|()| self.dead_letter_message(&claimed.payload));
-                let (result, dead_letter) = match prepared {
-                    Ok(dead_letter) => match self.attempt_delivery(&claimed).await {
-                        Ok(result) => (result, dead_letter),
-                        Err(error) => (prepare_failure(&error), dead_letter),
-                    },
-                    Err(error) => (prepare_failure(&error), None),
-                };
-                let class = match result {
-                    DeliveryAttemptResult::Delivered | DeliveryAttemptResult::Permanent(_) => {
-                        BreakerSignal::Answered
-                    }
-                    DeliveryAttemptResult::Transient(_) => BreakerSignal::Failed,
-                };
-                let report = self
-                    .provider
-                    .settle_delivery(SettleInput {
-                        message_id: claimed.payload.message_id.clone(),
-                        claimed: claimed.state,
-                        fence: claimed.fence,
-                        result,
-                        dead_letter,
-                        jitter,
-                        identity: self.identity.clone(),
-                    })
-                    .await?;
-                (class, report)
-            }
+            Ok(None) => self.attempt_delivery(&claimed).await,
+            Err(error) => Err(error),
         };
+        let Attempted { mut result, signal } =
+            attempted.unwrap_or_else(|error| Attempted::not_sent(prepare_failure(&error)));
+        let dead_letter = if result == DeliveryAttemptResult::Delivered {
+            None
+        } else {
+            self.dead_letter_message(&claimed.payload)
+                .unwrap_or_else(|error| {
+                    // Without its message a final decision would lose the
+                    // notification: try again until the deadline.
+                    let failure = prepare_failure(&error);
+                    if matches!(result, DeliveryAttemptResult::Permanent(_)) {
+                        result = failure;
+                    }
+                    None
+                })
+        };
+        let report = self
+            .provider
+            .settle_delivery(SettleInput {
+                message_id: claimed.payload.message_id.clone(),
+                http_policy: claimed
+                    .payload
+                    .subscription
+                    .as_ref()
+                    .and_then(|subscription| subscription.effective_http_policy.clone()),
+                claimed: claimed.state,
+                fence: claimed.fence,
+                result,
+                dead_letter,
+                jitter,
+                identity: self.identity.clone(),
+            })
+            .await?;
         self.after_settle(&report);
-        Ok(DeliveryPass::Settled { class, report })
+        Ok(DeliveryPass::Settled {
+            class: signal,
+            report,
+        })
     }
 
     /// Split claimed records into deliveries to queues of this store,
@@ -162,7 +210,7 @@ impl PubsubManager {
         &self,
         queue: QueueArn,
         items: Vec<LocalDeliveryItem>,
-    ) -> PubsubResult<LocalBatchPass> {
+    ) -> LocalBatchPass {
         let now = self.provider.now();
         let timing = self.delivery_config.timing;
         let mut lease_too_short = 0;
@@ -178,52 +226,64 @@ impl PubsubManager {
                 }
             })
             .collect();
-        let mut reports = Vec::with_capacity(items.len());
+        let mut pass = LocalBatchPass {
+            reports: Vec::with_capacity(items.len()),
+            lease_too_short,
+            ..LocalBatchPass::default()
+        };
         let mut pending = vec![items];
         while let Some(items) = pending.pop() {
             if items.is_empty() {
                 continue;
             }
+            let records = items.len();
             let delivery = LocalDelivery {
                 queue: queue.clone(),
                 items,
                 jitter: storage_types::ambient::uuid_now_v7().as_u128() as u32,
                 identity: self.identity.clone(),
             };
-            match self
-                .provider
-                .deliver_to_local_queue(delivery.clone())
-                .await?
-            {
-                LocalOutcome::Settled(settled) => reports.extend(settled),
-                LocalOutcome::TooLarge if delivery.items.len() > 1 => {
-                    let mut first = delivery.items;
-                    let second = first.split_off(first.len() / 2);
-                    pending.push(second);
-                    pending.push(first);
-                }
-                LocalOutcome::TooLarge => {
-                    reports.push(self.settle_too_large(delivery).await?);
-                }
+            let (settled, error) =
+                match self.provider.deliver_to_local_queue(delivery.clone()).await {
+                    Ok(LocalOutcome::Settled(settled)) => (settled, None),
+                    Ok(LocalOutcome::Partial { reports, error }) => (reports, Some(error)),
+                    Ok(LocalOutcome::TooLarge) if records > 1 => {
+                        let mut first = delivery.items;
+                        let second = first.split_off(first.len() / 2);
+                        pending.push(second);
+                        pending.push(first);
+                        continue;
+                    }
+                    Ok(LocalOutcome::TooLarge) => match self.settle_too_large(delivery).await {
+                        Ok(report) => (vec![report], None),
+                        Err(error) => (Vec::new(), Some(error)),
+                    },
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+            // A later piece can fail, and these are already committed.
+            settled.iter().for_each(|report| self.after_settle(report));
+            if error.is_some() {
+                pass.unsettled =
+                    records - settled.len() + pending.iter().map(Vec::len).sum::<usize>();
+                pass.error = error;
+            }
+            pass.reports.extend(settled);
+            if pass.error.is_some() {
+                break;
             }
         }
-        reports.iter().for_each(|report| self.after_settle(report));
-        Ok(LocalBatchPass {
-            reports,
-            lease_too_short,
-        })
+        pass
     }
 
     /// One record that the store rejects for its size: a transient store
     /// failure, so it reaches its deadline instead of looping.
     async fn settle_too_large(&self, delivery: LocalDelivery) -> PubsubResult<SettleReport> {
         let Some(item) = delivery.items.into_iter().next() else {
-            return Err(pubsub_provider::PubsubError::storage(
-                "a local delivery has no item",
-            ));
+            return Err(PubsubError::storage("a local delivery has no item"));
         };
         self.provider
             .settle_delivery(SettleInput {
+                http_policy: None,
                 claimed: item.claimed,
                 message_id: item.message_id,
                 fence: item.fence,
@@ -245,28 +305,43 @@ impl PubsubManager {
         &self,
         claimed: &ClaimedDelivery,
     ) -> PubsubResult<Option<(QueueArn, LocalDeliveryItem)>> {
-        let Some(notification) = claimed_notification(&claimed.payload) else {
-            return Ok(None);
-        };
-        if claimed.payload.target != DeliveryTarget::BuiltIn
-            || notification.subscription.protocol != SubscriptionProtocol::Queue
-            || is_raw_over_attribute_limit(&notification)
+        Ok(self
+            .render_queue_payload(&claimed.payload)?
+            .map(|(queue, message)| {
+                (
+                    queue,
+                    LocalDeliveryItem {
+                        claimed: claimed.state.clone(),
+                        fence: claimed.fence.clone(),
+                        message_id: claimed.payload.message_id.clone(),
+                        message,
+                    },
+                )
+            }))
+    }
+
+    fn render_queue_payload(
+        &self,
+        payload: &DeliveryPayload,
+    ) -> PubsubResult<Option<(QueueArn, RenderedQueueMessage)>> {
+        if payload.target != DeliveryTarget::BuiltIn
+            || !payload
+                .subscription
+                .as_ref()
+                .is_some_and(|s| s.protocol == SubscriptionProtocol::Queue)
         {
             return Ok(None);
         }
-        let Some(queue) = QueueArn::parse(&notification.subscription.endpoint, &self.identity).ok()
-        else {
+        let Some(notification) = claimed_notification(payload) else {
             return Ok(None);
         };
-        Ok(Some((
-            queue,
-            LocalDeliveryItem {
-                claimed: claimed.state.clone(),
-                fence: claimed.fence.clone(),
-                message_id: claimed.payload.message_id.clone(),
-                message: self.queue_rendering(&notification)?,
-            },
-        )))
+        if is_raw_over_attribute_limit(&notification) {
+            return Ok(None);
+        }
+        let Ok(queue) = QueueArn::parse(&notification.subscription.endpoint, &self.identity) else {
+            return Ok(None);
+        };
+        Ok(Some((queue, self.queue_rendering(&notification)?)))
     }
 
     /// The dead-letter message has the form of a normal delivery of the
@@ -280,10 +355,8 @@ impl PubsubManager {
             .transpose()
     }
 
-    async fn attempt_delivery(
-        &self,
-        claimed: &ClaimedDelivery,
-    ) -> PubsubResult<DeliveryAttemptResult> {
+    async fn attempt_delivery(&self, claimed: &ClaimedDelivery) -> PubsubResult<Attempted> {
+        let permanent = |failure| Attempted::not_sent(DeliveryAttemptResult::Permanent(failure));
         let record = &claimed.payload;
         if let DeliveryRecordKind::SubscriptionConfirmation { token } = &record.kind {
             let Some(subscription) = self
@@ -291,18 +364,14 @@ impl PubsubManager {
                 .get_subscription(&claimed.state.subscription_arn)
                 .await?
             else {
-                return Ok(DeliveryAttemptResult::Permanent(
-                    DeliveryFailureCode::Internal,
-                ));
+                return Ok(permanent(DeliveryFailureCode::Internal));
             };
             return self
                 .send_confirmation(&record.message_id, &subscription, token)
                 .await;
         }
         let Some(notification) = claimed_notification(record) else {
-            return Ok(DeliveryAttemptResult::Permanent(
-                DeliveryFailureCode::Internal,
-            ));
+            return Ok(permanent(DeliveryFailureCode::Internal));
         };
         match (record.target, notification.subscription.protocol) {
             (DeliveryTarget::CustomSender, _) => Ok(self.send_custom_delivery(notification).await),
@@ -312,10 +381,14 @@ impl PubsubManager {
                 } else {
                     DeliveryFailureCode::DestinationMissing
                 };
-                Ok(DeliveryAttemptResult::Permanent(failure))
+                Ok(permanent(failure))
             }
             (DeliveryTarget::BuiltIn, SubscriptionProtocol::Http | SubscriptionProtocol::Https) => {
-                let body = self.envelope(&notification)?;
+                let body = if notification.subscription.raw_message_delivery {
+                    notification.request.message.clone()
+                } else {
+                    self.envelope(&notification)?
+                };
                 let headers = notification_headers(
                     &notification.message_id,
                     &notification.subscription,
@@ -328,12 +401,9 @@ impl PubsubManager {
         }
     }
 
-    async fn send_custom_delivery(
-        &self,
-        notification: ClaimedNotification,
-    ) -> DeliveryAttemptResult {
+    async fn send_custom_delivery(&self, notification: ClaimedNotification) -> Attempted {
         let Some(sender) = self.subscription_message_sender.as_ref() else {
-            return not_configured("custom sender");
+            return Attempted::not_sent(not_configured("custom sender"));
         };
         let destination = subscription_destination(&notification.subscription);
         let message = SubscriptionMessage::new(
@@ -352,19 +422,22 @@ impl PubsubManager {
         );
         // A hung sender ends at the request timeout (review D6), so its
         // destination slot is freed and the lease still covers the settle.
-        match tokio::time::timeout(
-            self.delivery_config.timing.request_timeout(),
-            sender.send_subscription_message(message),
+        Attempted::sent(
+            match tokio::time::timeout(
+                self.delivery_config.timing.request_timeout(),
+                sender.send_subscription_message(message),
+            )
+            .await
+            {
+                Ok(Ok(
+                    SubscriptionSendOutcome::Delivered
+                    | SubscriptionSendOutcome::AcceptedForDelivery,
+                )) => DeliveryAttemptResult::Delivered,
+                Ok(Err(_)) | Err(_) => {
+                    DeliveryAttemptResult::Transient(DeliveryFailureCode::CustomSender)
+                }
+            },
         )
-        .await
-        {
-            Ok(Ok(
-                SubscriptionSendOutcome::Delivered | SubscriptionSendOutcome::AcceptedForDelivery,
-            )) => DeliveryAttemptResult::Delivered,
-            Ok(Err(_)) | Err(_) => {
-                DeliveryAttemptResult::Transient(DeliveryFailureCode::CustomSender)
-            }
-        }
     }
 
     async fn send_http_delivery(
@@ -372,27 +445,29 @@ impl PubsubManager {
         endpoint: &str,
         headers: http_request::reqwest::header::HeaderMap,
         body: String,
-    ) -> DeliveryAttemptResult {
+    ) -> Attempted {
         let Some(client) = &self.http_client else {
-            return not_configured("HTTP client");
+            return Attempted::not_sent(not_configured("HTTP client"));
         };
-        match client
-            .post(endpoint)
-            .headers(headers)
-            .timeout(self.delivery_config.timing.request_timeout())
-            .body(body)
-            .send()
-            .await
-        {
-            Ok(response) => DeliveryAttemptResult::from_http_status(response.status().as_u16()),
-            Err(HttpRequestError::Transport {
-                kind: HttpRequestErrorKind::Timeout,
-            }) => DeliveryAttemptResult::Transient(DeliveryFailureCode::HttpTimeout),
-            Err(HttpRequestError::Transport {
-                kind: HttpRequestErrorKind::Connect,
-            }) => DeliveryAttemptResult::Transient(DeliveryFailureCode::HttpConnect),
-            Err(_) => DeliveryAttemptResult::Transient(DeliveryFailureCode::HttpTransport),
-        }
+        Attempted::sent(
+            match client
+                .post(endpoint)
+                .headers(headers)
+                .timeout(self.delivery_config.timing.request_timeout())
+                .body(body)
+                .send()
+                .await
+            {
+                Ok(response) => DeliveryAttemptResult::from_http_status(response.status().as_u16()),
+                Err(HttpRequestError::Transport {
+                    kind: HttpRequestErrorKind::Timeout,
+                }) => DeliveryAttemptResult::Transient(DeliveryFailureCode::HttpTimeout),
+                Err(HttpRequestError::Transport {
+                    kind: HttpRequestErrorKind::Connect,
+                }) => DeliveryAttemptResult::Transient(DeliveryFailureCode::HttpConnect),
+                Err(_) => DeliveryAttemptResult::Transient(DeliveryFailureCode::HttpTransport),
+            },
+        )
     }
 
     async fn send_confirmation(
@@ -400,22 +475,23 @@ impl PubsubManager {
         message_id: &PubsubMessageId,
         subscription: &Subscription,
         token: &str,
-    ) -> PubsubResult<DeliveryAttemptResult> {
+    ) -> PubsubResult<Attempted> {
         if !matches!(
             subscription.protocol,
             SubscriptionProtocol::Http | SubscriptionProtocol::Https
         ) {
-            return Ok(DeliveryAttemptResult::Permanent(
+            return Ok(Attempted::not_sent(DeliveryAttemptResult::Permanent(
                 DeliveryFailureCode::Internal,
-            ));
+            )));
         }
         if !subscription.confirmation.pending_confirmation() {
-            return Ok(DeliveryAttemptResult::Delivered);
+            return Ok(Attempted::not_sent(DeliveryAttemptResult::Delivered));
         }
         let body = confirmation_body(ConfirmationRenderContext {
             topic_arn: &subscription.topic_arn,
             message_id,
             token,
+            sent_at: self.provider.now(),
             delivery_config: &self.delivery_config,
             signer: self.notification_signer.as_deref(),
         })?;
@@ -433,11 +509,15 @@ impl PubsubManager {
     ) -> PubsubResult<RenderedQueueMessage> {
         if notification.subscription.raw_message_delivery {
             return Ok(RenderedQueueMessage {
+                message_group_id: notification.request.message_group_id.clone(),
+                publication_bytes: notification.publication_bytes,
                 body: notification.request.message.clone(),
                 attributes: queue_message_attributes(&notification.request.message_attributes),
             });
         }
         Ok(RenderedQueueMessage {
+            message_group_id: notification.request.message_group_id.clone(),
+            publication_bytes: notification.publication_bytes,
             body: self.envelope(notification)?,
             attributes: None,
         })
@@ -445,6 +525,7 @@ impl PubsubManager {
 
     fn envelope(&self, notification: &ClaimedNotification) -> PubsubResult<String> {
         notification_body(NotificationRenderContext {
+            published_at: notification.published_at,
             request: &notification.request,
             message_id: &notification.message_id,
             subscription: &notification.subscription,
@@ -470,6 +551,18 @@ impl PubsubManager {
     }
 }
 
+impl pubsub_provider::LocalQueueRenderer for PubsubManager {
+    fn render(&self, payload: &DeliveryPayload) -> Option<(QueueArn, RenderedQueueMessage)> {
+        if self.notification_signer.is_some() {
+            return None;
+        }
+        self.render_queue_payload(payload)
+            .ok()
+            .flatten()
+            .filter(|(queue, _)| queue.is_in_region(&self.identity))
+    }
+}
+
 /// The lease end of a claimed delivery.
 fn lease_end(claimed: &ClaimedDelivery) -> Option<storage_types::TimestampMillis> {
     claimed.state.lease.as_ref().map(|lease| lease.until)
@@ -482,8 +575,11 @@ fn claimed_notification(record: &DeliveryPayload) -> Option<ClaimedNotification>
     let subscription = record.subscription.clone()?;
     let message = record.message_body.clone()?;
     Some(ClaimedNotification {
+        published_at: record.created_at,
+        publication_bytes: record.publication_bytes,
         message_id: record.message_id.clone(),
         request: PublishRequest {
+            message_group_id: record.message_group_id.clone(),
             topic_arn: subscription.topic_arn.clone(),
             message,
             subject: record.subject.clone(),
@@ -500,7 +596,7 @@ fn is_raw_over_attribute_limit(notification: &ClaimedNotification) -> bool {
 
 /// A failure before the request: logged without payload, retried until the
 /// deadline.
-fn prepare_failure(error: &pubsub_provider::PubsubError) -> DeliveryAttemptResult {
+fn prepare_failure(error: &PubsubError) -> DeliveryAttemptResult {
     tracing::error!(
         error_type = error.aws_query_error_type(),
         "pubsub delivery could not be prepared"
@@ -524,23 +620,30 @@ fn queue_message_attributes(
     if attributes.is_empty() {
         return None;
     }
-    Some(
-        attributes
-            .iter()
-            .map(|(name, value)| {
-                let binary = matches!(value, pubsub_provider::MessageAttribute::Binary(_));
-                let data_type = value.data_type().to_owned();
-                (
-                    name.clone(),
-                    MessageAttributeValue {
-                        string_value: (!binary).then(|| value.wire_value().into_owned()),
-                        binary_value: binary.then(|| value.wire_value().into_owned()),
-                        data_type,
-                    },
-                )
-            })
-            .collect(),
-    )
+    let attributes = attributes
+        .iter()
+        .map(|(name, value)| {
+            let binary = matches!(
+                value.base_attribute(),
+                pubsub_provider::MessageAttribute::Binary(_)
+            );
+            let string_value = (!binary).then(|| {
+                value
+                    .canonical_number()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.wire_value().into_owned())
+            });
+            (
+                name.clone(),
+                MessageAttributeValue {
+                    string_value,
+                    binary_value: binary.then(|| value.wire_value().into_owned()),
+                    data_type: value.data_type().to_owned(),
+                },
+            )
+        })
+        .collect();
+    Some(attributes)
 }
 
 fn subscription_destination(subscription: &Subscription) -> SubscriptionDestination {

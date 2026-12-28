@@ -51,12 +51,8 @@ pub(crate) const fn message_request(actions: usize, durability: AttemptDurabilit
         .retrying(QUEUE_WRITE_RETRY)
         .with_durability(durability)
 }
-/// Due-index entries that one ordered-key claim reads with a snapshot read
-/// (about 50 KB, one range read).
+/// Maximum number of index entries to search for quiet tenants.
 pub const QUEUE_CLAIM_WINDOW: NonZeroU32 = NonZeroU32::MIN.saturating_add(1024 - 1);
-/// Entries after the claim time that a claim or probe reads to report the
-/// next due time.
-pub(crate) const QUEUE_DUE_HEAD: NonZeroU32 = NonZeroU32::MIN.saturating_add(8 - 1);
 /// Stored payload bytes of dead-letter copies that one claim may insert (W7-0,
 /// W7-A). FoundationDB rejects a transaction above 10,000,000 bytes.
 pub(crate) const QUEUE_CLAIM_WRITE_BYTES: usize = 7 * 1024 * 1024;
@@ -120,8 +116,8 @@ pub const MAX_DEAD_LETTER_SOURCE_RESULTS: NonZeroU32 = NonZeroU32::MIN.saturatin
 pub(crate) const DEAD_LETTER_SOURCE_SCAN_ROWS: NonZeroU32 =
     NonZeroU32::MIN.saturating_add(1_000 - 1);
 
-/// A message id is the 16 bytes of a UUID. Ordinary sends use a UUIDv7, so ids
-/// sort by creation time; stable publications choose their own UUID.
+/// Ordinary sends use random UUIDs to spread writes across ready keys.
+/// Stable publications supply their own UUID.
 pub const MESSAGE_ID_LEN: usize = 16;
 /// Characters of the hyphenated UUID text that the wire carries.
 pub const MESSAGE_ID_TEXT_LEN: usize = 36;
@@ -159,6 +155,29 @@ pub const QUEUE_ATTRIBUTE_DEFAULTS: [(&str, &str); 6] = [
     ("ReceiveMessageWaitTimeSeconds", "0"),
     ("SqsManagedSseEnabled", "true"),
 ];
+/// Effective defaults do not rewrite stored metadata. A keyless queue omits
+/// KMS reuse metadata, including records written before KMS fields existed.
+#[must_use]
+pub fn default_queue_attribute(
+    name: &str,
+    stored: &std::collections::HashMap<String, String>,
+) -> Option<&'static str> {
+    if name == "SqsManagedSseEnabled"
+        && stored
+            .get("KmsMasterKeyId")
+            .is_some_and(|key| !key.is_empty())
+    {
+        return Some("false");
+    }
+    QUEUE_ATTRIBUTE_DEFAULTS
+        .iter()
+        .find_map(|(attribute, value)| (*attribute == name).then_some(*value))
+        .or_else(|| {
+            (name == "KmsDataKeyReusePeriodSeconds" && stored.contains_key("KmsMasterKeyId"))
+                .then_some("300")
+        })
+}
+
 /// Queue attribute that supplies an omitted receive `VisibilityTimeout`.
 pub(crate) const QUEUE_VISIBILITY_TIMEOUT_ATTRIBUTE: &str = "VisibilityTimeout";
 /// Queue attribute that supplies an omitted receive `WaitTimeSeconds`.
@@ -189,8 +208,6 @@ pub const SQS_INTERNAL_ERROR_MESSAGE: &str = "An internal error occurred.";
 pub const SQS_BATCH_REQUEST_TOO_LONG_ERROR_TYPE: &str =
     "AWS.SimpleQueueService.BatchRequestTooLong";
 pub const SQS_SERVICE_UNAVAILABLE_ERROR_TYPE: &str = "ServiceUnavailable";
-pub const SQS_VISIBILITY_MESSAGE_NOT_AVAILABLE_MESSAGE: &str =
-    "Message does not exist or is not available for visibility timeout change";
 pub const SQS_RECEIPT_HANDLE_INVALID_MESSAGE: &str =
     "The input receipt handle is not a valid receipt handle.";
 
@@ -199,6 +216,8 @@ pub fn sqs_json_error_type(query_error_type: &str) -> &'static str {
     match query_error_type {
         SQS_NON_EXISTENT_QUEUE_ERROR_TYPE => "com.amazonaws.sqs#QueueDoesNotExist",
         SQS_QUEUE_ALREADY_EXISTS_ERROR_TYPE => "com.amazonaws.sqs#QueueNameExists",
+        "AWS.SimpleQueueService.PurgeQueueInProgress" => "com.amazonaws.sqs#PurgeQueueInProgress",
+        "AWS.SimpleQueueService.QueueDeletedRecently" => "com.amazonaws.sqs#QueueDeletedRecently",
         SQS_INVALID_ATTRIBUTE_NAME_ERROR_TYPE => "com.amazonaws.sqs#InvalidAttributeName",
         SQS_INVALID_ATTRIBUTE_VALUE_ERROR_TYPE => "com.amazonaws.sqs#InvalidAttributeValue",
         SQS_RECEIPT_HANDLE_INVALID_ERROR_TYPE => "com.amazonaws.sqs#ReceiptHandleIsInvalid",
@@ -211,6 +230,8 @@ pub fn sqs_json_error_type(query_error_type: &str) -> &'static str {
         SQS_MISSING_PARAMETER_ERROR_TYPE => {
             "com.amazon.coral.service#MissingRequiredParameterException"
         }
+        "SerializationException" => "com.amazon.coral.service#SerializationException",
+        "InvalidAddress" => "com.amazonaws.sqs#InvalidAddress",
         SQS_INVALID_ACTION_ERROR_TYPE => "com.amazonaws.sqs#InvalidAction",
         SQS_BATCH_REQUEST_TOO_LONG_ERROR_TYPE => "com.amazonaws.sqs#BatchRequestTooLong",
         "AWS.SimpleQueueService.EmptyBatchRequest" => "com.amazonaws.sqs#EmptyBatchRequest",
@@ -223,7 +244,3 @@ pub fn sqs_json_error_type(query_error_type: &str) -> &'static str {
         _ => "com.amazonaws.sqs#InternalError",
     }
 }
-
-/// Wake slots shared by every node of one store. All nodes must use the same
-/// value: FoundationDB slot keys and Postgres payloads carry slot numbers.
-pub const QUEUE_WAKE_SLOTS: u16 = 1024;

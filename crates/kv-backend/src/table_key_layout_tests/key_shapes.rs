@@ -5,14 +5,14 @@ use crate::table_key_layout::*;
 const TABLE: u32 = 0x0102_0304;
 
 fn table_bytes(tag: u8, rest: &[u8]) -> Vec<u8> {
-    [&[b'T', 1, 2, 3, 4, tag][..], rest].concat()
+    [&[0x18, 1, 2, 3, 4, tag][..], rest].concat()
 }
 
 #[test]
 fn given_table_families_when_encoded_then_each_has_the_table_first_bytes() {
     assert_eq!(
-        crate::item_read::item_key_from_suffix(TABLE, b"sfx").unwrap(),
-        table_bytes(b'p', b"sfx")
+        crate::item_read::item_key_from_suffix(TABLE, b"\x00\x03sfx").unwrap(),
+        table_bytes(0x14, b"\x01\x00\xff\x03sfx\x00\x14")
     );
     assert_eq!(
         crate::gsi::index_entry_prefix(TABLE, 7).unwrap(),
@@ -20,25 +20,33 @@ fn given_table_families_when_encoded_then_each_has_the_table_first_bytes() {
     );
     assert_eq!(crate::catalog::metadata_key(TABLE), table_bytes(b'm', &[]));
     assert_eq!(
+        crate::catalog::history_state_key(TABLE),
+        table_bytes(b'm', b"h")
+    );
+    assert_eq!(
         crate::ttl_policy::ttl_config_key(TABLE),
         table_bytes(b'c', &[])
     );
     let ttl = storage_common::TtlIndexKey::new(0, "t".to_owned().into());
-    let mut expected = table_bytes(b'e', &[0, 0x80, 0, 0, 0, 0, 0, 0, 0]);
+    let mut expected = table_bytes(b'e', &[1, 2, 0x80, 0, 0, 0, 0, 0, 0, 0]);
     expected.push(b't');
+    let scope = crate::expiration::key_layout::TtlIndexScope {
+        table_id: TABLE,
+        index_id: 0x0102,
+    };
     assert_eq!(
-        crate::expiration::key_layout::encode_index_key(TABLE, &ttl).unwrap(),
+        crate::expiration::key_layout::encode_index_key(scope, &ttl).unwrap(),
         expected
     );
 }
 
 #[test]
 fn given_owner_keys_when_chunked_then_table_owners_keep_chunks_in_their_table() {
-    let item = table_bytes(b'p', b"ab");
+    let item = table_bytes(0x14, b"ab");
     let address = crate::value_layout::ChunkAddress::prepare(item.as_slice()).unwrap();
     assert_eq!(
         address.chunk_key(2).unwrap(),
-        table_bytes(b'k', &[0, 3, b'p', b'a', b'b', 0, 2])
+        table_bytes(b'k', &[0, 3, 0x14, b'a', b'b', 0, 2])
     );
     let global = b"\x7fp/v/x".to_vec();
     let address = crate::value_layout::ChunkAddress::prepare(global.as_slice()).unwrap();
@@ -100,10 +108,6 @@ fn given_stream_families_when_encoded_then_each_is_in_the_stream_part_of_its_tab
         table_bytes(0x81, &append)
     );
     assert_eq!(
-        crate::stream_write::receipt_prefix(history()).unwrap(),
-        table_bytes(0x82, &[])
-    );
-    assert_eq!(
         crate::stream_write::counter::user_stream_sequence_key(&history().append_stream_name())
             .unwrap(),
         table_bytes(0x83, &append)
@@ -119,6 +123,15 @@ fn given_stream_families_when_encoded_then_each_is_in_the_stream_part_of_its_tab
     );
     let top_byte =
         storage_types::TableHistoryId::from([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(
+        crate::retention::state_key(&storage_provider::StreamTrimScope::table(
+            storage_provider::table_retention_scope_id(top_byte),
+            table_name()
+        )),
+        Some(
+            crate::table_key_layout::table_stream_prefix(1, TableStreamFamily::TrimState).to_vec()
+        )
+    );
     for scope_id in [
         "ret-missing/no-such-scope".to_owned(),
         scope_id
@@ -126,7 +139,6 @@ fn given_stream_families_when_encoded_then_each_is_in_the_stream_part_of_its_tab
             .expect("ASCII scope id")
             .to_owned(),
         format!("table:{:032X}", 0x0a0b_0c0d_u128),
-        storage_provider::table_retention_scope_id(top_byte),
     ] {
         assert_eq!(
             crate::retention::state_key(&storage_provider::StreamTrimScope::table(
@@ -192,11 +204,10 @@ fn given_stream_and_queue_owners_when_chunked_then_each_keeps_chunks_in_its_own_
 fn given_table_stream_range_when_bounded_then_it_holds_every_stream_family_and_no_data_family() {
     let (begin, end) = table_stream_range(TABLE);
     assert_eq!(begin, table_bytes(0x80, &[]));
-    assert_eq!(end, vec![b'T', 1, 2, 3, 5]);
+    assert_eq!(end, vec![0x18, 1, 2, 3, 5]);
     for family in [
         TableStreamFamily::Entry,
         TableStreamFamily::AppendRow,
-        TableStreamFamily::AppendReceipt,
         TableStreamFamily::AppendSequence,
         TableStreamFamily::TrimState,
         TableStreamFamily::Chunk,
@@ -222,7 +233,7 @@ fn given_table_stream_range_when_bounded_then_it_holds_every_stream_family_and_n
         assert!(!(begin <= key && key < end));
         assert_eq!(table_stream_family(&key), None);
     }
-    assert_eq!(table_stream_range(u32::MAX).1, b"U".to_vec());
+    assert_eq!(table_stream_range(u32::MAX).1, vec![TABLE_ROOT + 1]);
 }
 
 #[test]

@@ -55,6 +55,10 @@ impl TopicArn {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    #[must_use]
+    pub fn is_in_region(&self, identity: &storage_types::MessagingIdentity) -> bool {
+        self.0.split(':').nth(3) == Some(identity.region.as_str())
+    }
 }
 
 impl std::fmt::Display for TopicArn {
@@ -118,6 +122,19 @@ impl PubsubMessageId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The time in the id: `new` makes a version 7 UUID.
+    pub(crate) fn created_at(id: &str) -> Option<storage_types::TimestampMillis> {
+        let id = uuid::Uuid::parse_str(id).ok()?;
+        let (seconds, nanos) = id
+            .get_timestamp()
+            .filter(|_| id.get_version_num() == 7)?
+            .to_unix();
+        let millis = i64::try_from(seconds).ok()?.checked_mul(1_000)?;
+        Some(storage_types::TimestampMillis::from_timestamp(
+            millis + i64::from(nanos / 1_000_000),
+        ))
     }
 }
 

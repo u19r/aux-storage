@@ -5,7 +5,10 @@ use storage_types::{
 };
 
 use super::write::transition_state_statement;
-use crate::{SqlEngine, SqlValue, write_batch::UpsertShape};
+use crate::{
+    SqlEngine, SqlValue,
+    write_batch::{UpsertShape, WriteShape as _},
+};
 
 fn build() -> GsiBuild<String> {
     let checkpoint = SystemStreamCheckpoint::try_new(
@@ -57,9 +60,9 @@ fn given_item_upsert_when_rendered_then_preserve_dynamic_columns_and_numeric_slo
         (SqlEngine::Turso, "?"),
         (SqlEngine::Postgres, "$"),
     ] {
-        let columns = vec!["pk".to_owned(), "sk".to_owned(), "value".to_owned()];
+        let columns = ["pk".to_owned(), "sk".to_owned(), "value".to_owned()];
         let shape = UpsertShape::try_new(
-            columns.clone(),
+            columns.iter().cloned().map(Into::into).collect(),
             vec![false, true, false],
             columns[..2].to_vec(),
         )
@@ -92,7 +95,12 @@ fn given_item_upsert_when_rendered_then_preserve_dynamic_columns_and_numeric_slo
         for index in [20, 21, 32] {
             numeric[index - 1] = true;
         }
-        let shape = UpsertShape::try_new(columns.clone(), numeric, columns[..2].to_vec()).unwrap();
+        let shape = UpsertShape::try_new(
+            columns.iter().cloned().map(Into::into).collect(),
+            numeric,
+            columns[..2].to_vec(),
+        )
+        .unwrap();
         let (sql, _) = shape
             .render(
                 engine,

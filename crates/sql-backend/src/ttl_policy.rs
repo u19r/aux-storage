@@ -110,12 +110,9 @@ impl<A: SqlAttempt, L: SqlLayout> TtlPolicyAttempt for SqlCatalogAttempt<'_, A, 
             .iter()
             .map(|table| (ttl_config_statement(self.engine, table), protection))
             .collect();
-        let names = tables
-            .iter()
-            .map(|table| &table.info.table_name)
-            .collect::<Vec<_>>();
+        let names = tables.iter().map(|table| &table.info.table_name);
         let pages = self
-            .query_with_catalog_lock(&names, statements, CATALOG_READ_BYTES)
+            .query_with_catalog_lock(names, statements, CATALOG_READ_BYTES)
             .await?;
         pages.try_map(decode_ttl_config_page)
     }

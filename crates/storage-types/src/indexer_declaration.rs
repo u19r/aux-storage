@@ -29,6 +29,9 @@ impl IndexerDeclaration {
     }
 
     pub fn require_values(&self, item: &crate::WireItem) -> StorageResult<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
         let fields = self.names().iter().map(String::as_str).collect::<Vec<_>>();
         if item
             .select_attribute_values(&fields)?

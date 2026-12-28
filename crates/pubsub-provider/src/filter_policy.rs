@@ -13,6 +13,8 @@ use crate::{MessageAttribute, PubsubError, PubsubResult, PubsubValidationKind};
 const MAX_POLICY_BYTES: usize = 256 * 1024;
 const MAX_KEYS: usize = 5;
 const MAX_COMBINATIONS: u64 = 150;
+const MAX_WILDCARD_POINTS: u64 = 100;
+const MAX_WILDCARDS_PER_PATTERN: usize = 3;
 /// Numbers compare as fixed point with five decimal places.
 const FIXED_SCALE: i64 = 100_000;
 const FIXED_DECIMALS: i32 = 5;
@@ -52,18 +54,18 @@ impl FromStr for FilterPolicyScope {
 
 /// A parsed policy. Keys are AND, values of one key are OR, and each `$or`
 /// group needs one matching branch.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterPolicy {
     root: Policy,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Policy {
     leaves: Vec<(Vec<String>, Vec<Condition>)>,
     alternatives: Vec<Vec<Policy>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Condition {
     Exact(String),
     /// `None`: outside the numeric range; it never matches.
@@ -86,7 +88,7 @@ enum Condition {
     Exists(bool),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Literal {
     Text(String),
     Number(Option<i64>),
@@ -102,7 +104,7 @@ enum Comparison {
 }
 
 /// One value that a key of a message has.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Candidate {
     Text(String),
     Number(Option<i64>),
@@ -113,33 +115,74 @@ enum Candidate {
 impl FilterPolicy {
     /// Validate a policy (design 3.4 as confirmed in section 14): a JSON
     /// object of at most 256 KiB, at most 5 keys, at most 150 value
-    /// combinations. Depth and number precision are not limited (AWS accepts
-    /// them).
+    /// combinations. Captured nested attribute policies and extra numeric
+    /// precision remain accepted. Body scope additionally weights leaf depth.
     pub fn parse(raw: &str) -> PubsubResult<Self> {
-        if raw.len() > MAX_POLICY_BYTES {
-            return Err(invalid("FilterPolicy: Filter policy is too long"));
-        }
-        let Ok(Value::Object(object)) = serde_json::from_str::<Value>(raw) else {
-            return Err(invalid("FilterPolicy: failed to parse JSON."));
-        };
-        let source = Source::new(raw);
-        let root = Policy::parse(&source, &object, &[])?;
+        let policy = Self::from_stored(raw)?;
+        let root = &policy.root;
         if root.key_count() > MAX_KEYS {
             return Err(invalid(
                 "FilterPolicy: Filter policy can not have more than 5 keys",
             ));
         }
-        if root.combinations() > MAX_COMBINATIONS {
+        if root.combinations(FilterPolicyScope::MessageAttributes) > MAX_COMBINATIONS {
             return Err(invalid("FilterPolicy: Filter policy is too complex"));
         }
+        let (has_wildcards, points) = root.validate_conditions()?;
+        if has_wildcards && points > MAX_WILDCARD_POINTS {
+            return Err(invalid("FilterPolicy: Filter policy is too complex"));
+        }
+        Ok(policy)
+    }
+
+    /// Reload an accepted filter, including IPv4 host masks saved by older
+    /// servers.
+    pub(crate) fn from_stored(raw: &str) -> PubsubResult<Self> {
+        if raw.len() > MAX_POLICY_BYTES {
+            return Err(invalid("FilterPolicy: Filter policy is too long"));
+        }
+        let value = serde_json::from_str::<Value>(raw)
+            .map_err(|error| invalid(&Source::render_parse_error(raw, &error)))?;
+        let source = Source::new(raw);
+        let Value::Object(object) = value else {
+            return Err(invalid(
+                &source.located("FilterPolicy: Filter is not an object", 0),
+            ));
+        };
+        let root = Policy::parse(&source, &object, &[])?;
         Ok(Self { root })
+    }
+
+    pub(crate) fn validate_scope(&self, scope: FilterPolicyScope) -> PubsubResult<()> {
+        if self.root.combinations(scope) > MAX_COMBINATIONS {
+            return Err(invalid("FilterPolicy: Filter policy is too complex"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_scope_change(
+        &self,
+        previous: FilterPolicyScope,
+        next: FilterPolicyScope,
+    ) -> PubsubResult<()> {
+        if previous == FilterPolicyScope::MessageBody
+            && next == FilterPolicyScope::MessageAttributes
+            && self.root.has_nested_paths()
+        {
+            return Err(invalid(
+                "Filter policy scope MessageAttributes does not support nested filter policy",
+            ));
+        }
+        self.validate_scope(next)
     }
 
     /// Message attributes scope: a message with no attributes matches no
     /// policy, also not `exists: false`. A Binary attribute counts as absent.
     #[must_use]
     pub fn matches_attributes(&self, attributes: &HashMap<String, MessageAttribute>) -> bool {
-        !attributes.is_empty()
+        attributes
+            .values()
+            .any(|value| !matches!(value.base_attribute(), MessageAttribute::Binary(_)))
             && self.root.matches(&|path: &[String]| match path {
                 [name] => attributes
                     .get(name)
@@ -161,6 +204,15 @@ impl FilterPolicy {
 }
 
 impl Policy {
+    fn has_nested_paths(&self) -> bool {
+        self.leaves.iter().any(|(path, _)| path.len() > 1)
+            || self
+                .alternatives
+                .iter()
+                .flatten()
+                .any(Self::has_nested_paths)
+    }
+
     fn parse(
         source: &Source,
         object: &Map<String, Value>,
@@ -168,8 +220,10 @@ impl Policy {
     ) -> PubsubResult<Self> {
         let mut policy = Self::default();
         for (key, value) in object {
-            if key == "$or" {
-                policy.alternatives.push(parse_or(source, value, prefix)?);
+            if key == "$or"
+                && let Some(branches) = parse_or(source, value, prefix)?
+            {
+                policy.alternatives.push(branches);
                 continue;
             }
             let path = [prefix, std::slice::from_ref(key)].concat();
@@ -213,13 +267,56 @@ impl Policy {
                 .sum::<usize>()
     }
 
-    fn combinations(&self) -> u64 {
-        let leaves = self.leaves.iter().fold(1_u64, |product, (_, values)| {
-            product.saturating_mul(values.len() as u64)
+    fn combinations(&self, scope: FilterPolicyScope) -> u64 {
+        let leaves = self.leaves.iter().fold(1_u64, |product, (path, values)| {
+            let depth = match scope {
+                FilterPolicyScope::MessageAttributes => 1,
+                FilterPolicyScope::MessageBody => path.len().max(1) as u64,
+            };
+            product
+                .saturating_mul(values.len() as u64)
+                .saturating_mul(depth)
         });
         self.alternatives.iter().fold(leaves, |product, group| {
-            product.saturating_mul(group.iter().map(Self::combinations).sum())
+            product.saturating_mul(group.iter().map(|policy| policy.combinations(scope)).sum())
         })
+    }
+
+    fn validate_conditions(&self) -> PubsubResult<(bool, u64)> {
+        let mut has_wildcards = false;
+        let mut points = 0_u64;
+        for (_, values) in &self.leaves {
+            let mut field_points = 0_u64;
+            for condition in values {
+                let condition_points = match condition {
+                    Condition::Cidr(IpAddr::V4(_), 32) => {
+                        return Err(invalid("FilterPolicy: IPv4 mask bits must be < 32"));
+                    }
+                    Condition::Wildcard(pattern) => {
+                        has_wildcards = true;
+                        wildcard_points(pattern)?
+                    }
+                    Condition::AnythingButWildcard(pattern) => {
+                        has_wildcards = true;
+                        wildcard_points(pattern)?;
+                        1
+                    }
+                    Condition::AnythingBut(_)
+                    | Condition::AnythingButPrefix(_)
+                    | Condition::AnythingButSuffix(_)
+                    | Condition::AnythingButIgnoreCase(_) => 1,
+                    _ => 0,
+                };
+                field_points = field_points.saturating_add(condition_points);
+            }
+            points = points.saturating_add(field_points.saturating_mul(values.len() as u64));
+        }
+        for branch in self.alternatives.iter().flatten() {
+            let (branch_has_wildcards, branch_points) = branch.validate_conditions()?;
+            has_wildcards |= branch_has_wildcards;
+            points = points.saturating_add(branch_points);
+        }
+        Ok((has_wildcards, points))
     }
 
     fn matches(&self, lookup: &dyn Fn(&[String]) -> Vec<Candidate>) -> bool {
@@ -233,20 +330,47 @@ impl Policy {
     }
 }
 
-fn parse_or(source: &Source, value: &Value, prefix: &[String]) -> PubsubResult<Vec<Policy>> {
+fn parse_or(
+    source: &Source,
+    value: &Value,
+    prefix: &[String],
+) -> PubsubResult<Option<Vec<Policy>>> {
     let Value::Array(branches) = value else {
-        return Err(invalid("FilterPolicy: $or must be a list of objects"));
+        return Ok(None);
     };
     if branches.len() < 2 {
-        return Err(invalid("FilterPolicy: $or must have at least 2 elements"));
+        return Ok(None);
     }
-    branches
+    // AWS treats $or as an ordinary property unless every branch is an
+    // object whose keys are property names rather than match operators.
+    let Some(objects) = branches
         .iter()
-        .map(|branch| match branch {
-            Value::Object(object) => Policy::parse(source, object, prefix),
-            _ => Err(invalid("FilterPolicy: $or must be a list of objects")),
+        .map(|branch| {
+            let object = branch.as_object()?;
+            (!object.keys().any(|name| {
+                matches!(
+                    name.as_str(),
+                    "anything-but"
+                        | "cidr"
+                        | "equals-ignore-case"
+                        | "exists"
+                        | "numeric"
+                        | "prefix"
+                        | "suffix"
+                        | "wildcard"
+                )
+            }))
+            .then_some(object)
         })
-        .collect()
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    objects
+        .into_iter()
+        .map(|object| Policy::parse(source, object, prefix))
+        .collect::<PubsubResult<_>>()
+        .map(Some)
 }
 
 impl Condition {
@@ -489,6 +613,18 @@ fn in_network(address: IpAddr, network: IpAddr, bits: u8) -> bool {
     shift >= 128 || address >> shift == network >> shift
 }
 
+fn wildcard_points(pattern: &str) -> PubsubResult<u64> {
+    let count = pattern.bytes().filter(|byte| *byte == b'*').count();
+    if count > MAX_WILDCARDS_PER_PATTERN {
+        return Err(invalid("FilterPolicy: Filter policy is too complex"));
+    }
+    Ok(match count {
+        0 => 0,
+        1 => 1,
+        count => count as u64 * 3,
+    })
+}
+
 /// `*` matches any sequence of characters, including none. Each middle part
 /// takes its first occurrence, which leaves the most text for later parts.
 fn wildcard_matches(pattern: &str, text: &str) -> bool {
@@ -552,13 +688,17 @@ fn fixed(text: &str) -> Option<i64> {
 }
 
 fn attribute_candidates(attribute: &MessageAttribute) -> Vec<Candidate> {
-    match attribute {
+    match attribute.base_attribute() {
         MessageAttribute::String(text) => vec![Candidate::Text(text.clone())],
         MessageAttribute::Number(text) => vec![Candidate::Number(fixed(text))],
         MessageAttribute::StringArray(json) => serde_json::from_str::<Vec<Value>>(json)
             .map(|values| values.iter().filter_map(json_candidate).collect())
             .unwrap_or_default(),
         MessageAttribute::Binary(_) => Vec::new(),
+        MessageAttribute::Custom(_) => attribute_candidates(attribute.base_attribute()),
+        MessageAttribute::CheckedNumber(_) => vec![Candidate::Number(fixed(
+            attribute.canonical_number().unwrap_or_default(),
+        ))],
     }
 }
 
@@ -626,6 +766,60 @@ impl Source {
             }
         }
         Self { text }
+    }
+
+    fn render_parse_error(raw: &str, error: &serde_json::Error) -> String {
+        let generic = "FilterPolicy: failed to parse JSON.";
+        let (reason, line, column) = if error.to_string().starts_with("key must be a string") {
+            let Some(character) = raw
+                .lines()
+                .nth(error.line().saturating_sub(1))
+                .and_then(|line| line.get(error.column().saturating_sub(1)..))
+                .and_then(|tail| tail.chars().next())
+            else {
+                return generic.to_owned();
+            };
+            (
+                format!(
+                    "Unexpected character ('{character}' (code {})): was expecting double-quote \
+                     to start field name",
+                    u32::from(character)
+                ),
+                error.line(),
+                error.column(),
+            )
+        } else {
+            let text = raw.trim_start();
+            if !text.chars().next().is_some_and(char::is_alphabetic) {
+                return generic.to_owned();
+            }
+            let token = text
+                .split(|character: char| !character.is_alphanumeric() && character != '_')
+                .next()
+                .unwrap_or_default();
+            let (prefix, _) = raw.split_at(raw.len() - text.len());
+            let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+            let column = prefix
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                + 1;
+            (
+                format!(
+                    "Unrecognized token '{token}': was expecting (JSON String, Number, Array, \
+                     Object or token 'null', 'true' or 'false')"
+                ),
+                line,
+                column,
+            )
+        };
+        format!(
+            "{generic} {reason}\n at [Source: REDACTED \
+             (`StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION` disabled); line: {line}, column: \
+             {column}]"
+        )
     }
 
     /// The text from byte `start`, empty when `start` is not a character

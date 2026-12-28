@@ -1,0 +1,30 @@
+{
+  "accepted": [
+    "{\"source_ip\":[{\"cidr\":\"10.0.0.0/24\"}]}",
+    "{\"host\":[{\"wildcard\":\"*.example.com\"}]}",
+    "{\"host\":[{\"anything-but\":{\"wildcard\":\"*.test.com\"}}]}",
+    "{\"host\":[{\"prefix\":{\"equals-ignore-case\":\"ABC\"}}]}"
+  ],
+  "rejected": [
+    [
+      "{\"price\":[{\"greater-than\":5}]}",
+      "Invalid parameter: FilterPolicy: Unrecognized match type greater-than\n at [Source: (String)\"{\"price\":[{\"greater-than\":5}]}\"; line: 1, column: 28]"
+    ],
+    [
+      "{\"$and\":[{\"a\":[\"1\"]},{\"b\":[\"2\"]}]}",
+      "Invalid parameter: FilterPolicy: Unrecognized match type a\n at [Source: (String)\"{\"$and\":[{\"a\":[\"1\"]},{\"b\":[\"2\"]}]}\"; line: 1, column: 16]"
+    ],
+    [
+      "{\"price\":[{\"numeric\":[\"!=\",5]}]}",
+      "Invalid parameter: FilterPolicy: Unrecognized numeric range operator: !=\n at [Source: (String)\"{\"price\":[{\"numeric\":[\"!=\",5]}]}\"; line: 1, column: 29]"
+    ],
+    [
+      "{\"ip\":[{\"anything-but\":{\"cidr\":\"10.0.0.0/8\"}}]}",
+      "Invalid parameter: FilterPolicy: Unsupported anything-but pattern: cidr\n at [Source: (String)\"{\"ip\":[{\"anything-but\":{\"cidr\":\"10.0.0.0/8\"}}]}\"; line: 1, column: 33]"
+    ],
+    [
+      "{\"coupon\":[{\"exists\":\"yes\"}]}",
+      "Invalid parameter: FilterPolicy: exists match pattern must be either true or false.\n at [Source: (String)\"{\"coupon\":[{\"exists\":\"yes\"}]}\"; line: 1, column: 23]"
+    ]
+  ]
+}

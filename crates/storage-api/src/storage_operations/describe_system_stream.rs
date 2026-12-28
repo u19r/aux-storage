@@ -6,8 +6,20 @@ use crate::types::Response;
 
 pub async fn describe_system_stream(
     db: &DatabaseManager,
-    _request: DescribeSystemStreamRequest,
+    request: DescribeSystemStreamRequest,
 ) -> Result<Response, HttpApiError> {
+    if db
+        .is_remote_connection("default")
+        .map_err(crate::errors::dynamodb_storage_error)?
+    {
+        return db
+            .run_dynamo_admitted("default", AdmissionClass::RangeRead, |dynamo| async move {
+                dynamo.describe_system_stream(request).await
+            })
+            .await
+            .map(Response::DescribeSystemStream)
+            .map_err(crate::errors::dynamodb_storage_error);
+    }
     let scope = db
         .run_stream_admitted("default", AdmissionClass::RangeRead, |stream| async move {
             stream

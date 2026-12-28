@@ -5,6 +5,8 @@ use std::{net::SocketAddr, num::NonZeroU16, path::Path, time::Duration};
 use serde::Deserialize;
 use storage_types::{RegionId, StorageError, StorageResult};
 
+use crate::constants::{FRAME_HEADROOM_BYTES, MAX_REQUEST_TIMEOUT_MS};
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegionalFile {
@@ -131,15 +133,20 @@ impl RegionalConfig {
             return Err(invalid("local_region is not one of the regions"));
         };
         if file.page_byte_limit == 0
-            || file.page_byte_limit >= file.frame_limit_bytes
             || file.page_entry_limit == 0
             || file.max_concurrent_requests == 0
             || file.request_timeout_ms == 0
             || file.send_interval_ms == 0
         {
+            return Err(invalid("limits must be above zero"));
+        }
+        if file.frame_limit_bytes < file.page_byte_limit.saturating_add(FRAME_HEADROOM_BYTES) {
             return Err(invalid(
-                "limits must be above zero and the page below the frame limit",
+                "frame_limit_bytes must be at least page_byte_limit plus 8 MiB",
             ));
+        }
+        if file.request_timeout_ms > MAX_REQUEST_TIMEOUT_MS {
+            return Err(invalid("request_timeout_ms must be at most one hour"));
         }
         Ok(Self {
             local,

@@ -42,6 +42,8 @@ impl DatabaseManager {
             .map(|response| response.attributes)
     }
 
+    /// Library entry: also records the entity format version on single-table
+    /// entity keys.
     pub async fn update_item(&self, input: UpdateItemInput) -> StorageResult<UpdateItemResponse> {
         let mut request = UpdateItemRequest::builder()
             .table_name(input.table_name)
@@ -57,9 +59,9 @@ impl DatabaseManager {
                     .then(|| "ALL_OLD".to_string()),
             )
             .build();
-        request.update_expression =
-            (!input.update_expression.trim().is_empty()).then_some(input.update_expression);
-        self.update_item_request(request).await
+        // Present even when blank, so validation rejects it as on the wire.
+        request.update_expression = Some(input.update_expression);
+        self.run_update_item(request, true).await
     }
 
     #[expect(

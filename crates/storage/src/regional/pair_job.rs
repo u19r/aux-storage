@@ -14,7 +14,7 @@ use storage_provider::{LineageCursor, ScanTurn, SendLimits, SendTurn, SweepTurn}
 use storage_types::{PairState, StorageError, StorageResult};
 
 use super::{PairJobCheckpoint, PairJobPayload, RegionalPair};
-use crate::constants::{REGIONAL_BACKOFF_CAP, REGIONAL_WARN_EVERY};
+use crate::constants::{REGIONAL_BACKOFF_CAP, REGIONAL_IDLE_PROBE, REGIONAL_WARN_EVERY};
 
 /// The pair-job handler of one connection; shares the connection's
 /// [`RegionalPair`] with its peer-facing service.
@@ -146,16 +146,37 @@ impl RegionalPairHandler {
         job: &PairJobPayload,
         checkpoint: &mut PairJobCheckpoint,
     ) -> StorageResult<TurnEnd> {
-        let turn = self
-            .pair
-            .ops
-            .next_send_page(&job.table, job.pair, checkpoint.next_lane, self.limits()?)
-            .await?;
+        let mut limits = self.limits()?;
+        let turn = loop {
+            let turn = self
+                .pair
+                .ops
+                .next_send_page(&job.table, job.pair, checkpoint.next_lane, limits)
+                .await?;
+            if let SendTurn::Page { page, .. } = &turn {
+                let fits = self
+                    .pair
+                    .client
+                    .request_fits(&RegionalRequest::Page((**page).clone()))
+                    .map_err(|_| StorageError::internal("cannot encode regional page"))?;
+                if !fits {
+                    limits.entries =
+                        NonZeroU32::new(limits.entries.get() / 2).ok_or_else(|| {
+                            StorageError::validation(
+                                "regional frame limit cannot hold one history entry; increase \
+                                 frame_limit_bytes",
+                            )
+                        })?;
+                    continue;
+                }
+            }
+            break turn;
+        };
         let (page, next_lane, caught_up) = match turn {
             SendTurn::PairGone => return Ok(TurnEnd::Done),
             SendTurn::Idle => {
                 self.observe_lag(job, checkpoint, 0);
-                return Ok(TurnEnd::Again(self.pair.config.send_interval));
+                return self.idle_turn(job, checkpoint).await;
             }
             SendTurn::Page {
                 page,
@@ -170,6 +191,7 @@ impl RegionalPairHandler {
         };
         let lineage = page.lineage.clone();
         let idle = caught_up && page.entries.is_empty();
+        checkpoint.idle_turns = 0;
         let response = match self.pair.client.call(RegionalRequest::Page(*page)).await {
             Ok(response) => response,
             Err(error) => {
@@ -220,11 +242,62 @@ impl RegionalPairHandler {
                     .await?;
                 Ok(TurnEnd::Again(Duration::ZERO))
             }
+            RegionalResponse::Rejected(RegionalRejection::UnknownPair) => {
+                self.end_here(job).await?;
+                Ok(TurnEnd::Done)
+            }
             other => {
                 tracing::warn!(table = %job.table, response = ?other, "regional page rejected");
                 Ok(TurnEnd::Again(self.pair.config.send_interval))
             }
         }
+    }
+
+    /// Nothing to send. Every `REGIONAL_IDLE_PROBE` without a peer call, ask
+    /// the peer whether it still carries the pair: an idle member calls
+    /// nothing else, so without the probe it would keep a pair whose Force it
+    /// missed forever. A failed probe is retried at the next probe time.
+    async fn idle_turn(
+        &self,
+        job: &PairJobPayload,
+        checkpoint: &mut PairJobCheckpoint,
+    ) -> StorageResult<TurnEnd> {
+        let interval = self.pair.config.send_interval;
+        let probe_turns =
+            u32::try_from(REGIONAL_IDLE_PROBE.as_millis() / interval.as_millis().max(1))
+                .unwrap_or(u32::MAX)
+                .max(1);
+        checkpoint.idle_turns = checkpoint.idle_turns.saturating_add(1);
+        if checkpoint.idle_turns < probe_turns {
+            return Ok(TurnEnd::Again(interval));
+        }
+        checkpoint.idle_turns = 0;
+        let target = PairTable {
+            pair: job.pair,
+            table: job.table.clone(),
+        };
+        match self.pair.client.call(RegionalRequest::Probe(target)).await {
+            Ok(RegionalResponse::Rejected(RegionalRejection::UnknownPair)) => {
+                self.end_here(job).await?;
+                Ok(TurnEnd::Done)
+            }
+            Ok(RegionalResponse::Paired) => Ok(TurnEnd::Again(interval)),
+            other => {
+                tracing::warn!(table = %job.table, response = ?other.as_ref().ok(), "regional probe not answered");
+                Ok(TurnEnd::Again(interval))
+            }
+        }
+    }
+
+    /// The peer answered `UnknownPair`: pair ids are never reused, so the
+    /// peer has ended this pair (a finish, a force, or a dropped table) and
+    /// it ends here too. A lost Force needs no retry: the next call learns.
+    async fn end_here(&self, job: &PairJobPayload) -> StorageResult<()> {
+        self.pair
+            .ops
+            .force_unpair(&job.table, Some(job.pair))
+            .await
+            .map(|_| ())
     }
 }
 
@@ -244,30 +317,46 @@ impl RegionalPairHandler {
         let phase = match binding.state {
             PairState::Seeding => {
                 let phase = self.seed_turn(job, checkpoint).await?;
-                if !checkpoint.prepared {
+                if phase.is_some() {
                     // Pages before the target exists would only be refused.
                     return Ok(TurnEnd::Again(
                         phase.unwrap_or(self.pair.config.send_interval),
                     ));
+                }
+                // A delayed phase step was not accepted: retry it after its
+                // delay without a second peer call in this turn.
+                if let Some(delay) = phase
+                    && !delay.is_zero()
+                {
+                    return Ok(TurnEnd::Again(delay));
                 }
                 phase
             }
             PairState::Active if !checkpoint.swept => self.sweep_turn(job, checkpoint).await?,
             PairState::Leaving => {
                 let send = self.send_turn(job, checkpoint).await?;
-                if matches!(send, TurnEnd::Done) {
-                    return Ok(TurnEnd::Done);
+                if matches!(send, TurnEnd::Done) || checkpoint.peer_failures > 0 {
+                    return Ok(send);
                 }
                 return Ok(match (send, self.leave_turn(job, checkpoint).await?) {
                     (TurnEnd::Again(send), TurnEnd::Again(leave)) => {
-                        TurnEnd::Again(send.min(leave))
+                        TurnEnd::Again(send.max(leave))
                     }
                     (_, end) => end,
                 });
             }
-            _ => None, // Joining waits for Activate
+            // Joining has no phase step (Activate comes from the source); it
+            // sends the echoes of what it receives.
+            _ => None,
         };
-        Ok(self.send_turn(job, checkpoint).await?.sooner(phase))
+        let send = self.send_turn(job, checkpoint).await?;
+        // A failed send keeps its backoff: local phase work does not shorten
+        // it.
+        Ok(if checkpoint.peer_failures > 0 {
+            send
+        } else {
+            send.sooner(phase)
+        })
     }
 
     /// A scan, activate or finish call that was not accepted. Transport failure
@@ -318,6 +407,15 @@ impl RegionalPairHandler {
                         checkpoint.peer_failures = 0;
                         Some(Duration::ZERO)
                     }
+                    // A refusal is final (as in `create_replica`): undo the
+                    // pairing; the next turn finds no binding and completes.
+                    Ok(RegionalResponse::Rejected(rejection))
+                        if rejection != RegionalRejection::Unavailable =>
+                    {
+                        tracing::warn!(table = %job.table, ?rejection, "regional prepare refused; pairing abandoned");
+                        self.pair.ops.abandon_pairing(&job.table, job.pair).await?;
+                        Some(Duration::ZERO)
+                    }
                     other => {
                         let (delay, log) = self.peer_failed(checkpoint);
                         if let Some(failures) = log {
@@ -329,19 +427,43 @@ impl RegionalPairHandler {
             );
         }
         if !checkpoint.scan_done {
-            let (items, next) = match self
-                .pair
-                .ops
-                .next_scan_page(
-                    &job.table,
-                    job.pair,
-                    checkpoint.scan_after.clone(),
-                    self.page_limit()?,
-                )
-                .await?
-            {
-                ScanTurn::Stopped => return Ok(None),
-                ScanTurn::Page { items, next } => (items, next),
+            let mut scan_limit = self.page_limit()?;
+            let (items, next) = loop {
+                let (items, next) = match self
+                    .pair
+                    .ops
+                    .next_scan_page(
+                        &job.table,
+                        job.pair,
+                        checkpoint.scan_after.clone(),
+                        scan_limit,
+                    )
+                    .await?
+                {
+                    ScanTurn::Stopped => return Ok(None),
+                    ScanTurn::Page { items, next } => (items, next),
+                };
+                let request = RegionalRequest::Scan(ScanPage {
+                    pair: job.pair,
+                    table: job.table.clone(),
+                    items: items.clone(),
+                });
+                let fits = self
+                    .pair
+                    .client
+                    .request_fits(&request)
+                    .map_err(|_| StorageError::internal("cannot encode regional scan page"))?;
+                let within_budget =
+                    serde_json::to_vec(&request)?.len() <= self.pair.config.page_byte_limit;
+                if fits && (within_budget || scan_limit.get() == 1) {
+                    break (items, next);
+                }
+                scan_limit = NonZeroU32::new(scan_limit.get() / 2).ok_or_else(|| {
+                    StorageError::validation(
+                        "regional frame limit cannot hold one scan item; increase \
+                         frame_limit_bytes",
+                    )
+                })?;
             };
             if !items.is_empty() {
                 let page = ScanPage {
@@ -351,6 +473,11 @@ impl RegionalPairHandler {
                 };
                 match self.pair.client.call(RegionalRequest::Scan(page)).await {
                     Ok(RegionalResponse::ScanApplied) => checkpoint.peer_failures = 0,
+                    Ok(RegionalResponse::Rejected(RegionalRejection::UnknownPair)) => {
+                        // The next turn finds no binding and completes.
+                        self.end_here(job).await?;
+                        return Ok(Some(Duration::ZERO));
+                    }
                     other => {
                         return Ok(self.peer_unaccepted(
                             job,
@@ -381,6 +508,10 @@ impl RegionalPairHandler {
                     .ops
                     .advance_pair_state(&job.table, job.pair, PairState::Seeding, PairState::Active)
                     .await?;
+                Ok(Some(Duration::ZERO))
+            }
+            Ok(RegionalResponse::Rejected(RegionalRejection::UnknownPair)) => {
+                self.end_here(job).await?;
                 Ok(Some(Duration::ZERO))
             }
             other => {
@@ -421,10 +552,7 @@ impl RegionalPairHandler {
                 | RegionalResponse::Rejected(RegionalRejection::UnknownPair),
             ) => {
                 checkpoint.peer_failures = 0;
-                self.pair
-                    .ops
-                    .force_unpair(&job.table, Some(job.pair))
-                    .await?;
+                self.end_here(job).await?;
                 Ok(TurnEnd::Done)
             }
             Ok(RegionalResponse::Pending) => {

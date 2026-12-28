@@ -1,5 +1,4 @@
-/// KV GSI build with a protected backfill (storage layout redesign N3, FoundationDB first;
-/// docs/plans/incomplete/fable-w6f-storage-layout-redesign.md sections 4.1, 4.2 and 4.6).
+/// Protected backfill of a secondary index in FoundationDB.
 ///
 /// Optimistic transactions: an attempt reads at its read version; the resolver aborts its
 /// commit when a key that it read with conflict was written after that version. A writer

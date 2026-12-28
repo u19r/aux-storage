@@ -6,7 +6,8 @@ use storage_types::{BoundTableInfo, StorageResult};
 
 use super::{GsiWriteInput, catalog::build_mutations, prepare_gsi_writes, read::target_index};
 use crate::{
-    KvAttempt, catalog::KvCatalogAttempt, item_write::apply_ttl_index_writes, maintenance,
+    KvAttempt, catalog::KvCatalogAttempt, expiration::key_layout::TtlIndexScope,
+    item_write::apply_ttl_index_writes, maintenance,
 };
 
 pub(crate) async fn apply_gsi_transition<A: KvAttempt>(
@@ -43,7 +44,12 @@ pub(crate) async fn apply_gsi_transition<A: KvAttempt>(
     catalog
         .attempt
         .stage(std::mem::take(&mut catalog.projection_changes).into_mutations()?)?;
-    apply_ttl_index_writes(catalog.attempt, identity.table_id, ttl_writes).await?;
+    // A fill of the hidden TTL index targets the index that the rows belong to.
+    let ttl_scope = TtlIndexScope {
+        table_id: identity.table_id,
+        index_id,
+    };
+    apply_ttl_index_writes(catalog.attempt, Some(ttl_scope), ttl_writes).await?;
     let next = GsiBuild {
         target: expected.target.clone(),
         state: next_state,

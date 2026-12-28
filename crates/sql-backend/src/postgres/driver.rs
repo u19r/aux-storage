@@ -98,7 +98,7 @@ pub struct PostgresBackend {
     pub(super) pool: Pool,
     pub(super) deadlines: storage_types::AttemptDeadlines,
     wake_connect: super::queue_wake::WakeConnect,
-    queue_wake: std::sync::OnceLock<Option<queue_provider::QueueWakeTasks>>,
+    queue_wake: std::sync::OnceLock<Option<queue_provider::WakeTasks>>,
     /// The time source of attempt deadline timers; tests inject a manual clock.
     clock: Arc<dyn Clock>,
     fault_probe: Option<Arc<dyn crate::SqlFaultProbe>>,
@@ -289,11 +289,11 @@ impl PostgresBackend {
 }
 
 impl SqlBackend for PostgresBackend {
-    fn queue_wake_board(&self) -> Option<Arc<queue_provider::QueueWakeBoard>> {
+    fn queue_wake_board(&self) -> Option<Arc<queue_provider::WakeBoard>> {
         self.queue_wake
             .get_or_init(|| super::queue_wake::start(Arc::clone(&self.wake_connect)))
             .as_ref()
-            .map(queue_provider::QueueWakeTasks::board)
+            .map(queue_provider::WakeTasks::board)
     }
 
     fn attempt_deadlines(&self) -> storage_types::AttemptDeadlines {
@@ -329,7 +329,7 @@ impl SqlBackend for PostgresBackend {
                         &[&object],
                     )
                     .await
-                    .map_err(|error| super::error::map_driver_error(&error))?
+                    .map_err(|error| super::error::map_deferred_ddl_error(&error))?
                     .get(0);
                 if !locked {
                     return Ok(());
@@ -342,7 +342,7 @@ impl SqlBackend for PostgresBackend {
                 let allowed: bool = client
                     .query_one(&*guard_sql, &binds)
                     .await
-                    .map_err(|error| super::error::map_driver_error(&error))?
+                    .map_err(|error| super::error::map_deferred_ddl_error(&error))?
                     .get(0);
                 if !allowed {
                     return Ok(());
@@ -363,7 +363,7 @@ impl SqlBackend for PostgresBackend {
                         &[&lock_timeout],
                     )
                     .await
-                    .map_err(|error| super::error::map_driver_error(&error))?;
+                    .map_err(|error| super::error::map_deferred_ddl_error(&error))?;
                 let (sql, binds) = statement.into_parts();
                 if !binds.is_empty() {
                     return Err(StorageError::internal(
@@ -375,14 +375,15 @@ impl SqlBackend for PostgresBackend {
                         .await?;
                 let result = client.batch_execute(&sql).await;
                 crate::fault_injection::end_wave(wave);
-                client
+                // Releases the lock before the session closes, which releases
+                // it in any case. Only the DDL answer decides the result.
+                let _ = client
                     .query_one(
                         "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
                         &[&object],
                     )
-                    .await
-                    .map_err(|error| super::error::map_driver_error(&error))?;
-                result.map_err(|error| super::error::map_driver_error(&error))
+                    .await;
+                result.map_err(|error| super::error::map_deferred_ddl_error(&error))
             },
             "Postgres DDL task stopped",
         )

@@ -296,6 +296,10 @@ async fn manager_operations_share_the_initialized_store_and_rejected_transaction
                 .expect("get deleted item")
                 .is_none()
         );
+        manager
+            .shutdown_background_services()
+            .await
+            .expect("drain native workers");
         drop(manager);
         let bundle = match backend {
             #[cfg(feature = "sqlite")]
@@ -315,7 +319,7 @@ async fn manager_operations_share_the_initialized_store_and_rejected_transaction
                     .await
                     .expect("initialized SQL owner"),
                 );
-                crate::InitializedStore::native(store)
+                crate::InitializedStore::initialize_native(store)
             }
             #[cfg(feature = "rocksdb")]
             StorageBackend::RocksDB => {
@@ -333,7 +337,7 @@ async fn manager_operations_share_the_initialized_store_and_rejected_transaction
                     .await
                     .expect("initialized KV owner"),
                 );
-                crate::InitializedStore::native(store)
+                crate::InitializedStore::initialize_native(store)
             }
             _ => unreachable!("embedded fixture backends"),
         };
@@ -384,6 +388,10 @@ async fn manager_operations_share_the_initialized_store_and_rejected_transaction
             info.stream_specification
                 .is_some_and(|stream| stream.stream_enabled)
         );
+        manager
+            .shutdown_background_services()
+            .await
+            .expect("drain native workers");
         drop(manager);
         std::fs::remove_dir_all(directory).expect("remove owned fixture");
     }

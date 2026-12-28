@@ -16,7 +16,7 @@ use storage_types::{AttemptPlan, DeadlineClass, StorageError, StorageResult};
 use super::test_support::NativeFixture;
 use crate::{
     AttemptMode, SqlAttempt, SqlBackend, SqlCommitBoundary, SqlEngine, SqlFaultCall, SqlFaultProbe,
-    SqlNativeEvent, SqlValue,
+    SqlNativeEvent, SqlValue, write_batch::WriteShape as _,
 };
 
 /// Records the commit-side events of every attempt of one backend.

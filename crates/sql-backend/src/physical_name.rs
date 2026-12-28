@@ -1,5 +1,7 @@
 //! Physical relations are selected only by immutable table/GSI identity.
 
+use std::fmt::Write as _;
+
 use storage_types::{BoundGsi, IndexName, TableHistoryId, maintenance::TargetIncarnation};
 
 use crate::SqlEngine;
@@ -7,10 +9,10 @@ use crate::SqlEngine;
 impl SqlEngine {
     #[must_use]
     pub fn item_table_name(self, history_id: TableHistoryId) -> String {
-        format!(
-            "table_{}",
-            uuid::Uuid::from_bytes(*history_id.as_ref()).simple()
-        )
+        let mut name = String::with_capacity("table_".len() + uuid::fmt::Simple::LENGTH);
+        let id = uuid::Uuid::from_bytes(*history_id.as_ref());
+        let _ = write!(name, "table_{}", id.simple());
+        name
     }
 
     /// The partial index of one GSI build on the item relation. Within the

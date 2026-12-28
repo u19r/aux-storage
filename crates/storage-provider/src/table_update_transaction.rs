@@ -5,7 +5,7 @@ use std::future::Future;
 use storage_common::GsiTableUpdatePlan;
 use storage_types::{
     BoundTableInfo, GlobalSecondaryIndex, IndexName, StorageError, StorageResult, StoredTableInfo,
-    StreamSpecification, StreamViewType, TableDescription, TableName, TableStatus, TimestampMillis,
+    StreamSpecification, TableDescription, TableName, TableStatus, TimestampMillis,
     UpdateTableRequest, UpdateTableResponse,
 };
 
@@ -23,7 +23,7 @@ pub struct IndexRetirement {
 }
 
 /// `None` unless the plan deletes a GSI. `native`: the family keeps a native
-/// index per GSI (`GsiPort::NATIVE_INDEX`).
+/// index per GSI. Retained for legacy native-index retirement records.
 pub fn deleted_index_retirement(
     current: &BoundTableInfo,
     plan: &GsiTableUpdatePlan,
@@ -81,9 +81,25 @@ pub struct TableUpdateChange {
     table: GsiTableUpdatePlan,
     retention: Option<StreamTrimStateWrite>,
     name_locked_until: TimestampMillis,
+    stream_starts: Option<Vec<storage_types::SystemStreamPosition>>,
 }
 
 impl TableUpdateChange {
+    pub(crate) fn for_status(current: &StoredTableInfo, status: TableStatus) -> Self {
+        let mut next_table = current.clone();
+        next_table.table_status = status;
+        Self {
+            table: GsiTableUpdatePlan {
+                next_table,
+                lifecycle: None,
+                attribute_definitions_changed: false,
+            },
+            retention: None,
+            name_locked_until: current.created_at,
+            stream_starts: None,
+        }
+    }
+
     pub(crate) fn try_new(
         current: &StoredTableInfo,
         request: &UpdateTableRequest,
@@ -96,7 +112,11 @@ impl TableUpdateChange {
                 .as_ref()
                 .is_some_and(|spec| !spec.stream_enabled);
         if current.table_status != TableStatus::Active && !is_cancellation {
-            return Err(StorageError::validation("table must be ACTIVE to update"));
+            return Err(match current.table_status {
+                TableStatus::Creating => StorageError::table_being_created(&current.table_name),
+                TableStatus::Deleting => StorageError::table_being_deleted(&current.table_name),
+                _ => StorageError::validation("table must be ACTIVE to update"),
+            });
         }
         let mut table = GsiTableUpdatePlan::try_new(current, request)?;
         if let Some(capacity) = current
@@ -113,6 +133,7 @@ impl TableUpdateChange {
             table,
             retention: None,
             name_locked_until: crate::name_locked_until(observed_at),
+            stream_starts: None,
         })
     }
 
@@ -200,6 +221,7 @@ impl TableUpdateChange {
             },
             retention: None,
             name_locked_until: crate::name_locked_until(config.updated_at),
+            stream_starts: None,
         })
     }
 
@@ -255,8 +277,9 @@ impl TableUpdateChange {
 }
 
 pub trait TableUpdateTransaction: crate::StreamLabelClockAttempt {
-    /// The store's stream source, read without conflict protection: a
-    /// disabled table captures nothing, so its history is settled.
+    /// Committed source boundaries while this attempt protects the table
+    /// binding against concurrent item writers. PostgreSQL uses committed
+    /// tails so unrelated older transactions cannot hide a closing write.
     fn load_stream_source(
         &mut self,
     ) -> impl Future<Output = StorageResult<stream_provider::SystemStreamHistory>> + Send;
@@ -302,12 +325,17 @@ pub trait TableUpdateTransaction: crate::StreamLabelClockAttempt {
             if let Err(error) = require_native_metadata_request(request) {
                 return Ok(SemanticDecision::Rejected(error));
             }
-            let Some(catalog) = self.observe_table_update(&request.table_name).await? else {
+            let name = request.table_name.catalog_name();
+            let Some(catalog) = self
+                .observe_table_update(&name)
+                .await?
+                .filter(|table| table.info.matches_table_name(&request.table_name))
+            else {
                 return Ok(SemanticDecision::Rejected(StorageError::table_not_found(
-                    &request.table_name,
+                    name.as_ref(),
                 )));
             };
-            bindings.observe(&request.table_name, catalog.history_id)?;
+            bindings.observe(&catalog.info.table_name, catalog.history_id)?;
             if catalog.binding.regional.is_some()
                 && request
                     .stream_specification
@@ -318,26 +346,37 @@ pub trait TableUpdateTransaction: crate::StreamLabelClockAttempt {
                     "Streams cannot be disabled on a table that has a replica",
                 )));
             }
-            if request
-                .global_secondary_index_updates
-                .as_ref()
-                .is_some_and(|updates| {
-                    updates
-                        .iter()
-                        .any(|update| update.create.is_some() || update.delete.is_some())
-                })
-                && catalog
+            if let Some(updates) = &request.global_secondary_index_updates
+                && updates
+                    .iter()
+                    .any(|update| update.create.is_some() || update.delete.is_some())
+            {
+                let cancelling = match updates.as_slice() {
+                    [one] if one.create.is_none() && one.update.is_none() => {
+                        one.delete.as_ref().map(|delete| &delete.index_name)
+                    }
+                    _ => None,
+                };
+                for index in catalog
                     .binding
                     .gsis
                     .iter()
-                    .any(|gsi| gsi.phase != storage_types::GsiPhase::Active)
-            {
-                return Ok(SemanticDecision::Rejected(
-                    storage_types::StorageEnum::LimitExceeded {
-                        message: storage_types::ONE_ONLINE_INDEX_MESSAGE.to_owned(),
+                    .filter(|index| !index.name.is_ttl_index())
+                {
+                    if index.phase == storage_types::GsiPhase::Active {
+                        continue;
                     }
-                    .into(),
-                ));
+                    if index.phase == storage_types::GsiPhase::Allocating
+                        || cancelling != Some(&index.name)
+                    {
+                        return Ok(SemanticDecision::Rejected(
+                            storage_types::StorageEnum::LimitExceeded {
+                                message: storage_types::ONE_ONLINE_INDEX_MESSAGE.to_owned(),
+                            }
+                            .into(),
+                        ));
+                    }
+                }
             }
             let mut change =
                 match TableUpdateChange::try_new(&catalog.info, request, time.observed_at) {
@@ -346,12 +385,18 @@ pub trait TableUpdateTransaction: crate::StreamLabelClockAttempt {
                 };
             let enables_stream = !catalog.info.has_public_stream_request()
                 && change.table.next_table.has_public_stream_request();
+            let closes_stream =
+                catalog.info.has_enabled_stream() && !change.table.next_table.has_enabled_stream();
+            let mut closing_retention = None;
             if crate::maintenance::update_table_request_has_custom_stream_duration(request)
                 || catalog.info.requires_stream_entry()
                     != change.table.next_table.requires_stream_entry()
             {
                 let retention = self.observe_table_retention(&catalog).await?;
-                let restart = if enables_stream && catalog.info.stream_enabled_at.is_some() {
+                if closes_stream {
+                    closing_retention = retention.state.clone();
+                }
+                let restart = if enables_stream {
                     Some(
                         self.load_stream_source()
                             .await?
@@ -366,7 +411,11 @@ pub trait TableUpdateTransaction: crate::StreamLabelClockAttempt {
                 change.table.next_table.table_stream_duration = request
                     .aux_stream_duration_hours
                     .unwrap_or(change.table.next_table.table_stream_duration);
-                change.refresh_retention(retention, time.captured_at, restart.as_deref())?;
+                let retire = restart
+                    .as_deref()
+                    .filter(|_| catalog.info.stream_enabled_at.is_some());
+                change.refresh_retention(retention, time.captured_at, retire)?;
+                change.stream_starts = restart;
             }
             if let Some(name) = change.created_index_name()
                 && self
@@ -388,6 +437,19 @@ pub trait TableUpdateTransaction: crate::StreamLabelClockAttempt {
                     .await?,
                 );
             }
+            if closes_stream {
+                let source = self.load_stream_source().await?;
+                let retention = closing_retention
+                    .ok_or_else(|| StorageError::internal("closing stream has no retention"))?;
+                crate::public_stream_history::close(
+                    self,
+                    &catalog,
+                    time.captured_at,
+                    &source,
+                    retention,
+                )
+                .await?;
+            }
             Ok(SemanticDecision::Accepted((catalog, change)))
         }
     }
@@ -404,7 +466,7 @@ pub trait TableUpdateTransaction: crate::StreamLabelClockAttempt {
                 infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
             let attempt = settlement.as_mut();
             let result = async {
-                let (catalog, change) = match attempt
+                let (catalog, mut change) = match attempt
                     .prepare_table_update(request, captured_at.into(), bindings)
                     .await?
                 {
@@ -414,7 +476,11 @@ pub trait TableUpdateTransaction: crate::StreamLabelClockAttempt {
                     }
                 };
                 let view = UpdateResponseView::new(&catalog.info, &change);
+                let starts = change.stream_starts.take();
                 let updated = attempt.persist_table_update(catalog, change).await?;
+                if let Some(starts) = starts {
+                    crate::public_stream_history::enable(attempt, &updated, starts).await?;
+                }
                 let response = describe_updated_table(attempt, &updated, view).await?;
                 Ok(SemanticDecision::Accepted((updated, response)))
             }
@@ -516,17 +582,10 @@ fn plan_stream_specification(
     current: Option<&StreamSpecification>,
     requested: &StreamSpecification,
 ) -> StorageResult<StreamSpecification> {
-    // The Streams adapter renders an enabled legacy None view as
-    // NewAndOldImages. A disable keeps that effective view. An enable of a
-    // disabled stream may choose another view type (AWS accepts it); an
-    // enable of an enabled stream is rejected before this runs.
-    let current_view = current.and_then(|current| {
-        current.stream_view_type.clone().or_else(|| {
-            current
-                .stream_enabled
-                .then_some(StreamViewType::NewAndOldImages)
-        })
-    });
+    // A disable keeps the effective view. An enable of a disabled stream may
+    // choose another view type (AWS accepts it); an enable of an enabled
+    // stream is rejected before this runs.
+    let current_view = current.and_then(StreamSpecification::effective_view);
     Ok(StreamSpecification {
         stream_enabled: requested.stream_enabled,
         stream_view_type: requested.stream_view_type.clone().or(current_view),

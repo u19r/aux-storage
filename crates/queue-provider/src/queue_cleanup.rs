@@ -5,7 +5,7 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use scheduled_bg_jobs::{ExecutionContext, HandlerFuture, JobHandler, JobOutcome};
 use storage_types::{StorageError, StorageResult, storage_serde};
 
-use crate::{QueueCleanupCursor, QueueMessageCleanupRepository};
+use crate::{QueueCountCheckpoint, QueueMessageCleanupRepository};
 
 pub struct QueueMessageCleanupHandler {
     repository: Arc<dyn QueueMessageCleanupRepository>,
@@ -33,7 +33,7 @@ impl QueueMessageCleanupHandler {
 
     fn next_outcome(
         &self,
-        next: Option<QueueCleanupCursor>,
+        next: Option<QueueCountCheckpoint>,
         wall_now: scheduled_bg_jobs::Timestamp,
     ) -> StorageResult<JobOutcome> {
         let delay = if next.is_some() {
@@ -76,7 +76,7 @@ impl JobHandler for QueueMessageCleanupHandler {
                     .map_err(handler_error)?;
                 let next = self
                     .repository
-                    .cleanup_queue_messages_page(cursor, self.page_limit)
+                    .refresh_queue_counts_and_cleanup(cursor, self.page_limit)
                     .await
                     .map_err(handler_error)?;
                 self.next_outcome(next, context.wall_now())

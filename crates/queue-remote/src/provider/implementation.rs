@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use aws_sigv4_signing::{AwsRequestSigner, AwsStaticCredentials, CredentialSource, SignableBody};
-use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Uri};
 use http_request::{HttpRequestDispatchStatus, reqwest::Client};
 use queue_provider::{
@@ -19,12 +18,14 @@ use queue_provider::{
     ReceiveMessageResponse, SQS_NON_EXISTENT_QUEUE_ERROR_TYPE, SendMessageBatchRequest,
     SendMessageBatchRequestEntry, SendMessageBatchResponse, SendMessageRequest,
     SendMessageResponse, SetQueueAttributesRequest, TagQueueRequest, UntagQueueRequest,
-    sqs_json_error_type,
+    UpdateMessageSnapshotRequest, ValidatedMessage, sqs_json_error_type,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use tracing::instrument;
 
-use super::replay_policy::transport_failure;
+use super::replay_policy::{
+    REMOTE_QUEUE_WRITE_OUTCOME_UNKNOWN, is_read_only, is_write_outcome_unknown, transport_failure,
+};
 use crate::{RemoteCredentialStrategy, RemoteQueueSettings, RemoteTimeoutOverrides};
 
 /// Idle pooled connections close before common peer idle closes (hyper 30 s
@@ -50,6 +51,34 @@ struct RemoteErrorBody {
     error_type: Option<String>,
     message: Option<String>,
 }
+
+/// The shared SQS catalog owns each request's target and response type.
+/// Empty responses deliberately accept any successful body, including no body.
+trait RemoteRequest: Serialize {
+    type Response;
+    const TARGET: &'static str;
+    fn decode_response(body: &[u8]) -> QueueResult<Self::Response>;
+}
+
+macro_rules! remote_requests {
+    (@response) => { () };
+    (@response $response:ty) => { $response };
+    (@decode $body:ident) => { Ok(()) };
+    (@decode $body:ident, $response:ty) => {
+        serde_json::from_slice($body).map_err(QueueError::from)
+    };
+    ($($action:ident($request:ty $(, $($queue_url:ident).+)?) => $method:ident, $checked:ident, $result:ty, [$($response:ty)?], $mode:ident;)+) => {
+        $(impl RemoteRequest for $request {
+            type Response = remote_requests!(@response $($response)?);
+            const TARGET: &'static str = concat!("AmazonSQS.", stringify!($action));
+            fn decode_response(_body: &[u8]) -> QueueResult<Self::Response> {
+                remote_requests!(@decode _body $(, $response)?)
+            }
+        })+
+    };
+}
+
+queue_provider::queue_operations!(remote_requests);
 
 impl RemoteQueueProvider {
     #[instrument(name = "remote_queue.init", skip(settings), fields(feature = "queue"))]
@@ -97,21 +126,11 @@ impl RemoteQueueProvider {
         })
     }
 
-    async fn invoke<Request, Response>(
+    async fn invoke<Request: RemoteRequest>(
         &self,
-        target: &str,
         request: &Request,
-    ) -> QueueResult<Response>
-    where
-        Request: Serialize + ?Sized,
-        Response: DeserializeOwned,
-    {
-        let bytes = self.invoke_bytes(target, request).await?;
-        serde_json::from_slice(&bytes).map_err(QueueError::from)
-    }
-
-    async fn invoke_bytes<Request>(&self, target: &str, request: &Request) -> QueueResult<Bytes>
-    where Request: Serialize + ?Sized {
+    ) -> QueueResult<Request::Response> {
+        let target = Request::TARGET;
         let endpoint = self.endpoint()?;
         let body = serde_json::to_vec(request)?;
         let headers = self.build_headers(endpoint, target, &body).await?;
@@ -141,9 +160,28 @@ impl RemoteQueueProvider {
             transport_failure(target, HttpRequestDispatchStatus::PossiblyDispatched)
         })?;
         if !status.is_success() {
-            return Err(classify_remote_error(status.as_u16(), &bytes));
+            let error = classify_remote_error(status.as_u16(), &bytes);
+            return Err(
+                if is_write_outcome_unknown(target, status.as_u16(), &bytes) {
+                    tracing::warn!(
+                        operation = target,
+                        status = status.as_u16(),
+                        "remote queue write failed with an unknown outcome"
+                    );
+                    transport_failure(target, HttpRequestDispatchStatus::PossiblyDispatched)
+                } else {
+                    error
+                },
+            );
         }
-        Ok(bytes)
+        // The server applied a write whose answer cannot be read.
+        Request::decode_response(&bytes).map_err(|error| {
+            if is_read_only(target) {
+                return error;
+            }
+            tracing::warn!(operation = target, "remote queue response does not decode");
+            transport_failure(target, HttpRequestDispatchStatus::PossiblyDispatched)
+        })
     }
 
     async fn build_headers(
@@ -175,33 +213,6 @@ impl RemoteQueueProvider {
                 )
             })
     }
-
-    async fn ensure_queue_matches(&self, queue: Queue) -> QueueResult<Queue> {
-        let Some(mut existing_queue) =
-            QueueOperations::get_queue_by_name(self, &queue.queue_name).await?
-        else {
-            return Err(QueueError::internal_with_detail(
-                QueueInternalKind::RemoteBackendNotImplemented,
-                format!(
-                    "queue reported as existing but could not be fetched by name: {}",
-                    queue.queue_name
-                ),
-            ));
-        };
-
-        let attribute_updates =
-            queue_attribute_updates(&existing_queue.attributes, &queue.attributes);
-        if !attribute_updates.is_empty() {
-            QueueOperations::set_queue_attributes(
-                self,
-                &existing_queue.queue_url,
-                attribute_updates,
-            )
-            .await?;
-            existing_queue.attributes = queue.attributes;
-        }
-        Ok(existing_queue)
-    }
 }
 
 #[async_trait]
@@ -211,27 +222,17 @@ impl QueueOperations for RemoteQueueProvider {
     }
 
     async fn create_queue(&self, queue: Queue) -> QueueResult<Queue> {
-        match self
-            .invoke::<_, CreateQueueResponse>(
-                "AmazonSQS.CreateQueue",
-                &CreateQueueRequest {
-                    queue_name: queue.queue_name.clone(),
-                    attributes: Some(queue.attributes.clone()),
-                    tags: (!queue.tags.is_empty()).then(|| queue.tags.clone()),
-                },
-            )
-            .await
-        {
-            Ok(response) => Ok(Queue {
-                queue_name: queue.queue_name,
-                queue_url: response.queue_url,
-                attributes: queue.attributes,
-                created_at: queue.created_at,
-                ..Default::default()
-            }),
-            Err(QueueError::ResourceExists { .. }) => self.ensure_queue_matches(queue).await,
-            Err(err) => Err(err),
-        }
+        let response = self
+            .invoke(&CreateQueueRequest {
+                queue_name: queue.queue_name.clone(),
+                attributes: Some(queue.attributes.clone()),
+                tags: (!queue.tags.is_empty()).then(|| queue.tags.clone()),
+            })
+            .await?;
+        Ok(Queue {
+            queue_url: response.queue_url,
+            ..queue
+        })
     }
 
     async fn get_queue(&self, queue_url: &str) -> QueueResult<Option<Queue>> {
@@ -251,13 +252,10 @@ impl QueueOperations for RemoteQueueProvider {
 
     async fn get_queue_url_by_name(&self, queue_name: &str) -> QueueResult<Option<String>> {
         let response = self
-            .invoke::<_, GetQueueUrlResponse>(
-                "AmazonSQS.GetQueueUrl",
-                &GetQueueUrlRequest {
-                    queue_name: queue_name.to_string(),
-                    ..Default::default()
-                },
-            )
+            .invoke(&GetQueueUrlRequest {
+                queue_name: queue_name.to_string(),
+                ..Default::default()
+            })
             .await;
         match response {
             Ok(response) => Ok(Some(response.queue_url)),
@@ -274,15 +272,12 @@ impl QueueOperations for RemoteQueueProvider {
         after: Option<&str>,
         limit: std::num::NonZeroU32,
     ) -> QueueResult<(Vec<Queue>, Option<String>)> {
-        let response: ListQueuesResponse = self
-            .invoke(
-                "AmazonSQS.ListQueues",
-                &ListQueuesRequest {
-                    queue_name_prefix: prefix.map(ToString::to_string),
-                    max_results: Some(limit.get().into()),
-                    next_token: after.map(queue_provider::encode_page_token),
-                },
-            )
+        let response = self
+            .invoke(&ListQueuesRequest {
+                queue_name_prefix: prefix.map(ToString::to_string),
+                max_results: Some(limit.get().into()),
+                next_token: after.map(queue_provider::encode_page_token),
+            })
             .await?;
         let mut queues = Vec::with_capacity(response.queue_urls.len());
         for queue_url in response.queue_urls {
@@ -302,14 +297,10 @@ impl QueueOperations for RemoteQueueProvider {
     }
 
     async fn delete_queue(&self, queue_url: &str) -> QueueResult<()> {
-        self.invoke_bytes(
-            "AmazonSQS.DeleteQueue",
-            &DeleteQueueRequest {
-                queue_url: queue_url.to_string(),
-            },
-        )
-        .await?;
-        Ok(())
+        self.invoke(&DeleteQueueRequest {
+            queue_url: queue_url.to_string(),
+        })
+        .await
     }
 
     /// One `TagQueue` or `UntagQueue` call; the manager sends one kind.
@@ -324,14 +315,14 @@ impl QueueOperations for RemoteQueueProvider {
                 queue_url: queue_url.to_owned(),
                 tags: added,
             };
-            self.invoke_bytes("AmazonSQS.TagQueue", &request).await?;
+            self.invoke(&request).await?;
         }
         if !removed.is_empty() {
             let request = UntagQueueRequest {
                 queue_url: queue_url.to_owned(),
                 tag_keys: removed,
             };
-            self.invoke_bytes("AmazonSQS.UntagQueue", &request).await?;
+            self.invoke(&request).await?;
         }
         Ok(())
     }
@@ -340,13 +331,10 @@ impl QueueOperations for RemoteQueueProvider {
         &self,
         queue_url: &str,
     ) -> QueueResult<Option<std::collections::BTreeMap<String, String>>> {
-        let response: QueueResult<ListQueueTagsResponse> = self
-            .invoke(
-                "AmazonSQS.ListQueueTags",
-                &ListQueueTagsRequest {
-                    queue_url: queue_url.to_owned(),
-                },
-            )
+        let response = self
+            .invoke(&ListQueueTagsRequest {
+                queue_url: queue_url.to_owned(),
+            })
             .await;
         match response {
             Ok(response) => Ok(Some(response.tags)),
@@ -356,14 +344,10 @@ impl QueueOperations for RemoteQueueProvider {
     }
 
     async fn purge_queue(&self, queue_url: &str) -> QueueResult<()> {
-        self.invoke_bytes(
-            "AmazonSQS.PurgeQueue",
-            &PurgeQueueRequest {
-                queue_url: queue_url.to_string(),
-            },
-        )
-        .await?;
-        Ok(())
+        self.invoke(&PurgeQueueRequest {
+            queue_url: queue_url.to_string(),
+        })
+        .await
     }
 
     async fn get_queue_with_message_counts(
@@ -378,15 +362,11 @@ impl QueueOperations for RemoteQueueProvider {
         queue_url: &str,
         attributes: std::collections::HashMap<String, String>,
     ) -> QueueResult<()> {
-        self.invoke_bytes(
-            "AmazonSQS.SetQueueAttributes",
-            &SetQueueAttributesRequest {
-                queue_url: queue_url.to_string(),
-                attributes,
-            },
-        )
-        .await?;
-        Ok(())
+        self.invoke(&SetQueueAttributesRequest {
+            queue_url: queue_url.to_string(),
+            attributes,
+        })
+        .await
     }
 
     /// The remote server owns the catalog scan and its token.
@@ -396,15 +376,12 @@ impl QueueOperations for RemoteQueueProvider {
         exclusive_start: Option<&str>,
         max_results: std::num::NonZeroU32,
     ) -> QueueResult<Option<ListDeadLetterSourceQueuesResponse>> {
-        let response: QueueResult<ListDeadLetterSourceQueuesResponse> = self
-            .invoke(
-                "AmazonSQS.ListDeadLetterSourceQueues",
-                &ListDeadLetterSourceQueuesRequest {
-                    queue_url: queue_url.to_owned(),
-                    max_results: Some(max_results.get().into()),
-                    next_token: exclusive_start.map(queue_provider::encode_page_token),
-                },
-            )
+        let response = self
+            .invoke(&ListDeadLetterSourceQueuesRequest {
+                queue_url: queue_url.to_owned(),
+                max_results: Some(max_results.get().into()),
+                next_token: exclusive_start.map(queue_provider::encode_page_token),
+            })
             .await;
         match response {
             Ok(mut response) => {
@@ -419,50 +396,35 @@ impl QueueOperations for RemoteQueueProvider {
         }
     }
 
-    async fn publish_message(&self, message: QueueMessage) -> QueueResult<MessageId> {
-        let response: SendMessageResponse = self
-            .invoke(
-                "AmazonSQS.PublishMessage",
-                &PublishMessageRequest {
-                    message_id: message.message_id,
-                    message: SendMessageRequest {
-                        queue_url: message.queue_url,
-                        message_body: message.body,
-                        delay_seconds: message
-                            .visibility_timestamp
-                            .map(|timestamp| delay_seconds_from_timestamp(timestamp).into()),
-                        message_attributes: message.message_attributes,
-                        message_system_attributes: trace_header_attributes(message.trace_header),
-                        ..Default::default()
-                    },
-                },
-            )
-            .await?;
-        Ok(response.message_id)
-    }
-
-    async fn send_message(&self, message: QueueMessage) -> QueueResult<MessageId> {
-        let response: SendMessageResponse = self
-            .invoke(
-                "AmazonSQS.SendMessage",
-                &SendMessageRequest {
-                    queue_url: message.queue_url,
-                    message_body: message.body,
-                    delay_seconds: message
-                        .visibility_timestamp
-                        .map(|timestamp| delay_seconds_from_timestamp(timestamp).into()),
-                    message_attributes: message.message_attributes,
-                    message_system_attributes: trace_header_attributes(message.trace_header),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        Ok(response.message_id)
-    }
-
-    async fn send_messages(
+    /// The remote server wakes its own waiters, so a repeated publication
+    /// needs no other answer than a new one.
+    async fn publish_validated(
         &self,
-        messages: Vec<QueueMessage>,
+        message: ValidatedMessage,
+    ) -> QueueResult<queue_provider::PublishedMessage> {
+        let message_id = message.message_id;
+        let response = self
+            .invoke(&PublishMessageRequest {
+                message_id,
+                message: send_message_request(message.into_inner()),
+            })
+            .await?;
+        Ok(queue_provider::PublishedMessage {
+            message_id: response.message_id,
+            is_written: true,
+        })
+    }
+
+    async fn send_validated(&self, message: ValidatedMessage) -> QueueResult<MessageId> {
+        Ok(self
+            .invoke(&send_message_request(message.into_inner()))
+            .await?
+            .message_id)
+    }
+
+    async fn send_batch_validated(
+        &self,
+        messages: Vec<ValidatedMessage>,
     ) -> QueueResult<Vec<QueueResult<MessageId>>> {
         let Some(first) = messages.first() else {
             return Ok(Vec::new());
@@ -480,10 +442,12 @@ impl QueueOperations for RemoteQueueProvider {
         let entry_count = messages.len();
         let entries = messages
             .into_iter()
+            .map(ValidatedMessage::into_inner)
             .enumerate()
             .map(|(index, message)| SendMessageBatchRequestEntry {
                 id: index.to_string(),
                 message_body: message.body,
+                message_group_id: message.message_group_id.map(String::from),
                 delay_seconds: message
                     .visibility_timestamp
                     .map(|timestamp| delay_seconds_from_timestamp(timestamp).into()),
@@ -492,11 +456,8 @@ impl QueueOperations for RemoteQueueProvider {
                 ..Default::default()
             })
             .collect();
-        let response: SendMessageBatchResponse = self
-            .invoke(
-                "AmazonSQS.SendMessageBatch",
-                &SendMessageBatchRequest { queue_url, entries },
-            )
+        let response = self
+            .invoke(&SendMessageBatchRequest { queue_url, entries })
             .await?;
         ordered_batch_results(
             entry_count,
@@ -510,30 +471,12 @@ impl QueueOperations for RemoteQueueProvider {
 
     /// The remote server applies queue defaults for omitted values and performs
     /// the long poll.
-    async fn receive_messages(
+    async fn receive_validated(
         &self,
-        queue_url: &str,
-        max_messages: u32,
-        visibility_timeout: Option<storage_types::DurationSeconds>,
-        wait_time_seconds: Option<storage_types::DurationSeconds>,
+        request: queue_provider::ValidatedReceive,
+        _backlogged: bool,
     ) -> QueueResult<queue_provider::ReceivedMessages> {
-        let response: ReceiveMessageResponse = self
-            .invoke(
-                "AmazonSQS.ReceiveMessage",
-                &ReceiveMessageRequest {
-                    queue_url: queue_url.to_string(),
-                    max_number_of_messages: Some(max_messages.into()),
-                    visibility_timeout: visibility_timeout.map(|timeout| (*timeout).into()),
-                    wait_time_seconds: wait_time_seconds.map(|wait| (*wait).into()),
-                    attribute_names: Some(vec![
-                        "SentTimestamp".into(),
-                        "ApproximateReceiveCount".into(),
-                        queue_provider::TRACE_HEADER_ATTRIBUTE.into(),
-                    ]),
-                    message_attribute_names: Some(vec!["All".into()]),
-                },
-            )
-            .await?;
+        let response = self.invoke(&**request).await?;
         Ok(queue_provider::ReceivedMessages {
             messages: response.messages,
             wait_time_seconds: 0,
@@ -555,15 +498,11 @@ impl QueueOperations for RemoteQueueProvider {
     }
 
     async fn delete_message(&self, queue_url: &str, receipt: ReceiptHandle) -> QueueResult<()> {
-        self.invoke_bytes(
-            "AmazonSQS.DeleteMessage",
-            &DeleteMessageRequest {
-                queue_url: queue_url.to_string(),
-                receipt_handle: receipt,
-            },
-        )
-        .await?;
-        Ok(())
+        self.invoke(&DeleteMessageRequest {
+            queue_url: queue_url.to_string(),
+            receipt_handle: receipt,
+        })
+        .await
     }
 
     async fn delete_messages(
@@ -583,14 +522,11 @@ impl QueueOperations for RemoteQueueProvider {
                 receipt_handle,
             })
             .collect();
-        let response: DeleteMessageBatchResponse = self
-            .invoke(
-                "AmazonSQS.DeleteMessageBatch",
-                &DeleteMessageBatchRequest {
-                    queue_url: queue_url.to_string(),
-                    entries,
-                },
-            )
+        let response = self
+            .invoke(&DeleteMessageBatchRequest {
+                queue_url: queue_url.to_string(),
+                entries,
+            })
             .await?;
         ordered_batch_results(
             entry_count,
@@ -605,16 +541,12 @@ impl QueueOperations for RemoteQueueProvider {
         receipt: ReceiptHandle,
         visibility_timeout: storage_types::DurationSeconds,
     ) -> QueueResult<()> {
-        self.invoke_bytes(
-            "AmazonSQS.ChangeMessageVisibility",
-            &ChangeMessageVisibilityRequest {
-                queue_url: queue_url.to_string(),
-                receipt_handle: receipt,
-                visibility_timeout: (*visibility_timeout).into(),
-            },
-        )
-        .await?;
-        Ok(())
+        self.invoke(&ChangeMessageVisibilityRequest {
+            queue_url: queue_url.to_string(),
+            receipt_handle: receipt,
+            visibility_timeout: (*visibility_timeout).into(),
+        })
+        .await
     }
 
     async fn change_message_visibilities(
@@ -637,14 +569,11 @@ impl QueueOperations for RemoteQueueProvider {
                 }
             })
             .collect();
-        let response: ChangeMessageVisibilityBatchResponse = self
-            .invoke(
-                "AmazonSQS.ChangeMessageVisibilityBatch",
-                &ChangeMessageVisibilityBatchRequest {
-                    queue_url: queue_url.to_string(),
-                    entries,
-                },
-            )
+        let response = self
+            .invoke(&ChangeMessageVisibilityBatchRequest {
+                queue_url: queue_url.to_string(),
+                entries,
+            })
             .await?;
         ordered_batch_results(
             entry_count,
@@ -655,11 +584,29 @@ impl QueueOperations for RemoteQueueProvider {
 
     async fn update_message_snapshot_checkpoint(
         &self,
-        _queue_url: &str,
-        _receipt: ReceiptHandle,
-        _checkpoint_data: String,
+        queue_url: &str,
+        receipt: ReceiptHandle,
+        checkpoint_data: String,
     ) -> QueueResult<()> {
-        Ok(())
+        self.invoke(&UpdateMessageSnapshotRequest {
+            queue_url: queue_url.to_owned(),
+            receipt_handle: receipt.0,
+            checkpoint_data,
+        })
+        .await
+    }
+}
+
+fn send_message_request(message: QueueMessage) -> SendMessageRequest {
+    SendMessageRequest {
+        queue_url: message.queue_url,
+        message_body: message.body,
+        delay_seconds: message
+            .visibility_timestamp
+            .map(|timestamp| delay_seconds_from_timestamp(timestamp).into()),
+        message_attributes: message.message_attributes,
+        message_system_attributes: trace_header_attributes(message.trace_header),
+        ..Default::default()
     }
 }
 
@@ -679,10 +626,11 @@ fn trace_header_attributes(
     })
 }
 
+/// Whole seconds, rounded up: a message must not become visible early.
 fn delay_seconds_from_timestamp(visibility: storage_types::TimestampMillis) -> u32 {
     let now = storage_types::TimestampMillis::now().timestamp_millis();
     let delay_ms = visibility.timestamp_millis().saturating_sub(now).max(0);
-    u32::try_from(delay_ms / 1_000).unwrap_or(u32::MAX)
+    u32::try_from(delay_ms.unsigned_abs().div_ceil(1_000)).unwrap_or(u32::MAX)
 }
 
 fn ordered_batch_results<T>(
@@ -736,11 +684,13 @@ fn insert_batch_result<T>(
     Ok(())
 }
 
+/// Every batch request is a write: the server answered, so it may have
+/// applied entries that its answer does not report.
 fn malformed_batch_response(detail: impl std::fmt::Display) -> QueueError {
-    QueueError::internal_with_detail(
-        QueueInternalKind::RemoteBackendNotImplemented,
-        format!("malformed remote batch response: {detail}"),
-    )
+    tracing::warn!(%detail, "malformed remote batch response");
+    QueueError::StorageError(storage_types::StorageError::commit_unknown(
+        REMOTE_QUEUE_WRITE_OUTCOME_UNKNOWN,
+    ))
 }
 
 fn signer_credentials(strategy: &RemoteCredentialStrategy) -> CredentialSource {
@@ -817,13 +767,10 @@ impl RemoteQueueProvider {
         queue_url: &str,
     ) -> QueueResult<Option<(Queue, QueueMessageCounts)>> {
         let response = self
-            .invoke::<_, GetQueueAttributesResponse>(
-                "AmazonSQS.GetQueueAttributes",
-                &GetQueueAttributesRequest {
-                    queue_url: queue_url.to_string(),
-                    attribute_names: Some(vec!["All".to_owned()]),
-                },
-            )
+            .invoke(&GetQueueAttributesRequest {
+                queue_url: queue_url.to_string(),
+                attribute_names: Some(vec!["All".to_owned()]),
+            })
             .await;
         let mut attributes = match response {
             Ok(response) => response.attributes,
@@ -908,15 +855,4 @@ pub(crate) fn classify_remote_error(status: u16, body: &[u8]) -> QueueError {
         );
     }
     QueueError::internal_with_detail(QueueInternalKind::RemoteBackendNotImplemented, message)
-}
-
-pub(crate) fn queue_attribute_updates(
-    existing: &std::collections::HashMap<String, String>,
-    desired: &std::collections::HashMap<String, String>,
-) -> std::collections::HashMap<String, String> {
-    desired
-        .iter()
-        .filter(|(key, desired_value)| existing.get(*key) != Some(*desired_value))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }

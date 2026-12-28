@@ -19,10 +19,7 @@ impl<A: KvAttempt> PrimaryStateScanAttempt for KvCatalogAttempt<'_, A> {
         &mut self,
         scan: &PrimaryStateScan,
     ) -> StorageResult<RangeReadPage<PrimaryStateRow>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let bound = scan.bind()?;
             let page = scan.page(&bound)?;
             let page = catalog
@@ -33,9 +30,7 @@ impl<A: KvAttempt> PrimaryStateScanAttempt for KvCatalogAttempt<'_, A> {
                 })
                 .await?;
             page.ok_or_else(|| StorageError::internal("unrequested pipelined catalog version"))
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }
 
@@ -46,6 +41,36 @@ pub(crate) struct RangeReadInput<'a, 'b> {
 }
 
 impl<A: KvAttempt> KvCatalogAttempt<'_, A> {
+    /// Each seek rules out all preceding empty spans and settles the first
+    /// occupied one, if any. A key in a gap can belong to another partition
+    /// or sort above the cutoff. Never fetch the projection value.
+    pub(crate) async fn read_index_partition_mask(
+        &mut self,
+        table: &BoundTableInfo,
+        index: &storage_types::GlobalSecondaryIndex,
+        partitions: &[String],
+        upper: Option<&str>,
+    ) -> StorageResult<u64> {
+        let mut probe = crate::gsi::ProjectionPartitionProbe::try_new(
+            crate::catalog::table_id_from_history(table.history_id)?,
+            super::key_layout::index_id(table, &index.index_name)?,
+            partitions,
+            upper,
+        )?;
+        let mut mask = 0;
+        while let Some((begin, end)) = probe.bounds() {
+            let Some(key) = self
+                .attempt
+                .first_key_in_range(begin, end, false, self.protection)
+                .await?
+            else {
+                break;
+            };
+            mask |= probe.consume_first_key(&key)?;
+        }
+        Ok(mask)
+    }
+
     /// `None`: the pipelined catalog version moved before the first decode
     /// (PERF-FDB-1).
     pub(crate) async fn read_projected_range<P: RangeProjection>(
@@ -139,34 +164,35 @@ impl RangeReadInput<'_, '_> {
         &self,
         input: (
             crate::KvRangePage,
-            Option<Vec<crate::gsi::DecodedProjection>>,
+            Option<Vec<storage_types::StoredWireItem>>,
         ),
         result: &mut RangeReadPage<P::Item>,
     ) -> StorageResult<(Option<Vec<u8>>, bool)> {
         let (batch, projections) = input;
-        let mut content = if self.bound.index.is_none() {
-            crate::item_read::decode_primary_items(
-                batch
-                    .entries
-                    .iter()
-                    .map(|entry| (self.table, Some(entry.value.as_slice())))
-                    .collect(),
-                PAGE_READ_BYTES.get(),
-            )?
-            .into_iter()
-            .map(|item| {
-                item.map(|item| RangeContent::Primary(Box::new(item)))
-                    .ok_or_else(|| StorageError::internal("Missing primary range content"))
-            })
-            .collect::<StorageResult<Vec<_>>>()?
+        if self.bound.index.is_none() {
+            let primary = crate::item_read::decode_primary_page(self.table, &batch)?;
+            self.admit_batch::<P>(
+                batch,
+                primary.into_iter().map(RangeContent::Primary),
+                result,
+            )
         } else {
-            projections
-                .ok_or_else(|| StorageError::internal("Missing materialized GSI images"))?
-                .into_iter()
-                .map(|projection| RangeContent::Projection(Box::new(projection)))
-                .collect()
+            let projections = projections
+                .ok_or_else(|| StorageError::internal("Missing materialized GSI images"))?;
+            self.admit_batch::<P>(
+                batch,
+                projections.into_iter().map(RangeContent::Projection),
+                result,
+            )
         }
-        .into_iter();
+    }
+
+    fn admit_batch<P: RangeProjection>(
+        &self,
+        batch: crate::KvRangePage,
+        mut content: impl Iterator<Item = RangeContent>,
+        result: &mut RangeReadPage<P::Item>,
+    ) -> StorageResult<(Option<Vec<u8>>, bool)> {
         let mut last = None;
         for entry in batch.entries {
             let hydrated = content
@@ -174,10 +200,9 @@ impl RangeReadInput<'_, '_> {
                 .ok_or_else(|| StorageError::internal("Missing range hydration slot"))?;
             let (item, key, size) = self.decode_entry::<P>(&entry.key, hydrated)?;
             last = Some(entry.key);
-            if self.page.budget.admit(&mut result.progress, key, size)? == RangeAdmission::Stop {
+            if result.admit(&self.page.budget, key, size, |_| Ok(item))? == RangeAdmission::Stop {
                 return Ok((last, true));
             }
-            result.items.push(item);
         }
         Ok((last, false))
     }
@@ -188,10 +213,7 @@ impl<A: KvAttempt> storage_provider::ProjectionScanAttempt for KvCatalogAttempt<
         &mut self,
         scan: &storage_provider::GsiProjectionScan,
     ) -> StorageResult<RangeReadPage<storage_provider::GsiProjectionRow>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let bound = scan.bind()?;
             catalog
                 .read_gsi_readiness(scan.table(), Some(scan.index()))
@@ -207,9 +229,7 @@ impl<A: KvAttempt> storage_provider::ProjectionScanAttempt for KvCatalogAttempt<
                 })
                 .await?;
             page.ok_or_else(|| StorageError::internal("unrequested pipelined catalog version"))
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn encode_gsi_projection_addresses(
@@ -217,10 +237,7 @@ impl<A: KvAttempt> storage_provider::ProjectionScanAttempt for KvCatalogAttempt<
         table: &BoundTableInfo,
         keys: &[storage_backfill::GsiProjectionKey],
     ) -> StorageResult<Vec<storage_provider::NativeProjectionAddress>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let mut addresses = Vec::with_capacity(keys.len());
             for key in keys {
                 catalog
@@ -236,8 +253,6 @@ impl<A: KvAttempt> storage_provider::ProjectionScanAttempt for KvCatalogAttempt<
                 )?);
             }
             Ok(addresses)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }

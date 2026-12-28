@@ -1,25 +1,45 @@
 //! One shared expiration executor over physical catalog, index, and progress
 //! ports.
 
-use std::future::Future;
+use std::{future::Future, sync::Arc};
 
 use storage_common::TtlIndexWrite;
 use storage_types::{
-    BoundTableInfo, StorageError, StorageResult,
+    BoundTableInfo, StorageError, StorageResult, TimestampMillis,
     maintenance::{MaintenanceKind, StepResult, TargetIncarnation, TaskProgress},
 };
 
 use super::{
     ExpirationAttemptState, ExpirationCurrentObservation, ExpirationCurrentRead,
-    ExpirationEffectPolicy, ExpirationIndexLocator, ExpirationPageWrite, ExpirationProgress,
-    ExpirationProgressWrite, ExpirationScanPage, ExpirationScanRead, ExpirationTarget,
-    ExpirationTargetRead, ExpirationTransaction, OrdinaryExpiration,
+    ExpirationDeletionBatch, ExpirationEffectPolicy, ExpirationIndexLocator, ExpirationPageWrite,
+    ExpirationProgress, ExpirationProgressWrite, ExpirationScanPage, ExpirationScanRead,
+    ExpirationTarget, ExpirationTargetRead, ExpirationTransaction, OrdinaryExpiration,
     read_expiration_candidates_in_attempt, read_expiration_target_in_attempt,
 };
 use crate::{
     CatalogAttempt, ItemReadAttempt, ItemWriteAttempt, ListingAttempt, TtlPolicyAttempt,
     maintenance::MaintenancePort,
 };
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! receipt_cleanup_attempt_methods {
+    ([$($emit:tt)+] $fields:tt) => {
+        $($emit)+! {
+            $fields
+
+            /// Read up to `limit` receipts strictly after `after`, in token order.
+            fn scan_transact_receipts(
+                &mut self, after: Option<&str>, limit: ::std::num::NonZeroU32,
+            ) -> Vec<$crate::maintenance::TransactReceiptRow>
+                => guarded_await transact_write::scan_receipts(native, after, limit);
+
+            /// Delete each receipt whose stored bytes still equal the scanned bytes.
+            fn delete_transact_receipts(&mut self, receipts: &[$crate::maintenance::TransactReceiptRow])
+                -> () => guarded_await transact_write::delete_receipts(native, receipts);
+        }
+    };
+}
 
 pub trait ExpirationPort:
     CatalogAttempt
@@ -41,19 +61,7 @@ pub trait ExpirationPort:
         writes: impl Iterator<Item = TtlIndexWrite> + Send,
     ) -> impl Future<Output = StorageResult<()>> + Send;
 
-    /// Read up to `limit` transact-write receipts with tokens after `after`,
-    /// in ascending token order.
-    fn scan_transact_receipts(
-        &mut self,
-        after: Option<&str>,
-        limit: std::num::NonZeroU32,
-    ) -> impl Future<Output = StorageResult<Vec<super::TransactReceiptRow>>> + Send;
-
-    /// Delete each receipt whose stored bytes still equal the scanned bytes.
-    fn delete_transact_receipts(
-        &mut self,
-        receipts: &[super::TransactReceiptRow],
-    ) -> impl Future<Output = StorageResult<()>> + Send;
+    receipt_cleanup_attempt_methods!([infrastructure_provider::declare_native_attempt_methods]());
 }
 
 pub struct ExpirationAttempt<'a, P: ExpirationPort, S = OrdinaryExpiration> {
@@ -167,21 +175,57 @@ impl<P: ExpirationPort, S: ExpirationEffectPolicy<P>> ExpirationTransaction
         &mut self,
         write: ExpirationPageWrite,
     ) -> StorageResult<StepResult<()>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self.port);
-        let port = settlement.as_mut();
-        let result = async {
-            self.state.validate_page(&write)?;
-            let table = self.state.table()?;
-            write
-                .deletions
-                .prepare_deletions(port, &self.admission, table, write.captured_at)
-                .await?;
-            store_expiration_progress(port, self.progress_fence.as_ref(), write.progress).await
-        }
-        .await;
-        settlement.complete(result)
+        let state = &self.state;
+        let fence = self.progress_fence.as_ref();
+        commit_expiration_page(self.port, &self.admission, move || {
+            state.validate_page(&write)?;
+            Ok(ExpirationPageCommit {
+                table: state.table()?,
+                deletions: write.deletions,
+                captured_at: write.captured_at,
+                checkpoint: ExpirationCheckpoint::Scheduled(fence, write.progress),
+            })
+        })
+        .await
     }
+}
+
+pub(super) struct ExpirationPageCommit<'a> {
+    pub(super) table: Arc<BoundTableInfo>,
+    pub(super) deletions: ExpirationDeletionBatch,
+    pub(super) captured_at: TimestampMillis,
+    pub(super) checkpoint: ExpirationCheckpoint<'a>,
+}
+
+pub(super) enum ExpirationCheckpoint<'a> {
+    Direct(Arc<BoundTableInfo>, crate::TtlCheckpointChange),
+    Scheduled(
+        Option<&'a crate::maintenance::ProgressFence>,
+        ExpirationProgressWrite,
+    ),
+}
+
+/// The record effects and their checkpoint settle in the same native attempt.
+pub(super) async fn commit_expiration_page<'a, P: ExpirationPort, S: ExpirationEffectPolicy<P>>(
+    port: &mut P,
+    admission: &S,
+    page: impl FnOnce() -> StorageResult<ExpirationPageCommit<'a>>,
+) -> StorageResult<StepResult<()>> {
+    infrastructure_provider::with_physical_record_attempt!(port, attempt, {
+        let page = page()?;
+        page.deletions
+            .prepare_deletions(attempt, admission, page.table, page.captured_at)
+            .await?;
+        match page.checkpoint {
+            ExpirationCheckpoint::Direct(table, checkpoint) => {
+                attempt.write_ttl_checkpoint(&table, checkpoint).await?;
+                Ok(StepResult::Advanced(()))
+            }
+            ExpirationCheckpoint::Scheduled(fence, progress) => {
+                store_expiration_progress(attempt, fence, progress).await
+            }
+        }
+    })
 }
 
 async fn store_expiration_progress<P: ExpirationPort>(

@@ -2,17 +2,16 @@ use std::{future::Future, num::NonZeroUsize};
 
 use storage_common::MAX_TTL_SWEEP_PAGE_LIMIT;
 use storage_types::{
-    Revision, StorageError, StorageResult,
+    StorageError, StorageResult,
     maintenance::{StepResult, TargetIncarnation, TaskProgress},
 };
 
 use super::{
-    ExpirationCandidateBatch, ExpirationChange, ExpirationCurrentObservation,
-    ExpirationCurrentRead, ExpirationDeletionBatch, ExpirationEvaluation, ExpirationPagePlan,
-    ExpirationPageWrite, ExpirationPosition, ExpirationProgress, ExpirationProgressWrite,
-    ExpirationRequest, ExpirationScanDecision, ExpirationScanPage, ExpirationScanRead,
-    ExpirationStart, ExpirationTarget, ExpirationTargetDecision, ExpirationTargetRead,
-    ExpirationWrite,
+    ExpirationCandidateBatch, ExpirationCurrentObservation, ExpirationCurrentRead,
+    ExpirationDecision, ExpirationEvaluation, ExpirationPagePlan, ExpirationPageWrite,
+    ExpirationPosition, ExpirationProgress, ExpirationProgressWrite, ExpirationRequest,
+    ExpirationScanPage, ExpirationScanRead, ExpirationStart, ExpirationTarget,
+    ExpirationTargetRead,
 };
 
 pub trait ExpirationTransaction {
@@ -35,9 +34,7 @@ pub trait ExpirationTransaction {
                 }
             };
             evaluation
-                .prepare_target(self, &current_target, request.candidate_limit)
-                .await?
-                .apply(self)
+                .execute(self, &current_target, request.candidate_limit)
                 .await
         }
     }
@@ -90,20 +87,31 @@ pub trait ExpirationTransaction {
 }
 
 impl ExpirationEvaluation {
-    pub(super) async fn prepare_target(
+    async fn execute(
         self,
         transaction: &mut impl ExpirationTransaction,
         current_target: &TargetIncarnation,
         candidate_limit: NonZeroUsize,
-    ) -> StorageResult<ExpirationWrite> {
+    ) -> StorageResult<StepResult<()>> {
         let target_read = self.expiration_target_read();
         let target = transaction.read_expiration_target(&target_read).await?;
-        match self.decide_expiration_target(&target_read, target, candidate_limit)? {
-            ExpirationTargetDecision::Persist(change) => Ok(ExpirationWrite::Progress(
-                change.into_progress_write(current_target)?,
-            )),
-            ExpirationTargetDecision::Read(read) => {
-                self.prepare_scan(transaction, current_target, read).await
+        let read = match self.decide_expiration_target(&target_read, target, candidate_limit)? {
+            ExpirationDecision::Persist(progress, result) => {
+                let write = self.progress_write(current_target, progress, result)?;
+                return transaction.write_expiration_progress(write).await;
+            }
+            ExpirationDecision::Read(read) => read,
+        };
+        let page = transaction.read_expiration_scan(&read).await?;
+        match self.decide_expiration_scan(read, page)? {
+            ExpirationDecision::Persist(progress, result) => {
+                let write = self.progress_write(current_target, progress, result)?;
+                transaction.write_expiration_progress(write).await
+            }
+            ExpirationDecision::Read(read) => {
+                let observation = transaction.read_expiration_candidates(&read).await?;
+                let write = self.prepare_page_write(current_target, read, observation)?;
+                transaction.write_expiration_page(write).await
             }
         }
     }
@@ -130,7 +138,7 @@ impl ExpirationEvaluation {
         read: &ExpirationTargetRead,
         target: Option<ExpirationTarget>,
         limit: NonZeroUsize,
-    ) -> StorageResult<ExpirationTargetDecision> {
+    ) -> StorageResult<ExpirationDecision<ExpirationScanRead>> {
         if limit.get() > MAX_TTL_SWEEP_PAGE_LIMIT {
             return Err(StorageError::validation(
                 "expiration candidate limit exceeds the supported page bound",
@@ -138,14 +146,14 @@ impl ExpirationEvaluation {
         }
         match target {
             Some(target) => self.decide_present_target(target, limit),
-            None => self.decide_missing_target(read),
+            None => Ok(self.decide_missing_target(read)),
         }
     }
 
     fn decide_missing_target(
         &self,
         read: &ExpirationTargetRead,
-    ) -> StorageResult<ExpirationTargetDecision> {
+    ) -> ExpirationDecision<ExpirationScanRead> {
         if let ExpirationTargetRead::Exact { table_name, .. } = read {
             return self.persist_after_target(table_name.clone());
         }
@@ -153,20 +161,16 @@ impl ExpirationEvaluation {
             cutoff: self.progress.cutoff,
             position: ExpirationPosition::Start,
         };
-        Ok(ExpirationTargetDecision::Persist(self.change(
-            progress,
-            ExpirationDeletionBatch::default(),
-            StepResult::Complete,
-        )?))
+        ExpirationDecision::Persist(progress, StepResult::Complete)
     }
 
     fn decide_present_target(
         &self,
         target: ExpirationTarget,
         limit: NonZeroUsize,
-    ) -> StorageResult<ExpirationTargetDecision> {
+    ) -> StorageResult<ExpirationDecision<ExpirationScanRead>> {
         if self.target_changed(&target) || !target.is_enabled() {
-            return self.persist_after_target(target.table_name);
+            return Ok(self.persist_after_target(target.table_name));
         }
         if target.ttl_attribute.trim().is_empty() {
             return Err(StorageError::internal(
@@ -178,7 +182,7 @@ impl ExpirationEvaluation {
             ExpirationPosition::Active { cursor, .. } => Some(cursor.clone()),
             ExpirationPosition::Start | ExpirationPosition::After { .. } => None,
         };
-        Ok(ExpirationTargetDecision::Read(ExpirationScanRead {
+        Ok(ExpirationDecision::Read(ExpirationScanRead {
             table_name: target.table_name,
             table_incarnation: target.table_incarnation,
             ttl_attribute: target.ttl_attribute,
@@ -202,47 +206,19 @@ impl ExpirationEvaluation {
     fn persist_after_target(
         &self,
         table_name: storage_types::TableName,
-    ) -> StorageResult<ExpirationTargetDecision> {
-        let progress = self.progress_after_target(table_name);
-        Ok(ExpirationTargetDecision::Persist(self.change(
-            progress,
-            ExpirationDeletionBatch::default(),
+    ) -> ExpirationDecision<ExpirationScanRead> {
+        ExpirationDecision::Persist(
+            self.progress_after_target(table_name),
             StepResult::Advanced(()),
-        )?))
-    }
-
-    async fn prepare_scan(
-        self,
-        transaction: &mut impl ExpirationTransaction,
-        current_target: &TargetIncarnation,
-        read: ExpirationScanRead,
-    ) -> StorageResult<ExpirationWrite> {
-        let page = transaction.read_expiration_scan(&read).await?;
-        match self.decide_expiration_scan(&read, page)? {
-            ExpirationScanDecision::Persist(change) => Ok(ExpirationWrite::Progress(
-                change.into_progress_write(current_target)?,
-            )),
-            ExpirationScanDecision::Read(read) => {
-                let table_incarnation = read.table_incarnation.clone();
-                let table_name = read.table_name.clone();
-                let observation = transaction.read_expiration_candidates(&read).await?;
-                let change = self.decide_expiration_candidates(read, observation)?;
-                Ok(ExpirationWrite::Page(change.into_page_write(
-                    current_target,
-                    self.progress.cutoff,
-                    table_name,
-                    table_incarnation,
-                )?))
-            }
-        }
+        )
     }
 
     fn decide_expiration_scan(
         &self,
-        read: &ExpirationScanRead,
+        read: ExpirationScanRead,
         page: ExpirationScanPage,
-    ) -> StorageResult<ExpirationScanDecision> {
-        page.validate_for(read)?;
+    ) -> StorageResult<ExpirationDecision<ExpirationCurrentRead>> {
+        page.validate_for(&read)?;
         let scanned = ExpirationPagePlan::try_new(
             page.rows,
             page.more,
@@ -257,19 +233,18 @@ impl ExpirationEvaluation {
                 read.policy_generation,
                 scanned.next_cursor,
             );
-            return Ok(ExpirationScanDecision::Persist(self.change(
+            return Ok(ExpirationDecision::Persist(
                 progress,
-                ExpirationDeletionBatch::default(),
                 StepResult::Advanced(()),
-            )?));
+            ));
         }
-        Ok(ExpirationScanDecision::Read(ExpirationCurrentRead {
-            table_name: read.table_name.clone(),
-            table_incarnation: read.table_incarnation.clone(),
+        Ok(ExpirationDecision::Read(ExpirationCurrentRead {
+            table_name: read.table_name,
+            table_incarnation: read.table_incarnation,
             table_info: page.table_info,
             policy_generation: read.policy_generation,
             batch: ExpirationCandidateBatch {
-                ttl_attribute: read.ttl_attribute.clone(),
+                ttl_attribute: read.ttl_attribute,
                 cutoff_seconds: read.cutoff_seconds,
                 candidates: scanned.candidates,
             },
@@ -277,20 +252,30 @@ impl ExpirationEvaluation {
         }))
     }
 
-    fn decide_expiration_candidates(
-        &self,
+    fn prepare_page_write(
+        self,
+        current_target: &TargetIncarnation,
         read: ExpirationCurrentRead,
         observation: ExpirationCurrentObservation,
-    ) -> StorageResult<ExpirationChange> {
+    ) -> StorageResult<ExpirationPageWrite> {
         observation.validate_for(&read)?;
-        let deletions = read.batch.plan_deletions(observation.batch)?;
+        let deletions = read
+            .batch
+            .plan_deletions(observation.batch, &read.table_info.info)?;
         let progress = self.progress_after_page(
             &read.table_name,
             &read.table_incarnation,
             read.policy_generation,
             read.next_cursor,
         );
-        self.change(progress, deletions, StepResult::Advanced(()))
+        let captured_at = self.progress.cutoff;
+        Ok(ExpirationPageWrite {
+            progress: self.progress_write(current_target, progress, StepResult::Advanced(()))?,
+            table_name: read.table_name,
+            table_incarnation: read.table_incarnation,
+            deletions,
+            captured_at,
+        })
     }
 
     fn progress_after_page(
@@ -321,25 +306,25 @@ impl ExpirationEvaluation {
         }
     }
 
-    fn change(
-        &self,
+    fn progress_write(
+        self,
+        current_target: &TargetIncarnation,
         progress: ExpirationProgress,
-        deletions: ExpirationDeletionBatch,
         result: StepResult<()>,
-    ) -> StorageResult<ExpirationChange> {
-        let revision = self
-            .expected_revision
-            .unwrap_or(Revision::INITIAL)
-            .checked_next()
-            .map_err(|_| StorageError::internal("expiration task revision overflow"))?;
-        Ok(ExpirationChange {
-            expected_revision: self.expected_revision,
-            next_progress: TaskProgress {
-                authority: self.authority.clone(),
-                revision,
-                state: progress,
-            },
-            deletions,
+    ) -> StorageResult<ExpirationProgressWrite> {
+        let expected_revision = self.task.expected_revision;
+        let next_progress = self
+            .task
+            .into_progress(progress, "expiration task revision overflow")?;
+        if next_progress.authority.scope.target != *current_target {
+            return Err(StorageError::internal(
+                "expiration change targets another storage incarnation",
+            ));
+        }
+        Ok(ExpirationProgressWrite {
+            current_target: current_target.clone(),
+            expected_revision,
+            next_progress,
             result,
         })
     }
@@ -366,11 +351,6 @@ impl ExpirationScanPage {
                 "expiration scan does not match its requested target",
             ));
         }
-        if self.rows.len() > read.limit.get().saturating_add(1) {
-            return Err(StorageError::internal(
-                "expiration scan exceeded its requested physical page bound",
-            ));
-        }
         Ok(())
     }
 }
@@ -386,68 +366,5 @@ impl ExpirationCurrentObservation {
             ));
         }
         Ok(())
-    }
-}
-
-impl ExpirationChange {
-    fn into_progress_write(
-        self,
-        current_target: &TargetIncarnation,
-    ) -> StorageResult<ExpirationProgressWrite> {
-        let (write, deletions) = self.into_parts(current_target)?;
-        if !deletions.index_entries.is_empty() || !deletions.items.is_empty() {
-            return Err(StorageError::internal(
-                "expiration progress write unexpectedly contains deletions",
-            ));
-        }
-        Ok(write)
-    }
-
-    fn into_page_write(
-        self,
-        current_target: &TargetIncarnation,
-        captured_at: storage_types::TimestampMillis,
-        table_name: storage_types::TableName,
-        table_incarnation: TargetIncarnation,
-    ) -> StorageResult<ExpirationPageWrite> {
-        let (progress, deletions) = self.into_parts(current_target)?;
-        let progress_matches = matches!(
-            &progress.next_progress.state.position,
-            ExpirationPosition::Active { table_name: active, .. }
-                | ExpirationPosition::After { table_name: active }
-                if active == &table_name
-        );
-        if !progress_matches {
-            return Err(StorageError::internal(
-                "expiration page write does not match its scanned table",
-            ));
-        }
-        Ok(ExpirationPageWrite {
-            progress,
-            table_name,
-            table_incarnation,
-            deletions,
-            captured_at,
-        })
-    }
-
-    fn into_parts(
-        self,
-        current_target: &TargetIncarnation,
-    ) -> StorageResult<(ExpirationProgressWrite, ExpirationDeletionBatch)> {
-        if self.next_progress.authority.scope.target != *current_target {
-            return Err(StorageError::internal(
-                "expiration change targets another storage incarnation",
-            ));
-        }
-        Ok((
-            ExpirationProgressWrite {
-                current_target: current_target.clone(),
-                expected_revision: self.expected_revision,
-                next_progress: self.next_progress,
-                result: self.result,
-            },
-            self.deletions,
-        ))
     }
 }

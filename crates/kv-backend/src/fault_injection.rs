@@ -54,6 +54,7 @@ pub enum KvWaveKind {
     /// The transaction read version (FoundationDB: implicit in the first read).
     ReadVersion,
     FirstKey,
+    ReadWave,
     GetBatch,
     Scan,
     /// Staged mutations sent to the native transaction before a read
@@ -100,6 +101,14 @@ pub enum KvNativeEvent {
         requested: usize,
         found: usize,
     },
+    MappedRangeRead {
+        children: usize,
+        parent_key_bytes: usize,
+        parent_value_bytes: usize,
+        child_key_bytes: usize,
+        child_value_bytes: usize,
+        tuple_bytes: usize,
+    },
     RangesRead {
         ranges: usize,
         entries: usize,
@@ -139,6 +148,8 @@ pub enum KvAccessKind {
     ProtectKey,
     /// A read conflict range added without a read; `key` is the range begin.
     ProtectRange,
+    /// A write conflict range for consecutive keys.
+    WriteRange,
     /// The begin of a range that a 1020 commit conflict reported. It adds no
     /// conflict and no cost; fault builds read it from the client-side
     /// special keyspace.
@@ -202,7 +213,6 @@ pub fn key_family(key: &[u8]) -> String {
         return match family {
             TableStreamFamily::Entry => "stream_entry",
             TableStreamFamily::AppendRow => "stream_append",
-            TableStreamFamily::AppendReceipt => "stream_receipt",
             TableStreamFamily::AppendSequence => "stream_sequence",
             TableStreamFamily::TrimState => "trim_state",
             TableStreamFamily::Chunk => "stream_chunk",
@@ -354,7 +364,7 @@ pub(crate) fn observe_mutations(probe: Option<&dyn KvFaultProbe>, changes: &[cra
                 deletes += 1;
             }
             crate::KvMutation::DeleteRange { .. }
-            | crate::KvMutation::ClearUnchunkedRange { .. } => range_deletes += 1,
+            | crate::KvMutation::ClearPhysicalRange { .. } => range_deletes += 1,
         }
     }
     probe.observe(KvNativeEvent::Mutations {

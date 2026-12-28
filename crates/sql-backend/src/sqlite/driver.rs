@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use futures::{FutureExt as _, future::BoxFuture};
+use futures::future::BoxFuture;
 use storage_common::{
     durability::{AttemptCompletion, DurabilityBatch, NativeVersionMemo},
     native_attempt_lifecycle::{AttemptLifecycle, LateSettle, LifecycleState, await_settle},
@@ -58,6 +58,34 @@ impl SqliteBackend {
     ) -> StorageResult<Self> {
         let path = path.as_ref();
         let connection = Self::open_connection(path, AttemptMode::ReadWrite, deadlines).await?;
+        Self::initialize_over_writer(connection, path, deadlines).await
+    }
+
+    /// Open `:memory:` holding a private copy of `snapshot`; the catalog is
+    /// already present, so SQL store setup only loads it.
+    #[cfg(feature = "test-support")]
+    pub async fn initialize_from_snapshot(
+        snapshot: &super::snapshot::SqliteSnapshot,
+        deadlines: storage_types::AttemptDeadlines,
+    ) -> StorageResult<Self> {
+        let path = Path::new(":memory:");
+        let connection = Self::open_connection(path, AttemptMode::ReadWrite, deadlines).await?;
+        super::snapshot::load_snapshot(&connection, snapshot).await?;
+        Self::initialize_over_writer(connection, path, deadlines).await
+    }
+
+    /// The writer connection, for capturing in-memory test estates.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn snapshot_source(&self) -> super::snapshot::SqliteSnapshotSource {
+        super::snapshot::SqliteSnapshotSource(self.connections[0].clone())
+    }
+
+    async fn initialize_over_writer(
+        connection: tokio_rusqlite::Connection,
+        path: &Path,
+        deadlines: storage_types::AttemptDeadlines,
+    ) -> StorageResult<Self> {
         let barrier_observer = super::durability::BarrierObserver::default();
         #[cfg(feature = "fault-injection")]
         super::durability::observe_wal_frames(&connection, Arc::clone(&barrier_observer)).await?;
@@ -217,21 +245,6 @@ impl SqliteBackend {
         #[cfg(feature = "fault-injection")]
         let span = tracing::Span::current();
         let settlement_probe = fault_probe.clone();
-        let commit_observer = lifecycle.observer_handle();
-        let (session, commands) = Session::open();
-        let native_write = durable_write.clone();
-        let mut attempt = SqliteAttempt::new(session, execution, durable_write, fault_probe);
-        let operation = async move {
-            let value = operation(&mut attempt)
-                .await
-                .map_err(|error| error.preserve_native_settlement(attempt.require_settlement()))?;
-            attempt.require_settlement()?;
-            if let Some(observer) = commit_observer.as_deref() {
-                observe_commit_boundary(observer, CommitBoundary::BeforeCommit, mode).await?;
-            }
-            Ok(value)
-        }
-        .boxed();
         // The queue gate: the closure begins it when it starts, the timer
         // abandons it while the closure still waits behind the writer.
         let worker_lifecycle = Arc::clone(&lifecycle);
@@ -248,13 +261,27 @@ impl SqliteBackend {
             let _dispatch = tracing::dispatcher::set_default(&dispatch);
             #[cfg(feature = "fault-injection")]
             let _span = span.enter();
+            let (session, commands) = Session::open(mode, fault_probe.clone());
+            let mut attempt =
+                SqliteAttempt::new(session, execution, durable_write.clone(), fault_probe);
+            let operation = async {
+                let value = operation(&mut attempt).await.map_err(|error| {
+                    error.preserve_native_settlement(attempt.require_settlement())
+                })?;
+                attempt.require_settlement()?;
+                if let Some(observer) = worker_lifecycle.observer_handle() {
+                    observe_commit_boundary(observer.as_ref(), CommitBoundary::BeforeCommit, mode)
+                        .await?;
+                }
+                Ok(value)
+            };
             Ok(Some(execute_attempt(
                 native,
                 (mode, deadline),
                 &worker_lifecycle,
-                operation,
-                commands,
-                &native_write,
+                std::pin::pin!(operation),
+                &commands,
+                &durable_write,
                 writer.as_ref(),
             )))
         });
@@ -350,7 +377,10 @@ impl SqlBackend for SqliteBackend {
         let fault_probe = self.fault_probe.clone();
         // One detached operation task owns settlement even if its caller is
         // cancelled. Native transaction execution stays on the SQLite worker.
-        let durable_write = DurableWriteSlot::new(durability.clone());
+        let durable_write = DurableWriteSlot::new(match mode {
+            AttemptMode::ReadOnly => None,
+            AttemptMode::ReadWrite | AttemptMode::ReadWriteItems => durability.clone(),
+        });
         let deadline = request.deadline;
         let deadline_class = deadline.class;
         let clock = Arc::clone(&self.clock);

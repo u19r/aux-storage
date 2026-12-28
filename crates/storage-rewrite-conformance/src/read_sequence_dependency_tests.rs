@@ -27,7 +27,7 @@ async fn given_independent_get_and_batch_roots_when_read_sequence_runs_then_orde
             store.operations.put_item(put).await.unwrap();
         }
 
-        let request = ReadSequenceRequest::try_from(json!({
+        let request = serde_json::from_value::<ReadSequenceRequest>(json!({
             "ReadConsistency": "EVENTUAL",
             "Nodes": [
                 {"Name": "first", "Operation": {"Get": {
@@ -170,7 +170,7 @@ async fn given_paged_parent_when_read_sequence_resumes_then_each_page_runs_its_c
         if let Some(previous) = token.take() {
             page["NextSequenceToken"] = json!(previous);
         }
-        let parsed = ReadSequenceRequest::try_from(page).unwrap();
+        let parsed = serde_json::from_value::<ReadSequenceRequest>(page).unwrap();
         let response = store
             .operations
             .read_sequence(parsed)
@@ -315,7 +315,7 @@ async fn given_nested_queries_when_child_paginates_then_parent_page_replays() {
         if let Some(previous) = token.take() {
             page["NextSequenceToken"] = json!(previous);
         }
-        let parsed = ReadSequenceRequest::try_from(page).unwrap();
+        let parsed = serde_json::from_value::<ReadSequenceRequest>(page).unwrap();
         let response = store
             .operations
             .read_sequence(parsed)
@@ -354,5 +354,327 @@ async fn given_nested_queries_when_child_paginates_then_parent_page_replays() {
     assert_eq!(parent_items, 2);
     assert_eq!(child_items, 4);
     assert_eq!(grandchild_items, 4);
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_wide_query_invocations_when_response_is_bounded_then_each_prefix_resumes_exactly() {
+    let store = TestStore::new().await;
+    let outcome = AssertUnwindSafe(async {
+        let table = unique_table_name();
+        store
+            .create_hash_range_table(table.clone(), storage_types::KeyAttributeType::S)
+            .await;
+        let payload = format!("{}\"雪\n", "x".repeat(1_100));
+        for child in ["child-a", "child-b"] {
+            let root = PutItemRequest::try_from(json!({
+                "TableName": table.as_ref(),
+                "Item": {"pk": {"S": "root"}, "sk": {"S": child}}
+            }))
+            .unwrap();
+            store.operations.put_item(root).await.unwrap();
+            for sort in ["a", "b"] {
+                let leaf = PutItemRequest::try_from(json!({
+                    "TableName": table.as_ref(),
+                    "Item": {"pk": {"S": child}, "sk": {"S": sort}, "payload": {"S": payload}}
+                }))
+                .unwrap();
+                store.operations.put_item(leaf).await.unwrap();
+            }
+        }
+
+        let request = json!({
+            "Nodes": [
+                {"Name": "root", "Operation": {"Query": {
+                    "TableName": table.as_ref(), "Limit": 4,
+                    "KeyConditionExpression": "pk = :root",
+                    "ExpressionAttributeValues": {":root": {"S": "root"}}
+                }}},
+                {"Name": "children", "Operation": {"Query": {
+                    "TableName": table.as_ref(), "Limit": 4,
+                    "KeyConditionExpression": "pk = :child",
+                    "ExpressionAttributeValues": {":child": {"FromInput": "child"}}
+                }}, "Inputs": {"child": {
+                    "From": {"Node": "root", "Select": "$.Query.Items[*].sk"},
+                    "Cardinality": "MANY", "OnMissing": "ERROR"
+                }}, "Iterate": "child"}
+            ],
+            "Outputs": ["children"]
+        });
+        for (maximum, is_item_prefix) in [(3_400, false), (2_300, true)] {
+            let mut page = request.clone();
+            page["MaxResponseBytes"] = json!(maximum);
+            let mut keys = Vec::new();
+            let mut finished = false;
+            for index in 0..5 {
+                let response = store
+                    .operations
+                    .read_sequence(
+                        serde_json::from_value::<ReadSequenceRequest>(page.clone()).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(serde_json::to_vec(&response).unwrap().len() <= maximum);
+                let body = serde_json::to_value(&response).unwrap();
+                let invocations = body["Nodes"][0]["Invocations"].as_array().unwrap();
+                for invocation in invocations {
+                    for row in invocation["Result"]["Query"]["Items"].as_array().unwrap() {
+                        keys.push(format!(
+                            "{}/{}",
+                            row["pk"]["S"].as_str().unwrap(),
+                            row["sk"]["S"].as_str().unwrap()
+                        ));
+                    }
+                }
+                if index == 0 {
+                    let token = storage_types::decode_read_sequence_token(
+                        response.next_sequence_token.as_deref().unwrap(),
+                    )
+                    .unwrap();
+                    let query = &invocations[0]["Result"]["Query"];
+                    assert_eq!(invocations.len(), 1);
+                    assert_eq!(query["Count"], if is_item_prefix { 1 } else { 2 });
+                    assert_eq!(query["ScannedCount"], 2);
+                    assert_eq!(token.invocation_ordinal, Some(u32::from(!is_item_prefix)));
+                    if is_item_prefix {
+                        assert_eq!(
+                            query["LastEvaluatedKey"],
+                            json!({"pk": {"S": "child-a"}, "sk": {"S": "a"}})
+                        );
+                        assert_eq!(
+                            serde_json::to_value(token.query_cursor).unwrap(),
+                            query["LastEvaluatedKey"]
+                        );
+                    } else {
+                        assert!(token.query_cursor.is_none());
+                    }
+                }
+                let Some(token) = response.next_sequence_token else {
+                    finished = true;
+                    break;
+                };
+                page["NextSequenceToken"] = json!(token);
+            }
+            assert!(finished);
+            assert_eq!(keys, ["child-a/a", "child-a/b", "child-b/a", "child-b/b"]);
+        }
+
+        let mut deferred = request.clone();
+        deferred["Outputs"] = json!(["root", "children"]);
+        deferred["MaxResponseBytes"] = json!(1_000);
+        let response = store
+            .operations
+            .read_sequence(serde_json::from_value::<ReadSequenceRequest>(deferred).unwrap())
+            .await
+            .unwrap();
+        assert!(serde_json::to_vec(&response).unwrap().len() <= 1_000);
+        assert_eq!(response.nodes.len(), 1);
+        assert_eq!(response.nodes[0].name, "root");
+        let token = storage_types::decode_read_sequence_token(
+            response.next_sequence_token.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert!(token.invocation_ordinal.is_none());
+        assert!(token.query_cursor.is_none());
+
+        let mut impossible = request;
+        impossible["MaxResponseBytes"] = json!(200);
+        let error = store
+            .operations
+            .read_sequence(serde_json::from_value::<ReadSequenceRequest>(impossible).unwrap())
+            .await
+            .expect_err("the first item cannot fit");
+        assert!(
+            error
+                .to_string()
+                .contains("ReadSequence response exceeds MaxResponseBytes")
+        );
+    })
+    .catch_unwind()
+    .await;
+    store.finish().await;
+    if let Err(panic) = outcome {
+        resume_unwind(panic);
+    }
+}
+
+async fn put_json(store: &TestStore, table: &str, item: serde_json::Value) {
+    let request = PutItemRequest::try_from(json!({"TableName": table, "Item": item})).unwrap();
+    store.operations.put_item(request).await.unwrap();
+}
+
+/// A bound Get key may spell a number differently from the stored item.
+#[tokio::test]
+async fn given_another_numeric_spelling_when_get_fans_out_then_each_invocation_has_its_item() {
+    let store = TestStore::new().await;
+    let parents = unique_table_name();
+    let children = unique_table_name();
+    for (table, key_type) in [
+        (&parents, storage_types::KeyAttributeType::S),
+        (&children, storage_types::KeyAttributeType::N),
+    ] {
+        store
+            .operations
+            .create_table(
+                storage_types::CreateTableRequest::try_from(json!({
+                    "TableName": table.as_ref(),
+                    "AttributeDefinitions": [
+                        {"AttributeName": "pk", "AttributeType": key_type},
+                        {"AttributeName": "sk", "AttributeType": "S"}
+                    ],
+                    "KeySchema": [
+                        {"AttributeName": "pk", "KeyType": "HASH"},
+                        {"AttributeName": "sk", "KeyType": "RANGE"}
+                    ],
+                    "BillingMode": "PAY_PER_REQUEST"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    for sort in ["a", "b"] {
+        put_json(
+            &store,
+            parents.as_ref(),
+            json!({"pk": {"S": "group"}, "sk": {"S": sort}, "child": {"S": sort}}),
+        )
+        .await;
+        put_json(
+            &store,
+            children.as_ref(),
+            json!({"pk": {"N": "1"}, "sk": {"S": sort}}),
+        )
+        .await;
+    }
+    let request = serde_json::from_value::<ReadSequenceRequest>(json!({
+        "Nodes": [
+            {"Name": "parents", "Operation": {"Query": {
+                "TableName": parents.as_ref(),
+                "KeyConditionExpression": "pk = :pk",
+                "ExpressionAttributeValues": {":pk": {"S": "group"}}
+            }}},
+            {"Name": "children", "Operation": {"Get": {
+                "TableName": children.as_ref(),
+                "Key": {"pk": {"N": "1.0"}, "sk": {"FromInput": "child"}}
+            }},
+            "Inputs": {"child": {
+                "From": {"Node": "parents", "Select": "$.Query.Items[*].child"},
+                "Cardinality": "MANY",
+                "OnMissing": "SKIP"
+            }},
+            "Iterate": "child"}
+        ],
+        "Outputs": ["children"]
+    }))
+    .unwrap();
+    let response = store.operations.read_sequence(request).await.unwrap();
+    let body = serde_json::to_value(response).unwrap();
+    let invocations = body["Nodes"][0]["Invocations"].as_array().unwrap();
+    assert_eq!(invocations.len(), 2);
+    assert!(
+        invocations
+            .iter()
+            .all(|invocation| invocation["Result"]["Get"]["Item"]["pk"] == json!({"N": "1"})),
+        "{body}"
+    );
+    store.finish().await;
+}
+
+/// A replayed parent page keeps the limit left over by the earlier roots.
+#[tokio::test]
+async fn given_a_budget_used_by_earlier_roots_when_a_parent_replays_then_the_token_stays_valid() {
+    let store = TestStore::new().await;
+    let earlier = unique_table_name();
+    let parents = unique_table_name();
+    let children = unique_table_name();
+    store.create_hash_table(earlier.clone()).await;
+    for table in [&parents, &children] {
+        store
+            .create_hash_range_table(table.clone(), storage_types::KeyAttributeType::S)
+            .await;
+    }
+    for key in ["e1", "e2"] {
+        put_json(&store, earlier.as_ref(), json!({"pk": {"S": key}})).await;
+    }
+    for (sort, keep, child) in [("a", "yes", "c1"), ("b", "no", "c2"), ("c", "yes", "c3")] {
+        put_json(
+            &store,
+            parents.as_ref(),
+            json!({"pk": {"S": "group"}, "sk": {"S": sort},
+                "keep": {"S": keep}, "child": {"S": child}}),
+        )
+        .await;
+    }
+    for sort in ["x", "y"] {
+        put_json(
+            &store,
+            children.as_ref(),
+            json!({"pk": {"S": "c1"}, "sk": {"S": sort}}),
+        )
+        .await;
+    }
+    let get = |name: &str, key: &str| {
+        json!({"Name": name, "Operation": {"Get": {
+            "TableName": earlier.as_ref(), "Key": {"pk": {"S": key}}
+        }}})
+    };
+    let request = json!({
+        "MaxTotalReadItems": 4,
+        "Nodes": [
+            get("earlier1", "e1"),
+            get("earlier2", "e2"),
+            {"Name": "parents", "Operation": {"Query": {
+                "TableName": parents.as_ref(),
+                "KeyConditionExpression": "pk = :pk",
+                "FilterExpression": "keep = :yes",
+                "ExpressionAttributeValues": {":pk": {"S": "group"}, ":yes": {"S": "yes"}},
+                "Limit": 4
+            }}},
+            {"Name": "children", "Operation": {"Query": {
+                "TableName": children.as_ref(),
+                "KeyConditionExpression": "pk = :child",
+                "ExpressionAttributeValues": {":child": {"FromInput": "child"}},
+                "Limit": 1
+            }},
+            "Inputs": {"child": {
+                "From": {"Node": "parents", "Select": "$.Query.Items[*].child"},
+                "Cardinality": "MANY",
+                "OnMissing": "SKIP"
+            }},
+            "Iterate": "child"}
+        ],
+        "Outputs": ["earlier1", "earlier2", "parents", "children"]
+    });
+    let mut token = None;
+    let mut child_items = 0;
+    for page_index in 0..10 {
+        let mut page = request.clone();
+        if let Some(previous) = token.take() {
+            page["NextSequenceToken"] = json!(previous);
+        }
+        let response = store
+            .operations
+            .read_sequence(serde_json::from_value::<ReadSequenceRequest>(page).unwrap())
+            .await
+            .unwrap_or_else(|error| panic!("read sequence page {page_index}: {error}"));
+        let body = serde_json::to_value(&response).unwrap();
+        for node in body["Nodes"].as_array().unwrap() {
+            if node["Name"] == "children" {
+                child_items += node["Invocations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|invocation| invocation["Result"]["Query"]["Count"].as_u64().unwrap())
+                    .sum::<u64>();
+            }
+        }
+        token = response.next_sequence_token;
+        if token.is_none() {
+            break;
+        }
+    }
+    assert!(token.is_none(), "read sequence did not finish");
+    assert_eq!(child_items, 2);
     store.finish().await;
 }

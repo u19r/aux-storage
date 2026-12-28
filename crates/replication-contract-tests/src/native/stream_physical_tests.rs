@@ -249,7 +249,7 @@ async fn verify_point_bounds<P: StreamPort + 'static>(
                 );
                 let request = page_request(None, ReadDirection::Forward, 4);
                 let foreign_page = attempt
-                    .read_user_page_through(&foreign, &request, expected[4].id)
+                    .read_stream_page(&foreign, &request, Some(expected[4].id))
                     .await?;
                 assert!(
                     foreign_page
@@ -258,7 +258,7 @@ async fn verify_point_bounds<P: StreamPort + 'static>(
                         .is_empty()
                 );
                 let page = attempt
-                    .read_user_page_through(&name, &request, expected[4].id)
+                    .read_stream_page(&name, &request, Some(expected[4].id))
                     .await?;
                 assert!(
                     page.finish(&request, &foreign).is_err(),
@@ -286,7 +286,7 @@ async fn page<P: StreamPort + 'static>(
         move |attempt| {
             Box::pin(async move {
                 attempt
-                    .read_user_page_through(&name, &request, through)
+                    .read_stream_page(&name, &request, Some(through))
                     .await?
                     .finish(&request, &name)
             })

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use storage_types::{
     BatchGetItemRequest, BatchWriteItemRequest, CreateTableRequest, DeleteItemRequest,
     DescribeTableRequest, GetItemRequest, PutItemRequest, QueryRequest, ScanRequest, StorageError,
-    TransactWriteItemsRequest, UpdateItemRequest,
+    TransactGetItemsRequest, UpdateItemRequest, decode_transact_write_items,
 };
 
 use crate::test_support::{TestStore, normalize_attribute_sets, unique_table_name};
@@ -111,7 +111,10 @@ fn rejected_request(message: String) -> Reply {
 async fn call(store: &TestStore, operation: &str, request: Value) -> Reply {
     macro_rules! run {
         ($request:ty, $method:ident) => {
-            match <$request>::try_from(request) {
+            run!(@decoded <$request>::try_from(request), $method)
+        };
+        (@decoded $decoded:expr, $method:ident) => {
+            match $decoded {
                 Ok(request) => reply(store.operations.$method(request).await, |response| {
                     serde_json::to_value(response).expect("serialize response")
                 }),
@@ -130,7 +133,11 @@ async fn call(store: &TestStore, operation: &str, request: Value) -> Reply {
         "Scan" => run!(ScanRequest, scan),
         "BatchGetItem" => run!(BatchGetItemRequest, batch_get_item),
         "BatchWriteItem" => run!(BatchWriteItemRequest, batch_write_item),
-        "TransactWriteItems" => run!(TransactWriteItemsRequest, transact_write_items),
+        "TransactGetItems" => run!(TransactGetItemsRequest, transact_get_items),
+        "TransactWriteItems" => run!(
+            @decoded decode_transact_write_items(&serde_json::to_vec(&request).unwrap()),
+            transact_write_items
+        ),
         other => panic!("unsupported operation: {other}"),
     }
 }
@@ -617,7 +624,12 @@ async fn given_condition_expressions_when_put_then_and_binds_tighter_than_or_and
             });
             call(&store, "PutItem", request)
         };
-        let marker = async || get(&store, &table, &key).await["marker"]["S"].clone();
+        let marker = async || {
+            let item = get(&store, &table, &key).await;
+            assert_eq!(item["a"], json!({"N": "5"}));
+            assert_eq!(item["b"], json!({"N": "10"}));
+            item["marker"]["S"].clone()
+        };
         let and_or = json!({":five": {"N": "5"}, ":ten": {"N": "10"}, ":twenty": {"N": "20"}});
         write(
             "op1",
@@ -1240,7 +1252,9 @@ async fn given_invalid_table_name_in_transact_action_when_written_then_message_n
             }
         }
         assert!(get(&store, &table, &pk("sibling")).await.is_null());
-        assert!(!get(&store, &table, &pk("control-a")).await.is_null());
+        for name in ["control-a", "control-b"] {
+            assert_eq!(get(&store, &table, &pk(name)).await, pk(name));
+        }
     });
 }
 
@@ -1262,6 +1276,14 @@ async fn given_overlength_token_when_transact_write_then_only_token_violation_is
                 ),
             )
         };
+        call(
+            &store,
+            "TransactWriteItems",
+            json!({"TransactItems":[{"Put":{"TableName":table,"Item":pk("control")}}]}),
+        )
+        .await
+        .ok();
+        assert_eq!(get(&store, &table, &pk("control")).await, pk("control"));
         request(json!({"ClientRequestToken": "x".repeat(37)}))
             .await
             .assert_validation(
@@ -2147,13 +2169,27 @@ async fn given_malformed_or_overflowing_numbers_when_update_then_validation_erro
             &store,
             "UpdateItem",
             json!({
+                "TableName": table, "Key": key, "UpdateExpression": "SET good = :v",
+                "ExpressionAttributeValues": {":v": {"N": "42"}}
+            }),
+        )
+        .await
+        .ok();
+        assert_eq!(get(&store, &table, &key).await["good"], json!({"N": "42"}));
+        call(
+            &store,
+            "UpdateItem",
+            json!({
                 "TableName": table, "Key": key, "UpdateExpression": "SET n = n + :one ADD c :one",
                 "ExpressionAttributeValues": {":one": {"N": "1"}},
             }),
         )
         .await
         .ok();
-        let expected = with(&key, json!({"n": {"N": "6"}, "c": {"N": "1"}}));
+        let expected = with(
+            &key,
+            json!({"n": {"N": "6"}, "c": {"N": "1"}, "good": {"N": "42"}}),
+        );
         assert_item(&store, &table, &key, &expected, "in-range arithmetic").await;
     });
 }
@@ -2784,11 +2820,28 @@ async fn given_malformed_requests_when_executed_then_validation_messages_are_exa
     scenario!(|store| {
         let table = hash_table(&store).await;
         put(&store, &table, with(&pk("ctl"), json!({"n": {"N": "1"}}))).await;
+        let control = call(
+            &store,
+            "GetItem",
+            json!({
+                "TableName": table, "Key": pk("ctl"), "ConsistentRead": true,
+                "ProjectionExpression": "n", "ReturnConsumedCapacity": "TOTAL"
+            }),
+        )
+        .await;
+        assert_eq!(control.ok()["Item"], json!({"n": {"N": "1"}}));
         let mut nested = json!({"S": "leaf"});
         for _ in 0..32 {
             nested = json!({"M": {"n": nested}});
         }
         let cases: Vec<(&str, Value, &str, Option<&str>)> = vec![
+            (
+                "PutItem",
+                json!({"TableName": table, "Item": with(&pk("s"), json!({"s": {"SS": []}}))}),
+                "1 validation error detected: One or more parameter values were invalid: An \
+                 string set  may not be empty",
+                Some("s"),
+            ),
             (
                 "GetItem",
                 json!({"TableName": "ab", "Key": pk("k")}),
@@ -2970,5 +3023,227 @@ async fn given_zero_with_exponent_when_put_then_in_range_canonicalises_and_out_o
         let control = with(&pk("ctrl"), json!({"v": {"N": "42"}}));
         put(&store, &table, control.clone()).await;
         assert_item(&store, &table, &pk("ctrl"), &control, "control").await;
+    });
+}
+
+/// AWS behavioural:
+/// check_transact_put_return_values_on_condition_failure_outside_enum_rejected.
+/// py
+/// check_transact_update_return_values_on_condition_failure_outside_enum_rejected.py
+/// check_transact_write_condition_check_unknown_return_values_rejected.py
+#[tokio::test]
+async fn given_transaction_return_values_when_a_guard_passes_or_fails_then_reasons_and_writes_match_each_member()
+ {
+    scenario!(|store| {
+        let table = hash_table(&store).await;
+        let key = pk("guard");
+        let child = pk("child");
+        let original = with(&key, json!({"balance":{"N":"40"},"tier":{"S":"gold"}}));
+        let replacement = with(&key, json!({"balance":{"N":"25"},"tier":{"S":"silver"}}));
+        for (kind, path, position) in [
+            ("Put", "put", 1),
+            ("Update", "update", 1),
+            ("ConditionCheck", "conditionCheck", 2),
+        ] {
+            put(&store, &table, original.clone()).await;
+            let request = |value: &str, expected: &str| {
+                let mut member = json!({"TableName":table,"ConditionExpression":"balance = :seen","ExpressionAttributeValues":{":seen":{"N":expected}},"ReturnValuesOnConditionCheckFailure":value});
+                let mut actions = Vec::new();
+                if kind == "Put" {
+                    member["Item"] = replacement.clone();
+                } else {
+                    member["Key"] = key.clone();
+                    if kind == "Update" {
+                        member["UpdateExpression"] = json!("SET balance = :next");
+                        member["ExpressionAttributeValues"][":next"] = json!({"N":"25"});
+                    } else {
+                        actions.push(json!({"Put":{"TableName":table,"Item":child}}));
+                    }
+                }
+                actions.push(json!({(kind):member}));
+                json!({"TransactItems":actions})
+            };
+            call(&store, "TransactWriteItems", request("ALL_NEW", "40"))
+                .await
+                .assert_validation(&format!(
+                    "1 validation error detected: Value 'ALL_NEW' at \
+                     'transactItems.{position}.member.{path}.returnValuesOnConditionCheckFailure' \
+                     failed to satisfy constraint: Member must satisfy enum value set: [ALL_OLD, \
+                     NONE]"
+                ));
+            assert_eq!(get(&store, &table, &key).await, original);
+            assert!(get(&store, &table, &child).await.is_null());
+            let failed = call(&store, "TransactWriteItems", request("ALL_OLD", "99")).await;
+            let codes = if position == 2 {
+                "None, ConditionalCheckFailed"
+            } else {
+                "ConditionalCheckFailed"
+            };
+            failed.assert_error((
+                "TransactionCanceledException",
+                format!(
+                    "Transaction cancelled, please refer cancellation reasons for specific \
+                     reasons [{codes}]"
+                ),
+            ));
+            let reasons = failed.body["CancellationReasons"].as_array().unwrap();
+            assert_eq!(reasons.len(), position);
+            assert_eq!(
+                reasons[position - 1],
+                json!({"Code":"ConditionalCheckFailed","Message":"The conditional request failed","Item":original})
+            );
+            if position == 2 {
+                assert_eq!(reasons[0]["Code"], "None");
+                assert!(reasons[0].get("Item").is_none());
+            }
+            assert_eq!(get(&store, &table, &key).await, original);
+            assert!(get(&store, &table, &child).await.is_null());
+            let mode = if kind == "Update" { "ALL_OLD" } else { "NONE" };
+            call(&store, "TransactWriteItems", request(mode, "40"))
+                .await
+                .ok();
+            let expected = match kind {
+                "Put" => replacement.clone(),
+                "Update" => with(&original, json!({"balance":{"N":"25"}})),
+                _ => original.clone(),
+            };
+            assert_eq!(get(&store, &table, &key).await, expected);
+        }
+        assert_eq!(get(&store, &table, &child).await, child);
+    });
+}
+
+/// AWS behavioural:
+/// check_transact_get_items_table_name_outside_length_bounds_rejected.py
+/// check_transact_get_and_write_items_table_arn_naming_another_region_rejected.
+/// py
+#[tokio::test]
+async fn given_transaction_table_names_when_read_or_written_then_shape_limits_and_region_address_the_member()
+ {
+    scenario!(|store| {
+        let table = hash_table(&store).await;
+        let desc = call(&store, "DescribeTable", json!({"TableName":table})).await;
+        let arn = desc.ok()["Table"]["TableArn"].as_str().unwrap();
+        let key = pk("one");
+        let other = pk("two");
+        put(&store, &table, key.clone()).await;
+        let member = |name: &str, k: &Value| json!({"Get":{"TableName":name,"Key":k}});
+        let read =
+            |items: Vec<Value>| call(&store, "TransactGetItems", json!({"TransactItems":items}));
+        assert_eq!(
+            read(vec![member(&table, &key)]).await.ok()["Responses"],
+            json!([{"Item":key}])
+        );
+        for (name, bound) in [
+            ("t".repeat(1025), "less than or equal to 1024"),
+            (String::new(), "greater than or equal to 1"),
+            ("t".repeat(1024), "less than or equal to 255"),
+        ] {
+            let msg = if name.len() == 1024 {
+                format!(
+                    "1 validation error detected: Value '{name}' at \
+                     'transactItems.2.member.get.tableName' failed to satisfy constraint: Member \
+                     must have length {bound}"
+                )
+            } else {
+                format!(
+                    "1 validation error detected: Value at 'TransactItems.1.member.Get.TableName' \
+                     failed to satisfy constraint: Member must have length {bound}"
+                )
+            };
+            read(vec![member(&table, &key), member(&name, &other)])
+                .await
+                .assert_validation(&msg);
+        }
+        let region = arn.split(':').nth(3).unwrap();
+        let foreign = arn.replacen(&format!(":{region}:"), ":ap-northeast-3:", 1);
+        let write = |name: &str| {
+            call(
+                &store,
+                "TransactWriteItems",
+                json!({"TransactItems":[{"Put":{"TableName":name,"Item":other}}]}),
+            )
+        };
+        for (path, response) in [
+            ("get", read(vec![member(&foreign, &key)]).await),
+            ("put", write(&foreign).await),
+        ] {
+            response.assert_validation(&format!(
+                "1 validation error detected: Value '{foreign}' at \
+                 'transactItems.1.member.{path}.tableName' failed to satisfy constraint: Invalid \
+                 AWS region"
+            ));
+        }
+        assert!(get(&store, &table, &other).await.is_null());
+        write(arn).await.ok();
+        assert_eq!(get(&store, &table, &other).await, other);
+        assert_eq!(
+            read(vec![member(&table, &key), member(arn, &other)])
+                .await
+                .ok()["Responses"],
+            json!([{"Item":key},{"Item":other}])
+        );
+        assert_eq!(get(&store, &table, &key).await, key);
+    });
+}
+
+/// AWS behavioural:
+/// check_transact_write_items_expression_size_limit_applies_per_action.py
+#[tokio::test]
+async fn given_transaction_expressions_when_one_action_exceeds_four_kib_then_no_sibling_writes() {
+    scenario!(|store| {
+        let table = hash_table(&store).await;
+        let condition = |len| {
+            format!(
+                "attribute_not_exists({})",
+                "a".repeat(len - "attribute_not_exists()".len())
+            )
+        };
+        let update = |len| {
+            let name = "a".repeat(len - "SET  = :v".len());
+            (format!("SET {name} = :v"), name)
+        };
+        let write =
+            |items: Vec<Value>| call(&store, "TransactWriteItems", json!({"TransactItems":items}));
+        let first = pk("put-accepted");
+        let second = pk("update-accepted");
+        let (expr, attr) = update(4096);
+        write(vec![json!({"Put":{"TableName":table,"Item":first,"ConditionExpression":condition(4096)}}),json!({"Update":{"TableName":table,"Key":second,"UpdateExpression":expr,"ExpressionAttributeValues":{":v":{"S":"ok"}}}})]).await.ok();
+        assert_eq!(get(&store, &table, &first).await, first);
+        assert_eq!(get(&store, &table, &second).await[&attr], json!({"S":"ok"}));
+        let target = pk("target");
+        put(&store, &table, target.clone()).await;
+        let sibling = pk("sibling");
+        for kind in ["ConditionCheck", "Delete", "Update"] {
+            let mut action = json!({"TableName":table,"Key":target});
+            let field = if kind == "Update" {
+                "UpdateExpression"
+            } else {
+                "ConditionExpression"
+            };
+            if kind == "Update" {
+                action[field] = json!(update(4097).0);
+                action["ExpressionAttributeValues"] = json!({":v":{"S":"no"}});
+            } else {
+                action[field] = json!(condition(4097));
+            }
+            // The direct DynamoDB capture includes the byte count for a
+            // condition. The behavioral script omits that suffix.
+            let size = if field == "ConditionExpression" {
+                " expression size: 4097"
+            } else {
+                ""
+            };
+            write(vec![
+                json!({"Put":{"TableName":table,"Item":sibling}}),
+                json!({(kind):action}),
+            ])
+            .await
+            .assert_validation(&format!(
+                "Invalid {field}: Expression size has exceeded the maximum allowed size;{size}"
+            ));
+            assert_eq!(get(&store, &table, &target).await, target);
+            assert!(get(&store, &table, &sibling).await.is_null());
+        }
     });
 }

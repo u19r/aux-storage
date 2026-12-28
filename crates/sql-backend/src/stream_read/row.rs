@@ -4,16 +4,17 @@ use storage_types::{StorageEnum, StorageError, StorageResult, StreamItemId, Syst
 
 use crate::{SqlRow, SqlValue};
 
-pub(super) fn decode_stream_row(row: SqlRow) -> StorageResult<stream_provider::StreamItem> {
+pub(super) fn decode_stream_row(
+    stream: &storage_types::StreamName,
+    row: SqlRow,
+) -> StorageResult<stream_provider::StreamItem> {
     let (id, bytes) = decode_stream_address(row)?;
-    stream_provider::decode_stream_item_row(id, &bytes)
+    stream_provider::decode_stream_item_row(stream, id, &bytes)
 }
 
 pub(super) fn decode_stream_address(row: SqlRow) -> StorageResult<(StreamItemId, Vec<u8>)> {
-    let [id, bytes] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageError::internal("SQL stream row has invalid width"))?;
+    let [id, bytes] =
+        row.into_columns(|| StorageError::internal("SQL stream row has invalid width"))?;
     let (SqlValue::Blob(id), SqlValue::Blob(bytes)) = (id, bytes) else {
         return Err(StorageError::internal("SQL stream row has invalid types"));
     };
@@ -26,48 +27,45 @@ pub(super) fn decode_stream_address(row: SqlRow) -> StorageResult<(StreamItemId,
 pub(super) fn decode_entry_row(
     row: SqlRow,
 ) -> StorageResult<stream_provider::PositionedStreamEntry> {
-    let [table, shard, lineage, order, offset, value]: [SqlValue; 6] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageEnum::HistoryUnavailable)?;
-    let (
-        SqlValue::Blob(table),
-        SqlValue::Text(shard),
-        SqlValue::Text(lineage),
-        SqlValue::Blob(order),
-        SqlValue::Text(offset),
-        SqlValue::Blob(value),
-    ) = (table, shard, lineage, order, offset, value)
-    else {
-        return Err(StorageEnum::HistoryUnavailable.into());
-    };
-    let (history_id, position) = decode_entry_position(table, shard, lineage, order, offset)?;
+    let (history_id, position, value) = decode_history_row(row, |column| match column {
+        SqlValue::Blob(value) => Some(value),
+        _ => None,
+    })?;
     stream_provider::PositionedStreamEntry::decode_value(history_id, position, &value)
 }
 
 pub(super) fn decode_observation_row(
     row: SqlRow,
 ) -> StorageResult<stream_provider::TableHistoryObservation> {
+    let (history_id, position, created_at) = decode_history_row(row, |column| match column {
+        SqlValue::Integer(created_at) => Some(created_at),
+        _ => None,
+    })?;
+    Ok(stream_provider::TableHistoryObservation {
+        history_id,
+        position,
+        created_at: storage_types::TimestampMillis::from_timestamp(created_at),
+    })
+}
+
+fn decode_history_row<T>(
+    row: SqlRow,
+    decode_value: impl FnOnce(SqlValue) -> Option<T>,
+) -> StorageResult<(storage_types::TableHistoryId, SystemStreamPosition, T)> {
     let [
         SqlValue::Blob(table),
         SqlValue::Text(shard),
         SqlValue::Text(lineage),
         SqlValue::Blob(order),
         SqlValue::Text(offset),
-        SqlValue::Integer(created_at),
-    ]: [SqlValue; 6] = row
-        .into_values()
-        .try_into()
-        .map_err(|_| StorageEnum::HistoryUnavailable)?
+        value,
+    ]: [SqlValue; 6] = row.into_columns(|| StorageEnum::HistoryUnavailable)?
     else {
         return Err(StorageEnum::HistoryUnavailable.into());
     };
+    let value = decode_value(value).ok_or(StorageEnum::HistoryUnavailable)?;
     let (history_id, position) = decode_entry_position(table, shard, lineage, order, offset)?;
-    Ok(stream_provider::TableHistoryObservation {
-        history_id,
-        position,
-        created_at: storage_types::TimestampMillis::from_timestamp(created_at),
-    })
+    Ok((history_id, position, value))
 }
 
 fn decode_entry_position(

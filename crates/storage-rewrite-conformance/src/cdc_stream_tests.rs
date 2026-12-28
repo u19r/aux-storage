@@ -109,7 +109,6 @@ async fn put(store: &TestStore, table: &TableName, key: &str, value: &str) -> an
             .unwrap(),
         )
         .await?;
-    store.wait_until_changes_are_readable().await;
     Ok(())
 }
 
@@ -185,6 +184,7 @@ async fn given_three_committed_items_when_cdc_is_paged_then_every_change_appears
         for key in ["A", "B", "C"] {
             put(&store, &table, key, key).await?;
         }
+        store.wait_until_changes_are_readable().await;
         let paged = system_records_with_count(&store, 1, 3).await?;
         let complete = system_records(&store, 10).await?;
         anyhow::ensure!(paged.len() == 3);
@@ -235,6 +235,7 @@ async fn given_two_stream_enabled_tables_when_writes_interleave_then_each_table_
         ] {
             put(&store, table, value, value).await?;
         }
+        store.wait_until_changes_are_readable().await;
         for (table, values) in [(&first, ["A1", "A2"]), (&second, ["B1", "B2"])] {
             let records = table_records(&store, table).await?;
             anyhow::ensure!(records.len() == 2);
@@ -282,6 +283,7 @@ async fn system_stream_page_reads_history_in_a_read_only_attempt() {
     let store = TestStore::new().await;
     let table = create_table(&store).await.unwrap();
     put(&store, &table, "customer-1", "active").await.unwrap();
+    store.wait_until_changes_are_readable().await;
     let scope = store.stream_operations.system_stream_scope().await.unwrap();
     let request =
         stream_provider::SystemStreamPageRequest::try_new(scope.clone(), None, 10).unwrap();

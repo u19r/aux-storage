@@ -1,26 +1,19 @@
 use std::{borrow::Cow, collections::HashMap};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::{
     AttributeMap, AttributeValue, IndexName, ItemKey, KeySchemaElement, KeyType, KeysAndAttributes,
     LogicalItemSize, StorageError, StorageResult, StoredTableInfo, TableName, TimestampMillis,
-    TimestampSeconds,
-    constants::{
-        CREATED_AT_ALIAS_ATTR, CREATED_AT_ATTR, ENTITY_TYPE_ATTR, ENTITY_TYPE_NAME_ALIAS,
-        EXPIRES_AT_ALIAS_ATTR, EXPIRES_AT_ATTR, UPDATED_AT_ALIAS_ATTR, UPDATED_AT_ATTR,
-    },
-    verify_key_attributes,
+    TimestampSeconds, verify_key_attributes,
     wire_item::projection::{
-        encode_dynamo_attribute_values, parse_complete_dynamo_attribute_value_field,
+        ScalarValues, alias_field, copy_dynamo_attribute_spans, parse_distinct_attribute_values,
         parse_dynamo_attribute_fields, parse_dynamo_attribute_value_field,
         parse_dynamo_attribute_values, parse_dynamo_bool_field, parse_dynamo_number_field_i64,
-        parse_dynamo_scalar_fields,
-        parse_dynamo_scalar_fields_with_aliases as parse_dynamo_scalar_fields_with_aliases_impl,
-        parse_dynamo_string_field,
+        parse_dynamo_number_field_text, parse_dynamo_scalar_fields, parse_dynamo_string_field,
+        parse_ttl_and_key_text,
     },
 };
 
@@ -52,12 +45,11 @@ pub trait WireAttributeDecode: Sized {
 
 pub fn encode_wire_attribute<T>(value: &T, field: &str) -> StorageResult<AttributeValue>
 where T: Serialize {
-    let json = serde_json::to_value(value).map_err(|err| {
-        StorageError::internal(&format!(
-            "encode wire attribute {field} into json value failed: {err}"
-        ))
+    let mut data = Vec::new();
+    super::attribute_serializer::write_attribute(&mut data, value).map_err(|err| {
+        StorageError::internal(&format!("encode wire attribute {field} failed: {err}"))
     })?;
-    crate::attribute_value_from_json_value(json).map_err(|err| {
+    serde_json::from_slice(&data).map_err(|err| {
         StorageError::internal(&format!("encode wire attribute {field} failed: {err}"))
     })
 }
@@ -160,38 +152,8 @@ impl WireAttributeDecode for TimestampSeconds {
     }
 }
 
-impl WireAttributeDecode for Timestamp {
-    fn decode(raw: Option<&str>, field: &str) -> StorageResult<Self> {
-        let raw = required_raw_scalar(raw, field)?;
-        parse_datetime_auto(raw, field)
-    }
-}
-
 fn required_raw_scalar<'a>(raw: Option<&'a str>, field: &str) -> StorageResult<&'a str> {
     raw.ok_or_else(|| StorageError::internal(&format!("missing required field {field}")))
-}
-
-fn parse_datetime_auto(raw: &str, field: &str) -> StorageResult<Timestamp> {
-    if let Ok(parsed) = raw.parse::<Timestamp>() {
-        return Ok(parsed);
-    }
-    if let Ok(timestamp) = raw.parse::<i64>() {
-        // Heuristic: 13+ digit epoch values are milliseconds, otherwise
-        // seconds.
-        let parsed = if raw.len() >= 13 {
-            Timestamp::from_millisecond(timestamp)
-        } else {
-            Timestamp::from_second(timestamp)
-        };
-        return parsed.map_err(|_| {
-            StorageError::internal(&format!(
-                "invalid {field} field timestamp value: {timestamp}"
-            ))
-        });
-    }
-    Err(StorageError::internal(&format!(
-        "invalid {field} field datetime format"
-    )))
 }
 
 impl TryFromWireItem for AttributeMap {
@@ -280,13 +242,66 @@ impl WireItem {
     /// False means a component is missing; conflicting or invalid values fail.
     /// Canonical images must agree across split keys and residual attributes.
     pub fn has_verified_keys(&self, key: &crate::KeyAttributes) -> StorageResult<bool> {
-        verify_key_attributes(key, |name| self.canonical_key_attribute_value(name))
+        let Self::DynamoJson { data } = self;
+        let names = key
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<SmallVec<[&str; 2]>>();
+        let mut values = parse_distinct_attribute_values(data, &names)?;
+        let mut next = values.iter_mut();
+        verify_key_attributes(key, |_| Ok(next.next().and_then(Option::take)))
     }
 
-    fn canonical_key_attribute_value(&self, field: &str) -> StorageResult<Option<AttributeValue>> {
-        match self {
-            Self::DynamoJson { data } => parse_complete_dynamo_attribute_value_field(data, field),
+    /// The logical size and the named attributes' values, in one pass over
+    /// the item.
+    pub fn logical_size_with_attributes(
+        &self,
+        names: &[&str],
+    ) -> StorageResult<(LogicalItemSize, Vec<Option<AttributeValue>>)> {
+        let Self::DynamoJson { data } = self;
+        let mut values = vec![None; names.len()];
+        let size = super::stored_size::stored_item_size(data, "WireItem", &[], names, &mut values)
+            .map_err(|error| {
+                StorageError::internal(&format!("decode wire item logical size failed: {error}"))
+            })?;
+        Ok((LogicalItemSize::try_from(size)?, values))
+    }
+
+    /// `require_physical_keys` followed by `logical_size`, in one pass.
+    pub fn verify_keys_and_size(
+        &self,
+        key: &crate::KeyAttributes,
+        missing_key_message: &str,
+    ) -> StorageResult<LogicalItemSize> {
+        let names = key
+            .iter()
+            .map(|(name, _)| name)
+            .collect::<SmallVec<[&str; 2]>>();
+        let (size, mut values) = self.logical_size_with_attributes(&names)?;
+        require_key_values(
+            key,
+            |name| {
+                Ok(names
+                    .iter()
+                    .position(|captured| *captured == name)
+                    .and_then(|index| values[index].take()))
+            },
+            missing_key_message,
+        )?;
+        Ok(size)
+    }
+
+    /// Require an image to contain the key selected by the physical read.
+    #[inline]
+    pub fn require_physical_keys(
+        &self,
+        key: &crate::KeyAttributes,
+        missing_key_message: &str,
+    ) -> StorageResult<()> {
+        if !self.has_verified_keys(key)? {
+            return Err(StorageError::internal(missing_key_message));
         }
+        Ok(())
     }
 
     /// Complete a legacy item with its addressed key, rejecting a stored
@@ -348,11 +363,10 @@ impl WireItem {
         T::try_from_wire_item(self)
     }
 
-    pub fn scalar_attributes<'a>(
-        &'a self,
-        fields: &[&str],
-    ) -> StorageResult<Vec<Option<Cow<'a, str>>>> {
-        self.scalar_fields(fields)
+    /// Scalar values in request order. Ordinary text borrows the wire bytes.
+    pub fn scalar_attributes(&self, fields: &[&str]) -> StorageResult<ScalarValues<'_>> {
+        let Self::DynamoJson { data } = self;
+        parse_dynamo_scalar_fields(data, fields)
     }
 
     pub fn string_attribute<'a>(&'a self, field: &str) -> StorageResult<Option<Cow<'a, str>>> {
@@ -364,17 +378,16 @@ impl WireItem {
                 {
                     value = parse_dynamo_string_field(data.as_slice(), alias)?;
                 }
-                Ok(normalize_entity_type_scalar(field, value))
+                Ok(value)
             }
         }
     }
 
     pub fn required_string_attribute(&self, field: &str) -> StorageResult<String> {
-        let values = self.scalar_fields(&[field])?;
-        values
-            .first()
-            .and_then(|value| value.as_ref())
-            .map(ToString::to_string)
+        self.scalar_attributes(&[field])?
+            .pop()
+            .flatten()
+            .map(Cow::into_owned)
             .ok_or_else(|| {
                 StorageError::internal(&format!("missing required string field {field}"))
             })
@@ -417,6 +430,30 @@ impl WireItem {
         }
     }
 
+    /// Positions a reader at one stored attribute, falling back to its
+    /// timestamp or entity-type alias like `attribute_value`.
+    pub(crate) fn stored_attribute(
+        &self,
+        field: &str,
+    ) -> StorageResult<Option<super::stored_reader::StoredReader<'_>>> {
+        let Self::DynamoJson { data } = self;
+        for name in std::iter::once(field).chain(alias_field(field)) {
+            let mut reader = super::stored_reader::StoredReader::new(data, 0);
+            if reader
+                .find_attribute(name)
+                .map_err(|_| StorageError::internal("stored wire item is not valid JSON"))?
+            {
+                return Ok(Some(reader));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the attribute or its alias is stored, without decoding it.
+    pub fn contains_attribute(&self, field: &str) -> StorageResult<bool> {
+        self.stored_attribute(field).map(|reader| reader.is_some())
+    }
+
     /// Decodes exact persisted field names in one pass, preserving the
     /// requested order. Unlike `attribute_value`, this does not resolve the
     /// entity-type name alias; an absent requested name retains its own
@@ -430,11 +467,12 @@ impl WireItem {
         }
     }
 
-    /// Builds a wire item containing only the named attributes.
+    /// Builds a wire item containing only the named attributes, copying
+    /// their stored bytes in `fields` order.
     pub fn project_wire_attributes(&self, fields: &[&str]) -> StorageResult<Self> {
-        let values = self.select_attribute_values(fields)?;
+        let Self::DynamoJson { data } = self;
         Ok(Self::DynamoJson {
-            data: encode_dynamo_attribute_values(fields, &values)?,
+            data: copy_dynamo_attribute_spans(data, fields)?,
         })
     }
 
@@ -512,33 +550,34 @@ impl WireItem {
             .transpose()
     }
 
+    /// The expiry of a TTL attribute. Only a Number that is a whole second
+    /// count is one.
+    pub fn ttl_seconds(&self, ttl_attribute: &str) -> StorageResult<Option<i64>> {
+        Ok(self
+            .number_attribute_text(ttl_attribute)?
+            .and_then(|value| value.parse::<i64>().ok()))
+    }
+
+    /// The expiry, if any, and the TTL index token of the item's primary key.
     pub fn ttl_value_and_table_key_token(
         &self,
         table_info: &StoredTableInfo,
         ttl_attribute: &str,
-    ) -> StorageResult<Option<(i64, String)>> {
+    ) -> StorageResult<(Option<i64>, String)> {
         let hash_key = hash_key_name(&table_info.key_schema)?;
         let range_key = range_key_name(&table_info.key_schema);
-        let mut fields = Vec::with_capacity(3);
-        fields.push(ttl_attribute);
-        fields.push(hash_key);
-        if let Some(name) = range_key {
-            fields.push(name);
-        }
-
-        let values = self.scalar_fields(&fields)?;
-        let ttl = values[0]
-            .as_deref()
-            .and_then(|value| value.parse::<i64>().ok());
-        let Some(ttl) = ttl else {
-            return Ok(None);
-        };
-
-        let hash = values[1]
+        let fields = std::iter::once(hash_key)
+            .chain(range_key)
+            .collect::<SmallVec<[&str; 2]>>();
+        let Self::DynamoJson { data } = self;
+        let (ttl, values) =
+            parse_ttl_and_key_text(data, ttl_attribute, alias_field(ttl_attribute), &fields)?;
+        let ttl = ttl.and_then(|value| value.parse::<i64>().ok());
+        let hash = values[0]
             .as_deref()
             .ok_or_else(|| StorageError::internal("ttl index token missing hash key attribute"))?;
         let range = if range_key.is_some() {
-            Some(values[2].as_deref().ok_or_else(|| {
+            Some(values[1].as_deref().ok_or_else(|| {
                 StorageError::internal("ttl index token missing range key attribute")
             })?)
         } else {
@@ -554,60 +593,23 @@ impl WireItem {
             ItemKey::append_length_prefixed_key(&mut parts, range.as_bytes())?;
         }
 
-        Ok(Some((ttl, URL_SAFE.encode(&parts))))
+        Ok((ttl, URL_SAFE.encode(&parts)))
     }
 
-    fn scalar_fields<'a>(&'a self, fields: &[&str]) -> StorageResult<Vec<Option<Cow<'a, str>>>> {
-        match self {
-            Self::DynamoJson { data } => {
-                let mut values = parse_dynamo_scalar_fields_with_aliases(data.as_slice(), fields)?;
-                for (index, field) in fields.iter().enumerate() {
-                    values[index] = normalize_entity_type_scalar(field, values[index].take());
-                }
-                Ok(values)
-            }
+    fn number_attribute_text(&self, field: &str) -> StorageResult<Option<Cow<'_, str>>> {
+        let Self::DynamoJson { data } = self;
+        let mut value = parse_dynamo_number_field_text(data.as_slice(), field)?;
+        if value.is_none()
+            && let Some(alias) = alias_field(field)
+        {
+            value = parse_dynamo_number_field_text(data.as_slice(), alias)?;
         }
+        Ok(value)
     }
-}
-
-fn parse_dynamo_scalar_fields_with_aliases<'a>(
-    bytes: &'a [u8],
-    fields: &[&str],
-) -> StorageResult<Vec<Option<Cow<'a, str>>>> {
-    if fields.iter().all(|field| alias_field(field).is_none()) {
-        return parse_dynamo_scalar_fields(bytes, fields);
-    }
-
-    let aliases = fields
-        .iter()
-        .map(|field| alias_field(field))
-        .collect::<SmallVec<[Option<&str>; 8]>>();
-    parse_dynamo_scalar_fields_with_aliases_impl(bytes, fields, aliases.as_slice())
 }
 
 fn length_prefixed_capacity(parts: &[Option<&[u8]>]) -> usize {
     parts.iter().flatten().map(|part| part.len() + 2).sum()
-}
-
-fn alias_field(field: &str) -> Option<&'static str> {
-    match field {
-        ENTITY_TYPE_NAME_ALIAS => Some(ENTITY_TYPE_ATTR),
-        CREATED_AT_ATTR => Some(CREATED_AT_ALIAS_ATTR),
-        CREATED_AT_ALIAS_ATTR => Some(CREATED_AT_ATTR),
-        UPDATED_AT_ATTR => Some(UPDATED_AT_ALIAS_ATTR),
-        UPDATED_AT_ALIAS_ATTR => Some(UPDATED_AT_ATTR),
-        EXPIRES_AT_ATTR => Some(EXPIRES_AT_ALIAS_ATTR),
-        EXPIRES_AT_ALIAS_ATTR => Some(EXPIRES_AT_ATTR),
-        _ => None,
-    }
-}
-
-fn normalize_entity_type_scalar<'a>(
-    field: &str,
-    value: Option<Cow<'a, str>>,
-) -> Option<Cow<'a, str>> {
-    let _ = field;
-    value
 }
 
 fn normalize_entity_type_attribute_value(
@@ -631,4 +633,17 @@ fn range_key_name(key_schema: &[KeySchemaElement]) -> Option<&str> {
         .iter()
         .find(|key| key.key_type == KeyType::Range)
         .map(|key| key.attribute_name.as_str())
+}
+
+/// Require the key to match attribute values the caller already holds, for
+/// example from `logical_size_with_attributes`.
+pub fn require_key_values(
+    key: &crate::KeyAttributes,
+    value_for_name: impl FnMut(&str) -> StorageResult<Option<AttributeValue>>,
+    missing_key_message: &str,
+) -> StorageResult<()> {
+    if !verify_key_attributes(key, value_for_name)? {
+        return Err(StorageError::internal(missing_key_message));
+    }
+    Ok(())
 }

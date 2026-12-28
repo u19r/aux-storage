@@ -245,6 +245,7 @@ async fn given_held_writer_when_eight_writers_replace_two_keys_then_images_and_c
         for writer in writers {
             tokio::time::timeout(Duration::from_secs(20), writer).await.expect("unheld writers must commit").unwrap().unwrap();
         }
+        store.wait_until_changes_are_readable().await;
         assert!(!first.is_finished());
         let assert_cursor_order = |input: Option<&TableStreamCheckpoint>, records: &[StreamRecord]| {
             if let Some(input) = input {
@@ -279,6 +280,9 @@ async fn given_held_writer_when_eight_writers_replace_two_keys_then_images_and_c
         assert!(checkpoint.is_some(), "held reader must obtain a resumable cursor");
         held.release();
         tokio::time::timeout(Duration::from_secs(20), first).await.expect("held writer completes").unwrap().unwrap();
+        // PostgreSQL publishes committed history below its cluster-wide read
+        // bound. Keep the captured cursor while unrelated transactions finish.
+        store.wait_until_changes_are_readable().await;
         for _ in 0..12 {
             let input = checkpoint.as_ref().map(|token| token.parse::<TableStreamCheckpoint>().unwrap());
             let page = store.operations.get_stream_records(GetStreamRecordsRequest::table(table.clone(), checkpoint, Some(2))).await.unwrap();

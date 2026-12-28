@@ -1,4 +1,4 @@
-//! Topic attribute counts use every visible subscription page in one snapshot.
+//! The protected catalog change maintains counts in the topic row.
 
 use std::sync::Arc;
 
@@ -6,11 +6,8 @@ use storage_types::{StorageError, StorageResult};
 
 use crate::{
     GetSubscriptionAttributesRequest, GetSubscriptionAttributesResponse, GetTopicAttributesRequest,
-    GetTopicAttributesResponse, PubsubAttempt, PubsubError, PubsubPort, PubsubResult,
-    SubscriptionArn, SubscriptionPage, SubscriptionPageRequest, TopicArn, TopicRecord,
-    constants::{PUBSUB_PAGE_LIMIT, TOPIC_ATTRIBUTES_READ},
-    pubsub_port::read_topic,
-    subscription_operations::validate_page,
+    GetTopicAttributesResponse, PubsubAttempt, PubsubError, PubsubPort, PubsubResult, TopicArn,
+    constants::CATALOG_POINT_READ, pubsub_port::read_topic,
 };
 
 pub(crate) async fn get_topic_attributes<P: PubsubPort>(
@@ -18,11 +15,12 @@ pub(crate) async fn get_topic_attributes<P: PubsubPort>(
     request: GetTopicAttributesRequest,
 ) -> PubsubResult<GetTopicAttributesResponse> {
     let arn = Arc::new(request.topic_arn);
+    let now = storage_types::Clock::now(port);
     let response = port
         .run(
-            TOPIC_ATTRIBUTES_READ,
+            CATALOG_POINT_READ,
             Arc::clone(&arn),
-            |attempt, arn, _| Box::pin(topic_attributes_in_attempt(attempt, arn)),
+            move |attempt, arn, _| Box::pin(topic_attributes_in_attempt(attempt, arn, now)),
         )
         .await
         .map_err(PubsubError::from)?;
@@ -35,79 +33,55 @@ pub(crate) async fn get_subscription_attributes<P: PubsubPort>(
     port: &P,
     request: GetSubscriptionAttributesRequest,
 ) -> PubsubResult<GetSubscriptionAttributesResponse> {
-    let Some(subscription) =
-        crate::subscription_operations::get_subscription(port, &request.subscription_arn).await?
-    else {
-        return Err(PubsubError::subscription_not_found(
-            request.subscription_arn.to_string(),
-        ));
-    };
-    Ok(GetSubscriptionAttributesResponse {
-        attributes: subscription.attributes(),
-    })
+    let arn = Arc::new(request.subscription_arn);
+    let attributes = port
+        .run(CATALOG_POINT_READ, arn.clone(), |attempt, arn, _| {
+            Box::pin(async move {
+                let Some(record) = attempt
+                    .read_subscription(arn, attempt.default_protection())
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let Some(topic) = read_topic(attempt, &record.subscription.topic_arn).await? else {
+                    return Ok(None);
+                };
+                if topic.incarnation != record.topic_incarnation {
+                    return Ok(None);
+                }
+                let mut attributes = record.subscription.attributes();
+                if record.subscription.protocol != crate::SubscriptionProtocol::Queue {
+                    let policy = crate::HttpDeliveryPolicy::effective(
+                        topic.topic.http_delivery_policy.as_ref(),
+                        record.subscription.delivery_policy.as_deref(),
+                    )
+                    .map_err(|_| StorageError::internal("stored delivery policy is invalid"))?;
+                    attributes.insert(
+                        "EffectiveDeliveryPolicy".to_owned(),
+                        policy.attributes().to_string(),
+                    );
+                }
+                Ok(Some(attributes))
+            })
+        })
+        .await?;
+    attributes
+        .map(|attributes| GetSubscriptionAttributesResponse { attributes })
+        .ok_or_else(|| PubsubError::subscription_not_found(arn.to_string()))
 }
 
 async fn topic_attributes_in_attempt<A: PubsubAttempt>(
     attempt: &mut A,
     arn: &TopicArn,
+    now: storage_types::TimestampMillis,
 ) -> StorageResult<Option<GetTopicAttributesResponse>> {
     let Some(topic) = read_topic(attempt, arn).await? else {
         return Ok(None);
     };
-    get_topic_attributes_from_topic(attempt, &topic)
-        .await
-        .map(Some)
-}
-
-/// The caller binds this catalog incarnation in the same native snapshot.
-/// Replication serving authority can join the read without opening a second
-/// pubsub transaction or reloading the topic.
-pub async fn get_topic_attributes_from_topic<A: PubsubAttempt>(
-    attempt: &mut A,
-    topic: &TopicRecord,
-) -> StorageResult<GetTopicAttributesResponse> {
-    let mut after: Option<SubscriptionArn> = None;
-    let mut counts = (0usize, 0usize);
-    loop {
-        let page = attempt
-            .read_subscription_page(SubscriptionPageRequest {
-                topic_incarnation: Some(topic.incarnation),
-                after: after.as_ref(),
-                limit: PUBSUB_PAGE_LIMIT,
-            })
-            .await?;
-        after = count_subscription_page(page, after.as_ref(), &mut counts)?;
-        if after.is_none() {
-            return Ok(GetTopicAttributesResponse {
-                attributes: topic.topic.attributes(counts.0, counts.1),
-            });
-        }
-    }
-}
-
-fn count_subscription_page(
-    page: SubscriptionPage,
-    after: Option<&SubscriptionArn>,
-    counts: &mut (usize, usize),
-) -> StorageResult<Option<SubscriptionArn>> {
-    validate_page(&page, after)?;
-    let more = page.more || page.rows.len() > PUBSUB_PAGE_LIMIT.get() as usize;
-    let mut last = None;
-    for row in page.rows.into_iter().take(PUBSUB_PAGE_LIMIT.get() as usize) {
-        let counter = if row.subscription.confirmation.pending_confirmation() {
-            &mut counts.1
-        } else {
-            &mut counts.0
-        };
-        *counter = counter
-            .checked_add(1)
-            .ok_or_else(|| StorageError::internal("subscription count overflowed"))?;
-        last = Some(row.subscription.subscription_arn);
-    }
-    if more {
-        return last
-            .map(Some)
-            .ok_or_else(|| StorageError::internal("subscription count page cannot advance"));
-    }
-    Ok(None)
+    let attributes = topic.topic.attributes(
+        topic.confirmed as usize,
+        topic.pending as usize,
+        topic.deleted_subscriptions.count(now)?,
+    );
+    Ok(Some(GetTopicAttributesResponse { attributes }))
 }

@@ -8,10 +8,23 @@ use storage_common::{
 use storage_types::{
     KeyAttributes, Revision, StorageError, StorageResult, TableName, TimeToLiveStatus,
     TimestampMillis, WireItem,
-    maintenance::{StepResult, TargetIncarnation, TaskAuthority, TaskProgress},
+    maintenance::{StepResult, TargetIncarnation, TaskProgress},
 };
 
 const EXPIRATION_CURSOR_PREFIX: &str = "ttl-maintenance-v1:";
+
+pub(super) fn encode_expiration_cursor(seconds: i64, key: &str) -> String {
+    format!("{EXPIRATION_CURSOR_PREFIX}{seconds}:{key}")
+}
+
+pub(super) fn require_expiration_cursor_key(key: &str) -> StorageResult<()> {
+    if key.is_empty() {
+        return Err(StorageError::validation(
+            "expiration cursor TTL item key must not be empty",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(PartialEq, Eq)]
 pub struct ExpirationCandidateCursor {
@@ -26,11 +39,7 @@ impl TryFrom<(i64, String)> for ExpirationCandidateCursor {
     type Error = StorageError;
 
     fn try_from((expiration_seconds, ttl_item_key): (i64, String)) -> StorageResult<Self> {
-        if ttl_item_key.is_empty() {
-            return Err(StorageError::validation(
-                "expiration cursor TTL item key must not be empty",
-            ));
-        }
+        require_expiration_cursor_key(&ttl_item_key)?;
         Ok(Self {
             expiration_seconds,
             ttl_item_key,
@@ -58,10 +67,7 @@ impl TryFrom<&TtlMaintenanceCursor> for ExpirationCandidateCursor {
 
 impl From<ExpirationCandidateCursor> for String {
     fn from(cursor: ExpirationCandidateCursor) -> Self {
-        format!(
-            "{EXPIRATION_CURSOR_PREFIX}{}:{}",
-            cursor.expiration_seconds, cursor.ttl_item_key
-        )
+        encode_expiration_cursor(cursor.expiration_seconds, &cursor.ttl_item_key)
     }
 }
 
@@ -111,8 +117,7 @@ pub(super) enum ExpirationStart {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct ExpirationEvaluation {
-    pub(super) authority: TaskAuthority,
-    pub(super) expected_revision: Option<Revision>,
+    pub(super) task: crate::maintenance::progress::AdmittedTask,
     pub(super) progress: ExpirationProgress,
 }
 
@@ -152,9 +157,9 @@ pub(super) struct ExpectedExpirationPolicy {
     pub(super) cursor: Option<TtlMaintenanceCursor>,
 }
 
-pub(super) enum ExpirationTargetDecision {
-    Read(ExpirationScanRead),
-    Persist(ExpirationChange),
+pub(super) enum ExpirationDecision<Read> {
+    Read(Read),
+    Persist(ExpirationProgress, StepResult<()>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -193,11 +198,6 @@ pub struct ExpirationIndexLocator {
 pub(super) struct ExpirationPagePlan {
     pub(super) candidates: Vec<ExpirationScannedCandidate>,
     pub(super) next_cursor: Option<TtlMaintenanceCursor>,
-}
-
-pub(super) enum ExpirationScanDecision {
-    Read(ExpirationCurrentRead),
-    Persist(ExpirationChange),
 }
 
 pub struct ExpirationCurrentRead {
@@ -256,13 +256,6 @@ pub struct ExpirationDeletionBatch {
     pub index_entries: Vec<ExpirationIndexLocator>,
     /// Logical keys whose current TTL still matches the scanned index value.
     pub items: Vec<ExpirationDelete>,
-}
-
-pub(super) struct ExpirationChange {
-    pub(super) expected_revision: Option<Revision>,
-    pub(super) next_progress: TaskProgress<ExpirationProgress>,
-    pub(super) deletions: ExpirationDeletionBatch,
-    pub(super) result: StepResult<()>,
 }
 
 pub struct ExpirationProgressWrite {

@@ -23,7 +23,14 @@ pub(super) async fn execute_wave(
     } = select_states(markers, observations, wave)?;
     if !pending.is_empty() {
         let mut works = load_cleanup_works(attempt, pending, &mut finishes).await?;
-        for work in &mut works {
+        let histories = works
+            .iter()
+            .map(|work| work.table.history_id)
+            .collect::<Vec<_>>();
+        let held =
+            crate::public_stream_history::held(attempt, &histories, wave.observed_at).await?;
+        for (work, held) in works.iter_mut().zip(held) {
+            work.public_stream_held = held;
             if let Some(binding) = work.table.binding.regional.clone() {
                 let holds = attempt
                     .list_regional_progress(
@@ -45,6 +52,12 @@ pub(super) async fn execute_wave(
             last_lanes.push(last_lane);
         }
         attempt.delete_stream_entries(&deletes).await?;
+        // These rows were also the system stream's history of a live table.
+        stream_provider::raise_system_retired_frontiers(
+            attempt,
+            deletes.iter().map(|row| &row.position),
+        )
+        .await?;
         finishes.extend(
             works
                 .into_iter()

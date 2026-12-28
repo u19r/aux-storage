@@ -4,23 +4,23 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use storage_types::{
-    AttemptKind, AttemptTry, DurationSeconds, StorageError, StorageResult, TimestampMillis,
+    AttemptKind, Clock, DurationSeconds, StorageError, StorageResult, TimestampMillis,
 };
 
 use super::{
     MessageResponse, Queue, QueueAttempt, QueueDueBatch, QueueDueRequest, QueueError,
     QueueIncarnation, QueueMessageRecord, QueueMessageState, QueuePort, QueueResult,
-    QueueValidationKind, ReceiptHandle,
+    ValidatedReceive,
     constants::{
-        DEAD_LETTER_SOURCE_ARN_ATTRIBUTE, DEFAULT_RECEIVE_VISIBILITY_TIMEOUT_SECS,
-        DEFAULT_RECEIVE_WAIT_TIME_SECONDS, MAX_RECEIVE_MESSAGES, MAX_VISIBILITY_TIMEOUT_SECONDS,
-        MAX_WAIT_TIME_SECONDS, MESSAGE_CLAIM, QUEUE_CLAIM_WINDOW, QUEUE_CLAIM_WRITE_BYTES,
-        QUEUE_DUE_HEAD, QUEUE_RECEIVE_WAIT_TIME_ATTRIBUTE, QUEUE_VISIBILITY_TIMEOUT_ATTRIBUTE,
-        RECEIVE_PROBE,
+        DEFAULT_RECEIVE_VISIBILITY_TIMEOUT_SECS, DEFAULT_RECEIVE_WAIT_TIME_SECONDS,
+        MAX_VISIBILITY_TIMEOUT_SECONDS, MAX_WAIT_TIME_SECONDS, MESSAGE_CLAIM, QUEUE_CLAIM_WINDOW,
+        QUEUE_CLAIM_WRITE_BYTES, QUEUE_RECEIVE_WAIT_TIME_ATTRIBUTE,
+        QUEUE_VISIBILITY_TIMEOUT_ATTRIBUTE, RECEIVE_PROBE,
     },
     queue_message::{earliest_due, queue_not_found, visibility_end},
     queue_redrive::{ClaimRedrive, RedriveDecision, RedrivePolicy},
 };
+use crate::QueueSlot as _;
 
 /// The messages one receive claimed and what its attempt observed.
 pub struct ReceivedMessages {
@@ -98,8 +98,6 @@ struct ClaimPlan {
     /// Dead-letter copies reached `QUEUE_CLAIM_WRITE_BYTES`; the later due
     /// records were left untouched and stay due.
     over_budget: bool,
-    /// Binds each issued receipt handle to the claiming queue.
-    receipt_scope: String,
 }
 
 impl ClaimPlan {
@@ -109,43 +107,45 @@ impl ClaimPlan {
     /// each and the lease end of this attempt.
     fn new(
         due: Vec<QueueMessageRecord>,
+        expired: Vec<QueueMessageState>,
         entropy: &[uuid::Uuid],
-        lease: ClaimLease,
+        lease: ClaimLease<'_>,
         redrive: Option<&ClaimRedrive>,
-        receipt_scope: String,
+        queue: &crate::QueueCatalogRecord,
     ) -> Self {
         let mut plan = Self {
             messages: Vec::with_capacity(due.len()),
-            removed: Vec::new(),
+            removed: expired,
             leases: Vec::with_capacity(due.len()),
             inserts: Vec::new(),
             moved: 0,
             over_budget: false,
-            receipt_scope,
         };
         let mut moved_bytes = 0usize;
         for (index, (previous, entropy)) in due.into_iter().zip(entropy).enumerate() {
-            if previous.expires_at <= lease.captured_at {
-                plan.removed.push(previous.state());
-                continue;
-            }
             match redrive.map_or(RedriveDecision::Deliver, |redrive| {
                 redrive.decide(&previous, lease.captured_at)
             }) {
-                RedriveDecision::Deliver => plan.deliver(previous, *entropy, lease.next_visible),
-                RedriveDecision::Drop => plan.removed.push(previous.state()),
+                RedriveDecision::Deliver => plan.deliver(previous, *entropy, lease, queue),
+                RedriveDecision::Drop => plan.removed.push(previous.state),
                 RedriveDecision::Move { moved, replaced } => {
-                    let bytes = stored_record_bytes(&moved);
+                    let bytes = stored_record_bytes(
+                        &previous.body,
+                        moved.delivery.message_group_id.as_deref(),
+                    );
                     if index > 0 && moved_bytes.saturating_add(bytes) > QUEUE_CLAIM_WRITE_BYTES {
                         plan.over_budget = true;
                         break;
                     }
                     moved_bytes = moved_bytes.saturating_add(bytes);
-                    plan.removed.push(previous.state());
+                    plan.removed.push(previous.state);
                     if let Some(replaced) = replaced {
                         plan.removed.push(*replaced);
                     }
-                    plan.inserts.push(*moved);
+                    plan.inserts.push(QueueMessageRecord {
+                        state: *moved,
+                        body: previous.body,
+                    });
                     plan.moved += 1;
                 }
             }
@@ -157,28 +157,30 @@ impl ClaimPlan {
         &mut self,
         previous: QueueMessageRecord,
         entropy: uuid::Uuid,
-        next_visible: TimestampMillis,
+        lease: ClaimLease<'_>,
+        queue: &crate::QueueCatalogRecord,
     ) {
-        let receipt = ReceiptHandle::new(
-            next_visible.timestamp_millis(),
-            entropy,
-            &self.receipt_scope,
-        );
-        let previous_state = previous.state();
-        let mut claimed = previous;
-        claimed.message.receive_count = claimed.message.receive_count.saturating_add(1);
-        claimed.message.receipt_handle = Some(receipt.clone());
-        claimed.message.visibility_timestamp = Some(next_visible);
-        let claimed_state = claimed.state();
-        let dead_letter_source_arn = claimed.dead_letter_source_arn;
-        let mut response = MessageResponse::from_message(claimed.message, receipt);
-        if let (Some(arn), Some(attributes)) =
-            (dead_letter_source_arn, response.attributes.as_mut())
-        {
-            attributes.insert(DEAD_LETTER_SOURCE_ARN_ATTRIBUTE.to_owned(), arn);
-        }
-        self.messages.push(response);
-        self.leases.push((claimed_state, previous_state));
+        let previous_state = previous.state;
+        let mut state = previous_state.clone();
+        state
+            .delivery
+            .first_received_at
+            .get_or_insert(lease.received_at);
+        state.delivery.receive_count = state.delivery.receive_count.saturating_add(1);
+        state.delivery.visible_at = lease.next_visible;
+        let active = crate::QueueLease {
+            id: entropy,
+            received_at: lease.received_at,
+        };
+        state.delivery.lease = Some(active);
+        let receipt = active.receipt(state.message_id, queue.id, &queue.queue.queue_name);
+        self.messages.push(MessageResponse::from_message(
+            &state,
+            previous.body,
+            receipt,
+            lease.request,
+        ));
+        self.leases.push((state, previous_state));
     }
 
     /// Deletes, then lease writes, then dead-letter inserts, in the claim's
@@ -196,17 +198,23 @@ impl ClaimPlan {
 
 /// The fixed claim time and the lease end of one attempt.
 #[derive(Clone, Copy)]
-struct ClaimLease {
+struct ClaimLease<'a> {
+    request: &'a crate::ReceiveMessageRequest,
+    received_at: TimestampMillis,
     captured_at: TimestampMillis,
     next_visible: TimestampMillis,
 }
 
 /// The values of one receive that survive its retries.
 struct ReceiveInput {
-    queue_url: String,
+    request: ValidatedReceive,
+    backlogged: bool,
     limit: NonZeroU32,
     visibility_timeout: Option<DurationSeconds>,
     captured_at: TimestampMillis,
+    /// Read again inside each attempt: the wait for admission must not
+    /// shorten the client's lease.
+    clock: Arc<dyn Clock>,
     clock_skew_millis: i64,
     entropy: Vec<uuid::Uuid>,
     /// The queue wait default that the latest try observed, for an empty answer
@@ -224,43 +232,39 @@ struct ReceiveInput {
 /// conflict proves that nothing committed.
 pub(super) async fn receive_messages<P: QueuePort>(
     port: &P,
-    queue_url: &str,
-    max_messages: u32,
-    visibility_timeout: Option<DurationSeconds>,
+    request: ValidatedReceive,
+    backlogged: bool,
 ) -> QueueResult<ReceivedMessages> {
-    if !(1..=MAX_RECEIVE_MESSAGES).contains(&max_messages)
-        || visibility_timeout.is_some_and(|timeout| *timeout > MAX_VISIBILITY_TIMEOUT_SECONDS)
-    {
-        return Err(QueueError::validation(
-            QueueValidationKind::InvalidParameterValue,
-        ));
-    }
+    let max_messages = request.max_messages();
+    let visibility_timeout = request
+        .visibility_timeout
+        .map(|s| DurationSeconds::from(crate::validated_u32(s)));
     let limit = NonZeroU32::new(max_messages)
         .ok_or_else(|| StorageError::internal("validated queue receive limit is zero"))?;
     let captured_at = port.now();
     let clock_skew_millis = port.max_clock_skew_millis();
     let entropy = (0..max_messages)
-        .map(|_| storage_types::ambient::uuid_now_v7())
+        .map(|_| storage_types::ambient::uuid_v4())
         .collect::<Vec<_>>();
     let input = Arc::new(ReceiveInput {
-        queue_url: queue_url.to_owned(),
+        request,
+        backlogged,
         limit,
         visibility_timeout,
         captured_at,
+        clock: port.shared_clock(),
         clock_skew_millis,
         entropy,
         observed_wait: std::sync::atomic::AtomicU32::new(0),
     });
     let received = port
-        .run(
-            MESSAGE_CLAIM,
-            Arc::clone(&input),
-            |attempt, input, attempt_try| Box::pin(claim_in_attempt(attempt, input, attempt_try)),
-        )
+        .run(MESSAGE_CLAIM, Arc::clone(&input), |attempt, input, _| {
+            Box::pin(claim_in_attempt(attempt, input))
+        })
         .await;
     match received {
         Ok(Some(received)) => Ok(received),
-        Ok(None) => Err(queue_not_found(input.queue_url.clone())),
+        Ok(None) => Err(queue_not_found(input.request.queue_url.clone())),
         Err(error) if error.attempt_kind() == Some(AttemptKind::Conflict) => {
             storage_common::telemetry::record_provider_count("queue", "claim_contention_empty", 1);
             Ok(ReceivedMessages {
@@ -282,10 +286,11 @@ pub(super) async fn receive_messages<P: QueuePort>(
 async fn claim_in_attempt<A: QueueAttempt>(
     attempt: &mut A,
     input: &ReceiveInput,
-    attempt_try: AttemptTry,
 ) -> StorageResult<Option<ReceivedMessages>> {
     let Some(queue) = attempt
-        .read_queue_for_messages(crate::queue_catalog::queue_name_of(&input.queue_url))
+        .read_queue_for_messages(crate::queue_catalog::queue_name_of(
+            &input.request.queue_url,
+        ))
         .await?
     else {
         return Ok(None);
@@ -296,36 +301,44 @@ async fn claim_in_attempt<A: QueueAttempt>(
         defaults.wait_time_seconds,
         std::sync::atomic::Ordering::Relaxed,
     );
+    let received_at = input.clock.now().max(input.captured_at);
+    let retention_seconds = crate::queue_send::retention_seconds(&queue.queue)?;
     let request = QueueDueRequest {
+        queue_name: &queue.queue.queue_name,
+        backlogged: input.backlogged,
+        has_message_groups: queue.has_message_groups,
         incarnation: queue.incarnation,
+        retention: crate::QueueRetentionBounds {
+            expired_through: received_at - i64::from(*retention_seconds) * 1_000,
+            version: queue.retention_version,
+        },
         captured_at: input.captured_at,
         clock_skew_millis: input.clock_skew_millis,
         limit: input.limit,
         window: QUEUE_CLAIM_WINDOW,
-        head: QUEUE_DUE_HEAD,
-        first_attempt: attempt_try.is_first(),
         rotation: storage_types::ambient::random_u64() as u32,
         dead_letter_target: ClaimRedrive::target_name(policy.as_ref(), &queue.queue),
     };
     let QueueDueBatch {
         mut records,
+        expired,
         drained,
         next_due,
         dead_letter_target,
     } = attempt.read_due_messages(&request).await?;
     // A lock re-check can return rows out of order.
-    records.sort_by_key(|record| (record.visible_at(), record.message.message_id));
+    records.sort_by_key(|record| (record.state.delivery.visible_at, record.state.message_id));
     validate_due_records(&records, &request)?;
     let mut redrive = ClaimRedrive::observe(policy, &queue.queue, dead_letter_target)?;
     if let Some(redrive) = redrive.as_mut() {
-        redrive
-            .load_held(attempt, &records, input.captured_at)
-            .await?;
+        redrive.load_held(attempt, &records).await?;
     }
     let lease = ClaimLease {
+        request: &input.request,
+        received_at,
         captured_at: input.captured_at,
         next_visible: visibility_end(
-            attempt_try.started_at.max(input.captured_at),
+            received_at,
             input
                 .visibility_timeout
                 .unwrap_or(defaults.visibility_timeout),
@@ -335,10 +348,11 @@ async fn claim_in_attempt<A: QueueAttempt>(
     let next_visible = lease.next_visible;
     let plan = ClaimPlan::new(
         records,
+        expired,
         &input.entropy,
         lease,
         redrive.as_ref(),
-        queue.receipt_scope(),
+        &queue,
     );
     let over_budget = plan.over_budget;
     let (messages, moved) = plan.apply(attempt).await?;
@@ -348,7 +362,7 @@ async fn claim_in_attempt<A: QueueAttempt>(
         .filter(|_| moved > 0)
         .map(str::to_owned);
     if let Some(target) = moved_to.as_deref() {
-        attempt.stage_queue_wake(crate::QueueWakeSlot::of_queue(target))?;
+        attempt.stage_queue_wake(crate::WakeSlot::of_queue(target))?;
     }
     // The next due time includes this claim's own leases.
     // A zero visibility timeout makes the claimed messages due
@@ -427,7 +441,7 @@ async fn probe_in_attempt<A: QueueAttempt>(
         return Ok(None);
     };
     let head = attempt
-        .read_due_head(queue.incarnation, QUEUE_DUE_HEAD)
+        .read_due_head(queue.incarnation, queue.has_message_groups)
         .await?;
     Ok(Some(ReceiveProbe {
         wait_time_seconds: QueueReceiveDefaults::of(&queue.queue).wait_time_seconds,
@@ -445,8 +459,7 @@ fn due_in(captured_at: TimestampMillis, due: TimestampMillis) -> Duration {
 
 /// Stored bytes of the parts of a record that vary with the message (W7-0).
 /// Binary attribute values count as stored (base64), not decoded.
-pub(crate) fn stored_record_bytes(record: &QueueMessageRecord) -> usize {
-    let message = &record.message;
+pub(crate) fn stored_record_bytes(message: &crate::QueueMessageBody, group: Option<&str>) -> usize {
     let attributes = message.message_attributes.as_ref().map_or(0, |attributes| {
         attributes
             .iter()
@@ -461,7 +474,7 @@ pub(crate) fn stored_record_bytes(record: &QueueMessageRecord) -> usize {
     message.body.len()
         + attributes
         + message.trace_header.as_deref().map_or(0, str::len)
-        + record.checkpoint_data.as_deref().map_or(0, str::len)
+        + group.map_or(0, str::len)
 }
 
 fn validate_due_records(
@@ -476,11 +489,11 @@ fn validate_due_records(
     let incarnation: QueueIncarnation = request.incarnation;
     let mut previous = None;
     for record in due {
-        let cursor = (record.visible_at(), record.message.message_id);
-        if record.incarnation != incarnation
+        let cursor = (record.state.delivery.visible_at, record.state.message_id);
+        if record.state.incarnation != incarnation
             || !request.is_due(crate::QueueDueMark {
                 due_at: cursor.0,
-                leased: record.message.receipt_handle.is_some(),
+                leased: record.state.delivery.lease.is_some(),
             })
             || previous.is_some_and(|previous| cursor <= previous)
         {

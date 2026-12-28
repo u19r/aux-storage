@@ -7,20 +7,23 @@ use storage_types::{
     DYNAMODB_THROTTLING_MESSAGE, DYNAMODB_TRANSACTION_CANCELED_MESSAGE,
     DYNAMODB_TRANSACTION_CONFLICT_MESSAGE, StorageEnum, StorageError, context::WrappedError as _,
 };
-use utoipa::ToSchema;
 
-#[derive(Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct ErrorResponse {
     /// AWS-compatible JSON error field name. DynamoDB and SQS JSON protocol
     /// errors use `__type`. Machine-readable API error type.
-    #[schema(example = "ValidationException")]
+    #[cfg_attr(feature = "openapi", schema(example = "ValidationException"))]
     #[serde(rename = "__type")]
     pub error_type: String,
 
     /// AWS-compatible JSON error field name. DynamoDB and SQS JSON protocol
     /// errors use `message`. Human-readable error message.
-    #[schema(example = "One or more parameter values were invalid.")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(example = "One or more parameter values were invalid.")
+    )]
     #[serde(rename = "message", skip_serializing_if = "String::is_empty")]
     pub message: String,
     #[serde(
@@ -28,31 +31,38 @@ pub struct ErrorResponse {
         skip_serializing_if = "Option::is_none"
     )]
     /// DynamoDB transaction cancellation reasons.
-    #[schema(nullable = true)]
+    #[cfg_attr(feature = "openapi", schema(nullable = true))]
     pub cancellation_reasons: Option<Vec<DynamoDbCancellationReason>>,
     #[serde(rename = "Item", skip_serializing_if = "Option::is_none")]
     /// DynamoDB item returned by ReturnValuesOnConditionCheckFailure.
-    #[schema(nullable = true)]
+    #[cfg_attr(feature = "openapi", schema(nullable = true))]
     pub item: Option<AttributeMap>,
     #[serde(rename = "Message", skip_serializing_if = "Option::is_none")]
     /// DynamoDB transaction cancellation message field.
-    #[schema(nullable = true)]
+    #[cfg_attr(feature = "openapi", schema(nullable = true))]
     pub transaction_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Request correlation identifier echoed in the response body.
-    #[schema(nullable = true, example = "018f1f61-2a6f-7ac3-b9b6-7f65bb2d91fd")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = true, example = "018f1f61-2a6f-7ac3-b9b6-7f65bb2d91fd")
+    )]
     pub request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional documentation link for operator or developer remediation.
-    #[schema(nullable = true, example = "/docs/explanations/error-code-catalog")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(nullable = true, example = "/docs/explanations/error-code-catalog")
+    )]
     pub documentation_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Optional retry budget for rate-limited responses.
-    #[schema(nullable = true, example = 2)]
+    #[cfg_attr(feature = "openapi", schema(nullable = true, example = 2))]
     pub retry_after_seconds: Option<u64>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct DynamoDbCancellationReason {
     #[serde(rename = "Item", skip_serializing_if = "Option::is_none")]
@@ -78,36 +88,15 @@ pub struct HttpApiError {
 
 impl HttpApiError {
     pub fn validation_error(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "ValidationException".to_string(),
-            message: message.into(),
-            status_code: 400,
-            cancellation_reasons: None,
-            item: None,
-            response_headers: Vec::new(),
-        }
+        Self::dynamodb_error("ValidationException", message, 400)
     }
 
     pub fn internal_server_error(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "InternalServerError".to_string(),
-            message: message.into(),
-            status_code: 500,
-            cancellation_reasons: None,
-            item: None,
-            response_headers: Vec::new(),
-        }
+        Self::dynamodb_error("InternalServerError", message, 500)
     }
 
     pub fn throttled_error(error_type: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            error_type: error_type.into(),
-            message: message.into(),
-            status_code: 429,
-            cancellation_reasons: None,
-            item: None,
-            response_headers: Vec::new(),
-        }
+        Self::dynamodb_error(error_type, message, 429)
     }
 
     pub fn service_unavailable(retry_after_seconds: u64) -> Self {
@@ -120,25 +109,11 @@ impl HttpApiError {
     }
 
     pub fn unauthorized_error(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "UnrecognizedClientException".to_string(),
-            message: message.into(),
-            status_code: 401,
-            cancellation_reasons: None,
-            item: None,
-            response_headers: Vec::new(),
-        }
+        Self::dynamodb_error("UnrecognizedClientException", message, 401)
     }
 
     pub fn access_denied_error(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "AccessDeniedException".to_string(),
-            message: message.into(),
-            status_code: 403,
-            cancellation_reasons: None,
-            item: None,
-            response_headers: Vec::new(),
-        }
+        Self::dynamodb_error("AccessDeniedException", message, 403)
     }
 
     pub fn dynamodb_error(
@@ -184,14 +159,7 @@ impl HttpApiError {
         message: impl Into<String>,
         status_code: u16,
     ) -> Self {
-        Self {
-            error_type: error_type.into(),
-            message: message.into(),
-            status_code,
-            cancellation_reasons: None,
-            item: None,
-            response_headers: Vec::new(),
-        }
+        Self::dynamodb_error(error_type, message, status_code)
     }
 
     #[must_use]
@@ -210,6 +178,13 @@ impl HttpApiError {
         self
     }
 
+    fn retry_after_seconds(&self) -> Option<u64> {
+        self.response_headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+            .and_then(|(_, value)| value.parse::<u64>().ok())
+    }
+
     /// The JSON error body of this error with its cancellation reasons, item
     /// and `Retry-After` seconds; the transaction message stays empty.
     #[must_use]
@@ -222,11 +197,7 @@ impl HttpApiError {
             item: self.item.as_ref().map(|item| (**item).clone()),
             request_id: None,
             documentation_url: None,
-            retry_after_seconds: self
-                .response_headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-                .and_then(|(_, value)| value.parse::<u64>().ok()),
+            retry_after_seconds: self.retry_after_seconds(),
         }
     }
 }
@@ -254,6 +225,14 @@ impl From<StorageError> for HttpApiError {
             ) => Self::dynamodb_internal_error(),
             StorageEnum::Unsupported { message } => Self::internal_server_error(message.clone()),
 
+            StorageEnum::TableIndexInProgress => Self::dynamodb_protocol_error(
+                "ResourceInUseException",
+                storage_types::DYNAMODB_TABLE_INDEX_BUSY_MESSAGE,
+                400,
+            ),
+            StorageEnum::TableBeingCreated { .. } | StorageEnum::TableBeingDeleted { .. } => {
+                Self::dynamodb_protocol_error("ResourceInUseException", variant.to_string(), 400)
+            }
             StorageEnum::TableAlreadyExists { name } => Self::dynamodb_protocol_error(
                 "ResourceInUseException",
                 format!("Table already exists: {name}"),
@@ -267,7 +246,8 @@ impl From<StorageError> for HttpApiError {
                 dynamodb_validation_message(message),
                 400,
             ),
-            StorageEnum::RawValidation { message } => {
+            StorageEnum::RawValidation { message }
+            | StorageEnum::DeletionProtectionEnabled { message, .. } => {
                 Self::dynamodb_protocol_error("ValidationException", message.clone(), 400)
             }
             StorageEnum::HistoryExpired => Self::dynamodb_protocol_error(
@@ -275,14 +255,16 @@ impl From<StorageError> for HttpApiError {
                 "The public history cursor has expired",
                 400,
             ),
+            StorageEnum::ExpiredIterator => Self::dynamodb_protocol_error(
+                "ExpiredIteratorException",
+                "The provided iterator exceeds the maximum age allowed.",
+                400,
+            ),
             StorageEnum::TrimmedDataAccess => Self::dynamodb_protocol_error(
                 "TrimmedDataAccessException",
                 "The data you are trying to access has been trimmed.",
                 400,
             ),
-            StorageEnum::DeletionProtectionEnabled { message, .. } => {
-                Self::dynamodb_protocol_error("ValidationException", message.clone(), 400)
-            }
 
             StorageEnum::ServiceUnavailable {
                 retry_after_seconds,
@@ -405,16 +387,12 @@ impl From<StorageError> for HttpApiError {
             ),
             StorageEnum::Authentication { message } => Self::unauthorized_error(message.clone()),
             StorageEnum::AccessDenied { message } => Self::access_denied_error(message.clone()),
-            StorageEnum::AwsService { code, message } => Self {
-                error_type: code
-                    .clone()
+            StorageEnum::AwsService { code, message } => Self::dynamodb_error(
+                code.clone()
                     .unwrap_or_else(|| "AwsServiceException".to_string()),
-                message: message.clone(),
-                status_code: 500,
-                cancellation_reasons: None,
-                item: None,
-                response_headers: Vec::new(),
-            },
+                message.clone(),
+                500,
+            ),
         }
     }
 }
@@ -438,19 +416,8 @@ fn dynamodb_validation_message(message: &str) -> String {
                 value: "
             .to_string();
     }
-    if message.starts_with("The parameter cannot be converted to a numeric value: ") {
-        return format!("1 validation error detected: {message}");
-    }
-    if message.starts_with("1 validation error detected:")
-        || message.starts_with("One or more parameter values were invalid:")
-        || message == "The provided key element does not match the schema"
-        || message == "Item size has exceeded the maximum allowed size"
-        || message == "Item size to update has exceeded the maximum allowed size"
-    {
-        return message.to_string();
-    }
-
-    if message.starts_with("Invalid UpdateExpression:")
+    if message.starts_with("The parameter cannot be converted to a numeric value: ")
+        || message.starts_with("Invalid UpdateExpression:")
         || message.starts_with("Invalid ConditionExpression:")
         || message == "Attempting to store more than 38 significant digits in a Number"
         || message
@@ -479,11 +446,7 @@ impl From<HttpApiError> for (axum::http::StatusCode, axum::response::Json<ErrorR
             _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         };
 
-        let retry_after_seconds = error
-            .response_headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-            .and_then(|(_, value)| value.parse::<u64>().ok());
+        let retry_after_seconds = error.retry_after_seconds();
         let (message, transaction_message) = if error.cancellation_reasons.is_some() {
             (String::new(), Some(error.message))
         } else {

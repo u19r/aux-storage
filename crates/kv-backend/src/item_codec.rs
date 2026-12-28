@@ -73,10 +73,8 @@ pub(crate) fn encode_primary_item(
         .checked_add(provenance.len())
         .and_then(|bytes| bytes.checked_add(image.len()))
         .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    // One more byte for the value tag that the mutation lowerer appends.
+    let mut bytes = storage_types::try_vec_with_capacity(size.saturating_add(1))?;
     bytes.push(PRIMARY_ITEM_FORMAT);
     bytes.push(u8::from(effects.ttl_epoch().is_some()));
     bytes.extend_from_slice(&effects.ttl_epoch().unwrap_or_default().to_be_bytes());

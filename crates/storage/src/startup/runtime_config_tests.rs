@@ -51,8 +51,16 @@ fn given_file_settings_when_translated_then_each_reaches_its_option() {
     root.features.runtime.enable_background_workers = false;
     root.jobs.gsi_backfill_interval_ms = 1_234;
     root.features.storage_admission.maximum_concurrency = 16;
-    root.features.storage_deadlines.write_ms = 777;
-    root.features.storage_deadlines.commit_grace_ms = 1_500;
+    root.features.storage_deadlines = config::StorageDeadlinesConfig {
+        point_read_ms: 900,
+        range_read_ms: 901,
+        write_ms: 902,
+        transaction_ms: 903,
+        schema_change_ms: 904,
+        background_page_ms: 905,
+        long_poll_probe_ms: 906,
+        commit_grace_ms: 907,
+    };
 
     let options = RuntimeConfig::from_file(&root).unwrap().options;
 
@@ -70,17 +78,23 @@ fn given_file_settings_when_translated_then_each_reaches_its_option() {
         options.admission_config.minimum_concurrency,
         defaults.admission_config.minimum_concurrency
     );
-    assert_eq!(
-        options.attempt_deadlines.budget(DeadlineClass::Write),
-        Duration::from_millis(777)
-    );
-    assert_eq!(
-        options.attempt_deadlines.budget(DeadlineClass::PointRead),
-        defaults.attempt_deadlines.budget(DeadlineClass::PointRead)
-    );
+    for (class, milliseconds) in [
+        (DeadlineClass::PointRead, 900),
+        (DeadlineClass::RangeRead, 901),
+        (DeadlineClass::Write, 902),
+        (DeadlineClass::Transaction, 903),
+        (DeadlineClass::SchemaChange, 904),
+        (DeadlineClass::BackgroundPage, 905),
+        (DeadlineClass::LongPollProbe, 906),
+    ] {
+        assert_eq!(
+            options.attempt_deadlines.budget(class),
+            Duration::from_millis(milliseconds)
+        );
+    }
     assert_eq!(
         options.attempt_deadlines.commit_grace(),
-        Duration::from_millis(1_500)
+        Duration::from_millis(907)
     );
 }
 
@@ -252,4 +266,27 @@ async fn given_foundationdb_file_config_when_opened_then_the_manager_serves_its_
         })
         .await
         .unwrap();
+}
+
+#[test]
+fn given_a_default_named_connection_beside_another_default_when_translated_then_it_is_rejected() {
+    let mut root = config::RootConfig::default();
+    let backends = root.features.backends.clone();
+    root.features.storage_connections = Some(config::StorageConnectionsConfig {
+        default_connection: "primary".to_owned(),
+        connections: HashMap::from([
+            ("primary".to_owned(), backends.clone()),
+            ("default".to_owned(), backends),
+        ]),
+    });
+
+    let error = RuntimeConfig::from_file(&root)
+        .err()
+        .expect("reserved route id");
+
+    assert!(
+        error
+            .to_string()
+            .contains("connection id 'default' is reserved")
+    );
 }

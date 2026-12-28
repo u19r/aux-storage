@@ -10,16 +10,24 @@ impl<A: SqlAttempt, L: SqlLayout> TableHistoryIndexAttempt for SqlCatalogAttempt
         &mut self,
         reads: &[stream_provider::TableHistoryBoundaryRead],
     ) -> StorageResult<storage_types::Exact<Option<storage_types::SystemStreamPosition>>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
-            let statements = reads.iter().map(|read| super::sql_statements::read_table_history_boundary(catalog.engine, read)).collect();
-            let pages = catalog.attempt.query_batch_exact(statements, catalog.protection, crate::constants::STREAM_READ_BYTES).await?;
-            pages.try_zip_map(reads, |read, mut page| {
-                if page.more || page.rows.len() > 1 { return Err(StorageError::internal("Invalid SQL table boundary page")); }
-                page.rows.pop().map(|row| {
-                    let [crate::SqlValue::Blob(order), crate::SqlValue::Text(offset)]: [crate::SqlValue; 2] = row.into_values().try_into().map_err(|_| StorageError::internal("Invalid SQL table boundary width"))? else {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            let statements = reads
+                .iter()
+                .map(|read| {
+                    super::sql_statements::read_table_history_boundary(catalog.engine, read)
+                })
+                .collect();
+            let pages = catalog
+                .attempt
+                .query_batch_exact(
+                    statements,
+                    catalog.protection,
+                    crate::constants::STREAM_READ_BYTES,
+                )
+                .await?;
+            pages.try_zip_map(reads, |read, page| {
+                page.optional_row("Invalid SQL table boundary page")?.map(|row| {
+                    let [crate::SqlValue::Blob(order), crate::SqlValue::Text(offset)]: [crate::SqlValue; 2] = row.into_columns(|| StorageError::internal("Invalid SQL table boundary width"))? else {
                         return Err(StorageError::internal("Invalid SQL table boundary types"));
                     };
                     let position = storage_types::SystemStreamPosition::try_new(read.lane.shard_id().as_str(), read.lane.lineage_id().as_str(), offset).map_err(|_| StorageError::internal("Invalid SQL table boundary offset"))?;
@@ -29,18 +37,14 @@ impl<A: SqlAttempt, L: SqlLayout> TableHistoryIndexAttempt for SqlCatalogAttempt
                     Ok(position)
                 }).transpose()
             })
-        }.await;
-        operation.complete(result)
+        })
     }
 
     async fn load_table_history_observations(
         &mut self,
         reads: &[TableHistoryIndexRead],
     ) -> StorageResult<storage_types::Exact<stream_provider::TableHistoryObservationPage>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let statements = reads
                 .iter()
                 .map(|read| {
@@ -75,19 +79,14 @@ impl<A: SqlAttempt, L: SqlLayout> TableHistoryIndexAttempt for SqlCatalogAttempt
                     more,
                 })
             })
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 
     async fn load_table_history_rows(
         &mut self,
         reads: &[TableHistoryIndexRead],
     ) -> StorageResult<storage_types::Exact<TableHistoryIndexPage>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let statements = reads
                 .iter()
                 .map(|read| super::sql_statements::read_table_history_index(catalog.engine, read))
@@ -115,8 +114,6 @@ impl<A: SqlAttempt, L: SqlLayout> TableHistoryIndexAttempt for SqlCatalogAttempt
                     last_position,
                 })
             })
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 }

@@ -105,6 +105,18 @@ impl InstrumentedMaintenance {
 
 #[async_trait]
 impl MaintenanceOperations for InstrumentedMaintenance {
+    async fn advance_table_lifecycle(&self) -> StorageResult<bool> {
+        self.inner.advance_table_lifecycle().await
+    }
+
+    async fn advance_table_statistics(
+        &self,
+        cursor: storage_provider::table_statistics::StatisticsCursor,
+    ) -> storage_types::StorageResult<Option<storage_provider::table_statistics::StatisticsCursor>>
+    {
+        self.inner.advance_table_statistics(cursor).await
+    }
+
     async fn advance_expiration(
         &self,
         request: ExpirationRequest,

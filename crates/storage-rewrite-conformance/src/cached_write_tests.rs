@@ -520,7 +520,8 @@ async fn given_receipt_hit_when_table_is_recreated_then_receipt_keeps_priority()
     store
         .operations
         .transact_write_items(
-            storage_types::TransactWriteItemsRequest::try_from(request.clone()).unwrap(),
+            serde_json::from_value::<storage_types::TransactWriteItemsRequest>(request.clone())
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -536,7 +537,9 @@ async fn given_receipt_hit_when_table_is_recreated_then_receipt_keeps_priority()
     probe.reset(0);
     store
         .operations
-        .transact_write_items(storage_types::TransactWriteItemsRequest::try_from(request).unwrap())
+        .transact_write_items(
+            serde_json::from_value::<storage_types::TransactWriteItemsRequest>(request).unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(probe.before.load(Ordering::SeqCst), no_mutation_attempts());
@@ -892,7 +895,8 @@ async fn given_receipt_mismatch_when_table_recreated_then_mismatch_precedes_tabl
     store
         .operations
         .transact_write_items(
-            storage_types::TransactWriteItemsRequest::try_from(request.clone()).unwrap(),
+            serde_json::from_value::<storage_types::TransactWriteItemsRequest>(request.clone())
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -921,7 +925,9 @@ async fn given_receipt_mismatch_when_table_recreated_then_mismatch_precedes_tabl
     probe.reset(0);
     let error = store
         .operations
-        .transact_write_items(storage_types::TransactWriteItemsRequest::try_from(mismatch).unwrap())
+        .transact_write_items(
+            serde_json::from_value::<storage_types::TransactWriteItemsRequest>(mismatch).unwrap(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -985,7 +991,7 @@ async fn given_later_transaction_condition_rejection_when_settled_then_ordinals_
     #[cfg(feature = "foundationdb")]
     probe.mutations.store(0, Ordering::SeqCst);
     probe.reset(0);
-    let error = store.operations.transact_write_items(storage_types::TransactWriteItemsRequest::try_from(json!({
+    let error = store.operations.transact_write_items(serde_json::from_value::<storage_types::TransactWriteItemsRequest>(json!({
         "TransactItems": [
             {"Put": {"TableName": table, "Item": {"pk": {"S": "one"}, "status": {"S": "after"}}}},
             {"Delete": {"TableName": table, "Key": {"pk": {"S": "two"}}, "ConditionExpression": "attribute_not_exists(pk)", "ReturnValuesOnConditionCheckFailure": "ALL_OLD"}}
@@ -1651,7 +1657,7 @@ async fn given_new_receipts_when_receipt_sweep_page_commits_then_sweep_has_no_co
     let table = unique_table_name();
     store.create_hash_table(table.clone()).await;
     let transact = |token: &str, key: &str| {
-        storage_types::TransactWriteItemsRequest::try_from(json!({
+        serde_json::from_value::<storage_types::TransactWriteItemsRequest>(json!({
         "ClientRequestToken": token, "TransactItems": [{"Put": {"TableName": table, "Item": {"pk": {"S": key}}}}]
     })).unwrap()
     };

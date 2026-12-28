@@ -6,15 +6,24 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    sync::Notify,
+};
+
+struct WithheldCommand {
+    query: &'static [u8],
+    armed: AtomicBool,
+    forwarded: AtomicUsize,
+    completed: Notify,
+}
 
 /// One owned connection. Arm only after healthy schema and seed commits finish.
 pub struct ReplyLossForwarder {
     pub port: u16,
-    pub commands: Arc<AtomicUsize>,
+    command: Arc<WithheldCommand>,
     peer: tokio::task::JoinHandle<()>,
     stop: tokio::sync::oneshot::Sender<()>,
-    armed: Arc<AtomicBool>,
 }
 
 impl ReplyLossForwarder {
@@ -27,11 +36,14 @@ impl ReplyLossForwarder {
         let upstream_port = upstream.get_ports().first().copied().unwrap_or(5432);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let armed = Arc::new(AtomicBool::new(false));
-        let commands = Arc::new(AtomicUsize::new(0));
+        let command = Arc::new(WithheldCommand {
+            query: command,
+            armed: AtomicBool::new(false),
+            forwarded: AtomicUsize::new(0),
+            completed: Notify::new(),
+        });
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
-        let is_armed = armed.clone();
-        let observed = commands.clone();
+        let selected = command.clone();
         let peer = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
@@ -39,10 +51,9 @@ impl ReplyLossForwarder {
                     _ = &mut stopped => break,
                     accepted = listener.accept() => {
                         let (client, _) = accepted.unwrap();
-                        let host = hostname.clone();
-                        let armed = is_armed.clone();
-                        let count = observed.clone();
-                        connections.spawn(forward_connection(client, host, upstream_port, command, armed, count));
+                        connections.spawn(forward_connection(
+                            client, hostname.clone(), upstream_port, selected.clone(),
+                        ));
                     }
                 }
             }
@@ -52,19 +63,33 @@ impl ReplyLossForwarder {
         });
         Self {
             port,
-            commands,
+            command,
             peer,
-            armed,
             stop,
         }
     }
 
     pub fn arm(&self) {
-        self.armed.store(true, Ordering::Release);
+        self.command.armed.store(true, Ordering::Release);
     }
     pub fn disarm(&self) {
-        self.armed.store(false, Ordering::Release);
+        self.command.armed.store(false, Ordering::Release);
     }
+
+    pub fn forwarded_count(&self) -> usize {
+        self.command.forwarded.load(Ordering::Acquire)
+    }
+
+    /// The server completed the command, but its client never saw the answer.
+    pub async fn wait_for_lost_reply(&self) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.command.completed.notified(),
+        )
+        .await
+        .expect("PostgreSQL sent CommandComplete for the withheld reply");
+    }
+
     pub async fn close(self) {
         let _ = self.stop.send(());
         self.peer.await.unwrap();
@@ -75,9 +100,7 @@ async fn forward_connection(
     mut client: tokio::net::TcpStream,
     hostname: String,
     upstream_port: u16,
-    command: &'static [u8],
-    is_armed: Arc<AtomicBool>,
-    observed: Arc<AtomicUsize>,
+    command: Arc<WithheldCommand>,
 ) {
     let mut server = tokio::net::TcpStream::connect((hostname.as_str(), upstream_port))
         .await
@@ -99,9 +122,10 @@ async fn forward_connection(
             if client_read.read_exact(&mut payload).await.is_err() {
                 break;
             }
-            if is_armed.load(Ordering::Acquire) && tag == b'Q' && payload == command {
+            let selected =
+                command.armed.load(Ordering::Acquire) && tag == b'Q' && payload == command.query;
+            if selected {
                 suppress.store(true, Ordering::Release);
-                observed.fetch_add(1, Ordering::Release);
             }
             if server_write.write_u8(tag).await.is_err() {
                 break;
@@ -111,6 +135,9 @@ async fn forward_connection(
             }
             if server_write.write_all(&payload).await.is_err() {
                 break;
+            }
+            if selected {
+                command.forwarded.fetch_add(1, Ordering::Release);
             }
         }
     };
@@ -124,6 +151,9 @@ async fn forward_connection(
                 break;
             }
             if suppress.load(Ordering::Acquire) {
+                if tag == b'C' && payload == command.query {
+                    command.completed.notify_one();
+                }
                 continue;
             }
             if client_write.write_u8(tag).await.is_err() {

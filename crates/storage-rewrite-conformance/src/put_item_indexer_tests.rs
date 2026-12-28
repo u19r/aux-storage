@@ -18,7 +18,7 @@ async fn given_lookup_attributes_when_put_and_get_run_then_saved_wire_order_is_r
         let mut create = super::test_support::hash_table_request(table.clone());
         create.max_indexers = storage_types::MaxIndexers::try_new(2)?;
         store.operations.create_table(create).await?;
-        let bytes = br#"{"pk":{"S":"one"},"sk":{"S":"sort"},"gsi1pk":{"S":"group"},"gsi1sk":{"S":"rank"},"e_at":{"N":"4102444800"},"z_first":{"S":"first"},"a_second":{"S":"second"},"payload":{"S":"value"}}"#;
+        let bytes = br#"{"pk":{"S":"one"},"sk":{"S":"sort"},"g1p":{"S":"group"},"g1s":{"S":"rank"},"e_at":{"N":"4102444800"},"z_first":{"S":"first"},"a_second":{"S":"second"},"payload":{"S":"value"}}"#;
         let mut put = PutItemRequest::new(table.clone(), storage_types::WireItem::dynamo_json(bytes.to_vec()));
         put.indexers = Some(vec!["z_first".to_owned(), "a_second".to_owned()]);
         store.operations.put_item(put).await?;
@@ -29,7 +29,7 @@ async fn given_lookup_attributes_when_put_and_get_run_then_saved_wire_order_is_r
             .ok_or_else(|| anyhow::anyhow!("saved item missing"))?;
         let attributes = storage_types::AttributeMap::from_dynamo_json(&item.dynamo_json_bytes()?)?;
         anyhow::ensure!(attributes.keys().collect::<Vec<_>>() ==
-            ["pk", "sk", "gsi1pk", "gsi1sk", "e_at", "z_first", "a_second", "payload"],
+            ["pk", "sk", "g1p", "g1s", "e_at", "z_first", "a_second", "payload"],
             "saved lookup order changed");
         anyhow::ensure!(item.dynamo_json_bytes()?.as_ref() == bytes, "saved values changed");
         Ok(())

@@ -57,11 +57,12 @@ pub(super) async fn load_records<A: SqlAttempt>(
     limits: InfrastructureLimits,
 ) -> StorageResult<Vec<Option<DurableRecord>>> {
     let mut used_bytes = limits.validate_keys(keys)?;
-    let mut records = Vec::new();
-    records
-        .try_reserve_exact(keys.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-    for chunk in keys.chunks(INFRASTRUCTURE_POINT_LOAD_KEYS) {
+    let mut records = storage_types::try_vec_with_capacity(keys.len())?;
+    records.resize_with(keys.len(), || None);
+    for (chunk, records) in keys
+        .chunks(INFRASTRUCTURE_POINT_LOAD_KEYS)
+        .zip(records.chunks_mut(INFRASTRUCTURE_POINT_LOAD_KEYS))
+    {
         // SQL rows include current keys; their logical bytes are already
         // reserved.
         let chunk_bytes = limits.validate_keys(chunk)?;
@@ -70,7 +71,7 @@ pub(super) async fn load_records<A: SqlAttempt>(
                 .unwrap_or(NonZeroUsize::MIN);
         let statement = sql_statements::load_batch(catalog.engine.engine(), chunk, limits)?;
         let page = catalog.attempt.query(statement, protection, budget).await?;
-        records.extend(decode_load_page(page, chunk, limits, &mut used_bytes)?);
+        decode_load_page(page, chunk, records, limits, &mut used_bytes)?;
     }
     Ok(records)
 }
@@ -78,37 +79,32 @@ pub(super) async fn load_records<A: SqlAttempt>(
 fn decode_load_page(
     page: SqlQueryPage,
     keys: &[DurableRecordKey],
+    records: &mut [Option<DurableRecord>],
     limits: InfrastructureLimits,
     used_bytes: &mut usize,
-) -> StorageResult<Vec<Option<DurableRecord>>> {
+) -> StorageResult<()> {
     if page.more {
         return Err(InfrastructureResultKind::InvalidBound {
             context: InfrastructureContext::Bounds,
         }
         .into());
     }
-    let mut records = Vec::new();
-    records
-        .try_reserve_exact(keys.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-    records.resize_with(keys.len(), || None);
     for row in page.rows {
         let record = codec::decode_record(row)?;
         limits.validate_record(&record)?;
         let bytes = record.bytes.len();
-        let count = try_place_value(keys, &mut records, |key, record| key == &record.key, record)
+        let count = try_place_value(keys, records, |key, record| key == &record.key, record)
             .map_err(|error| match error.as_ref() {
-            storage_types::StorageEnum::Attempt(storage_types::AttemptFailure::Capacity {
-                kind: storage_types::CapacityKind::NativeLimit,
-                ..
-            }) => error,
-            _ => invalid_result(),
-        })?;
+                storage_types::StorageEnum::Attempt(storage_types::AttemptFailure::Capacity {
+                    kind: storage_types::CapacityKind::NativeLimit,
+                    ..
+                }) => error,
+                _ => invalid_result(),
+            })?;
         let bytes = bytes.checked_mul(count).ok_or_else(invalid_result)?;
         *used_bytes = used_bytes.checked_add(bytes).ok_or_else(invalid_result)?;
     }
-    limits.check_batch(keys.len(), *used_bytes)?;
-    Ok(records)
+    limits.check_batch(keys.len(), *used_bytes)
 }
 
 pub(super) async fn scan_records<A: SqlAttempt>(
@@ -133,18 +129,10 @@ pub(super) async fn scan_records<A: SqlAttempt>(
         .attempt
         .query(statement, request.protection, budget)
         .await?;
-    decode_page(page, limits, &request)
-}
-
-fn decode_page(
-    page: SqlQueryPage,
-    limits: InfrastructureLimits,
-    request: &RecordPageRequest,
-) -> StorageResult<RecordPage> {
     RecordPage::try_new(
         page.rows.into_iter().map(codec::decode_record),
         page.more,
         limits,
-        request,
+        &request,
     )
 }

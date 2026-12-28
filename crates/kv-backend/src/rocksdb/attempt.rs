@@ -21,6 +21,7 @@ pub(super) enum Command {
     FirstKeyInRange {
         begin: Vec<u8>,
         end: Vec<u8>,
+        reverse: bool,
         protection: ReadProtection,
         answer: oneshot::Sender<StorageResult<Option<Vec<u8>>>>,
     },
@@ -35,6 +36,11 @@ pub(super) enum Command {
         ranges: Vec<KvRange>,
         protection: ReadProtection,
         answer: oneshot::Sender<StorageResult<Vec<KvRangePage>>>,
+        probe: Option<Arc<dyn crate::KvFaultProbe>>,
+    },
+    ReadWave {
+        requests: Vec<crate::native_read::ReadRequest>,
+        answer: oneshot::Sender<StorageResult<Vec<crate::NativeReadResult>>>,
         probe: Option<Arc<dyn crate::KvFaultProbe>>,
     },
     ApplyBatch {
@@ -272,8 +278,7 @@ impl KvAttempt for RocksDbAttempt {
         &mut self,
     ) -> StorageResult<Option<storage_types::CatalogVersion>> {
         let settlement = Arc::clone(&self.settlement);
-        let call = settlement.begin_call()?;
-        let result = async {
+        storage_types::with_native_call!(settlement, async {
             if self.catalog.changed {
                 return Ok(None);
             }
@@ -286,17 +291,15 @@ impl KvAttempt for RocksDbAttempt {
                 .map(storage_types::CatalogVersion::RocksDb);
             self.catalog.observation = Some(observation);
             Ok(observation)
-        }
-        .await;
-        call.complete(result)
+        })
     }
 
     async fn native_record_catalog_change(&mut self) -> StorageResult<()> {
         let settlement = Arc::clone(&self.settlement);
-        let call = settlement.begin_call()?;
-        let result = async {
+        storage_types::with_native_call!(settlement, async {
             self.mode.require_write()?;
-            // A private original-counter read remains legal after invalidation.
+            // A private original-counter read remains legal after
+            // invalidation.
             let observation = self.catalog.observation;
             self.catalog.record_change();
             if self.catalog.publication_staged {
@@ -316,14 +319,11 @@ impl KvAttempt for RocksDbAttempt {
             }])?;
             self.catalog.publication_staged = true;
             Ok(())
-        }
-        .await;
-        call.complete(result)
+        })
     }
 
     async fn native_snapshot_sequence(&self) -> StorageResult<Option<u64>> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
+        storage_types::with_native_call!(self.settlement, async {
             self.snapshot_sequence
                 .get_or_try_init(|| async {
                     let _request = self.begin_native_request();
@@ -337,19 +337,17 @@ impl KvAttempt for RocksDbAttempt {
                 })
                 .await
                 .map(|sequence| Some(*sequence))
-        }
-        .await;
-        call.complete(result)
+        })
     }
 
     async fn native_first_key_in_range(
         &self,
         begin: &[u8],
         end: &[u8],
+        reverse: bool,
         protection: ReadProtection,
     ) -> StorageResult<Option<Vec<u8>>> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
+        storage_types::with_native_call!(self.settlement, async {
             self.settlement.charge_data(
                 begin
                     .len()
@@ -377,6 +375,7 @@ impl KvAttempt for RocksDbAttempt {
                 .send(Command::FirstKeyInRange {
                     begin,
                     end,
+                    reverse,
                     protection,
                     answer,
                 })
@@ -386,9 +385,7 @@ impl KvAttempt for RocksDbAttempt {
                 .map_err(|_| StorageError::internal("RocksDB range was not answered"))?;
             crate::fault_injection::KvWaveScope::finish(wave, 0);
             key
-        }
-        .await;
-        call.complete(result)
+        })
     }
 
     fn backend_engine(&self) -> storage_common::diagnostics::NativeEngine {
@@ -403,55 +400,87 @@ impl KvAttempt for RocksDbAttempt {
         usize::MAX
     }
 
-    async fn native_get_batch(
-        &self,
-        keys: &[Vec<u8>],
-        protection: ReadProtection,
-        allowance: crate::KvValueAllowance,
-    ) -> StorageResult<Vec<Option<Vec<u8>>>> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            crate::work_admission::NativeReadWork::from(&*self.settlement).charge_keys(keys)?;
-            // Plain reads: the optimistic commit validates written keys only.
-            crate::fault_injection::observe_reads(
-                self.fault_probe.as_deref(),
-                crate::KvAccessKind::Read,
-                keys.iter().map(Vec::as_slice),
-                false,
-            );
-            let keys = crate::backend::copy_native_keys(keys)?;
+    async fn native_read_wave(
+        &mut self,
+        requests: &[crate::NativeRead],
+    ) -> StorageResult<Vec<crate::NativeReadResult>> {
+        storage_types::with_native_call!(self.settlement, async {
+            if requests.is_empty() {
+                return Ok(Vec::new());
+            }
+            let requests =
+                crate::native_read::prepare_reads(requests, self.mode, &self.settlement)?;
             let wave = crate::fault_injection::KvWaveScope::start(
                 self.fault_probe.as_deref(),
-                crate::KvWaveKind::GetBatch,
-                keys.len(),
+                crate::KvWaveKind::ReadWave,
+                requests.len(),
             )
             .await?;
             self.flush_pending().await?;
             let _request = self.begin_native_request();
             let (answer, reply) = oneshot::channel();
             self.sender
-                .send(Command::GetBatch {
-                    keys,
-                    protection,
-                    allowance,
-                    probe: self.fault_probe.clone(),
+                .send(Command::ReadWave {
+                    requests,
                     answer,
+                    probe: self.fault_probe.clone(),
                 })
                 .map_err(|_| StorageError::internal("RocksDB read worker stopped"))?;
-            let values = reply
+            let results = reply
                 .await
-                .map_err(|_| StorageError::internal("RocksDB read was not answered"))??;
+                .map_err(|_| StorageError::internal("RocksDB read wave was not answered"))??;
             crate::fault_injection::KvWaveScope::finish(wave, 0);
-            crate::fault_injection::observe_keys_read(self.fault_probe.as_deref(), &values);
-            Ok(values)
-        }
-        .await;
-        let result = result.and_then(|values| {
+            Ok(results)
+        })
+    }
+
+    async fn native_get_batch(
+        &self,
+        keys: &[Vec<u8>],
+        protection: ReadProtection,
+        allowance: crate::KvValueAllowance,
+    ) -> StorageResult<Vec<Option<Vec<u8>>>> {
+        storage_types::with_native_call!(self.settlement, async {
+            let values = {
+                crate::work_admission::NativeReadWork::from(&*self.settlement).charge_keys(keys)?;
+                // Plain reads: the optimistic commit validates written keys
+                // only.
+                crate::fault_injection::observe_reads(
+                    self.fault_probe.as_deref(),
+                    crate::KvAccessKind::Read,
+                    keys.iter().map(Vec::as_slice),
+                    false,
+                );
+                let keys = crate::backend::copy_native_keys(keys)?;
+                let wave = crate::fault_injection::KvWaveScope::start(
+                    self.fault_probe.as_deref(),
+                    crate::KvWaveKind::GetBatch,
+                    keys.len(),
+                )
+                .await?;
+                self.flush_pending().await?;
+                let _request = self.begin_native_request();
+                let (answer, reply) = oneshot::channel();
+                self.sender
+                    .send(Command::GetBatch {
+                        keys,
+                        protection,
+                        allowance,
+                        probe: self.fault_probe.clone(),
+                        answer,
+                    })
+                    .map_err(|_| StorageError::internal("RocksDB read worker stopped"))?;
+                let values = reply
+                    .await
+                    .map_err(|_| StorageError::internal("RocksDB read was not answered"))??;
+                crate::fault_injection::KvWaveScope::finish(wave, 0);
+                crate::fault_injection::observe_keys_read(self.fault_probe.as_deref(), &values);
+                values
+            };
             crate::work_admission::NativeReadWork::from(&*self.settlement)
                 .charge_values(&values)?;
             Ok(values)
-        });
-        call.complete(result)
+        })
     }
 
     async fn native_scan(
@@ -459,20 +488,14 @@ impl KvAttempt for RocksDbAttempt {
         range: KvRange,
         protection: ReadProtection,
     ) -> StorageResult<KvRangePage> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            let mut ranges = Vec::new();
-            ranges
-                .try_reserve_exact(1)
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        storage_types::with_native_call!(self.settlement, async {
+            let mut ranges = storage_types::try_vec_with_capacity(1)?;
             ranges.push(range);
             let mut pages = self.native_scan_batch(ranges, protection).await?;
             pages
                 .pop()
                 .ok_or_else(|| StorageError::internal("RocksDB range page is missing"))
-        }
-        .await;
-        call.complete(result)
+        })
     }
 
     async fn native_scan_batch(
@@ -480,58 +503,58 @@ impl KvAttempt for RocksDbAttempt {
         ranges: Vec<KvRange>,
         protection: ReadProtection,
     ) -> StorageResult<Vec<KvRangePage>> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            for range in &ranges {
-                range.charge_work(&self.settlement)?;
-            }
-            crate::fault_injection::observe_reads(
-                self.fault_probe.as_deref(),
-                crate::KvAccessKind::ReadRange,
-                ranges.iter().map(|range| range.begin.as_slice()),
-                false,
-            );
-            let wave = crate::fault_injection::KvWaveScope::start(
-                self.fault_probe.as_deref(),
-                crate::KvWaveKind::Scan,
-                ranges.len(),
-            )
-            .await?;
-            self.flush_pending().await?;
-            let _request = self.begin_native_request();
-            let (answer, reply) = oneshot::channel();
-            self.sender
-                .send(Command::ScanBatch {
-                    ranges,
-                    protection,
-                    probe: self.fault_probe.clone(),
-                    answer,
-                })
-                .map_err(|_| StorageError::internal("RocksDB range worker stopped"))?;
-            let pages = reply
-                .await
-                .map_err(|_| StorageError::internal("RocksDB range was not answered"))??;
-            crate::fault_injection::KvWaveScope::finish(wave, 0);
-            crate::fault_injection::observe_ranges_read(self.fault_probe.as_deref(), &pages);
-            Ok(pages)
-        }
-        .await;
-        let result = result.and_then(|pages| {
+        storage_types::with_native_call!(self.settlement, async {
+            let pages = {
+                for range in &ranges {
+                    range.charge_work(&self.settlement)?;
+                }
+                crate::fault_injection::observe_reads(
+                    self.fault_probe.as_deref(),
+                    crate::KvAccessKind::ReadRange,
+                    ranges.iter().map(|range| range.begin.as_slice()),
+                    false,
+                );
+                let wave = crate::fault_injection::KvWaveScope::start(
+                    self.fault_probe.as_deref(),
+                    crate::KvWaveKind::Scan,
+                    ranges.len(),
+                )
+                .await?;
+                self.flush_pending().await?;
+                let _request = self.begin_native_request();
+                let (answer, reply) = oneshot::channel();
+                self.sender
+                    .send(Command::ScanBatch {
+                        ranges,
+                        protection,
+                        probe: self.fault_probe.clone(),
+                        answer,
+                    })
+                    .map_err(|_| StorageError::internal("RocksDB range worker stopped"))?;
+                let pages = reply
+                    .await
+                    .map_err(|_| StorageError::internal("RocksDB range was not answered"))??;
+                crate::fault_injection::KvWaveScope::finish(wave, 0);
+                crate::fault_injection::observe_ranges_read(self.fault_probe.as_deref(), &pages);
+                pages
+            };
             crate::work_admission::NativeReadWork::from(&*self.settlement).charge_pages(&pages)?;
             Ok(pages)
-        });
-        call.complete(result)
+        })
     }
 
-    fn native_stage(&mut self, changes: Vec<KvMutation>) -> StorageResult<()> {
+    fn native_stage_with_conflicts(
+        &mut self,
+        changes: Vec<KvMutation>,
+        _conflicts: crate::KvWriteConflicts,
+    ) -> StorageResult<()> {
         if !changes.is_empty()
             && self.durable_write.is_none()
             && let Some(durability) = &self.durability
         {
             self.durable_write = Some(durability.begin_write());
         }
-        let call = self.settlement.begin_call()?;
-        let result = (|| {
+        storage_types::with_native_call!(self.settlement, sync {
             self.settlement.charge_calls(changes.len())?;
             for change in &changes {
                 change.charge_work(&self.settlement)?;
@@ -553,19 +576,43 @@ impl KvAttempt for RocksDbAttempt {
                 .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
             pending.extend(changes);
             Ok(())
-        })();
-        call.complete(result)
+        })
+    }
+
+    fn native_stage_versionstamped_value(
+        &mut self,
+        key: Vec<u8>,
+        mut value: Vec<u8>,
+        stamp_offset: u32,
+    ) -> StorageResult<()> {
+        let stamp = self.execution_stamp()?;
+        let offset = stamp_offset as usize;
+        let target = value
+            .get_mut(offset..offset.saturating_add(10))
+            .ok_or_else(|| StorageError::internal("invalid versionstamp value offset"))?;
+        target.copy_from_slice(&stamp);
+        self.native_stage(vec![KvMutation::PutUnchunked { key, value }])
     }
 
     fn native_stage_versionstamped(
         &mut self,
-        _changes: Vec<KvVersionstampedMutation>,
+        changes: Vec<KvVersionstampedMutation>,
     ) -> StorageResult<()> {
-        let call = self.settlement.begin_call()?;
-        let result = Err(StorageError::unsupported(
-            "RocksDB has no native versionstamped keys",
-        ));
-        call.complete(result)
+        let stamp = self.execution_stamp()?;
+        let changes = changes
+            .into_iter()
+            .map(|change| {
+                let mut key = change.prefix;
+                key.extend_from_slice(&stamp);
+                key.extend_from_slice(&change.user_bytes);
+                key.extend_from_slice(&change.suffix);
+                KvMutation::PutUnchunked {
+                    key,
+                    value: change.value,
+                }
+            })
+            .collect();
+        self.native_stage(changes)
     }
 }
 
@@ -580,7 +627,7 @@ fn observe_writes(probe: &dyn crate::KvFaultProbe, changes: &[KvMutation]) {
                 (crate::KvAccessKind::Clear, key)
             }
             KvMutation::DeleteRange { begin, .. }
-            | KvMutation::ClearUnchunkedRange { begin, .. } => {
+            | KvMutation::ClearPhysicalRange { begin, .. } => {
                 (crate::KvAccessKind::ClearRange, begin)
             }
         };
@@ -590,5 +637,21 @@ fn observe_writes(probe: &dyn crate::KvFaultProbe, changes: &[KvMutation]) {
             native_bytes: 0,
             conflict: true,
         });
+    }
+}
+
+impl RocksDbAttempt {
+    pub(super) fn execution_stamp(&self) -> StorageResult<[u8; 10]> {
+        self.settlement.require_open()?;
+        let sequence = self
+            .snapshot_sequence
+            .get()
+            .ok_or_else(|| StorageError::internal("versionstamp requires snapshot sequence"))?;
+        let sequence = sequence
+            .checked_add(1)
+            .ok_or_else(|| StorageError::internal("RocksDB sequence exhausted"))?;
+        let mut stamp = [0; 10];
+        stamp[..8].copy_from_slice(&sequence.to_be_bytes());
+        Ok(stamp)
     }
 }

@@ -60,6 +60,13 @@ impl SqlRow {
         self.values
     }
 
+    pub(crate) fn into_columns<const N: usize, E>(
+        self,
+        invalid_width: impl FnOnce() -> E,
+    ) -> Result<[SqlValue; N], E> {
+        self.values.try_into().map_err(|_| invalid_width())
+    }
+
     fn byte_len(&self) -> StorageResult<usize> {
         self.values.iter().try_fold(0usize, |total, value| {
             total
@@ -89,6 +96,17 @@ impl SqlQueryPage {
         }
     }
 
+    /// Consume a point result that may contain no row.
+    pub(crate) fn optional_row(
+        mut self,
+        multiple_rows: &'static str,
+    ) -> StorageResult<Option<SqlRow>> {
+        if self.more || self.rows.len() > 1 {
+            return Err(StorageError::internal(multiple_rows));
+        }
+        Ok(self.rows.pop())
+    }
+
     #[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
     pub(crate) fn charge_work(
         &self,
@@ -103,6 +121,16 @@ impl SqlQueryPage {
                 .ok_or(storage_types::AttemptFailure::CAPACITY)
         })?;
         settlement.charge_data(bytes)
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
+    pub(crate) fn charge_batch_work(
+        pages: &[Self],
+        settlement: &storage_types::NativeAttemptSettlement,
+    ) -> StorageResult<()> {
+        pages
+            .iter()
+            .try_for_each(|page| page.charge_work(settlement))
     }
 
     /// The first row may exceed the budget, guaranteeing forward progress.
@@ -120,11 +148,12 @@ impl SqlQueryPage {
     }
 
     #[cfg(any(feature = "sqlite", feature = "postgres"))]
-    pub(crate) fn push_view(
+    pub(crate) fn push_view<'native>(
         &mut self,
-        row: Vec<crate::row_view::SqlValueRef<'_>>,
+        row: impl AsRef<[crate::row_view::SqlValueRef<'native>]>,
         max_bytes: NonZeroUsize,
     ) -> StorageResult<bool> {
+        let row = row.as_ref();
         let bytes = row.iter().try_fold(0usize, |total, value| {
             total
                 .checked_add(value.byte_len())

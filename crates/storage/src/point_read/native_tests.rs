@@ -51,14 +51,20 @@ async fn given_native_foundationdb_tables_when_point_source_reads_then_isolated_
     let mut config = remote_config(crate::provider::StorageBackend::FoundationDb);
     config.foundationdb = Some(crate::provider::FoundationDbSettings {
         cluster_file: Some(std::env::var("TEST_FDB_CLUSTER_FILE").expect("owned FDB cluster")),
-        subspace_prefix: Some(format!("tests/point-source/{}/", unique_suffix())),
+        subspace_prefix: Some(format!(
+            "tests/point-source/{}/",
+            uuid::Uuid::new_v4().simple()
+        )),
         cache_read_version_ms: 0,
         ..Default::default()
     });
     verify_point_reads(open_database(config).await).await;
 }
 
-#[cfg(any(feature = "postgres", feature = "foundationdb"))]
+#[cfg(any(
+    feature = "foundationdb",
+    all(feature = "postgres", feature = "test-support")
+))]
 fn remote_config(backend_type: crate::provider::StorageBackend) -> crate::provider::StorageConfig {
     crate::provider::StorageConfig {
         initial_stream_lineages: None,
@@ -74,7 +80,10 @@ fn remote_config(backend_type: crate::provider::StorageBackend) -> crate::provid
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "foundationdb"))]
+#[cfg(any(
+    feature = "foundationdb",
+    all(feature = "postgres", feature = "test-support")
+))]
 async fn open_database(config: crate::provider::StorageConfig) -> DatabaseManager {
     DatabaseManager::new_with_config_and_runtime_options(
         config,
@@ -84,13 +93,6 @@ async fn open_database(config: crate::provider::StorageConfig) -> DatabaseManage
     )
     .await
     .expect("native database")
-}
-
-fn unique_suffix() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock")
-        .as_nanos()
 }
 
 fn key(value: &str) -> KeyAttributes {
@@ -132,7 +134,7 @@ async fn verify_point_reads(db: DatabaseManager) {
     let db = Arc::new(db);
     let source = db.point_reads();
     assert!(Arc::ptr_eq(&source, &db.point_reads()));
-    let suffix = unique_suffix();
+    let suffix = uuid::Uuid::new_v4().simple();
     let tables = [
         TableName::new(&format!("point_source_a_{suffix}")),
         TableName::new(&format!("point_source_b_{suffix}")),

@@ -160,6 +160,13 @@ async fn given_each_dynamodb_arm_when_called_over_http_then_its_operation_metric
         let target: &'static str = Box::leak(format!("{service}.{operation}").into_boxed_str());
         let observation = http(&app, target, payload).await;
         assert_eq!(breakdown(&observation).get(label), Some(&1), "{target}");
+        if operation == "CreateTable" {
+            crate::dynamodb_test_support::wait_for_table_active(
+                &crate::server_router(app.clone(), false),
+                "FrontDoorArms",
+            )
+            .await;
+        }
     }
     db.shutdown_background_services().await.unwrap();
 }

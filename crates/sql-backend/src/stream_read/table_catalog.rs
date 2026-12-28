@@ -54,17 +54,12 @@ fn decode_history_table_state(row: SqlRow) -> StorageResult<(TableHistoryId, Tab
         .into();
     let state = match row.value(ColumnIndex::new(1))? {
         SqlValue::Integer(0) => {
-            let (SqlValue::Text(name), SqlValue::Text(schema)) = (
-                row.value(ColumnIndex::new(2))?,
-                row.value(ColumnIndex::new(3))?,
-            ) else {
+            let SqlValue::Text(name) = row.value(ColumnIndex::new(2))? else {
                 return Err(invalid_catalog_read());
             };
-            let schema = storage_types::TableHistorySchema::try_from((
-                storage_types::TableName::new(name),
-                serde_json::from_str(schema)?,
-            ))?;
-            TableHistoryState::Active(std::sync::Arc::new(schema))
+            let name = storage_types::SystemStreamSourceTableName::try_from(name.as_str())
+                .map_err(|_| invalid_catalog_read())?;
+            TableHistoryState::Active(std::sync::Arc::new(name))
         }
         SqlValue::Integer(1) => TableHistoryState::Deleting,
         _ => return Err(invalid_catalog_read()),

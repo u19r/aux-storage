@@ -32,3 +32,4 @@ terraform/**/*.tfstate*
 
 # Local publication outputs from `just publish`
 publication.json*
+__pycache__/

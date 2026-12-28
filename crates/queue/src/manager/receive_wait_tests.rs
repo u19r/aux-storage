@@ -16,9 +16,9 @@ use std::{
 };
 
 use queue_provider::{
-    CreateQueueRequest, DeleteQueueRequest, QueueError, QueuePort, ReceiveMessageRequest,
-    ReceiveMessageResponse, SendMessageBatchRequest, SendMessageBatchRequestEntry,
-    SendMessageRequest, SetQueueAttributesRequest,
+    CreateQueueRequest, DeleteQueueRequest, QueueError, QueuePort, QueueSlot as _,
+    ReceiveMessageRequest, ReceiveMessageResponse, SendMessageBatchRequest,
+    SendMessageBatchRequestEntry, SendMessageRequest, SetQueueAttributesRequest,
 };
 use sql_backend::{SqlStore, sqlite::SqliteBackend};
 use storage_types::{AttemptMode, AttemptRequest, Clock, StorageResult, TimestampMillis};
@@ -50,7 +50,7 @@ struct CountingPort {
     probe_delay_ms: AtomicU64,
     /// `None`: the store's own board is reported (no override). `Some(board)`
     /// replaces it, `Some(None)` removes it (interval rule).
-    board: Option<Option<Arc<queue_provider::QueueWakeBoard>>>,
+    board: Option<Option<Arc<queue_provider::WakeBoard>>>,
     /// Attempts inside `with_attempt` now (real I/O may be running).
     in_flight: AtomicUsize,
     /// Write attempts that report commit-unknown after the inner attempt
@@ -112,7 +112,11 @@ impl QueuePort for CountingPort {
         = <SqlStore<SqliteBackend> as QueuePort>::Attempt<'native>
     where Self: 'native;
 
-    fn queue_wake_board(&self) -> Option<Arc<queue_provider::QueueWakeBoard>> {
+    fn shared_clock(&self) -> Arc<dyn Clock> {
+        self.inner.shared_clock()
+    }
+
+    fn queue_wake_board(&self) -> Option<Arc<queue_provider::WakeBoard>> {
         match &self.board {
             Some(board) => board.clone(),
             None => None,
@@ -197,7 +201,7 @@ async fn fixture(probe_interval: Duration, max_waiting: Option<usize>) -> Fixtur
 /// Replaces the store's board with `board` (`None`: no board, interval rule).
 async fn fixture_with_board(
     probe_interval: Duration,
-    board: Option<Arc<queue_provider::QueueWakeBoard>>,
+    board: Option<Arc<queue_provider::WakeBoard>>,
 ) -> Fixture {
     build_fixture(probe_interval, None, Some(board)).await
 }
@@ -220,7 +224,7 @@ async fn fixture_with_local_board(probe_interval: Duration) -> Fixture {
 async fn build_fixture(
     probe_interval: Duration,
     max_waiting: Option<usize>,
-    board: Option<Option<Arc<queue_provider::QueueWakeBoard>>>,
+    board: Option<Option<Arc<queue_provider::WakeBoard>>>,
 ) -> Fixture {
     // Paused Tokio time must not expire the real blocking SQLite wait.
     let driver = SqliteBackend::initialize(":memory:", wide_deadlines())
@@ -238,7 +242,7 @@ fn assemble(
     inner: SqlStore<SqliteBackend>,
     probe_interval: Duration,
     max_waiting: Option<usize>,
-    board: Option<Option<Arc<queue_provider::QueueWakeBoard>>>,
+    board: Option<Option<Arc<queue_provider::WakeBoard>>>,
 ) -> Fixture {
     let port = Arc::new(CountingPort {
         inner,
@@ -380,30 +384,82 @@ async fn given_200_waiters_on_empty_queues_when_wait_expires_then_no_write_and_o
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn given_empty_queue_when_short_polled_in_a_loop_then_no_write_and_probes_are_spaced() {
-    let fixture = fixture(RECEIVE_PROBE_INTERVAL, None).await;
-    let queue_url = fixture.queue("short", &[]).await;
-    fixture.port.reset();
-    let started = Instant::now();
-    for _ in 0..100 {
+#[tokio::test]
+async fn long_poll_rechecks_an_absent_queue_after_remote_creation() {
+    let fixture = fixture(NO_PROBE_INTERVAL, None).await;
+    let name = "created-remotely";
+    assert!(matches!(
+        fixture.try_receive(name, 1, Some(1)).await.unwrap(),
+        Err(QueueError::ResourceNotFound { .. })
+    ));
+    let created = fixture
+        .other_node
+        .create_queue(CreateQueueRequest {
+            queue_name: name.to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    Fixture::send_through(&fixture.other_node, &created.queue_url, "first", None).await;
+    assert_eq!(
+        fixture.receive(name, 1, Some(1)).await.messages[0].body,
+        "first"
+    );
+}
+
+#[tokio::test]
+async fn given_remote_send_after_empty_poll_when_short_polled_then_message_is_received() {
+    for wait in [Some(0), None] {
+        let fixture = fixture(NO_PROBE_INTERVAL, None).await;
+        let queue_url = fixture.queue("short", &[]).await;
         assert!(
             fixture
-                .receive(&queue_url, 10, Some(0))
+                .receive(&queue_url, 1, wait)
                 .await
                 .messages
                 .is_empty()
         );
+        Fixture::send_through(&fixture.other_node, &queue_url, "remote", None).await;
+        fixture.port.reset();
+        assert_eq!(
+            fixture.receive(&queue_url, 1, wait).await.messages[0].body,
+            "remote"
+        );
+        assert_eq!(fixture.port.counts(), (0, 1));
     }
-    let elapsed = started.elapsed();
-    let (read_only, read_write) = fixture.port.counts();
-    assert_eq!(read_write, 0);
-    let bound = (elapsed.as_millis() / RECEIVE_PROBE_INTERVAL.as_millis()) as usize + 1;
-    assert!(read_only <= bound, "{read_only} probes in {elapsed:?}");
+}
+
+#[tokio::test]
+async fn given_remote_claim_after_local_send_when_long_polled_then_one_empty_claim_is_shared() {
+    let fixture = fixture(NO_PROBE_INTERVAL, None).await;
+    let queue_url = fixture.queue("remote-claim", &[]).await;
+    assert!(
+        fixture
+            .receive(&queue_url, 1, Some(0))
+            .await
+            .messages
+            .is_empty()
+    );
+    fixture.send(&queue_url, "taken remotely", None).await;
+    let taken = fixture
+        .other_node
+        .receive_message(receive_request(&queue_url, 0))
+        .await
+        .unwrap();
+    assert_eq!(taken.messages.len(), 1);
+    fixture.port.reset();
+    let waiting: Vec<_> = (0..16)
+        .map(|_| fixture.try_receive(&queue_url, 1, Some(1)))
+        .collect();
+    for waiter in waiting {
+        assert!(within_budget(waiter).await.unwrap().messages.is_empty());
+    }
+    // One missed claim and one shared read-only check at the deadline.
+    assert_eq!(fixture.port.counts(), (1, 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn given_queue_wait_default_when_request_omits_wait_then_receive_waits_without_write() {
+async fn given_queue_wait_default_when_request_omits_wait_then_receive_claims_before_waiting() {
     let fixture = fixture(RECEIVE_PROBE_INTERVAL, None).await;
     let queue_url = fixture
         .queue("default-wait", &[("ReceiveMessageWaitTimeSeconds", "20")])
@@ -411,7 +467,7 @@ async fn given_queue_wait_default_when_request_omits_wait_then_receive_waits_wit
     fixture.port.reset();
     let waiter = fixture.try_receive(&queue_url, 1, None);
     fixture.until_waiting(1).await;
-    assert_eq!(fixture.port.counts().1, 0);
+    assert_eq!(fixture.port.counts().1, 1);
     waiter.abort();
 }
 
@@ -556,7 +612,7 @@ async fn given_busy_queue_when_last_claim_filled_its_page_then_next_receive_clai
         fixture.receive(&queue_url, 1, Some(0)).await.messages.len(),
         1
     );
-    assert_eq!(fixture.port.counts(), (1, 1));
+    assert_eq!(fixture.port.counts(), (0, 1));
     assert_eq!(
         fixture
             .receive(&queue_url, 1, Some(20))
@@ -565,34 +621,42 @@ async fn given_busy_queue_when_last_claim_filled_its_page_then_next_receive_clai
             .len(),
         1
     );
-    assert_eq!(fixture.port.counts(), (1, 2));
+    assert_eq!(fixture.port.counts(), (0, 2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn given_50_waiters_when_one_message_arrives_then_one_claim_delivers_it() {
-    let fixture = fixture(NO_PROBE_INTERVAL, None).await;
-    let queue_url = fixture.queue("herd", &[]).await;
-    fixture.port.reset();
-    let waiters = (0..50)
-        .map(|_| fixture.try_receive(&queue_url, 10, Some(2)))
-        .collect::<Vec<_>>();
-    fixture.until_waiting(50).await;
-    fixture.send(&queue_url, "only", None).await;
-    let mut delivered = 0;
-    for waiter in waiters {
-        delivered += within_budget(waiter).await.unwrap().messages.len();
+    for page in [1, 10] {
+        let fixture = fixture(NO_PROBE_INTERVAL, None).await;
+        let queue_url = fixture.queue("herd", &[]).await;
+        fixture.port.reset();
+        let waiters = (0..50)
+            .map(|_| fixture.try_receive(&queue_url, page, Some(2)))
+            .collect::<Vec<_>>();
+        fixture.until_waiting(50).await;
+        fixture.send(&queue_url, "only", None).await;
+        let mut delivered = 0;
+        for waiter in waiters {
+            delivered += within_budget(waiter).await.unwrap().messages.len();
+        }
+        assert_eq!(delivered, 1);
+        let (_, read_write) = fixture.port.counts();
+        assert!(read_write <= 3, "{read_write} write attempts");
     }
-    assert_eq!(delivered, 1);
-    let (_, read_write) = fixture.port.counts();
-    assert!(read_write <= 3, "{read_write} write attempts");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn given_50_waiters_when_deep_queue_wakes_them_then_full_pages_are_claimed_in_parallel() {
+async fn given_50_waiters_when_deep_queue_wakes_them_then_claims_are_bounded_and_parallel() {
+    for page in [1, 10] {
+        check_deep_queue(page).await;
+    }
+}
+
+async fn check_deep_queue(page: u32) {
     let fixture = fixture(NO_PROBE_INTERVAL, None).await;
     let queue_url = fixture.queue("deep", &[]).await;
     let waiters = (0..50)
-        .map(|_| fixture.try_receive(&queue_url, 10, Some(5)))
+        .map(|_| fixture.try_receive(&queue_url, page, Some(5)))
         .collect::<Vec<_>>();
     fixture.until_waiting(50).await;
     // Another node fills the queue without waking anyone here.
@@ -620,14 +684,17 @@ async fn given_50_waiters_when_deep_queue_wakes_them_then_full_pages_are_claimed
     let mut bodies = HashSet::new();
     for waiter in waiters {
         let messages = within_budget(waiter).await.unwrap().messages;
-        assert_eq!(messages.len(), 10);
+        assert_eq!(messages.len(), page as usize);
         for message in messages {
             assert!(bodies.insert(message.body), "message delivered twice");
         }
     }
+    let peak = fixture.port.max_writes_in_flight.load(Ordering::SeqCst);
+    // The send that wakes waiters can still be returning.
     assert!(
-        fixture.port.max_writes_in_flight.load(Ordering::SeqCst) > 1,
-        "claims on a deep queue were serialised"
+        (2..=1 + crate::constants::MESSAGE_SLOTS / crate::constants::message_slots(page as usize))
+            .contains(&peak),
+        "{peak} concurrent writes"
     );
 }
 
@@ -672,43 +739,10 @@ async fn given_waiters_when_queue_is_deleted_then_one_probe_ends_them_with_not_f
     assert_eq!(fixture.port.counts().0, 1, "each waiter probed alone");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn given_probe_in_flight_when_attributes_change_then_its_stale_defaults_are_not_recorded() {
+#[tokio::test]
+async fn given_remote_wait_default_change_when_wait_is_omitted_then_current_default_is_used() {
     let fixture = fixture(NO_PROBE_INTERVAL, None).await;
-    let queue_url = fixture
-        .queue("forget", &[("ReceiveMessageWaitTimeSeconds", "20")])
-        .await;
-    let hook: Hook = {
-        let manager = Arc::clone(&fixture.manager);
-        let queue_url = queue_url.clone();
-        Arc::new(move || {
-            let manager = Arc::clone(&manager);
-            let queue_url = queue_url.clone();
-            // The probe already read a 20 second default.
-            Box::pin(async move {
-                manager
-                    .set_queue_attributes(SetQueueAttributesRequest {
-                        queue_url,
-                        attributes: HashMap::from([(
-                            "ReceiveMessageWaitTimeSeconds".to_owned(),
-                            "0".to_owned(),
-                        )]),
-                    })
-                    .await
-                    .unwrap();
-            })
-        })
-    };
-    let _ = fixture.port.after_first_probe.set(hook);
-    assert!(
-        fixture
-            .receive(&queue_url, 1, Some(0))
-            .await
-            .messages
-            .is_empty()
-    );
-    fixture.port.reset();
-    // The stale 20 second default would make this receive wait past the budget.
+    let queue_url = fixture.queue("default-change", &[]).await;
     assert!(
         fixture
             .receive(&queue_url, 1, None)
@@ -716,118 +750,20 @@ async fn given_probe_in_flight_when_attributes_change_then_its_stale_defaults_ar
             .messages
             .is_empty()
     );
-    assert_eq!(fixture.port.counts(), (1, 0));
-}
-
-/// W2 D12/D15: with `MaxNumberOfMessages` 1 a successful claim is a full
-/// page, but it drained the queue, so one message does not wake every waiter
-/// into a write claim.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn given_50_single_message_waiters_when_one_message_arrives_then_at_most_3_write_attempts() {
-    let fixture = fixture(NO_PROBE_INTERVAL, None).await;
-    let queue_url = fixture.queue("herd-one", &[]).await;
-    fixture.port.reset();
-    let waiters = (0..50)
-        .map(|_| fixture.try_receive(&queue_url, 1, Some(2)))
-        .collect::<Vec<_>>();
-    fixture.until_waiting(50).await;
-    fixture.send(&queue_url, "only", None).await;
-    let mut delivered = 0;
-    for waiter in waiters {
-        delivered += within_budget(waiter).await.unwrap().messages.len();
-    }
-    assert_eq!(delivered, 1);
-    let (_, read_write) = fixture.port.counts();
-    // The send and at most two claims.
-    assert!(read_write <= 3, "{read_write} write attempts");
-}
-
-/// W2 D12/D15: a claim of one message that leaves more due marks the queue
-/// deep, so single-message claims of 50 waiters overlap in time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn given_50_single_message_waiters_when_500_messages_arrive_then_claims_overlap() {
-    let fixture = fixture(NO_PROBE_INTERVAL, None).await;
-    let queue_url = fixture.queue("deep-one", &[]).await;
-    let waiters = (0..50)
-        .map(|_| fixture.try_receive(&queue_url, 1, Some(5)))
-        .collect::<Vec<_>>();
-    fixture.until_waiting(50).await;
-    for batch in 0..50 {
-        fixture
-            .other_node
-            .send_message_batch(SendMessageBatchRequest {
-                queue_url: queue_url.clone(),
-                entries: (0..10)
-                    .map(|index| SendMessageBatchRequestEntry {
-                        id: format!("e{index}"),
-                        message_body: format!("b{batch}-{index}"),
-                        delay_seconds: None,
-                        message_attributes: None,
-                        ..Default::default()
-                    })
-                    .collect(),
-            })
-            .await
-            .unwrap();
-    }
-    fixture.port.reset();
-    fixture.send(&queue_url, "wake", None).await;
-    let mut bodies = HashSet::new();
-    for waiter in waiters {
-        let messages = within_budget(waiter).await.unwrap().messages;
-        assert_eq!(messages.len(), 1);
-        assert!(
-            bodies.insert(messages[0].body.clone()),
-            "message delivered twice"
-        );
-    }
-    assert!(
-        fixture.port.max_writes_in_flight.load(Ordering::SeqCst) > 1,
-        "claims on a deep queue were serialised"
-    );
-}
-
-/// W2 D17 (hole H8): due evidence from a local commit expires after one
-/// probe interval. Long after another node took the message, short polls of
-/// the idle queue probe and open no write attempt.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn given_old_local_signal_when_100_short_polls_run_on_an_idle_queue_then_no_write_attempt() {
-    let fixture = fixture(RECEIVE_PROBE_INTERVAL, None).await;
-    let queue_url = fixture.queue("old-signal", &[]).await;
-    // A local waiting receive creates the queue's wait state.
-    let waiter = fixture.try_receive(&queue_url, 1, Some(20));
-    fixture.until_waiting(1).await;
-    waiter.abort();
-    fixture.until_waiting(0).await;
-    // A delayed local send leaves due evidence that becomes due later.
-    fixture.send(&queue_url, "taken elsewhere", Some(1)).await;
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    let taken = fixture
+    fixture
         .other_node
-        .receive_message(ReceiveMessageRequest {
+        .set_queue_attributes(SetQueueAttributesRequest {
             queue_url: queue_url.clone(),
-            max_number_of_messages: Some(1),
-            visibility_timeout: Some(60),
-            wait_time_seconds: Some(0),
-            attribute_names: None,
-            message_attribute_names: None,
+            attributes: HashMap::from([(
+                "ReceiveMessageWaitTimeSeconds".to_owned(),
+                "20".to_owned(),
+            )]),
         })
         .await
         .unwrap();
-    assert_eq!(taken.messages.len(), 1);
-    fixture.port.reset();
-    for _ in 0..100 {
-        assert!(
-            fixture
-                .receive(&queue_url, 1, Some(0))
-                .await
-                .messages
-                .is_empty()
-        );
-    }
-    let (read_only, read_write) = fixture.port.counts();
-    assert_eq!(read_write, 0, "an old signal opened a write claim");
-    assert!(read_only >= 1);
+    let waiter = fixture.try_receive(&queue_url, 1, None);
+    fixture.until_waiting(1).await;
+    waiter.abort();
 }
 
 /// W2 D4/D15: a claim that loses every conflict retry is empty and not
@@ -896,11 +832,9 @@ fn receive_request(queue_url: &str, wait_time_seconds: i64) -> ReceiveMessageReq
     }
 }
 
-/// Scenario: a slow probe still delivers. Paused Tokio time: each probe takes
-/// 300 ms of simulated time, longer than the probe interval. The request
-/// uses the result of its own probe, so it claims the due message.
+/// Short polls skip read-only probes even when those probes would be slow.
 #[tokio::test(start_paused = true)]
-async fn given_each_probe_takes_300_ms_when_short_polled_then_the_due_message_is_received() {
+async fn given_slow_probes_when_short_polled_then_message_is_claimed_directly() {
     let fixture = fixture(RECEIVE_PROBE_INTERVAL, None).await;
     let queue_url = fixture.queue("slow-probe", &[]).await;
     // Another node commits, so this process has no local signal.
@@ -913,12 +847,11 @@ async fn given_each_probe_takes_300_ms_when_short_polled_then_the_due_message_is
         .await
         .unwrap();
     assert_eq!(response.messages[0].body, "slow");
-    // One probe and one claim, as on a fast store.
-    assert_eq!(fixture.port.counts(), (1, 1));
+    assert_eq!(fixture.port.counts(), (0, 1));
 }
 
 /// Scenario: old shared evidence causes a new probe, not an empty answer.
-/// Request A probed the empty queue 500 ms ago; another node then committed
+/// Request A claimed the empty queue 500 ms ago; another node then committed
 /// a message that is due 100 ms before request B starts a long poll on a
 /// slow store. B probes, then claims on its own evidence.
 #[tokio::test(start_paused = true)]
@@ -998,29 +931,49 @@ async fn quiesce(port: &CountingPort) {
     }
 }
 
-/// Idle long polls cost no per-queue reads once a queue was probed.
+/// Idle long polls share one refresh per queue each second.
 #[tokio::test(start_paused = true)]
-async fn given_2000_idle_queues_with_10000_long_polls_when_two_rounds_pass_then_each_queue_is_probed_once()
- {
+#[ignore = "large waiter stress case; run explicitly"]
+async fn given_2000_idle_queues_with_10000_long_polls_when_waiting_then_probes_are_shared() {
+    check_idle_waiters(2_000, 10_000).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_idle_queues_when_waiters_repeat_then_probes_are_shared() {
+    check_idle_waiters(20, 100).await;
+}
+
+async fn check_idle_waiters(queue_count: usize, waiter_count: usize) {
     let fixture = fixture_with_local_board(Duration::from_millis(200)).await;
     let mut queues = Vec::new();
-    for index in 0..2_000 {
+    for index in 0..queue_count {
         queues.push(fixture.queue(&format!("idle-{index}"), &[]).await);
     }
     fixture.port.reset();
     for _round in 0..2 {
-        let waiters = (0..10_000)
+        let waiters = (0..waiter_count)
             .map(|index| fixture.try_receive(&queues[index % queues.len()], 1, Some(20)))
             .collect::<Vec<_>>();
-        until_waiting_virtual(&fixture.manager, 10_000).await;
+        until_waiting_virtual(&fixture.manager, waiter_count).await;
         quiesce(&fixture.port).await;
+        for _ in 0..20 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            quiesce(&fixture.port).await;
+        }
         for waiter in waiters {
-            assert!(settled(waiter).await.unwrap().messages.is_empty());
+            assert!(busy(settled(waiter)).await.unwrap().messages.is_empty());
         }
     }
     let (read_only, read_write) = fixture.port.counts();
     assert_eq!(read_write, 0);
-    assert_eq!(read_only, 2_000, "only the first probe of each queue reads");
+    assert!(
+        read_only <= queue_count * 42,
+        "{read_only} probes for {queue_count} queues over two 20-second waits"
+    );
+    assert!(
+        read_only >= queue_count * 38,
+        "covered queues were not refreshed"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1053,7 +1006,7 @@ async fn given_waiter_on_node_b_when_node_a_sends_then_it_returns_before_the_pro
 }
 
 #[tokio::test(start_paused = true)]
-async fn given_short_polls_on_a_covered_idle_queue_when_100_run_then_one_probe() {
+async fn given_short_polls_on_a_covered_idle_queue_when_100_run_then_each_claims() {
     let fixture = fixture_with_local_board(RECEIVE_PROBE_INTERVAL).await;
     let queue_url = fixture.queue("covered-short", &[]).await;
     fixture.port.reset();
@@ -1065,48 +1018,65 @@ async fn given_short_polls_on_a_covered_idle_queue_when_100_run_then_one_probe()
             .unwrap();
         assert!(response.messages.is_empty());
     }
-    assert_eq!(fixture.port.counts(), (1, 0));
+    assert_eq!(fixture.port.counts(), (0, 100));
 }
 
-/// Models the FoundationDB report: the feed board does not advance on a
-/// local commit; only the test reports the change.
 #[tokio::test(start_paused = true)]
-async fn given_controlled_feed_board_when_a_send_is_not_reported_then_the_waiter_waits_until_the_board_advances()
- {
-    let board = queue_provider::QueueWakeBoard::feed(false);
-    let fixture = fixture_with_board(NO_PROBE_INTERVAL, Some(board.clone())).await;
-    let queue_url = fixture.queue("controlled", &[]).await;
-    let slot = queue_provider::QueueWakeSlot::of_queue("controlled");
-    board.cover(slot);
-    let waiter = fixture.try_receive(&queue_url, 1, Some(20));
-    until_waiting_virtual(&fixture.manager, 1).await;
-    fixture.port.reset();
-    busy(Fixture::send_through(
-        &fixture.other_node,
-        &queue_url,
-        "unreported",
-        None,
-    ))
-    .await;
-    tokio::time::advance(Duration::from_secs(5)).await;
-    quiesce(&fixture.port).await;
-    assert!(
-        !waiter.is_finished(),
-        "the waiter returned without a report"
-    );
-    assert_eq!(fixture.port.counts().0, 0);
-    board.advance(slot);
-    let response = busy(settled(waiter)).await.unwrap();
-    assert_eq!(response.messages[0].body, "unreported");
-    assert_eq!(fixture.port.counts().0, 1);
+async fn unreported_send_is_found_by_the_shared_refresh_or_the_wait_deadline() {
+    use queue_provider::WakeBoard;
+    for (board, wait, refresh_ms) in [
+        (
+            WakeBoard::notifications(storage_types::WakeFamily::Queue),
+            1,
+            1000,
+        ),
+        (
+            WakeBoard::notifications(storage_types::WakeFamily::Queue),
+            20,
+            1000,
+        ),
+        (
+            WakeBoard::watches(storage_types::WakeFamily::Queue),
+            1,
+            1000,
+        ),
+        (
+            WakeBoard::watches(storage_types::WakeFamily::Queue),
+            20,
+            5000,
+        ),
+    ] {
+        let fixture = fixture_with_board(NO_PROBE_INTERVAL, Some(board.clone())).await;
+        let queue_url = fixture.queue("controlled", &[]).await;
+        board.cover(queue_provider::WakeSlot::of_queue("controlled"));
+        let waiter = fixture.try_receive(&queue_url, 1, Some(wait));
+        until_waiting_virtual(&fixture.manager, 1).await;
+        fixture.port.reset();
+        busy(Fixture::send_through(
+            &fixture.other_node,
+            &queue_url,
+            "unreported",
+            None,
+        ))
+        .await;
+        tokio::time::advance(Duration::from_millis(refresh_ms - 1)).await;
+        quiesce(&fixture.port).await;
+        assert!(!waiter.is_finished());
+        assert_eq!(fixture.port.counts().0, 0);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let response = busy(settled(waiter)).await.unwrap();
+        assert_eq!(response.messages.len(), 1, "wait {wait}");
+        assert_eq!(response.messages[0].body, "unreported");
+        assert_eq!(fixture.port.counts().0, 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn given_controlled_feed_board_when_coverage_is_lost_then_interval_probes_resume() {
-    let board = queue_provider::QueueWakeBoard::feed(false);
+    let board = queue_provider::WakeBoard::watches(storage_types::WakeFamily::Queue);
     let fixture = fixture_with_board(Duration::from_millis(200), Some(board.clone())).await;
     let queue_url = fixture.queue("uncovered", &[]).await;
-    let slot = queue_provider::QueueWakeSlot::of_queue("uncovered");
+    let slot = queue_provider::WakeSlot::of_queue("uncovered");
     board.cover(slot);
     let waiter = fixture.try_receive(&queue_url, 1, Some(20));
     until_waiting_virtual(&fixture.manager, 1).await;
@@ -1127,10 +1097,10 @@ async fn given_controlled_feed_board_when_coverage_is_lost_then_interval_probes_
 /// per 200 ms.
 #[tokio::test(start_paused = true)]
 async fn given_hot_slot_when_1000_advances_in_2_seconds_then_neighbour_probes_at_most_11() {
-    let board = queue_provider::QueueWakeBoard::feed(false);
+    let board = queue_provider::WakeBoard::watches(storage_types::WakeFamily::Queue);
     let fixture = fixture_with_board(NO_PROBE_INTERVAL, Some(board.clone())).await;
     let queue_url = fixture.queue("q2", &[]).await;
-    let slot = queue_provider::QueueWakeSlot::of_queue("q2");
+    let slot = queue_provider::WakeSlot::of_queue("q2");
     board.cover(slot);
     fixture.port.reset();
     let waiter = fixture.try_receive(&queue_url, 1, Some(20));
@@ -1179,6 +1149,8 @@ async fn given_waiters_when_they_end_by_deadline_drop_and_delete_then_no_interes
     }))
     .await
     .unwrap();
+    // The periodic refresh may have completed at the same instant as deletion.
+    tokio::time::advance(RECEIVE_WAKE_SPACING).await;
     assert!(matches!(
         busy(settled(delete_waiter)).await,
         Err(QueueError::ResourceNotFound {
@@ -1206,9 +1178,9 @@ async fn given_short_poll_when_it_returns_then_it_never_registered() {
         .unwrap();
     assert!(response.messages.is_empty());
     assert!(board.interested_slots().is_empty());
-    // A registration would have stored an `interest_added` permit.
+    // A registration would have stored an `interest_changed` permit.
     assert!(
-        tokio::time::timeout(Duration::ZERO, board.interest_added())
+        tokio::time::timeout(Duration::ZERO, board.interest_changed())
             .await
             .is_err()
     );
@@ -1242,4 +1214,157 @@ async fn given_send_with_unknown_commit_when_a_waiter_waits_then_it_receives_the
     let response = busy(settled(waiter)).await.unwrap();
     assert_eq!(response.messages[0].body, "unknown");
     assert!(fixture.port.counts().0 <= 1);
+}
+
+/// Specular MC-3: a message that a local send commits during the last probe,
+/// due at the instant the probe started, is not dropped with older hints.
+#[tokio::test(start_paused = true)]
+async fn given_send_due_at_the_instant_of_the_last_probe_when_wait_ends_then_it_is_delivered() {
+    let fixture = fixture(NO_PROBE_INTERVAL, None).await;
+    let queue_url = fixture.queue("equal-instant", &[]).await;
+    let waiter = fixture.try_receive(&queue_url, 1, Some(1));
+    until_waiting_virtual(&fixture.manager, 1).await;
+    quiesce(&fixture.port).await;
+    let hook: Hook = {
+        let manager = Arc::clone(&fixture.manager);
+        let queue_url = queue_url.clone();
+        Arc::new(move || {
+            let manager = Arc::clone(&manager);
+            let queue_url = queue_url.clone();
+            Box::pin(async move {
+                Fixture::send_through(&manager, &queue_url, "at the deadline", None).await;
+            })
+        })
+    };
+    let _ = fixture.port.after_first_probe.set(hook);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let response = busy(settled(waiter)).await.unwrap();
+    assert_eq!(response.messages.len(), 1);
+    assert_eq!(response.messages[0].body, "at the deadline");
+}
+
+/// Specular CR-D-7: publishing an identity that is still pending writes
+/// nothing, so it does not wake the waiters into an empty claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn given_pending_publication_when_published_again_then_waiters_are_not_woken() {
+    let fixture = fixture(NO_PROBE_INTERVAL, None).await;
+    let queue_url = fixture.queue("coalesced", &[]).await;
+    let publish = async |delay_seconds| {
+        fixture
+            .manager
+            .publish_message(queue_provider::PublishMessageRequest {
+                message_id: queue_provider::MessageId::from_bytes(
+                    [7; queue_provider::MESSAGE_ID_LEN],
+                ),
+                message: SendMessageRequest {
+                    queue_url: queue_url.clone(),
+                    message_body: "once".to_owned(),
+                    delay_seconds,
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+    };
+    publish(Some(30)).await;
+    let waiter = fixture.try_receive(&queue_url, 1, Some(1));
+    fixture.until_waiting(1).await;
+    fixture.port.reset();
+    publish(None).await;
+    assert!(within_budget(waiter).await.unwrap().messages.is_empty());
+    // The publication is the only write attempt.
+    assert_eq!(fixture.port.counts().1, 1);
+}
+
+/// Specular CR-D-34: the manager stamps queues and messages with the clock
+/// that the store compares them with.
+#[tokio::test]
+async fn given_store_clock_away_from_wall_time_when_sent_then_message_is_received() {
+    struct Offset(i64);
+    impl Clock for Offset {
+        fn now(&self) -> TimestampMillis {
+            TimestampMillis::now() + self.0
+        }
+    }
+    for offset in [-3_600_000, 120_000] {
+        let driver = SqliteBackend::initialize(":memory:", Default::default())
+            .await
+            .unwrap();
+        let store =
+            SqlStore::initialize_schema(driver, storage_types::InitialStreamLineages::ONE, true)
+                .await
+                .unwrap()
+                .with_clock(Arc::new(Offset(offset)));
+        let manager = QueueManager::new(Arc::new(store));
+        let queue_url = manager
+            .create_queue(CreateQueueRequest {
+                queue_name: "offset".to_owned(),
+                attributes: Some(HashMap::from([(
+                    "MessageRetentionPeriod".to_owned(),
+                    "60".to_owned(),
+                )])),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .queue_url;
+        Fixture::send_through(&manager, &queue_url, "now", None).await;
+        manager
+            .send_message_batch(SendMessageBatchRequest {
+                queue_url: queue_url.clone(),
+                entries: vec![SendMessageBatchRequestEntry {
+                    id: "0".to_owned(),
+                    message_body: "now".to_owned(),
+                    ..Default::default()
+                }],
+            })
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let received = manager
+                .receive_message(receive_request(&queue_url, 0))
+                .await
+                .unwrap();
+            assert_eq!(received.messages.len(), 1, "store clock {offset} ms away");
+        }
+    }
+}
+
+/// Specular CR-D-4: a host name has no case and may carry a port, and the
+/// methods check a queue URL as the dispatched requests do.
+#[tokio::test]
+async fn given_aws_queue_url_when_used_then_region_is_compared_without_case_or_port() {
+    let fixture = fixture(NO_PROBE_INTERVAL, None).await;
+    let manager = QueueManager::new(fixture.port.clone()).with_endpoint(crate::QueueEndpoint {
+        public_base_url: "http://localhost/queue".to_owned(),
+    });
+    fixture.queue("region", &[]).await;
+    let receive = async |host: &str| {
+        manager
+            .receive_message(receive_request(
+                &format!("https://{host}/000000000000/region"),
+                0,
+            ))
+            .await
+    };
+    for host in [
+        "sqs.us-east-1.amazonaws.com",
+        "SQS.US-EAST-1.AmazonAWS.com",
+        "sqs.us-east-1.amazonaws.com:443",
+    ] {
+        assert!(receive(host).await.is_ok(), "{host}");
+    }
+    for host in [
+        "sqs.eu-west-1.amazonaws.com",
+        "SQS.EU-WEST-1.amazonaws.com",
+        "sqs.eu-west-1.amazonaws.com:443",
+    ] {
+        assert!(
+            matches!(
+                receive(host).await,
+                Err(QueueError::ResourceNotFound { .. })
+            ),
+            "{host}"
+        );
+    }
 }

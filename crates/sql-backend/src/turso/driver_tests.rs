@@ -98,7 +98,7 @@ fn stopped_turso_write(boundary: crate::SqlCommitBoundary) -> (storage_types::St
         let backend = TursoBackend::initialize(&opened, AttemptDeadlines::default())
             .await
             .unwrap();
-        crate::fault_injection_tests::initialize_probe_table(&backend).await;
+        crate::test_support::initialize_probe_table(&backend).await;
         backend.with_fault_probe(hold)
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -216,7 +216,7 @@ async fn given_read_only_attempt_when_query_writes_then_turso_refuses_it_on_a_qu
     let backend = TursoBackend::initialize(path.to_str().unwrap(), AttemptDeadlines::default())
         .await
         .unwrap();
-    crate::fault_injection_tests::initialize_probe_table(&backend).await;
+    crate::test_support::initialize_probe_table(&backend).await;
     for _ in 0..3 {
         let error = probe_insert(
             &backend,
@@ -250,7 +250,7 @@ async fn given_another_connection_holds_begin_immediate_when_write_attempt_begin
     let first = TursoBackend::initialize(path_text, AttemptDeadlines::default())
         .await
         .unwrap();
-    crate::fault_injection_tests::initialize_probe_table(&first).await;
+    crate::test_support::initialize_probe_table(&first).await;
     drop(first);
     let backend = TursoBackend::initialize(
         path_text,
@@ -364,7 +364,7 @@ async fn held_commit_store(
     let backend = TursoBackend::initialize(path.to_str().unwrap(), AttemptDeadlines::default())
         .await
         .unwrap();
-    crate::fault_injection_tests::initialize_probe_table(&backend).await;
+    crate::test_support::initialize_probe_table(&backend).await;
     let clock = Arc::new(ManualClock::default());
     let probe = Arc::new(HeldCommit::default());
     let backend = Arc::new(
@@ -491,4 +491,103 @@ async fn given_read_commit_held_past_settle_by_when_settled_then_known_settle_ex
     assert!(!error.is_commit_unknown(), "{error:?}");
     probe.held.add_permits(1);
     tokio::time::resume();
+}
+
+/// Holds the statement that contains `held_sql` while armed.
+#[cfg(feature = "fault-injection")]
+#[derive(Default)]
+struct HeldStatement {
+    armed: std::sync::atomic::AtomicBool,
+    reached: AtomicUsize,
+}
+
+#[cfg(feature = "fault-injection")]
+impl crate::SqlFaultProbe for HeldStatement {
+    fn fail(&self, _: crate::SqlFaultCall<'_>) -> Option<storage_types::StorageError> {
+        None
+    }
+
+    fn before_wave<'a>(
+        &'a self,
+        statements: &'a [crate::SqlWaveStatement<'a>],
+    ) -> futures::future::BoxFuture<'a, storage_types::StorageResult<()>> {
+        Box::pin(async move {
+            if statements.iter().any(|s| s.sql.contains("VALUES (2)"))
+                && self.armed.swap(false, Ordering::SeqCst)
+            {
+                self.reached.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn given_statement_held_past_write_deadline_when_it_expires_then_writer_is_free_and_nothing_is_durable()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("held-statement.db");
+    let backend = TursoBackend::initialize(path.to_str().unwrap(), AttemptDeadlines::default())
+        .await
+        .unwrap();
+    crate::test_support::initialize_probe_table(&backend).await;
+    let clock = Arc::new(ManualClock::default());
+    let probe = Arc::new(HeldStatement::default());
+    let backend = Arc::new(
+        backend
+            .with_clock(clock.clone())
+            .with_fault_probe(probe.clone()),
+    );
+    tokio::time::pause();
+    probe.armed.store(true, Ordering::SeqCst);
+    let deadline = AttemptDeadlines::default().start(DeadlineClass::Write);
+    let attempt = tokio::spawn({
+        let backend = Arc::clone(&backend);
+        async move {
+            backend
+                .with_attempt(
+                    AttemptPlan::new(AttemptMode::ReadWrite, deadline.class).started(deadline),
+                    |attempt| {
+                        Box::pin(async move {
+                            for sql in [
+                                "INSERT INTO native_commit_probe VALUES (1)",
+                                "INSERT INTO native_commit_probe VALUES (2)",
+                            ] {
+                                attempt.execute(SqlStatement::new(sql, vec![])).await?;
+                            }
+                            Ok(())
+                        })
+                    },
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(HELD_COMMIT_WAIT, async {
+        while probe.reached.load(Ordering::SeqCst) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the statement is held");
+    clock.pass(deadline.expires_at).await;
+    let error = attempt
+        .await
+        .unwrap()
+        .expect_err("the held statement passed the deadline");
+    assert_eq!(
+        deadline_phase(&error),
+        Some(storage_types::AttemptPhase::Statement)
+    );
+    tokio::time::resume();
+    let written = probe_insert(
+        &backend,
+        AttemptMode::ReadWrite,
+        crate::ReadProtection::Conflict,
+    )
+    .await
+    .expect("the writer lease is free");
+    assert_eq!(written, 1);
+    assert_eq!(probe_count(&backend).await, 1);
 }

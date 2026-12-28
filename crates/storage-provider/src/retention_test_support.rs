@@ -75,17 +75,6 @@ pub async fn qualify_pending_marker_progress<
 ) where for<'native> P::Attempt<'native>: crate::maintenance::StreamRetentionPort {
     use crate::DynamoOperations;
     let markers = create_deadline_tables(provider).await;
-    for key in ["one", "two"] {
-        provider
-            .put_item(
-                serde_json::from_value(serde_json::json!({
-                    "TableName": markers[0].scope.table_name, "Item": {"pk": {"S": key}}
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-    }
     let now = select_test_deadline();
     seed_marker_deadlines(
         provider,
@@ -97,6 +86,23 @@ pub async fn qualify_pending_marker_progress<
         now,
     )
     .await;
+    // Equal deadlines are ordered by the provider's physical discovery key.
+    let markers = provider
+        .list_due_stream_trim_markers(now, 10)
+        .await
+        .unwrap();
+    assert_eq!(markers.len(), 2);
+    for key in ["one", "two"] {
+        provider
+            .put_item(
+                serde_json::from_value(serde_json::json!({
+                    "TableName": markers[0].scope.table_name, "Item": {"pk": {"S": key}}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
     assert_eq!(run_one_marker_page(provider, now).await.state_writes, 1);
     let scopes = markers
         .iter()
@@ -154,12 +160,11 @@ where for<'native> P::Attempt<'native>: crate::maintenance::StreamRetentionPort 
             .await
             .unwrap();
     }
-    let mut markers = provider
+    let markers = provider
         .list_due_stream_trim_markers(TimestampMillis::from_timestamp(i64::MAX), 10)
         .await
         .unwrap();
     assert_eq!(markers.len(), 2);
-    markers.sort_by(|left, right| left.scope.scope_id.cmp(&right.scope.scope_id));
     markers
 }
 

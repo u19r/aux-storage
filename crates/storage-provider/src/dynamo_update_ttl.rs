@@ -2,7 +2,7 @@
 
 use storage_common::ttl::{TtlConfigRecord, TtlPolicyChange};
 use storage_types::{
-    BoundTableInfo, StorageResult, TimeToLiveSpecification, TimestampMillis,
+    BoundTableInfo, StorageError, StorageResult, TimeToLiveSpecification, TimestampMillis,
     UpdateTimeToLiveResponse,
 };
 
@@ -38,6 +38,19 @@ pub async fn update_time_to_live_in_attempt<A: TtlPolicyAttempt>(
     specification: &TimeToLiveSpecification,
     now: TimestampMillis,
 ) -> StorageResult<SemanticDecision<UpdateTimeToLiveResponse>> {
+    match table.table_status {
+        storage_types::TableStatus::Creating => {
+            return Ok(SemanticDecision::Rejected(
+                StorageError::table_being_created(&table.table_name),
+            ));
+        }
+        storage_types::TableStatus::Deleting => {
+            return Ok(SemanticDecision::Rejected(
+                StorageError::table_being_deleted(&table.table_name),
+            ));
+        }
+        _ => {}
+    }
     let mut settlement =
         infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(attempt);
     let attempt = settlement.as_mut();

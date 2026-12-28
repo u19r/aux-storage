@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use storage_types::{ReadProtection, StorageError, StorageResult, TimestampMillis};
+use storage_types::{Clock, ReadProtection, StorageError, StorageResult, TimestampMillis};
 
 use crate::{
     ListDeadLetterSourceQueuesResponse, Queue, QueueAttempt, QueueError, QueueOperation, QueuePort,
@@ -17,12 +17,12 @@ use crate::{
         DEAD_LETTER_SOURCE_SCAN_ROWS,
     },
     queue_message::queue_not_found,
-    queue_redrive::{RedrivePolicy, find_redrive_target, normalize_redrive_policy},
+    queue_redrive::{RedrivePolicy, check_redrive_assignment, normalize_redrive_policy},
 };
 
 /// A fresh incarnation makes old messages unreachable after delete/recreate.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct QueueIncarnation([u8; 16]);
+pub struct QueueIncarnation(uuid::Uuid);
 
 impl Default for QueueIncarnation {
     fn default() -> Self {
@@ -33,12 +33,12 @@ impl Default for QueueIncarnation {
 impl QueueIncarnation {
     #[must_use]
     pub fn new() -> Self {
-        Self(storage_types::ambient::uuid_now_v7().into_bytes())
+        Self(storage_types::ambient::uuid_now_v7())
     }
 
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 16] {
-        &self.0
+        self.0.as_bytes()
     }
 }
 
@@ -49,7 +49,7 @@ impl TryFrom<&[u8]> for QueueIncarnation {
         let bytes = value
             .try_into()
             .map_err(|_| StorageError::internal("queue incarnation has invalid length"))?;
-        Ok(Self(bytes))
+        Ok(Self(uuid::Uuid::from_bytes(bytes)))
     }
 }
 
@@ -57,18 +57,12 @@ impl TryFrom<&[u8]> for QueueIncarnation {
 /// it; a delete and re-create gives the same name a new one. Receipt handles
 /// name it.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueueId([u8; 16]);
+pub struct QueueId(pub(crate) uuid::Uuid);
 
 impl QueueId {
     #[must_use]
     pub fn new() -> Self {
-        Self(storage_types::ambient::uuid_now_v7().into_bytes())
-    }
-
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        uuid::Uuid::try_parse(text)
-            .ok()
-            .map(|id| Self(id.into_bytes()))
+        Self(storage_types::ambient::uuid_now_v7())
     }
 }
 
@@ -78,24 +72,45 @@ impl Default for QueueId {
     }
 }
 
-impl QueueCatalogRecord {
-    /// `<queue id>:<queue name>`, the part of a receipt handle that binds it
-    /// to this queue creation.
-    pub(crate) fn receipt_scope(&self) -> String {
-        format!(
-            "{}:{}",
-            uuid::Uuid::from_bytes(self.id.0).simple(),
-            self.queue.queue_name
-        )
-    }
-}
-
 /// SQS `ApproximateNumberOfMessages*` values.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueMessageCounts {
     pub visible: u64,
     pub not_visible: u64,
     pub delayed: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct QueueCountLimits {
+    pub due: NonZeroU32,
+    pub later: NonZeroU32,
+}
+
+impl QueueCountLimits {
+    fn for_estimate(requested: NonZeroU32, estimate: Option<&crate::QueueCountEstimate>) -> Self {
+        let limit = |count: u64| {
+            if count >= u64::from(requested.get()) {
+                requested.min(NonZeroU32::MIN.saturating_add(255))
+            } else {
+                requested
+            }
+        };
+        let Some(estimate) = estimate else {
+            return Self {
+                due: requested,
+                later: requested,
+            };
+        };
+        Self {
+            due: limit(estimate.counts.visible),
+            later: limit(
+                estimate
+                    .counts
+                    .not_visible
+                    .saturating_add(estimate.counts.delayed),
+            ),
+        }
+    }
 }
 
 /// The physical facts of stored messages that select a count bucket. A
@@ -127,9 +142,23 @@ impl QueueMessageCounts {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueCatalogRecord {
+    #[serde(default)]
+    pub has_message_groups: bool,
     pub queue: Queue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_count: Option<crate::QueueCountEstimate>,
     pub id: QueueId,
     pub incarnation: QueueIncarnation,
+    #[serde(default)]
+    pub last_purged_at: Option<TimestampMillis>,
+    #[serde(default)]
+    pub retention_version: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct QueueNameCooldown {
+    pub queue_name: String,
+    pub reuse_after: TimestampMillis,
 }
 
 #[derive(Clone)]
@@ -170,27 +199,39 @@ pub async fn read_queue_by_url<A: QueueAttempt>(
 struct CreateQueueInput {
     proposed: QueueCatalogRecord,
     target: Option<RedrivePolicy>,
+    clock: Arc<dyn Clock>,
 }
 
 /// A `RedrivePolicy` is stored in normal form, and the target of a new
 /// queue's policy must exist in the same attempt (design D10). An empty
 /// policy is no policy.
 pub(crate) async fn create_queue<P: QueuePort>(port: &P, mut queue: Queue) -> QueueResult<Queue> {
+    normalize_sse_attributes(&mut queue.attributes);
     let target = normalize_redrive_policy(&mut queue.attributes)?;
+    crate::queue_redrive_allow::normalize_redrive_allow_policy(&mut queue.attributes)?;
     queue.attributes.retain(|_, value| !value.is_empty());
     queue_settings_size(&queue).map_err(QueueError::from)?;
     let proposed = QueueCatalogRecord {
+        has_message_groups: false,
         queue,
+        completed_count: None,
         id: QueueId::new(),
         incarnation: QueueIncarnation::new(),
+        last_purged_at: None,
+        retention_version: 0,
     };
-    let input = Arc::new(CreateQueueInput { proposed, target });
+    let input = Arc::new(CreateQueueInput {
+        proposed,
+        target,
+        clock: port.shared_clock(),
+    });
     let created = port
         .run(CATALOG_WRITE, input, |attempt, input, _| {
             Box::pin(crate::create_queue_in_attempt(
                 attempt,
                 input.proposed.clone(),
                 input.target.as_ref(),
+                &*input.clock,
             ))
         })
         .await?;
@@ -376,8 +417,8 @@ pub(crate) async fn delete_queue<P: QueuePort>(port: &P, url: &str) -> QueueResu
     let is_deleted = port
         .run(
             CATALOG_WRITE,
-            Arc::new(url.to_owned()),
-            |attempt, url, _| Box::pin(delete_in_attempt(attempt, url)),
+            Arc::new((url.to_owned(), port.shared_clock())),
+            |attempt, input, _| Box::pin(delete_in_attempt(attempt, &input.0, &*input.1)),
         )
         .await
         .map_err(QueueError::from)?;
@@ -388,10 +429,21 @@ pub(crate) async fn delete_queue<P: QueuePort>(port: &P, url: &str) -> QueueResu
     }
 }
 
-async fn delete_in_attempt<A: QueueAttempt>(attempt: &mut A, url: &str) -> StorageResult<bool> {
+async fn delete_in_attempt<A: QueueAttempt>(
+    attempt: &mut A,
+    url: &str,
+    clock: &dyn Clock,
+) -> StorageResult<bool> {
     let Some(catalog) = QueueOperation::load(attempt, url).await? else {
         return Ok(false);
     };
+    catalog
+        .attempt
+        .write_queue_name_cooldown(QueueNameCooldown {
+            queue_name: catalog.record.queue.queue_name.clone(),
+            reuse_after: clock.now() + storage_types::DurationSeconds::from(60),
+        })
+        .await?;
     catalog.delete().await?;
     Ok(true)
 }
@@ -399,37 +451,41 @@ async fn delete_in_attempt<A: QueueAttempt>(attempt: &mut A, url: &str) -> Stora
 struct PurgeInput {
     url: String,
     next_incarnation: QueueIncarnation,
+    clock: Arc<dyn Clock>,
 }
 
 pub(crate) async fn purge_queue<P: QueuePort>(port: &P, url: &str) -> QueueResult<()> {
     let input = Arc::new(PurgeInput {
         url: url.to_owned(),
         next_incarnation: QueueIncarnation::new(),
+        clock: port.shared_clock(),
     });
-    let found = port
-        .run(CATALOG_WRITE, Arc::clone(&input), |attempt, input, _| {
-            Box::pin(purge_in_attempt(attempt, input))
-        })
-        .await?;
-    if found {
-        Ok(())
-    } else {
-        Err(QueueError::ResourceNotFound {
-            resource_type: "queue",
-            resource_id: input.url.clone(),
-        })
-    }
+    port.run(CATALOG_WRITE, Arc::clone(&input), |attempt, input, _| {
+        Box::pin(purge_in_attempt(attempt, input))
+    })
+    .await?
 }
 
 async fn purge_in_attempt<A: QueueAttempt>(
     attempt: &mut A,
     input: &PurgeInput,
-) -> StorageResult<bool> {
-    let Some(catalog) = QueueOperation::load(attempt, &input.url).await? else {
-        return Ok(false);
+) -> StorageResult<QueueResult<()>> {
+    let Some(mut catalog) = QueueOperation::load(attempt, &input.url).await? else {
+        return Ok(Err(queue_not_found(input.url.clone())));
     };
+    let now = input.clock.now();
+    if catalog
+        .record
+        .last_purged_at
+        .is_some_and(|previous| now < previous + storage_types::DurationSeconds::from(60))
+    {
+        return Ok(Err(QueueError::validation(
+            QueueValidationKind::PurgeQueueInProgress,
+        )));
+    }
+    catalog.record.last_purged_at = Some(now);
     catalog.purge(input.next_incarnation).await?;
-    Ok(true)
+    Ok(Ok(()))
 }
 
 /// The read is `Durable`: the catalog attributes in the answer never show a
@@ -476,17 +532,58 @@ async fn counts_in_attempt<A: QueueAttempt>(
     else {
         return Ok(None);
     };
-    let counts = attempt
-        .count_queue_messages(record.incarnation, input.captured_at, input.scan_limit)
+    // A completed large-queue observation makes a small current sample
+    // sufficient.
+    let bound = QueueCountLimits::for_estimate(input.scan_limit, record.completed_count.as_ref());
+    let rows = attempt
+        .read_queue_count_records(
+            record.incarnation,
+            record.has_message_groups,
+            input.captured_at,
+            bound,
+        )
         .await?;
+    let retention = crate::queue_retention::QueueRetention::load(
+        attempt,
+        &record,
+        rows.iter().map(|row| row.retention_version),
+    )
+    .await?;
+    let mut counts = QueueMessageCounts::default();
+    let mut scanned = [0_u32; 2];
+    for row in rows {
+        scanned[usize::from(!row.due)] += 1;
+        counts.add(
+            QueueCountFacts {
+                due: row.due,
+                leased: row.leased,
+                live: !retention.is_expired(
+                    row.created_at,
+                    row.retention_version,
+                    input.captured_at,
+                ),
+            },
+            1,
+        );
+    }
+    if let Some(estimate) = record.completed_count {
+        if scanned[0] >= bound.due.get() {
+            counts.visible = counts.visible.max(estimate.counts.visible);
+        }
+        if scanned[1] >= bound.later.get() {
+            counts.delayed = counts.delayed.max(estimate.counts.delayed);
+            counts.not_visible = counts.not_visible.max(estimate.counts.not_visible);
+        }
+    }
     Ok(Some((record.queue, counts)))
 }
 
 struct SetAttributesInput {
+    allow: Option<crate::RedriveAllowPolicy>,
     url: String,
     attributes: HashMap<String, String>,
     target: Option<RedrivePolicy>,
-    updated_at: TimestampMillis,
+    clock: Arc<dyn Clock>,
 }
 
 /// A `RedrivePolicy` is stored in normal form and its target must exist in
@@ -496,12 +593,15 @@ pub(crate) async fn set_queue_attributes<P: QueuePort>(
     url: &str,
     mut attributes: HashMap<String, String>,
 ) -> QueueResult<()> {
+    normalize_sse_attributes(&mut attributes);
     let target = normalize_redrive_policy(&mut attributes)?;
+    let allow = crate::queue_redrive_allow::normalize_redrive_allow_policy(&mut attributes)?;
     let input = Arc::new(SetAttributesInput {
+        allow,
         url: url.to_owned(),
         attributes,
         target,
-        updated_at: port.now(),
+        clock: port.shared_clock(),
     });
     port.run(CATALOG_WRITE, input, |attempt, input, _| {
         Box::pin(set_attributes_in_attempt(attempt, input))
@@ -516,14 +616,20 @@ async fn set_attributes_in_attempt<A: QueueAttempt>(
     let Some(catalog) = QueueOperation::load(attempt, &input.url).await? else {
         return Ok(Err(queue_not_found(input.url.clone())));
     };
-    if let Some(target) = &input.target {
-        let source = catalog.record.queue.queue_name.clone();
-        if let Err(error) = find_redrive_target(&mut *catalog.attempt, target, &source).await? {
-            return Ok(Err(error));
-        }
+    if let Some(target) = &input.target
+        && let Err(error) = check_redrive_assignment(
+            &mut *catalog.attempt,
+            target,
+            &catalog.record.queue,
+            Some(&catalog.record),
+            input.allow.as_ref(),
+        )
+        .await?
+    {
+        return Ok(Err(error));
     }
     catalog
-        .set_attributes(input.attributes.clone(), input.updated_at)
+        .set_attributes(input.attributes.clone(), input.clock.now())
         .await?;
     Ok(Ok(()))
 }
@@ -657,5 +763,23 @@ impl QueueCatalogPage {
             None
         };
         Ok((self.rows.into_iter().map(|row| row.queue).collect(), next))
+    }
+}
+
+/// These flags describe the selected metadata mode only; no KMS call or
+/// encryption takes place. Empty changes use the catalog's existing removal
+/// rule, so a switch commits atomically with the other requested attributes.
+fn normalize_sse_attributes(attributes: &mut HashMap<String, String>) {
+    if attributes
+        .get("SqsManagedSseEnabled")
+        .is_some_and(|value| value == "true")
+    {
+        attributes.insert("KmsMasterKeyId".to_owned(), String::new());
+        attributes.insert("KmsDataKeyReusePeriodSeconds".to_owned(), String::new());
+    } else if let Some(key) = attributes.get("KmsMasterKeyId") {
+        if key.is_empty() {
+            attributes.insert("KmsDataKeyReusePeriodSeconds".to_owned(), String::new());
+        }
+        attributes.insert("SqsManagedSseEnabled".to_owned(), "false".to_owned());
     }
 }

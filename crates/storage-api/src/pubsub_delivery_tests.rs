@@ -16,7 +16,7 @@ fn given_pubsub_file_settings_when_prepared_then_runner_and_urls_follow_them() {
     config.delivery.idle_probe_millis = 300;
     config.validate().unwrap();
     let storage::messaging::PubsubServiceConfig { delivery, runner } =
-        super::service_host::pubsub_delivery(&config);
+        super::service_setup::pubsub_delivery(&config);
     assert_eq!(runner.per_destination.get(), 3);
     assert_eq!(runner.max_in_flight.get(), 12);
     assert_eq!(runner.idle_probe, Duration::from_millis(300));
@@ -31,7 +31,7 @@ fn given_pubsub_file_settings_when_prepared_then_runner_and_urls_follow_them() {
 #[tokio::test]
 async fn given_default_switches_when_state_is_prepared_then_no_messaging_service_exists() {
     let database = Arc::new(storage::DatabaseManager::new_for_test().await.unwrap());
-    let state = super::service_host::prepare_app_state(
+    let state = super::service_setup::prepare_app_state(
         database,
         &config::RootConfig::default(),
         "0.0.0.0:3000",
@@ -56,7 +56,7 @@ async fn given_remote_backend_when_a_switch_is_on_then_startup_names_the_switch(
         .await
         .unwrap(),
     );
-    let off = super::service_host::prepare_app_state(
+    let off = super::service_setup::prepare_app_state(
         Arc::clone(&database),
         &config::RootConfig::default(),
         "0.0.0.0:3000",
@@ -66,13 +66,13 @@ async fn given_remote_backend_when_a_switch_is_on_then_startup_names_the_switch(
     let mut root = config::RootConfig::default();
     root.queue.enabled = true;
     let error =
-        super::service_host::prepare_app_state(Arc::clone(&database), &root, "0.0.0.0:3000")
+        super::service_setup::prepare_app_state(Arc::clone(&database), &root, "0.0.0.0:3000")
             .err()
             .expect("queue.enabled must fail on a backend without a queue provider");
     assert!(error.to_string().contains("queue.enabled"), "{error}");
     root.queue.enabled = false;
     root.pubsub.enabled = true;
-    let error = super::service_host::prepare_app_state(database, &root, "0.0.0.0:3000")
+    let error = super::service_setup::prepare_app_state(database, &root, "0.0.0.0:3000")
         .err()
         .expect("pubsub.enabled must fail on a backend without a pubsub provider");
     assert!(error.to_string().contains("pubsub.enabled"), "{error}");

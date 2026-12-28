@@ -26,5 +26,12 @@ mod executor_tests;
 #[cfg(test)]
 mod settlement_tests;
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "sqlite",
+        feature = "foundationdb",
+        all(feature = "postgres", feature = "test-support")
+    )
+))]
 mod native_tests;

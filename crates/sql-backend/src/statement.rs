@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Deref, sync::Arc};
 
 #[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
 use storage_types::{InfrastructureContext, StorageError};
@@ -23,6 +23,24 @@ pub struct SqlCountedWrite {
 }
 
 impl SqlCountedWrite {
+    /// A physical native function supplies the usual changed-count and
+    /// assertion columns. Its internal statements share this caller's
+    /// transaction.
+    pub(crate) fn from_counted_query(
+        statement: SqlStatement,
+        assertion_error: fn() -> storage_types::StorageError,
+    ) -> Self {
+        Self {
+            statement,
+            assertion_error,
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn statement(&self) -> &SqlStatement {
+        &self.statement
+    }
+
     #[cfg_attr(
         not(feature = "postgres"),
         expect(dead_code, reason = "only the Postgres driver reads counted writes")
@@ -32,22 +50,64 @@ impl SqlCountedWrite {
     }
 }
 
+/// SQLite and Turso can pass one rendered string through the whole batch.
+/// Postgres can append a different lock suffix during native preparation.
+#[derive(Clone)]
+pub(crate) enum StatementSource {
+    Single(Cow<'static, str>),
+    Shared(Arc<String>),
+}
+
+impl StatementSource {
+    pub(crate) fn for_reads(
+        engine: crate::SqlEngine,
+        sql: String,
+        count: usize,
+    ) -> impl Iterator<Item = Self> {
+        let source = if count > 1 && engine != crate::SqlEngine::Postgres {
+            // Sharing the String keeps its existing buffer even for a pair.
+            Self::Shared(Arc::new(sql))
+        } else {
+            Self::Single(Cow::Owned(sql))
+        };
+        std::iter::repeat_n(source, count)
+    }
+
+    pub(crate) fn bind(self, binds: Vec<SqlValue>) -> SqlStatement {
+        SqlStatement { sql: self, binds }
+    }
+}
+
+impl Deref for StatementSource {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Single(sql) => sql,
+            Self::Shared(sql) => sql,
+        }
+    }
+}
+
+impl AsRef<str> for StatementSource {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
 /// One already-rendered SQL statement and its typed binds.
 ///
 /// Construction belongs to the SQL family lowerer. The native driver must
 /// pass `binds` as parameters, never concatenate their contents into `sql`.
 pub struct SqlStatement {
-    sql: Cow<'static, str>,
+    sql: StatementSource,
     binds: Vec<SqlValue>,
 }
 
 impl SqlStatement {
     #[must_use]
     pub fn new(sql: impl Into<Cow<'static, str>>, binds: Vec<SqlValue>) -> Self {
-        Self {
-            sql: sql.into(),
-            binds,
-        }
+        StatementSource::Single(sql.into()).bind(binds)
     }
 
     #[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
@@ -64,19 +124,48 @@ impl SqlStatement {
         settlement.charge_data(bytes)
     }
 
-    #[must_use]
-    pub fn into_parts(self) -> (Cow<'static, str>, Vec<SqlValue>) {
-        (self.sql, self.binds)
+    #[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
+    pub(crate) fn charge_batch_work<'a>(
+        settlement: &storage_types::NativeAttemptSettlement,
+        statements: impl ExactSizeIterator<Item = &'a Self>,
+    ) -> StorageResult<()> {
+        settlement.charge_calls(statements.len())?;
+        for statement in statements {
+            statement.charge_work(settlement)?;
+        }
+        Ok(())
     }
 
-    #[cfg(any(feature = "sqlite", feature = "turso"))]
+    #[cfg(any(feature = "sqlite", feature = "turso", feature = "postgres"))]
+    pub(crate) fn charge_write_counts(
+        settlement: &storage_types::NativeAttemptSettlement,
+        counts: usize,
+    ) -> StorageResult<()> {
+        let bytes = counts
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or(storage_types::AttemptFailure::CAPACITY)?;
+        settlement.charge_data(bytes)
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (Cow<'static, str>, Vec<SqlValue>) {
+        let sql = match self.sql {
+            StatementSource::Single(sql) => sql,
+            StatementSource::Shared(sql) => Cow::Owned(Arc::unwrap_or_clone(sql)),
+        };
+        (sql, self.binds)
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn binds(&self) -> &[SqlValue] {
+        &self.binds
+    }
+
+    #[cfg(feature = "turso")]
     pub(crate) fn into_native_parts<V: From<SqlValue>>(
         self,
-    ) -> StorageResult<(Cow<'static, str>, Vec<V>)> {
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(self.binds.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    ) -> StorageResult<(StatementSource, Vec<V>)> {
+        let mut values = storage_types::try_vec_with_capacity(self.binds.len())?;
         for value in self.binds {
             values.push(V::from(value));
         }
@@ -157,17 +246,24 @@ pub(crate) struct SqlText {
     rejected: bool,
 }
 
+pub(crate) enum ReadKeyCast {
+    Plain,
+    Numeric,
+    Blob,
+    Text,
+}
+
 /// Wrap one already-rendered DML statement as a counted write (Postgres
 /// `finish_write_batch`). The text is unchanged inside the CTE.
 pub(crate) fn counted_write(
-    statement: SqlStatement,
+    sql: &str,
+    binds: impl FnOnce() -> storage_types::StorageResult<Vec<SqlValue>>,
     count: crate::catalog::SqlDynamoCount,
     assertion_error: fn() -> storage_types::StorageError,
 ) -> storage_types::StorageResult<SqlCountedWrite> {
-    let (sql, binds) = statement.into_parts();
     let mut text = SqlText::start_counted_write()?;
     text.append(format_args!("{sql}"))?;
-    text.finish_counted_write(binds, count, assertion_error)
+    text.finish_counted_write(binds()?, count, assertion_error)
 }
 
 impl SqlText {
@@ -269,6 +365,51 @@ impl SqlText {
             engine.placeholder_prefix(),
             if numeric { " AS TEXT)::NUMERIC" } else { "" }
         ))
+    }
+
+    /// Finish the requested CTE with ordinal-tagged keys. Binds already
+    /// present in the statement keep their original positions.
+    pub(crate) fn append_ordinal_keys<Row>(
+        &mut self,
+        engine: crate::SqlEngine,
+        binds: &mut Vec<SqlValue>,
+        rows: impl IntoIterator<Item = Row>,
+    ) -> storage_types::StorageResult<()>
+    where
+        Row: IntoIterator<Item = storage_types::StorageResult<(SqlValue, ReadKeyCast)>>,
+    {
+        self.append(format_args!(") AS (VALUES "))?;
+        for (ordinal, row) in rows.into_iter().enumerate() {
+            self.append(format_args!(
+                "{}({ordinal}",
+                if ordinal == 0 { "" } else { ", " }
+            ))?;
+            for value in row {
+                let (value, cast) = value?;
+                binds.push(value);
+                self.append(format_args!(", "))?;
+                let index = binds.len();
+                match (engine, cast) {
+                    (crate::SqlEngine::Postgres, ReadKeyCast::Numeric) => {
+                        self.append_parameter(engine, index, true)?;
+                    }
+                    (
+                        crate::SqlEngine::Postgres,
+                        cast @ (ReadKeyCast::Blob | ReadKeyCast::Text),
+                    ) => {
+                        let name = if matches!(cast, ReadKeyCast::Blob) {
+                            "BYTEA"
+                        } else {
+                            "TEXT"
+                        };
+                        self.append(format_args!("CAST(${index} AS {name})"))?;
+                    }
+                    _ => self.append_parameter(engine, index, false)?,
+                }
+            }
+            self.append(format_args!(")"))?;
+        }
+        self.append(format_args!(")"))
     }
 
     pub(crate) fn finish(self) -> storage_types::StorageResult<String> {

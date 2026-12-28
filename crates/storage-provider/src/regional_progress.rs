@@ -39,9 +39,8 @@ pub trait RegionalProgressAttempt: Send {
         lineages: &[LineageRef],
     ) -> impl Future<Output = StorageResult<Vec<Option<LineageCursor>>>> + Send;
 
-    /// Every record of one direction of the pair (one range read, unprotected
-    /// snapshot is enough for the callers: sender turn and lag report re-read
-    /// what they write).
+    /// Every record of one direction of the pair. Protect returned cursors
+    /// against concurrent changes: retention uses these as deletion bounds.
     fn list_regional_progress(
         &mut self,
         table: &BoundTableInfo,
@@ -58,14 +57,6 @@ pub trait RegionalProgressAttempt: Send {
         direction: ProgressDirection,
         lineage: &LineageRef,
         cursor: &LineageCursor,
-    ) -> StorageResult<()>;
-
-    /// Stage removal of every record of the pair, both directions (pair-end
-    /// cleanup, REG-11).
-    fn clear_regional_progress(
-        &mut self,
-        table: &BoundTableInfo,
-        pair: PairId,
     ) -> StorageResult<()>;
 
     /// Stage the removal of every progress record of `table` (all pairs, both

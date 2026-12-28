@@ -1,6 +1,6 @@
 use storage_types::{
-    CreateGlobalSecondaryIndex, GlobalSecondaryIndexUpdate, IndexName, KeyType, StorageError,
-    StorageResult, StoredTableInfo, TableStatus, UpdateTableRequest,
+    AttributeDefinition, CreateGlobalSecondaryIndex, GlobalSecondaryIndexUpdate, IndexName,
+    StorageError, StorageResult, StoredTableInfo, TableStatus, UpdateTableRequest,
 };
 
 use super::{GsiLifecycleAction, GsiTableUpdatePlan};
@@ -27,7 +27,11 @@ impl GsiTableUpdatePlan {
         let mut next_table = table.clone();
         let mut attribute_definitions_changed =
             Self::merge_attribute_definitions(&mut next_table, request)?;
-        Self::validate_updates(&next_table, updates)?;
+        let error_definitions = request
+            .attribute_definitions
+            .as_deref()
+            .unwrap_or(&next_table.attribute_definitions);
+        Self::validate_updates(&next_table, updates, error_definitions)?;
         let lifecycle = Self::lifecycle(updates);
         attribute_definitions_changed |= Self::apply_metadata(&mut next_table, lifecycle.as_ref())?;
         Ok(Self {
@@ -135,6 +139,7 @@ impl GsiTableUpdatePlan {
     fn validate_updates(
         table: &StoredTableInfo,
         updates: &[GlobalSecondaryIndexUpdate],
+        error_definitions: &[AttributeDefinition],
     ) -> StorageResult<()> {
         for (position, update) in updates.iter().enumerate() {
             let name = Self::update_index_name(update);
@@ -161,7 +166,7 @@ impl GsiTableUpdatePlan {
             ));
         }
         for update in updates {
-            Self::validate_update(table, update)?;
+            Self::validate_update(table, update, error_definitions)?;
         }
         Ok(())
     }
@@ -178,9 +183,10 @@ impl GsiTableUpdatePlan {
     fn validate_update(
         table: &StoredTableInfo,
         update: &GlobalSecondaryIndexUpdate,
+        error_definitions: &[AttributeDefinition],
     ) -> StorageResult<()> {
         match (&update.create, &update.update, &update.delete) {
-            (Some(create), None, None) => Self::validate_create(table, create),
+            (Some(create), None, None) => Self::validate_create(table, create, error_definitions),
             (None, Some(update), None) => Self::require_existing(table, &update.index_name),
             (None, None, Some(delete)) => Self::require_existing(table, &delete.index_name),
             _ => Err(StorageError::validation(
@@ -192,6 +198,7 @@ impl GsiTableUpdatePlan {
     fn validate_create(
         table: &StoredTableInfo,
         create: &CreateGlobalSecondaryIndex,
+        error_definitions: &[AttributeDefinition],
     ) -> StorageResult<()> {
         if create.index_name.is_ttl_index() {
             return Err(StorageError::validation("IndexName is reserved"));
@@ -212,58 +219,29 @@ impl GsiTableUpdatePlan {
             .count()
             >= MAX_GSI_COUNT
         {
-            return Err(StorageError::validation(
-                "too many global secondary indexes",
-            ));
+            return Err(storage_types::StorageEnum::LimitExceeded {
+                message: format!(
+                    "Subscriber limit exceeded: Number of global secondary indexes exceeds \
+                     per-table limit of {MAX_GSI_COUNT}"
+                ),
+            }
+            .into());
         }
-        Self::validate_key_schema(table, create)
+        Self::validate_key_schema(table, create, error_definitions)
     }
 
     fn validate_key_schema(
         table: &StoredTableInfo,
         create: &CreateGlobalSecondaryIndex,
+        error_definitions: &[AttributeDefinition],
     ) -> StorageResult<()> {
-        if !(1..=2).contains(&create.key_schema.len()) {
-            return Err(StorageError::validation(
-                "GSI key schema must contain one or two elements",
-            ));
-        }
-        let mut has_hash = false;
-        for (position, key) in create.key_schema.iter().enumerate() {
-            if create.key_schema[..position]
-                .iter()
-                .any(|earlier| earlier.attribute_name == key.attribute_name)
-            {
-                return Err(StorageError::validation(
-                    "GSI key schema has duplicate attributes",
-                ));
-            }
-            if !table
-                .attribute_definitions
-                .iter()
-                .any(|definition| definition.attribute_name == key.attribute_name)
-            {
-                return Err(StorageError::validation(
-                    storage_types::undefined_index_keys_message(
-                        &create.key_schema,
-                        &table.attribute_definitions,
-                    ),
-                ));
-            }
-            match key.key_type {
-                KeyType::Hash if has_hash => {
-                    return Err(StorageError::validation("GSI key schema has two HASH keys"));
-                }
-                KeyType::Hash => has_hash = true,
-                KeyType::Range => {}
-            }
-        }
-        if !has_hash {
-            return Err(StorageError::validation(
-                "GSI key schema requires a HASH key",
-            ));
-        }
-        Ok(())
+        storage_types::GsiKeySchema::try_new_with_error_definitions(
+            &create.key_schema,
+            &table.attribute_definitions,
+            error_definitions,
+        )
+        .map(|_| ())
+        .map_err(StorageError::validation)
     }
 
     fn require_existing(table: &StoredTableInfo, index_name: &IndexName) -> StorageResult<()> {

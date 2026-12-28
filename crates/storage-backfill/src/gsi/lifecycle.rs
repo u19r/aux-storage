@@ -118,7 +118,7 @@ impl GsiBuild<()> {
             index,
             &next.attribute_definitions,
             target.incarnation.clone(),
-            storage_types::GsiPhase::Filling,
+            storage_types::GsiPhase::Allocating,
         )?;
         if target.index_name.is_ttl_index() {
             let build = Self::new(target, low);
@@ -145,10 +145,6 @@ impl GsiBuild<()> {
         } else {
             GsiState::Filling(super::models::GsiScanning { low, after: None })
         };
-        let phase = super::GsiBuildPhase::from(&state).into();
-        let binding = binding
-            .with_gsi_phase(&index.index_name, phase)?
-            .unwrap_or(binding);
         Ok((binding, Self { target, state }))
     }
 }
@@ -209,7 +205,8 @@ impl GsiProjectionLifecycle {
         if let Some(new_item) = new_item {
             let indexers =
                 storage_types::IndexerDeclaration::try_new(indexers.to_vec(), table.max_indexers)?;
-            return super::PreparedGsiPut::try_new(table, new_item, &indexers)?
+            let new_item = std::sync::Arc::new(new_item.clone());
+            return super::PreparedGsiPut::try_new(table, &new_item, &indexers)?
                 .finish(self, table, old_item);
         }
         Ok(GsiProjectionWriteBatch(self.plan_deletes(table, old_item)?))

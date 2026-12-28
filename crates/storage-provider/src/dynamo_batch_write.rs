@@ -18,9 +18,9 @@ use storage_types::{
 };
 
 use crate::{
-    AcceptedDeleteItem, AcceptedUpsert, BoundDeleteItem, BoundPutItem, DeleteItemShape,
-    ItemWriteAttempt, ItemWriteObservation, ItemWriteObservationRead, PutItemShape,
-    SemanticDecision, prepare_accepted_delete, prepare_accepted_upsert,
+    BoundDeleteItem, BoundPutItem, DeleteItemShape, ItemWriteAttempt, ItemWriteObservation,
+    ItemWriteObservationRead, PutItemShape, SemanticDecision,
+    dynamo_write_execution::AcceptedWriteMember,
 };
 
 pub(crate) const DUPLICATE_BATCH_WRITE_KEY_MESSAGE: &str =
@@ -63,11 +63,6 @@ enum BoundBatchWriteMember {
     Delete(Box<BoundDeleteItem>),
 }
 
-pub enum AcceptedBatchWriteMember {
-    Put(Box<AcceptedUpsert>),
-    Delete(Box<AcceptedDeleteItem>),
-}
-
 impl BoundBatchWriteMember {
     fn target(&self) -> (&BoundTableInfo, &storage_types::KeyAttributes) {
         match self {
@@ -80,33 +75,14 @@ impl BoundBatchWriteMember {
         self,
         observation: ItemWriteObservation,
         lifecycle: GsiProjectionLifecycle,
-    ) -> StorageResult<SemanticDecision<AcceptedBatchWriteMember>> {
+    ) -> StorageResult<SemanticDecision<AcceptedWriteMember>> {
         match self {
             Self::Put(item) => item.accept_old(observation, lifecycle).map(|decision| {
-                decision.map(|(item, _)| AcceptedBatchWriteMember::Put(Box::new(item)))
+                decision.map(|(item, _)| AcceptedWriteMember::Upsert(Box::new(item)))
             }),
-            Self::Delete(item) => item.accept_old(observation, lifecycle).map(|decision| {
-                decision.map(|item| AcceptedBatchWriteMember::Delete(Box::new(item)))
-            }),
-        }
-    }
-}
-
-impl AcceptedBatchWriteMember {
-    /// Stage one member; the caller flushes all members in the same attempt.
-    async fn prepare_effects<A: ItemWriteAttempt>(
-        self,
-        attempt: &mut A,
-        captured_at: TimestampMillis,
-    ) -> StorageResult<()> {
-        match self {
-            Self::Put(item) => {
-                prepare_accepted_upsert(attempt, *item, captured_at).await?;
-                Ok(())
-            }
-            Self::Delete(mut item) => {
-                prepare_accepted_delete(attempt, &mut item, captured_at).await
-            }
+            Self::Delete(item) => item
+                .accept_old(observation, lifecycle)
+                .map(|decision| decision.map(|item| AcceptedWriteMember::Delete(Box::new(item)))),
         }
     }
 }
@@ -183,6 +159,9 @@ impl DynamoBatchWriteShape {
             let mut bound = Vec::with_capacity(self.members.len());
             for member in self.members[self.range.clone()].iter() {
                 let table = lookup(&member.table_name)?;
+                table
+                    .require_local_writes()
+                    .map_err(batch_write_table_lookup_error)?;
                 let item = match &member.shape {
                     MemberShape::Put(shape) => BoundBatchWriteMember::Put(Box::new(
                         Arc::clone(shape)
@@ -203,10 +182,7 @@ impl DynamoBatchWriteShape {
                 seen.push(fingerprint);
                 bound.push(item);
             }
-            Ok(BoundBatchWrite {
-                members: bound,
-                member_offset: self.range.start,
-            })
+            Ok(BoundBatchWrite { members: bound })
         })();
         SemanticDecision::try_from(result)
     }
@@ -260,7 +236,6 @@ pub fn batch_write_table_lookup_error(error: StorageError) -> StorageError {
 }
 
 pub struct BoundBatchWrite {
-    member_offset: usize,
     members: Vec<BoundBatchWriteMember>,
 }
 
@@ -318,14 +293,13 @@ impl BoundBatchWrite {
         maximum.min(self.members.len())
     }
 
-    pub fn put_items(&self) -> Vec<&BoundPutItem> {
-        self.members
-            .iter()
-            .filter_map(|member| match member {
-                BoundBatchWriteMember::Put(item) => Some(item.as_ref()),
+    pub(crate) fn indexed_put_items(&mut self) -> Vec<&BoundPutItem> {
+        crate::dynamo_bound_write::index_put_items(self.members.iter_mut().filter_map(|member| {
+            match member {
+                BoundBatchWriteMember::Put(item) => Some(item.as_mut()),
                 _ => None,
-            })
-            .collect()
+            }
+        }))
     }
 
     pub(crate) fn observation_reads(&self) -> Vec<ItemWriteObservationRead<'_>> {
@@ -343,13 +317,9 @@ impl BoundBatchWrite {
         observations: storage_types::Exact<(ItemWriteObservation, GsiProjectionLifecycle)>,
     ) -> StorageResult<SemanticDecision<AcceptedBatchWrite>> {
         let mut members = Vec::with_capacity(self.members.len());
-        for (ordinal, (member, (observed, lifecycle))) in
-            self.members.into_iter().zip(observations).enumerate()
-        {
+        for (member, (observed, lifecycle)) in self.members.into_iter().zip(observations) {
             match member.accept_old(observed, lifecycle)? {
-                SemanticDecision::Accepted(member) => {
-                    members.push((self.member_offset + ordinal, member))
-                }
+                SemanticDecision::Accepted(member) => members.push(member),
                 SemanticDecision::Rejected(error) => return Ok(SemanticDecision::Rejected(error)),
             }
         }
@@ -362,7 +332,7 @@ impl BoundBatchWrite {
 
 /// Complete semantic acceptance, before capture or synchronous member effects.
 pub struct AcceptedBatchWrite {
-    members: Vec<(usize, AcceptedBatchWriteMember)>,
+    members: Vec<AcceptedWriteMember>,
     unprocessed: storage_types::VecMap<TableName, Vec<WriteRequest>>,
 }
 
@@ -374,11 +344,8 @@ impl AcceptedBatchWrite {
         attempt: &mut A,
         captured_at: TimestampMillis,
     ) -> StorageResult<BatchWriteItemResponse> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(attempt);
-        let attempt = settlement.as_mut();
-        let result = async {
-            for (_ordinal, member) in self.members {
+        infrastructure_provider::with_physical_record_attempt!(attempt, attempt, {
+            for member in self.members {
                 member.prepare_effects(attempt, captured_at).await?;
             }
             Ok(BatchWriteItemResponse {
@@ -386,9 +353,7 @@ impl AcceptedBatchWrite {
                 item_collection_metrics: None,
                 consumed_capacity: None,
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }
 
@@ -468,9 +433,9 @@ impl crate::dynamo_write_session::WritePlan for BatchGroupPlan {
         Ok((tables, bound))
     }
 
-    fn put_items(bound: &Self::Bound) -> Option<Vec<&BoundPutItem>> {
+    fn put_items(bound: &mut Self::Bound) -> Option<Vec<&BoundPutItem>> {
         match bound {
-            SemanticDecision::Accepted(bound) => Some(bound.put_items()),
+            SemanticDecision::Accepted(bound) => Some(bound.indexed_put_items()),
             SemanticDecision::Rejected(_) => None,
         }
     }

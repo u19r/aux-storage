@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures::FutureExt as _;
 use metrics::{Counter, Histogram};
 use storage_types::StorageResult;
 
@@ -39,11 +40,12 @@ static STORAGE_OPERATION_METRICS: LazyLock<HashMap<&'static str, StorageOperatio
             .collect()
     });
 
-// Construct the observed future in the admission factory, before native
-// handoff. Its opaque metric handle retains attribution; its timer starts when
-// polled.
 #[cfg(not(feature = "opt-loop-profiling"))]
-pub(crate) fn record_storage_operation<T, Fut>(
+pub(crate) use observe_storage_operation as record_storage_operation;
+
+// Capture route attribution before handoff. Start the timer on first poll
+// and carry only the guard and metric handles alongside the operation.
+pub(crate) fn observe_storage_operation<T, Fut>(
     operation: &'static str,
     fut: Fut,
 ) -> impl std::future::Future<Output = StorageResult<T>>
@@ -51,16 +53,17 @@ where
     Fut: std::future::Future<Output = StorageResult<T>>,
 {
     let request_metric = metrics_facade::request_storage_operation_histogram(operation);
-    async move {
+    futures::future::lazy(move |_| {
         let database_call = metrics_facade::begin_database_call(operation);
         let start = Instant::now();
-        let result = fut.await;
-        drop(database_call);
-        let elapsed = start.elapsed();
-        record_operation_metrics(operation, elapsed);
-        request_metric.record(elapsed.as_secs_f64());
-        result
-    }
+        fut.inspect(move |_| {
+            drop(database_call);
+            let elapsed = start.elapsed();
+            record_operation_metrics(operation, elapsed);
+            request_metric.record(elapsed.as_secs_f64() * 1000.0);
+        })
+    })
+    .flatten()
 }
 
 #[cfg(feature = "opt-loop-profiling")]
@@ -72,24 +75,13 @@ where
     Fut: std::future::Future<Output = StorageResult<T>>,
     T: serde::Serialize,
 {
-    let request_metric = metrics_facade::request_storage_operation_histogram(operation);
-    async move {
-        let database_call = metrics_facade::begin_database_call(operation);
-        let start = Instant::now();
-        let result = fut.await;
-        drop(database_call);
-        let elapsed = start.elapsed();
-        record_operation_metrics(operation, elapsed);
-        request_metric.record(elapsed.as_secs_f64());
-
+    observe_storage_operation(operation, fut).inspect(move |result| {
         let response_bytes = result
             .as_ref()
             .map(opt_loop_probe::estimate_json_bytes)
             .unwrap_or(0);
         opt_loop_probe::record_storage_call(operation, response_bytes);
-
-        result
-    }
+    })
 }
 
 fn record_operation_metrics(operation: &'static str, elapsed: Duration) {

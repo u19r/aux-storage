@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::{
     AttributeMap, KeyAttributes, ReturnConsumedCapacity, TableName, TransactDeleteRequest,
     TransactPutRequest,
 };
 
-#[derive(Clone, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct TransactWriteItemsRequest {
@@ -22,7 +22,8 @@ pub struct TransactWriteItemsRequest {
     pub return_item_collection_metrics: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct TransactWriteItem {
@@ -43,16 +44,33 @@ impl TransactWriteItem {
     /// The member's table, whichever action it carries.
     #[must_use]
     pub fn table_name(&self) -> Option<&TableName> {
+        self.named_table().map(|(_, table)| table)
+    }
+
+    pub fn named_table(&self) -> Option<(&'static str, &TableName)> {
         self.put
             .as_ref()
-            .map(|put| &put.table_name)
-            .or_else(|| self.update.as_ref().map(|update| &update.table_name))
-            .or_else(|| self.delete.as_ref().map(|delete| &delete.table_name))
-            .or_else(|| self.condition_check.as_ref().map(|check| &check.table_name))
+            .map(|put| ("put", &put.table_name))
+            .or_else(|| {
+                self.update
+                    .as_ref()
+                    .map(|update| ("update", &update.table_name))
+            })
+            .or_else(|| {
+                self.delete
+                    .as_ref()
+                    .map(|delete| ("delete", &delete.table_name))
+            })
+            .or_else(|| {
+                self.condition_check
+                    .as_ref()
+                    .map(|check| ("conditionCheck", &check.table_name))
+            })
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct TransactUpdateRequest {
@@ -71,7 +89,7 @@ pub struct TransactUpdateRequest {
     pub condition_expression: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = HashMap<String, String>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, String>))]
     pub expression_attribute_names: Option<crate::VecMap<String, String>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,7 +99,8 @@ pub struct TransactUpdateRequest {
     pub return_values_on_condition_check_failure: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct TransactConditionCheckRequest {
@@ -92,7 +111,7 @@ pub struct TransactConditionCheckRequest {
     pub condition_expression: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = HashMap<String, String>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, String>))]
     pub expression_attribute_names: Option<crate::VecMap<String, String>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,7 +122,8 @@ pub struct TransactConditionCheckRequest {
     pub return_values_on_condition_check_failure: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TransactWriteItemsResponse {
     #[serde(rename = "ConsumedCapacity", skip_serializing_if = "Option::is_none")]
     pub consumed_capacity: Option<Vec<crate::ConsumedCapacity>>,

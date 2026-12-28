@@ -49,7 +49,7 @@ pub(crate) fn stream_retention_mutations(
     write: StreamTrimStateWrite,
 ) -> StorageResult<Vec<KvMutation>> {
     if write.state.scope.table_name != identity.table_name
-        || write.state.scope.scope_id != table_retention_scope_id(identity.table_id.into())
+        || write.state.scope.scope_id != table_retention_scope_id(identity.history_id())
     {
         return Err(StorageError::internal(
             "KV retention scope has another table identity",
@@ -97,27 +97,29 @@ pub(crate) async fn delete_stream_trim_markers<A: KvAttempt>(
             .map(|finish| key_layout::require_state_key(&finish.marker.scope))
             .collect::<StorageResult<Vec<_>>>()?,
     );
-    let values = attempt
+    let mut values = attempt
         .get_batch_exact(keys, ReadProtection::Conflict)
-        .await?;
-    let mut values = values.into_iter();
-    let due_values = values.by_ref().take(finishes.len()).collect::<Vec<_>>();
-    let mut state_values = values;
+        .await?
+        .into_vec();
+    let (due_values, states) = values.split_at_mut(finishes.len());
+    let mut state_values = states.iter_mut();
     let mut completed = Vec::with_capacity(finishes.len());
     let mut deletes = Vec::new();
     for (finish, due_value) in finishes.iter().zip(due_values) {
+        let due_value = due_value.take();
         let state_matches = match &finish.record.expected_state_blob {
             Some(expected) => {
                 state_values
                     .next()
                     .ok_or_else(|| StorageError::internal("KV stream trim finish state is absent"))?
+                    .take()
                     .as_deref()
                     == Some(expected.as_slice())
             }
             None => true,
         };
         if let Some(bytes) = due_value.as_ref()
-            && bytes != &key_layout::due_value(&finish.marker)
+            && bytes.as_slice() != key_layout::due_value(&finish.marker)
         {
             return Err(StorageError::internal(
                 "KV stream trim marker payload differs",

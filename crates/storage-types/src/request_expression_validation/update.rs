@@ -1,6 +1,6 @@
 use super::{
-    ExpressionKind, ExpressionValidationContext, SmallVec, disallowed_function_error,
-    nested_update_function_error, split_top_level_args, validation_message,
+    ExpressionKind, ExpressionValidationContext, SmallVec, split_top_level_args,
+    top_level_delimiters, validation_message,
 };
 
 pub(super) fn update_expression_grammar_error_for_sections(
@@ -23,85 +23,13 @@ pub(super) fn update_expression_grammar_error_for_sections(
     set_action_syntax_error(sections).or_else(|| add_delete_action_syntax_error(sections))
 }
 
-pub(super) fn function_context_error(expression: &str, kind: ExpressionKind) -> Option<String> {
-    match kind {
-        ExpressionKind::Condition => disallowed_function_error(
-            expression,
-            kind,
-            &["if_not_exists", "list_append"],
-            "a condition",
-        ),
-        ExpressionKind::Update => disallowed_function_error(
-            expression,
-            kind,
-            &["contains", "begins_with", "attribute_type", "size"],
-            "an update",
-        )
-        .or_else(|| nested_update_function_error(expression, kind)),
-        _ => None,
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct UpdateExpressionSection<'a> {
     pub(super) keyword: &'a str,
     pub(super) body: &'a str,
 }
 
-pub(super) fn update_expression_sections(
-    expression: &str,
-) -> SmallVec<[UpdateExpressionSection<'_>; 4]> {
-    let mut sections = SmallVec::new();
-    let mut current_keyword: Option<(&'static str, usize)> = None;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-
-    for (index, ch) in expression.char_indices() {
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            _ => {}
-        }
-        if paren_depth != 0 || bracket_depth != 0 || !is_identifier_start(ch) {
-            continue;
-        }
-
-        let Some(token) = identifier_at(expression, index) else {
-            continue;
-        };
-        let Some(keyword) = update_section_keyword(token) else {
-            continue;
-        };
-        if !is_top_level_update_keyword(expression, index, token.len()) {
-            continue;
-        }
-
-        if let Some((keyword, body_start)) = current_keyword.take()
-            && let Some(body) = expression.get(body_start..index)
-        {
-            sections.push(UpdateExpressionSection {
-                keyword,
-                body: body.trim(),
-            });
-        }
-        current_keyword = Some((keyword, index + token.len()));
-    }
-
-    if let Some((keyword, body_start)) = current_keyword
-        && let Some(body) = expression.get(body_start..)
-    {
-        sections.push(UpdateExpressionSection {
-            keyword,
-            body: body.trim(),
-        });
-    }
-
-    sections
-}
-
-fn update_section_keyword(token: &str) -> Option<&'static str> {
+pub(super) fn update_section_keyword(token: &str) -> Option<&'static str> {
     if token.eq_ignore_ascii_case("SET") {
         Some("SET")
     } else if token.eq_ignore_ascii_case("REMOVE") {
@@ -113,45 +41,6 @@ fn update_section_keyword(token: &str) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-fn is_top_level_update_keyword(expression: &str, start: usize, len: usize) -> bool {
-    let bytes = expression.as_bytes();
-    let previous = start.checked_sub(1).and_then(|index| bytes.get(index));
-    if matches!(
-        previous,
-        Some(b'#' | b':' | b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9')
-    ) {
-        return false;
-    }
-    let next = bytes.get(start + len);
-    !matches!(next, Some(b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9'))
-}
-
-fn identifier_at(expression: &str, start: usize) -> Option<&str> {
-    let mut end = start;
-    for (relative_index, ch) in expression.get(start..)?.char_indices() {
-        if relative_index == 0 {
-            if !is_identifier_start(ch) {
-                return None;
-            }
-            end = start + ch.len_utf8();
-            continue;
-        }
-        if !is_identifier_continue(ch) {
-            break;
-        }
-        end = start + relative_index + ch.len_utf8();
-    }
-    expression.get(start..end)
-}
-
-fn is_identifier_start(ch: char) -> bool {
-    ch.is_ascii_alphabetic() || ch == '_'
-}
-
-fn is_identifier_continue(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 fn add_delete_action_syntax_error(sections: &[UpdateExpressionSection<'_>]) -> Option<String> {
@@ -189,7 +78,7 @@ fn set_action_syntax_error(sections: &[UpdateExpressionSection<'_>]) -> Option<S
             if action.is_empty() {
                 continue;
             }
-            let Some((_, value)) = top_level_split_once(action, '=') else {
+            let Some((_, value)) = top_level_split_once(action, b'=') else {
                 return Some(format!(
                     "Invalid UpdateExpression: Syntax error; token: \"<EOF>\", near: \"{action}\""
                 ));
@@ -269,31 +158,12 @@ pub(super) fn validate_update_expression_paths(
         return Ok(());
     }
 
-    let paths = update_expression_paths(
-        context.update_sections.as_deref().unwrap_or_default(),
-        names,
-    );
-    for (left_index, left) in paths.iter().enumerate() {
-        for right in paths.iter().skip(left_index + 1) {
-            if document_paths_overlap(&left.parts, &right.parts) {
-                return Err(validation_message(
-                    format!(
-                        "Invalid UpdateExpression: Two document paths overlap with each other; \
-                         must remove or rewrite one of these paths; path one: [{}], path two: [{}]",
-                        left.parts.join(", "),
-                        right.parts.join(", ")
-                    ),
-                    prefixed,
-                ));
-            }
-        }
-    }
-    Ok(())
+    let paths = update_expression_paths(&context.syntax.update_sections, names);
+    validate_nonoverlapping_paths(&paths, context.kind, prefixed)
 }
 
-struct UpdatePath {
-    parts: Vec<String>,
-}
+type DocumentPath<'a> = SmallVec<[&'a str; 4]>;
+type DocumentPaths<'a> = SmallVec<[DocumentPath<'a>; 4]>;
 
 pub(super) fn validate_projection_expression_paths(
     expression: &str,
@@ -306,17 +176,23 @@ pub(super) fn validate_projection_expression_paths(
     }
 
     let paths = split_top_level_args(expression)
-        .into_iter()
         .filter_map(|path| document_path_parts(path.trim(), names))
-        .collect::<Vec<_>>();
+        .collect::<DocumentPaths<'_>>();
+    validate_nonoverlapping_paths(&paths, kind, prefixed)
+}
+
+fn validate_nonoverlapping_paths(
+    paths: &[DocumentPath<'_>],
+    kind: ExpressionKind,
+    prefixed: bool,
+) -> Result<(), String> {
     for (left_index, left) in paths.iter().enumerate() {
         for right in paths.iter().skip(left_index + 1) {
             if document_paths_overlap(left, right) {
                 return Err(validation_message(
                     format!(
-                        "Invalid ProjectionExpression: Two document paths overlap with each \
-                         other; must remove or rewrite one of these paths; path one: [{}], path \
-                         two: [{}]",
+                        "Invalid {kind}: Two document paths overlap with each other; must remove \
+                         or rewrite one of these paths; path one: [{}], path two: [{}]",
                         left.join(", "),
                         right.join(", ")
                     ),
@@ -328,11 +204,11 @@ pub(super) fn validate_projection_expression_paths(
     Ok(())
 }
 
-fn update_expression_paths(
-    sections: &[UpdateExpressionSection<'_>],
-    names: Option<&crate::VecMap<String, String>>,
-) -> Vec<UpdatePath> {
-    let mut paths = Vec::new();
+fn update_expression_paths<'a>(
+    sections: &[UpdateExpressionSection<'a>],
+    names: Option<&'a crate::VecMap<String, String>>,
+) -> DocumentPaths<'a> {
+    let mut paths = SmallVec::new();
     for section in sections {
         for action in split_top_level_args(section.body) {
             let action = action.trim();
@@ -340,7 +216,7 @@ fn update_expression_paths(
                 continue;
             }
             let path = match section.keyword {
-                "SET" => top_level_split_once(action, '=').map(|(path, _)| path.trim()),
+                "SET" => top_level_split_once(action, b'=').map(|(path, _)| path.trim()),
                 "REMOVE" => Some(action),
                 "ADD" | "DELETE" => action.split_whitespace().next(),
                 _ => None,
@@ -348,36 +224,23 @@ fn update_expression_paths(
             if let Some(path) = path
                 && let Some(parts) = document_path_parts(path, names)
             {
-                paths.push(UpdatePath { parts });
+                paths.push(parts);
             }
         }
     }
     paths
 }
 
-fn top_level_split_once(input: &str, separator: char) -> Option<(&str, &str)> {
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    for (index, ch) in input.char_indices() {
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            _ => {}
-        }
-        if ch == separator && paren_depth == 0 && bracket_depth == 0 {
-            return Some((input.get(..index)?, input.get(index + ch.len_utf8()..)?));
-        }
-    }
-    None
+fn top_level_split_once(input: &str, separator: u8) -> Option<(&str, &str)> {
+    let index = top_level_delimiters(input, separator).next()?;
+    Some((input.get(..index)?, input.get(index + 1..)?))
 }
 
-fn document_path_parts(
-    path: &str,
-    names: Option<&crate::VecMap<String, String>>,
-) -> Option<Vec<String>> {
-    let mut parts = Vec::new();
+fn document_path_parts<'a>(
+    path: &'a str,
+    names: Option<&'a crate::VecMap<String, String>>,
+) -> Option<DocumentPath<'a>> {
+    let mut parts = SmallVec::new();
     for part in path.split('.') {
         let part = part.trim();
         if part.is_empty() {
@@ -394,8 +257,8 @@ fn document_path_parts(
         let mut rest = part.get(name_end..)?;
         while let Some(index_start) = rest.strip_prefix('[') {
             let end = index_start.find(']')?;
-            parts.push(format!("[{}]", index_start.get(..end)?));
-            rest = index_start.get(end + 1..)?;
+            parts.push(rest.get(..end + 2)?);
+            rest = rest.get(end + 2..)?;
         }
         if !rest.is_empty() {
             return None;
@@ -404,19 +267,19 @@ fn document_path_parts(
     Some(parts)
 }
 
-fn resolve_expression_path_name(
-    name: &str,
-    names: Option<&crate::VecMap<String, String>>,
-) -> String {
+fn resolve_expression_path_name<'a>(
+    name: &'a str,
+    names: Option<&'a crate::VecMap<String, String>>,
+) -> &'a str {
     if name.starts_with('#')
         && let Some(resolved) = names.and_then(|names| names.get(name))
     {
-        return resolved.clone();
+        return resolved;
     }
-    name.to_string()
+    name
 }
 
-fn document_paths_overlap(left: &[String], right: &[String]) -> bool {
+fn document_paths_overlap(left: &[&str], right: &[&str]) -> bool {
     let min_len = left.len().min(right.len());
     min_len > 0 && left[..min_len] == right[..min_len]
 }

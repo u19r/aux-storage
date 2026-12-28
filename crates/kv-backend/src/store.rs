@@ -27,7 +27,8 @@ pub struct KvStore<B> {
     pub(crate) backend: Arc<B>,
     pub(crate) metadata_cache: Arc<TableMetadataCache>,
     pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) queue_wake: Option<Arc<queue_provider::QueueWakeBoard>>,
+    pub(crate) dynamodb_identity: Option<Arc<storage_types::MessagingIdentity>>,
+    pub(crate) queue_wake: Option<Arc<queue_provider::WakeBoard>>,
     pub(crate) queue_catalog_hints: Arc<queue_provider::QueueCatalogHints>,
     pub(crate) admission: storage_common::native_admission::AttemptAdmission,
 }
@@ -38,6 +39,7 @@ impl<B> Clone for KvStore<B> {
             backend: Arc::clone(&self.backend),
             metadata_cache: Arc::clone(&self.metadata_cache),
             clock: Arc::clone(&self.clock),
+            dynamodb_identity: self.dynamodb_identity.clone(),
             queue_wake: self.queue_wake.clone(),
             queue_catalog_hints: Arc::clone(&self.queue_catalog_hints),
             admission: self.admission.clone(),
@@ -73,12 +75,15 @@ impl<B: KvBackend> KvStore<B> {
     ) -> StorageResult<Self> {
         initialize_format_rounds(&backend, initial_stream_lineages, clock.as_ref()).await?;
         let queue_wake = match backend.topology() {
-            KvTopology::Local => Some(queue_provider::QueueWakeBoard::local()),
-            KvTopology::Distributed => backend.queue_wake_board(),
+            KvTopology::Local => Some(queue_provider::WakeBoard::local(
+                storage_types::WakeFamily::Queue,
+            )),
+            KvTopology::Distributed => backend.wake_board(storage_types::WakeFamily::Queue),
         };
         Ok(Self {
             backend: Arc::new(backend),
             metadata_cache: Arc::new(TableMetadataCache::new()),
+            dynamodb_identity: None,
             clock,
             queue_wake,
             queue_catalog_hints: Arc::default(),
@@ -91,6 +96,15 @@ impl<B: KvBackend> KvStore<B> {
     #[must_use]
     pub fn with_metadata_cache_ttl(mut self, ttl: std::time::Duration) -> Self {
         self.metadata_cache = Arc::new(TableMetadataCache::with_ttl(ttl));
+        self
+    }
+
+    #[must_use]
+    pub fn with_dynamodb_identity(
+        mut self,
+        identity: Option<Arc<storage_types::MessagingIdentity>>,
+    ) -> Self {
+        self.dynamodb_identity = identity;
         self
     }
 
@@ -151,6 +165,7 @@ async fn initialize_format_round<B: KvBackend>(
                     crate::expiration::initialize_index_format(attempt).await?;
                     initialize_system_stream(attempt, initial_stream_lineages).await?;
                     initialize_maintenance(attempt).await?;
+                    crate::queue_format::initialize_format(attempt).await?;
                     crate::infrastructure::layout::initialize_layout(attempt).await
                 })
             })
@@ -202,11 +217,11 @@ impl<B: KvBackend + 'static> KvStore<B> {
         self.admission.settle(request, attempt).await
     }
 
-    pub(crate) async fn with_versionstamped_catalog_attempt<R, F>(
+    pub(crate) async fn with_committed_catalog_attempt<R, F>(
         &self,
         request: AttemptRequest,
         operation: F,
-    ) -> StorageResult<(R, Option<[u8; 10]>)>
+    ) -> StorageResult<(R, storage_types::NativeCommit)>
     where
         R: Send + 'static,
         F: for<'native, 'borrow> FnOnce(
@@ -215,21 +230,15 @@ impl<B: KvBackend + 'static> KvStore<B> {
             + Send
             + 'static,
     {
-        if self.backend.topology() != KvTopology::Distributed {
-            return self
-                .with_catalog_attempt(request, operation)
-                .await
-                .map(|result| (result, None));
-        }
         let backend = Arc::clone(&self.backend);
         let metadata_cache = Arc::clone(&self.metadata_cache);
         let attempt = async move {
             let ((result, changed), stamp) = backend
-                .with_versionstamped_attempt(request, move |native| {
+                .with_committed_attempt(request, move |native| {
                     Box::pin(async move {
                         let result = operation(&mut KvCatalogAttempt::new(
                             native,
-                            storage_types::ReadProtection::Conflict,
+                            request.mode.read_protection(),
                         ))
                         .await?;
                         Ok((result, native.catalog_changed()))
@@ -265,6 +274,10 @@ impl<B: KvBackend + 'static> storage_types::AttemptDeadlineSource for KvStore<B>
 }
 
 impl<B: KvBackend + 'static> DynamoPort for KvStore<B> {
+    fn dynamodb_identity(&self) -> Option<Arc<storage_types::MessagingIdentity>> {
+        self.dynamodb_identity.clone()
+    }
+
     fn ordinary_write_read_version_policy(&self) -> storage_types::ReadVersionPolicy {
         self.backend.ordinary_write_read_version_policy()
     }
@@ -293,6 +306,22 @@ impl<B: KvBackend + 'static> DynamoPort for KvStore<B> {
 
     fn metadata_cache(&self) -> Arc<TableMetadataCache> {
         Arc::clone(&self.metadata_cache)
+    }
+
+    fn with_committed_attempt<R, F>(
+        &self,
+        request: AttemptRequest,
+        step: F,
+    ) -> impl Future<Output = StorageResult<(R, storage_types::NativeCommit)>> + Send
+    where
+        R: Send + 'static,
+        F: for<'native, 'borrow> FnOnce(
+                &'borrow mut Self::Attempt<'native>,
+            ) -> BoxFuture<'borrow, StorageResult<R>>
+            + Send
+            + 'static,
+    {
+        self.with_committed_catalog_attempt(request, step)
     }
 
     fn with_attempt<R, F>(

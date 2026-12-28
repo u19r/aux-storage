@@ -1,0 +1,160 @@
+{
+  "starts": [
+    {
+      "file": "0002-request.bin",
+      "id": "inv_1fD7vESJAZ051hNYeY3KjYkpefj2nfe5CI",
+      "raw": "698acca6c85210b6148e9eac7782ee1e857f65f8880a4b2a"
+    },
+    {
+      "file": "0003-request.bin",
+      "id": "inv_1bwkSJZzXBIn0lDgLruTvTvIcsAEZQwY47",
+      "raw": "4b0c230494e132868f480fdea1742290f78edd9d1ff0760b"
+    },
+    {
+      "file": "0004-request.bin",
+      "id": "inv_15Aemp9fbafL4PH35yBzeXu9fdvzMthotj",
+      "raw": "b11b8c8835740b4101a290a4a6d304d6dea2b1e083a3d29e"
+    }
+  ],
+  "keyed": [
+    {
+      "path": "/FrozenObject/blue/increment",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "id": "inv_1iB7FSjkrobV7EXIi9cr3TgJ5nAzLyxvrL",
+      "inputHex": "626c7565ff",
+      "hash": "4b84bd37aba2a1d8",
+      "status": 200,
+      "responseHeaders": {
+        "access-control-allow-credentials": "true",
+        "content-length": "1",
+        "content-type": "application/json",
+        "date": "Sat, 19 Dec 2026 23:38:17 GMT",
+        "vary": "origin, access-control-request-method, access-control-request-headers",
+        "x-restate-id": "inv_1iB7FSjkrobV7EXIi9cr3TgJ5nAzLyxvrL"
+      },
+      "body": "3"
+    },
+    {
+      "path": "/FrozenObject/a%2Fb/increment",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "id": "inv_11lOI75rH4tO2ikZRUR2geYGwOhkao4vAy",
+      "inputHex": "612f62ff",
+      "hash": "c0d73613a816bf0f",
+      "status": 200,
+      "responseHeaders": {
+        "access-control-allow-credentials": "true",
+        "content-length": "1",
+        "content-type": "application/json",
+        "date": "Sat, 19 Dec 2026 23:38:17 GMT",
+        "vary": "origin, access-control-request-method, access-control-request-headers",
+        "x-restate-id": "inv_11lOI75rH4tO2ikZRUR2geYGwOhkao4vAy"
+      },
+      "body": "2"
+    },
+    {
+      "path": "/FrozenObject/caf%C3%A9/increment",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "id": "inv_1gRGe5ILlQ9f75VamB4Sqf6oVo180txOdy",
+      "inputHex": "636166c3a9ff",
+      "hash": "154d1da4d55972c4",
+      "status": 200,
+      "responseHeaders": {
+        "access-control-allow-credentials": "true",
+        "content-length": "1",
+        "content-type": "application/json",
+        "date": "Sat, 19 Dec 2026 23:38:17 GMT",
+        "vary": "origin, access-control-request-method, access-control-request-headers",
+        "x-restate-id": "inv_1gRGe5ILlQ9f75VamB4Sqf6oVo180txOdy"
+      },
+      "body": "2"
+    },
+    {
+      "path": "/FrozenObject/%E9%9B%AA/increment",
+      "headers": {
+        "content-type": "application/json"
+      },
+      "id": "inv_11GSYJYbY8rp5a0f3gwo1ikdra3DrUJrtE",
+      "inputHex": "e99baaff",
+      "hash": "53a593734e5cb413",
+      "status": 200,
+      "responseHeaders": {
+        "access-control-allow-credentials": "true",
+        "content-length": "1",
+        "content-type": "application/json",
+        "date": "Sat, 19 Dec 2026 23:38:17 GMT",
+        "vary": "origin, access-control-request-method, access-control-request-headers",
+        "x-restate-id": "inv_11GSYJYbY8rp5a0f3gwo1ikdra3DrUJrtE"
+      },
+      "body": "2"
+    }
+  ],
+  "scoped": {
+    "path": "/restate/scope/blue/call/FrozenObject/green/increment",
+    "headers": {
+      "content-type": "application/json",
+      "idempotency-key": "scoped-test"
+    },
+    "id": "inv_1iB7FSjkrobV6fEdSOGqmC2AAAIbezdOep",
+    "inputHex": "626c7565ff",
+    "hash": "4b84bd37aba2a1d8",
+    "status": 200,
+    "responseHeaders": {
+      "access-control-allow-credentials": "true",
+      "content-length": "1",
+      "content-type": "application/json",
+      "date": "Sat, 19 Dec 2026 23:38:17 GMT",
+      "vary": "origin, access-control-request-method, access-control-request-headers",
+      "x-restate-id": "inv_1iB7FSjkrobV6fEdSOGqmC2AAAIbezdOep"
+    },
+    "body": "2"
+  },
+  "idempotent": [
+    {
+      "path": "/FrozenService/echo",
+      "headers": {
+        "content-type": "application/json",
+        "idempotency-key": "blue"
+      },
+      "id": "inv_10yR3Y2HUIWO3fJj4JOOKQxYB1fxmTocGq",
+      "inputHex": "46726f7a656e53657276696365ff756e73636f7065642f73657276696365ffd801000000000000",
+      "hash": "1e2a27904b568c06",
+      "status": 200,
+      "responseHeaders": {
+        "access-control-allow-credentials": "true",
+        "content-length": "1",
+        "content-type": "application/json",
+        "date": "Sat, 19 Dec 2026 23:38:17 GMT",
+        "idempotency-expires": "2026-12-20T23:37:34.370+00:00",
+        "vary": "origin, access-control-request-method, access-control-request-headers",
+        "x-restate-id": "inv_10yR3Y2HUIWO3fJj4JOOKQxYB1fxmTocGq"
+      },
+      "body": "7"
+    },
+    {
+      "path": "/FrozenService/echo",
+      "headers": {
+        "content-type": "application/json",
+        "idempotency-key": "example-key"
+      },
+      "id": "inv_1de0vGpsjRgA4tWIb40wyBnhR3Zpxirnb3",
+      "inputHex": "46726f7a656e53657276696365ff756e73636f7065642f73657276696365ff7301000000000000",
+      "hash": "e08d6a7e71fa0c9a",
+      "status": 200,
+      "responseHeaders": {
+        "access-control-allow-credentials": "true",
+        "content-length": "4",
+        "content-type": "application/json",
+        "date": "Sat, 19 Dec 2026 23:38:17 GMT",
+        "vary": "origin, access-control-request-method, access-control-request-headers",
+        "x-restate-id": "inv_1de0vGpsjRgA4tWIb40wyBnhR3Zpxirnb3"
+      },
+      "body": "null"
+    }
+  ]
+}

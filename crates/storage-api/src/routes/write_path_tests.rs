@@ -33,7 +33,7 @@ fn given_raw_attributes_when_validating_and_normalizing_then_match_typed_policy(
     let expected_size = LogicalItemSize::try_from_entries(typed.iter()).unwrap();
     let wire = WireItem::dynamo_json(bytes);
     assert_eq!(wire.validate_for_write("Item").unwrap(), expected_size);
-    typed.normalize_numbers_for_write();
+    typed.normalize_for_write();
     let (normalized, _) = wire.normalized_for_write().unwrap();
     assert_eq!(AttributeMap::try_from(&normalized).unwrap(), typed);
     let value =

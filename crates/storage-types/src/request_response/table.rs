@@ -1,7 +1,6 @@
 use jiff::{Timestamp, civil::DateTime, tz::Offset};
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
-use utoipa::ToSchema;
 
 use crate::{
     AttributeDefinition, BoundTableInfo, GlobalSecondaryIndex, IndexName, KeySchemaElement,
@@ -10,8 +9,9 @@ use crate::{
     TableName, TableStatus, TableStreamIdentity, TimestampMillis, TimestampSecondsFractional,
 };
 
-/// The stream identifiers returned with table responses: present only while
-/// the stream is enabled.
+/// Create, update and delete responses include stream identifiers while
+/// enabled. DescribeTable also exposes the most recent enable stamp after
+/// disable.
 pub fn latest_stream_metadata(
     table_name: &TableName,
     identity: Option<TableStreamIdentity>,
@@ -35,8 +35,14 @@ pub fn stream_identity(table_name: &TableName, identity: TableStreamIdentity) ->
     let stream_label = Timestamp::from(identity.enabled_at)
         .strftime(STREAM_LABEL_FORMAT)
         .to_string();
-    let stream_arn =
-        format!("arn:aws:dynamodb:us-east-1:123456789012:table/{table_name}/stream/{stream_label}");
+    let owner = identity
+        .dynamodb_identity
+        .as_deref()
+        .unwrap_or_else(|| crate::MessagingIdentity::dynamodb_default());
+    let stream_arn = format!(
+        "{}/stream/{stream_label}",
+        owner.dynamodb_table_arn(table_name)
+    );
     (stream_arn, stream_label)
 }
 
@@ -65,7 +71,8 @@ pub fn stream_arn_table_name(arn: &str) -> StorageResult<TableName> {
     Ok(TableName::new(table_name))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, TypedBuilder)]
+#[derive(Debug, Clone, Serialize, Deserialize, TypedBuilder)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase")]
 pub struct CreateTableRequest {
     pub table_name: TableName,
@@ -260,6 +267,7 @@ impl CreateTableRequest {
             item_count: 0,
             stream_specification: self.stream_specification.clone(),
             // The create attempt raises this above the store's stream clock.
+            dynamodb_identity: None,
             stream_enabled_at: self
                 .stream_specification
                 .as_ref()
@@ -327,13 +335,15 @@ pub fn prepare_table_metadata_at(
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CreateTableResponse {
     #[serde(rename = "TableDescription")]
     pub table_description: TableDescription,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct TableDescription {
     #[serde(rename = "TableName")]
     pub table_name: TableName,
@@ -404,6 +414,9 @@ pub struct TableDescription {
     #[serde(rename = "Replicas", skip_serializing_if = "Option::is_none")]
     pub replicas: Option<Vec<ReplicaDescription>>,
 
+    #[serde(rename = "GlobalTableVersion", skip_serializing_if = "Option::is_none")]
+    pub global_table_version: Option<String>,
+
     #[serde(
         rename = "MultiRegionConsistency",
         skip_serializing_if = "Option::is_none"
@@ -440,10 +453,7 @@ impl TableDescription {
             identity,
             table_info.stream_specification.as_ref(),
         );
-        let table_arn = format!(
-            "arn:aws:dynamodb:us-east-1:123456789012:table/{}",
-            table_info.table_name
-        );
+        let table_arn = table_info.table_arn();
         let indexes = GsiDescriptionContext {
             table_arn: &table_arn,
             table_status: &table_status,
@@ -479,6 +489,7 @@ impl TableDescription {
             latest_stream_arn,
             latest_stream_label,
             deletion_protection_enabled: table_info.deletion_protection_enabled,
+            global_table_version: replicas.as_ref().map(|_| "2019.11.21".to_owned()),
             replicas,
             multi_region_consistency,
         }
@@ -544,7 +555,8 @@ impl TableDescription {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct BillingModeSummary {
     #[serde(rename = "BillingMode", skip_serializing_if = "Option::is_none")]
     pub billing_mode: Option<BillingMode>,
@@ -556,28 +568,32 @@ pub struct BillingModeSummary {
     pub last_update_to_pay_per_request_date_time: Option<TimestampSecondsFractional>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BillingMode {
     Provisioned,
     PayPerRequest,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TableClass {
     Standard,
     StandardInfrequentAccess,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase")]
 pub struct ProvisionedThroughput {
     pub read_capacity_units: i64,
     pub write_capacity_units: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase")]
 pub struct OnDemandThroughput {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -586,7 +602,8 @@ pub struct OnDemandThroughput {
     pub max_write_request_units: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase")]
 pub struct SseSpecification {
     pub enabled: bool,
@@ -596,7 +613,8 @@ pub struct SseSpecification {
     pub sse_type: Option<SseType>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum SseType {
     #[serde(rename = "AES256")]
     Aes256,
@@ -604,14 +622,16 @@ pub enum SseType {
     Kms,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase")]
 pub struct Tag {
     pub key: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase")]
 pub struct CreateGlobalSecondaryIndex {
     pub index_name: IndexName,
@@ -632,7 +652,8 @@ impl From<CreateGlobalSecondaryIndex> for GlobalSecondaryIndex {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase")]
 pub struct LocalSecondaryIndex {
     pub index_name: IndexName,
@@ -640,7 +661,8 @@ pub struct LocalSecondaryIndex {
     pub projection: Projection,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum IndexStatus {
     Creating,
@@ -649,7 +671,8 @@ pub enum IndexStatus {
     Active,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ProvisionedThroughputDescription {
     #[serde(
         rename = "LastIncreaseDateTime",
@@ -672,7 +695,8 @@ pub struct ProvisionedThroughputDescription {
     pub write_capacity_units: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct GlobalSecondaryIndexDescription {
     #[serde(rename = "IndexName")]
     pub index_name: IndexName,
@@ -697,7 +721,8 @@ pub struct GlobalSecondaryIndexDescription {
     pub index_arn: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LocalSecondaryIndexDescription {
     #[serde(rename = "IndexName")]
     pub index_name: IndexName,
@@ -713,7 +738,8 @@ pub struct LocalSecondaryIndexDescription {
     pub index_arn: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct ListTablesRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -723,7 +749,8 @@ pub struct ListTablesRequest {
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ListTablesResponse {
     #[serde(
         rename = "LastEvaluatedTableName",
@@ -735,13 +762,15 @@ pub struct ListTablesResponse {
     pub table_names: Vec<TableName>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase")]
 pub struct DeleteTableRequest {
     pub table_name: TableName,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DeleteTableResponse {
     #[serde(rename = "TableDescription")]
     pub table_description: DeletedTableDescription,
@@ -750,7 +779,8 @@ pub struct DeleteTableResponse {
 /// The description DeleteTable returns. AWS answers `DELETING` and leaves out
 /// `AttributeDefinitions`, `KeySchema` and `CreationDateTime` (P13 DeleteTable
 /// probe).
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DeletedTableDescription {
     #[serde(rename = "TableName")]
     pub table_name: TableName,
@@ -825,13 +855,15 @@ impl From<TableDescription> for DeletedTableDescription {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "PascalCase")]
 pub struct DescribeTableRequest {
     pub table_name: TableName,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct DescribeTableResponse {
     #[serde(rename = "Table")]
     pub table: TableDescription,

@@ -44,19 +44,30 @@ impl AdmissionState {
     ];
 }
 
-/// Public tuning values. Queueing remains bounded when adaptation is disabled,
-/// so disabling is a safe fixed-limit rollout escape hatch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AdmissionConfig {
-    pub enabled: bool,
-    pub initial_sustainable_throughput_rps: u64,
-    pub initial_latency_estimate_ms: u64,
-    pub minimum_concurrency: usize,
-    pub maximum_concurrency: usize,
-    pub control_reserve_concurrency: usize,
-    pub queue_capacity: usize,
-    pub max_queue_wait_ms: u64,
+macro_rules! define_admission_config {
+    (; $(
+        $field:ident: $kind:ty, $flag:ident, $env:literal, $is_bool:literal,
+        $default:ident, $default_path:literal = $value:expr;
+    )+) => {
+        /// Public tuning values. Queueing remains bounded when adaptation is disabled.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct AdmissionConfig {
+            $(pub $field: $kind,)+
+        }
+
+        impl AdmissionConfig {
+            fn copied_from(config: &config::StorageAdmissionConfig) -> Self {
+                Self { $($field: config.$field),+ }
+            }
+
+            fn file_settings(self) -> config::StorageAdmissionConfig {
+                config::StorageAdmissionConfig { $($field: self.$field),+ }
+            }
+        }
+    };
 }
+
+config::storage_admission_fields!(define_admission_config);
 
 impl Default for AdmissionConfig {
     /// The file defaults (`config::StorageAdmissionConfig`) own the values.
@@ -73,56 +84,8 @@ impl AdmissionConfig {
         Self::try_new(Self::copied_from(config))
     }
 
-    fn copied_from(config: &config::StorageAdmissionConfig) -> Self {
-        Self {
-            enabled: config.enabled,
-            initial_sustainable_throughput_rps: config.initial_sustainable_throughput_rps,
-            initial_latency_estimate_ms: config.initial_latency_estimate_ms,
-            minimum_concurrency: config.minimum_concurrency,
-            maximum_concurrency: config.maximum_concurrency,
-            control_reserve_concurrency: config.control_reserve_concurrency,
-            queue_capacity: config.queue_capacity,
-            max_queue_wait_ms: config.max_queue_wait_ms,
-        }
-    }
-
     pub fn try_new(config: Self) -> Result<Self, AdmissionConfigError> {
-        if config.initial_sustainable_throughput_rps == 0 {
-            return Err(AdmissionConfigError(
-                "initial_sustainable_throughput_rps must be greater than zero",
-            ));
-        }
-        if config.initial_latency_estimate_ms == 0 {
-            return Err(AdmissionConfigError(
-                "initial_latency_estimate_ms must be greater than zero",
-            ));
-        }
-        if config.minimum_concurrency == 0 {
-            return Err(AdmissionConfigError(
-                "minimum_concurrency must be greater than zero",
-            ));
-        }
-        if config.maximum_concurrency < config.minimum_concurrency {
-            return Err(AdmissionConfigError(
-                "maximum_concurrency must be at least minimum_concurrency",
-            ));
-        }
-        if config.control_reserve_concurrency >= config.maximum_concurrency {
-            return Err(AdmissionConfigError(
-                "control_reserve_concurrency must be less than maximum_concurrency",
-            ));
-        }
-        if config.effective_maximum() < config.minimum_concurrency {
-            return Err(AdmissionConfigError(
-                "effective foreground maximum must be at least minimum_concurrency",
-            ));
-        }
-        if config.max_queue_wait_ms == 0 {
-            return Err(AdmissionConfigError(
-                "max_queue_wait_ms must be greater than zero",
-            ));
-        }
-        config.bootstrap_limit()?;
+        config.check_bootstrap_limit()?;
         Ok(config)
     }
 
@@ -132,18 +95,16 @@ impl AdmissionConfig {
             .saturating_sub(self.control_reserve_concurrency)
     }
 
+    pub(super) fn check_bootstrap_limit(self) -> Result<usize, AdmissionConfigError> {
+        self.file_settings()
+            .bootstrap_limit()
+            .map_err(|error| AdmissionConfigError(error.message()))
+    }
+
     pub(super) fn bootstrap_limit(self) -> Result<usize, AdmissionConfigError> {
-        let product = u128::from(self.initial_sustainable_throughput_rps)
-            .checked_mul(u128::from(self.initial_latency_estimate_ms))
-            .ok_or(AdmissionConfigError(
-                "bootstrap concurrency arithmetic overflow",
-            ))?;
-        let rounded = product.checked_add(999).ok_or(AdmissionConfigError(
-            "bootstrap concurrency arithmetic overflow",
-        ))? / 1_000;
-        let estimate = usize::try_from(rounded.min(self.effective_maximum() as u128))
-            .map_err(|_| AdmissionConfigError("bootstrap concurrency does not fit usize"))?;
-        Ok(estimate.clamp(self.minimum_concurrency, self.effective_maximum()))
+        self.file_settings()
+            .estimate_bootstrap_limit()
+            .map_err(|error| AdmissionConfigError(error.message()))
     }
 }
 

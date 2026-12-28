@@ -31,7 +31,6 @@ tracing = { workspace = true }
 
 cargo_metadata = { workspace = true, optional = true }
 jiff = { workspace = true }
-jsonschema = { workspace = true }
 schemars = { workspace = true }
 storage-types = { path = "../storage-types" }
 toml = { workspace = true }

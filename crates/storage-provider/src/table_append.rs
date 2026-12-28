@@ -1,48 +1,26 @@
-//! Table appends join catalog authority, regional capture and the stream row.
+//! Table appends check catalog authority and write one stream row atomically.
 
 use async_trait::async_trait;
 use infrastructure_provider::physical_attempt::PhysicalRecordOperation;
 use storage_types::{
     BoundTableInfo, StorageError, StorageResult, StreamItemId, TableHistoryTarget,
 };
-use stream_provider::{
-    StreamAppendAllocation, StreamAppendOperationId, StreamItemIdAllocation, StreamOperations,
-    StreamPort, TableAppendCapture, TableAppendReconciliation, TableAppendRequest,
-    UserStreamAppend,
-};
+use stream_provider::{StreamAppendAllocation, StreamOperations, StreamPort, UserStreamAppend};
 
-use crate::{
-    CatalogAttempt,
-    constants::{TABLE_APPEND, TABLE_APPEND_RECONCILE},
-};
+use crate::{CatalogAttempt, constants::TABLE_APPEND};
 
 #[async_trait]
 pub trait TableAppendOperations: Send + Sync {
     async fn append_table_item(
         &self,
-        operation: StreamAppendOperationId,
         target: TableHistoryTarget,
-        data: &[u8],
+        data: Vec<u8>,
     ) -> StorageResult<StreamItemId>;
-
-    async fn reconcile_table_append(
-        &self,
-        operation: StreamAppendOperationId,
-        target: TableHistoryTarget,
-        data: &[u8],
-    ) -> StorageResult<TableAppendReconciliation>;
 }
 
 /// Native service bundles expose both capabilities as one coherent object.
 pub trait StorageStreamOperations: StreamOperations + TableAppendOperations {}
 impl<T: StreamOperations + TableAppendOperations> StorageStreamOperations for T {}
-
-#[derive(Clone)]
-struct TableAppendInput {
-    request: TableAppendRequest,
-    append: UserStreamAppend,
-    allocation: StreamItemIdAllocation,
-}
 
 #[async_trait]
 impl<P: StreamPort> TableAppendOperations for P
@@ -50,93 +28,45 @@ where for<'native> P::Attempt<'native>: CatalogAttempt
 {
     async fn append_table_item(
         &self,
-        operation: StreamAppendOperationId,
         target: TableHistoryTarget,
-        data: &[u8],
+        data: Vec<u8>,
     ) -> StorageResult<StreamItemId> {
-        let append = UserStreamAppend::try_new(data.to_vec(), None, self.now(), 0)
+        let append = UserStreamAppend::try_new(data, None, self.now())
             .map_err(|error| StorageError::from(error.into_storage_enum()))?;
-        let input = TableAppendInput {
-            request: TableAppendRequest::new(operation, target, data),
-            append,
-            allocation: self.item_id_allocation(),
-        };
-        let capture = self.table_append_capture();
         let result = storage_common::retry::retry_tries(
             self,
             self.attempt_deadlines(),
             TABLE_APPEND,
             |attempt_request, _| {
-                let input = input.clone();
-                let capture = capture.clone();
+                let target = target.clone();
+                let append = append.clone();
                 StreamPort::with_committed_stream_attempt(self, attempt_request, move |attempt| {
-                    Box::pin(async move { execute_table_append(attempt, &capture, input).await })
+                    Box::pin(async move { execute_table_append(attempt, target, append).await })
                 })
             },
         )
         .await;
-        let (staged, stamp) = result.map_err(|error| qualify_append_error(error, operation))?;
+        let (staged, stamp) = result.map_err(qualify_append_error)?;
         staged
-            .resolve(stamp)
-            .map_err(|error| qualify_append_error(error, operation))
-    }
-
-    async fn reconcile_table_append(
-        &self,
-        operation: StreamAppendOperationId,
-        target: TableHistoryTarget,
-        data: &[u8],
-    ) -> StorageResult<TableAppendReconciliation> {
-        UserStreamAppend::validate_data(data)
-            .map_err(|error| StorageError::from(error.into_storage_enum()))?;
-        let request = TableAppendRequest::new(operation, target, data);
-        let capture = self.table_append_capture();
-        StreamPort::with_attempt(
-            self,
-            TABLE_APPEND_RECONCILE.start(self.attempt_deadlines()),
-            move |attempt| {
-                Box::pin(async move {
-                    resolve_append_table(attempt, request.target()).await?;
-                    capture.reconcile(attempt, &request).await
-                })
-            },
-        )
-        .await
+            .resolve(stamp.versionstamp)
+            .map_err(qualify_append_error)
     }
 }
 
-async fn execute_table_append<A, C>(
+async fn execute_table_append<A>(
     attempt: &mut A,
-    capture: &C,
-    input: TableAppendInput,
+    target: TableHistoryTarget,
+    append: UserStreamAppend,
 ) -> StorageResult<StreamAppendAllocation>
 where
     A: stream_provider::StreamAttempt + CatalogAttempt,
-    C: TableAppendCapture<A>,
 {
     let mut operation = PhysicalRecordOperation::new(attempt);
     let attempt = operation.as_mut();
     let result = async {
-        let table = resolve_append_table(attempt, input.request.target()).await?;
-        if let TableAppendReconciliation::Durable(id) =
-            capture.reconcile(attempt, &input.request).await?
-        {
-            return Ok(StreamAppendAllocation::AttemptAllocated(id));
-        }
-        let captured = capture
-            .capture(attempt, &input.request, &input.append, &table)
-            .await?;
-        let staged = stream_provider::append_table_row_in_attempt(
-            attempt,
-            &table,
-            input.append,
-            input.allocation,
-        )
-        .await?;
-        if let Some(captured) = captured {
-            capture.store_response(attempt, captured, staged).await?;
-        }
-        Ok(staged)
+        let table = resolve_append_table(attempt, &target).await?;
+        let row = append.into_row(table.history_id.append_stream_name());
+        attempt.append_stream_row(row).await
     }
     .await;
     operation.complete(result)
@@ -154,7 +84,7 @@ async fn resolve_append_table<A: CatalogAttempt>(
     attempt.read_table_at_stamp(&target.table_name, stamp).await
 }
 
-fn qualify_append_error(error: StorageError, _operation: StreamAppendOperationId) -> StorageError {
+fn qualify_append_error(error: StorageError) -> StorageError {
     if error.is_commit_unknown() {
         return StorageError::commit_unknown("table append commit outcome is unresolved");
     }

@@ -41,7 +41,7 @@ async fn given_one_stream_when_many_writers_append_then_cursor_reads_every_uniqu
             let name = name.clone();
             async move {
                 let id = operations
-                    .append_item(name, &[value], None)
+                    .append_item(name, vec![value], None)
                     .await
                     .expect("append concurrently");
                 (id, value)
@@ -133,7 +133,7 @@ async fn given_earlier_uncommitted_insert_when_later_insert_commits_then_cursor_
                 ),
                 move |attempt| {
                     Box::pin(async move {
-                        let id = attempt.append_attempt_allocated_user_item(row).await?;
+                        let id = attempt.append_stream_row(row).await?.resolve(None)?;
                         inserted_tx.send(id).expect("reader waits for earlier ID");
                         finish_rx.await.expect("release earlier transaction");
                         Ok(())
@@ -149,7 +149,7 @@ async fn given_earlier_uncommitted_insert_when_later_insert_commits_then_cursor_
 
         let later = store
             .stream_operations
-            .append_item(name, b"later", None)
+            .append_item(name, b"later".to_vec(), None)
             .await
             .expect("commit later row while earlier transaction is open");
         assert!(earlier < later);

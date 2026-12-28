@@ -2,8 +2,7 @@
 //! progress.
 //!
 //! Ordinary stream rows use ordered item IDs. Logical history adds lineage
-//! bounds and exact pointer observations; both use `StreamReadKind` at the
-//! physical attempt boundary.
+//! bounds and exact pointer observations on the same native attempt.
 use std::{borrow::Cow, num::NonZeroU64};
 
 use storage_types::{
@@ -82,6 +81,20 @@ pub enum SystemStreamHistoryOrdering {
     Versionstamped,
 }
 
+impl SystemStreamHistoryOrdering {
+    pub fn frontier_position(
+        self,
+        lineage: &super::SystemStreamLineage,
+        high: u64,
+    ) -> Result<SystemStreamPosition, SystemStreamContractError> {
+        let offset = match self {
+            Self::SparseNumeric => format!("{high:020}"),
+            Self::Versionstamped => format!("{high:020}-vsffffffff"),
+        };
+        lineage.position(offset)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct SystemStreamHistoryRead {
     pub after: SystemStreamPosition,
@@ -118,43 +131,9 @@ impl SystemStreamHistory {
         self.ordering == SystemStreamHistoryOrdering::Versionstamped
     }
 
-    pub fn with_commit_ordering(
-        mut self,
-        frontiers: Vec<SystemStreamPosition>,
-        minimum_new_position: NonZeroU64,
-    ) -> Self {
-        self.ordering = SystemStreamHistoryOrdering::Versionstamped;
-        self.commit_frontiers = frontiers;
-        self.minimum_new_position = Some(minimum_new_position);
-        self
-    }
-
-    pub fn with_sparse_numeric_ordering(
-        mut self,
-        frontiers: Vec<SystemStreamPosition>,
-        minimum_new_position: NonZeroU64,
-    ) -> Self {
-        self.ordering = SystemStreamHistoryOrdering::SparseNumeric;
-        self.commit_frontiers = frontiers;
-        self.minimum_new_position = Some(minimum_new_position);
-        self
-    }
-
     /// Lowest position a native event can receive after this history snapshot.
     pub fn minimum_new_position(&self) -> Option<NonZeroU64> {
         self.minimum_new_position
-    }
-
-    fn frontier_position(
-        &self,
-        lineage: &super::SystemStreamLineage,
-        version: u64,
-    ) -> Result<SystemStreamPosition, SystemStreamContractError> {
-        if self.ordering == SystemStreamHistoryOrdering::Versionstamped {
-            lineage.position(format!("{version:020}-vsffffffff"))
-        } else {
-            lineage.position(format!("{version:020}"))
-        }
     }
 
     /// Decide a fresh split from the protected catalog and sequence snapshot.
@@ -289,6 +268,34 @@ impl SystemStreamHistory {
         catalog: SystemStreamLineageCatalog,
         bounds: Vec<SystemStreamHistoryBounds>,
     ) -> Result<Self, SystemStreamContractError> {
+        Self::try_new_with_ordering(catalog, bounds, None)
+    }
+
+    /// Preserve a native snapshot's observed frontier and first possible new
+    /// position.
+    pub fn try_new_with_frontiers(
+        catalog: SystemStreamLineageCatalog,
+        bounds: Vec<SystemStreamHistoryBounds>,
+        ordering: SystemStreamHistoryOrdering,
+        frontiers: Vec<SystemStreamPosition>,
+        minimum_new_position: NonZeroU64,
+    ) -> Result<Self, SystemStreamContractError> {
+        Self::try_new_with_ordering(
+            catalog,
+            bounds,
+            Some((ordering, frontiers, minimum_new_position)),
+        )
+    }
+
+    fn try_new_with_ordering(
+        catalog: SystemStreamLineageCatalog,
+        bounds: Vec<SystemStreamHistoryBounds>,
+        native: Option<(
+            SystemStreamHistoryOrdering,
+            Vec<SystemStreamPosition>,
+            NonZeroU64,
+        )>,
+    ) -> Result<Self, SystemStreamContractError> {
         if bounds.len() != catalog.entries().len() {
             return Err(SystemStreamContractError::BackendContract);
         }
@@ -309,30 +316,33 @@ impl SystemStreamHistory {
                 return Err(SystemStreamContractError::BackendContract);
             }
         }
-        // Counter publication and entries commit atomically. Its closed high
-        // remains authoritative after retention or table deletion leaves gaps.
-        let commit_frontiers = catalog
-            .entries()
-            .iter()
-            .map(|lineage| {
-                let bound = bounds
+        let (ordering, commit_frontiers, minimum_new_position) = match native {
+            Some((ordering, frontiers, minimum)) => (ordering, frontiers, Some(minimum)),
+            None => {
+                // Counter publication and entries commit atomically, so their
+                // high survives gaps.
+                let ordering = SystemStreamHistoryOrdering::SparseNumeric;
+                let frontiers = catalog
+                    .entries()
                     .iter()
-                    .find(|bound| &bound.lineage_id == lineage.lineage_id())
-                    .ok_or(SystemStreamContractError::UnknownLineage)?;
-                let high = bound.sealed_after.unwrap_or(bound.next_sequence).get() - 1;
-                SystemStreamPosition::try_new(
-                    lineage.shard_id().as_str(),
-                    lineage.lineage_id().as_str(),
-                    format!("{high:020}"),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                    .map(|lineage| {
+                        let bound = bounds
+                            .iter()
+                            .find(|bound| &bound.lineage_id == lineage.lineage_id())
+                            .ok_or(SystemStreamContractError::UnknownLineage)?;
+                        let high = bound.sealed_after.unwrap_or(bound.next_sequence).get() - 1;
+                        ordering.frontier_position(lineage, high)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                (ordering, frontiers, None)
+            }
+        };
         Ok(Self {
             catalog,
             bounds,
-            ordering: SystemStreamHistoryOrdering::SparseNumeric,
+            ordering,
             commit_frontiers,
-            minimum_new_position: None,
+            minimum_new_position,
         })
     }
 
@@ -351,7 +361,8 @@ impl SystemStreamHistory {
             .filter(|lineage| lineage.parent_lineage_id().is_none())
             .map(|lineage| {
                 let bound = self.find_bounds(lineage.lineage_id())?;
-                self.frontier_position(lineage, bound.initial_sequence.get() - 1)
+                self.ordering
+                    .frontier_position(lineage, bound.initial_sequence.get() - 1)
             })
             .collect::<Result<Vec<_>, _>>()?;
         SystemStreamCheckpoint::try_new(self.catalog.source_scope().clone(), positions)
@@ -387,7 +398,8 @@ impl SystemStreamHistory {
                         .cloned()
                         .ok_or(SystemStreamContractError::BackendContract);
                 }
-                self.frontier_position(lineage, bound.next_sequence.get() - 1)
+                self.ordering
+                    .frontier_position(lineage, bound.next_sequence.get() - 1)
             })
             .collect::<Result<Vec<_>, _>>()?;
         SystemStreamCheckpoint::try_new(self.catalog.source_scope().clone(), positions)
@@ -404,7 +416,7 @@ impl SystemStreamHistory {
         }
         self.validate_frontier(current)?;
         self.validate_frontier(high)?;
-        let current = self.expand_frontier(current, high)?;
+        let current = self.expand_frontier(current, current.retained_starts(), high)?;
         let mut reads = Vec::new();
         let mut remaining = limit.min(storage_types::SYSTEM_STREAM_RECORDS_LIMIT_MAX);
         let mut positions = current
@@ -462,7 +474,8 @@ impl SystemStreamHistory {
             .iter()
             .map(|lineage| {
                 let bound = self.find_bounds(lineage.lineage_id())?;
-                self.frontier_position(lineage, bound.initial_sequence.get() - 1)
+                self.ordering
+                    .frontier_position(lineage, bound.initial_sequence.get() - 1)
             })
             .collect()
     }
@@ -487,8 +500,13 @@ impl SystemStreamHistory {
             .collect()
     }
 
-    /// A fresh reader starts at durable retained prefixes. Issued checkpoints
-    /// remain strict: missing history behind a retirement frontier is a gap.
+    /// A fresh reader starts at durable retained prefixes, also in lineages it
+    /// reaches only after it drains their parent: the checkpoint carries those
+    /// floors from page to page. That is how the two cases stay apart. A floor
+    /// the first page observed is history the reader was never promised. A
+    /// floor raised later (by a trim, or by table retention, which raises
+    /// floors too) is absent from every issued checkpoint, so a reader behind
+    /// it has a gap and must start again.
     pub fn retained_checkpoint(
         &self,
         retired: &[SystemStreamPosition],
@@ -504,25 +522,14 @@ impl SystemStreamHistory {
             }
             self.read_boundary(position, &high)?;
         }
-        let mut current = self.initial_checkpoint()?;
-        loop {
-            let mut positions = current.frontier().to_vec();
-            for position in &mut positions {
-                if let Some(floor) = retired
-                    .iter()
-                    .find(|floor| floor.lineage_id() == position.lineage_id())
-                    && position.offset().compare_order(floor.offset())?.is_lt()
-                {
-                    *position = floor.clone();
-                }
-            }
-            let floored = SystemStreamCheckpoint::try_new(current.scope().clone(), positions)?;
-            let expanded = self.expand_frontier(&floored, &high)?;
-            if expanded == floored {
-                return Ok(expanded);
-            }
-            current = expanded;
-        }
+        let initial = self.initial_checkpoint()?;
+        let roots = initial
+            .frontier()
+            .iter()
+            .map(|origin| start_after(origin.clone(), retired))
+            .collect::<Result<Vec<_>, _>>()?;
+        let roots = SystemStreamCheckpoint::try_new(initial.scope().clone(), roots)?;
+        self.expand_frontier(&roots, retired, &high)
     }
 
     fn find_bounds(
@@ -557,12 +564,35 @@ impl SystemStreamHistory {
         false
     }
 
+    /// Whether a frontier position is a strict ancestor of `start`.
+    fn is_descendant(
+        &self,
+        start: &SystemStreamPosition,
+        frontier: &[SystemStreamPosition],
+    ) -> bool {
+        frontier.iter().any(|position| {
+            position.lineage_id() != start.lineage_id()
+                && self.is_ancestor(position.lineage_id(), start.lineage_id())
+        })
+    }
+
     fn validate_frontier(
         &self,
         checkpoint: &SystemStreamCheckpoint,
     ) -> Result<(), SystemStreamContractError> {
         checkpoint.validate_scope(self.catalog.source_scope())?;
-        for position in checkpoint.frontier() {
+        if !checkpoint
+            .retained_starts()
+            .iter()
+            .all(|start| self.is_descendant(start, checkpoint.frontier()))
+        {
+            return Err(SystemStreamContractError::BackendContract);
+        }
+        for position in checkpoint
+            .frontier()
+            .iter()
+            .chain(checkpoint.retained_starts())
+        {
             let lineage = self
                 .catalog
                 .lineage(position.lineage_id())
@@ -636,9 +666,13 @@ impl SystemStreamHistory {
         Ok(through)
     }
 
+    /// Replace each drained sealed lineage with its children. `starts` holds
+    /// the floors a fresh reader observed; the ones still below the expanded
+    /// frontier stay with the checkpoint.
     fn expand_frontier(
         &self,
         checkpoint: &SystemStreamCheckpoint,
+        starts: &[SystemStreamPosition],
         high: &SystemStreamCheckpoint,
     ) -> Result<SystemStreamCheckpoint, SystemStreamContractError> {
         let mut positions = checkpoint.frontier().to_vec();
@@ -676,8 +710,10 @@ impl SystemStreamHistory {
                 .filter(|entry| entry.parent_lineage_id() == Some(position.lineage_id()))
             {
                 let child_bounds = self.find_bounds(child.lineage_id())?;
-                children
-                    .push(self.frontier_position(child, child_bounds.initial_sequence.get() - 1)?);
+                let origin = self
+                    .ordering
+                    .frontier_position(child, child_bounds.initial_sequence.get() - 1)?;
+                children.push(start_after(origin, starts)?);
             }
             if children.len() != 2 {
                 return Err(SystemStreamContractError::BackendContract);
@@ -692,11 +728,33 @@ impl SystemStreamHistory {
                     .catalog
                     .lineage(position.lineage_id())
                     .ok_or(SystemStreamContractError::UnknownLineage)?;
-                *position = self.frontier_position(lineage, position.offset().order()?)?;
+                *position = self
+                    .ordering
+                    .frontier_position(lineage, position.offset().order()?)?;
             }
         }
-        SystemStreamCheckpoint::try_new(self.catalog.source_scope().clone(), positions)
+        let starts = starts
+            .iter()
+            .filter(|start| self.is_descendant(start, &positions))
+            .cloned()
+            .collect();
+        SystemStreamCheckpoint::try_new(self.catalog.source_scope().clone(), positions)?
+            .with_retained_starts(starts)
     }
+}
+
+/// The lineage's floor when one lies beyond its origin.
+fn start_after(
+    origin: SystemStreamPosition,
+    floors: &[SystemStreamPosition],
+) -> Result<SystemStreamPosition, SystemStreamContractError> {
+    let floor = floors
+        .iter()
+        .find(|floor| floor.lineage_id() == origin.lineage_id());
+    Ok(match floor {
+        Some(floor) if origin.offset().compare_order(floor.offset())?.is_lt() => floor.clone(),
+        _ => origin,
+    })
 }
 
 impl SystemStreamHistoryPage {
@@ -789,7 +847,8 @@ impl SystemStreamHistoryPage {
                 Self::sequence_position(position, read.through)?
             };
         }
-        SystemStreamCheckpoint::try_new(self.current.scope().clone(), positions)
+        SystemStreamCheckpoint::try_new(self.current.scope().clone(), positions)?
+            .with_retained_starts(self.current.retained_starts().to_vec())
     }
 
     fn validate_observation(

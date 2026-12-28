@@ -6,7 +6,10 @@ use storage_common::diagnostics::{NativeEngine, NativeOperation, trace_native_fa
 use storage_types::{StorageError, StorageResult};
 
 use super::{error::map_driver_error, value::decode_row};
-use crate::{SqlQueryPage, SqlStatement};
+use crate::{
+    SqlFaultOperation, SqlQueryPage, SqlStatement,
+    fault_injection::{check_statement, observe_query, observe_statement},
+};
 
 pub(super) struct NativeStatements<'native> {
     connection: &'native rusqlite::Connection,
@@ -44,7 +47,7 @@ impl<'native> NativeStatements<'native> {
         max_bytes: NonZeroUsize,
     ) -> StorageResult<SqlQueryPage> {
         self.require_inputs(std::iter::once(&statement))?;
-        self.query_qualified(statement, max_bytes)
+        self.query_qualified(&statement, max_bytes, &mut None)
     }
 
     pub(super) fn query_batch(
@@ -53,12 +56,19 @@ impl<'native> NativeStatements<'native> {
         max_bytes: NonZeroUsize,
     ) -> StorageResult<Vec<SqlQueryPage>> {
         self.require_inputs(statements.iter().map(|(statement, _)| statement))?;
-        let mut pages = Vec::new();
-        pages
-            .try_reserve_exact(statements.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        for (statement, _) in statements {
-            pages.push(self.query_qualified(statement, max_bytes)?);
+        let mut pages = storage_types::try_vec_with_capacity(statements.len())?;
+        let mut statements = statements.into_iter().peekable();
+        let mut prepared = None;
+        while let Some((statement, _)) = statements.next() {
+            pages.push(self.query_qualified(&statement, max_bytes, &mut prepared)?);
+            // Consecutive point reads share the same SQL. Release each set of
+            // binds as we go and return the handle to the cache at each change.
+            if statements
+                .peek()
+                .is_none_or(|(next, _)| next.sql() != statement.sql())
+            {
+                prepared = None;
+            }
         }
         Ok(pages)
     }
@@ -70,10 +80,7 @@ impl<'native> NativeStatements<'native> {
 
     pub(super) fn execute_batch(&self, statements: Vec<SqlStatement>) -> StorageResult<Vec<u64>> {
         self.require_inputs(&statements)?;
-        let mut counts = Vec::new();
-        counts
-            .try_reserve_exact(statements.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let mut counts = storage_types::try_vec_with_capacity(statements.len())?;
         for statement in statements {
             counts.push(self.execute_qualified(statement)?);
         }
@@ -94,10 +101,27 @@ impl<'native> NativeStatements<'native> {
 
     fn query_qualified(
         &self,
-        statement: SqlStatement,
+        statement: &SqlStatement,
         max_bytes: NonZeroUsize,
+        prepared: &mut Option<rusqlite::CachedStatement<'native>>,
     ) -> StorageResult<SqlQueryPage> {
-        let result = self.load_query(statement, max_bytes);
+        let result = (|| {
+            let sql = statement.sql();
+            check_statement(self.fault_probe, SqlFaultOperation::Query, sql)?;
+            let handle = match prepared {
+                Some(handle) => {
+                    handle.clear_bindings();
+                    handle
+                }
+                None => prepared.insert(
+                    self.connection
+                        .prepare_cached(sql)
+                        .map_err(map_driver_error)?,
+                ),
+            };
+            let page = self.load_rows(handle, statement.binds(), max_bytes)?;
+            Ok(observe_query(self.fault_probe, sql, page))
+        })();
         result.inspect_err(|error| {
             trace_native_failure(NativeEngine::Sqlite, NativeOperation::SqlQuery, error)
         })
@@ -105,22 +129,21 @@ impl<'native> NativeStatements<'native> {
 
     fn execute_qualified(&self, statement: SqlStatement) -> StorageResult<u64> {
         let result = (|| {
-            self.check_fault(crate::SqlFaultOperation::Execute, &statement)?;
-            let (sql, values) = statement.into_native_parts::<rusqlite::types::Value>()?;
+            check_statement(
+                self.fault_probe,
+                SqlFaultOperation::Execute,
+                statement.sql(),
+            )?;
             let mut prepared = self
                 .connection
-                .prepare_cached(&sql)
+                .prepare_cached(statement.sql())
                 .map_err(map_driver_error)?;
             let affected = prepared
-                .execute(rusqlite::params_from_iter(values.iter()))
+                .execute(rusqlite::params_from_iter(statement.binds()))
                 .map_err(map_driver_error)?;
             let affected = u64::try_from(affected)
                 .map_err(|_| StorageError::internal("SQLite affected count overflow"))?;
-            crate::fault_injection::observe_statement(
-                self.fault_probe,
-                crate::SqlFaultOperation::Execute,
-                affected,
-            );
+            observe_statement(self.fault_probe, SqlFaultOperation::Execute, affected);
             Ok(affected)
         })();
         result.inspect_err(|error| {
@@ -128,40 +151,12 @@ impl<'native> NativeStatements<'native> {
         })
     }
 
-    fn load_query(
-        &self,
-        statement: SqlStatement,
-        max_bytes: NonZeroUsize,
-    ) -> StorageResult<SqlQueryPage> {
-        self.check_fault(crate::SqlFaultOperation::Query, &statement)?;
-        let sql = self.fault_probe.map(|_| statement.sql().to_owned());
-        let page = self.load_rows(statement, max_bytes)?;
-        if let Some(probe) = self.fault_probe {
-            probe.observe(crate::SqlNativeEvent::Statement {
-                operation: crate::SqlFaultOperation::Query,
-                rows: u64::try_from(page.rows.len()).unwrap_or(u64::MAX),
-            });
-            return Ok(probe.alter_query_page(
-                crate::SqlFaultCall {
-                    operation: crate::SqlFaultOperation::Query,
-                    sql: sql.as_deref().unwrap_or_default(),
-                },
-                page,
-            ));
-        }
-        Ok(page)
-    }
-
     fn load_rows(
         &self,
-        statement: SqlStatement,
+        prepared: &mut rusqlite::Statement<'_>,
+        values: &[crate::SqlValue],
         max_bytes: NonZeroUsize,
     ) -> StorageResult<SqlQueryPage> {
-        let (sql, values) = statement.into_native_parts::<rusqlite::types::Value>()?;
-        let mut prepared = self
-            .connection
-            .prepare_cached(&sql)
-            .map_err(map_driver_error)?;
         if !prepared.readonly() {
             if !self.writes {
                 return Err(StorageError::internal(
@@ -171,30 +166,29 @@ impl<'native> NativeStatements<'native> {
             self.wrote.set(true);
         }
         let mut cursor = prepared
-            .query(rusqlite::params_from_iter(values.iter()))
+            .query(rusqlite::params_from_iter(values))
             .map_err(map_driver_error)?;
         let mut page = SqlQueryPage::new();
-        while let Some(row) = cursor.next().map_err(map_driver_error)? {
+        let Some(first) = cursor.next().map_err(map_driver_error)? else {
+            return Ok(page);
+        };
+        // The first row is always admitted. Look ahead before reserving the
+        // row list so single-row reads use one slot and scans still grow
+        // geometrically from the usual initial capacity.
+        let first = crate::SqlRow::try_from(decode_row(first)?.as_slice())?;
+        let mut next = cursor.next().map_err(map_driver_error)?;
+        if next.is_none() {
+            page.rows
+                .try_reserve_exact(1)
+                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        }
+        page.push(first, max_bytes)?;
+        while let Some(row) = next {
             if !page.push_view(decode_row(row)?, max_bytes)? {
                 break;
             }
+            next = cursor.next().map_err(map_driver_error)?;
         }
         Ok(page)
-    }
-
-    fn check_fault(
-        &self,
-        operation: crate::SqlFaultOperation,
-        statement: &SqlStatement,
-    ) -> StorageResult<()> {
-        if let Some(error) = self.fault_probe.and_then(|probe| {
-            probe.fail(crate::SqlFaultCall {
-                operation,
-                sql: statement.sql(),
-            })
-        }) {
-            return Err(error);
-        }
-        Ok(())
     }
 }

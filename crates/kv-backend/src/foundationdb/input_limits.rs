@@ -66,7 +66,7 @@ impl NativeInputLimits {
                     self.point(key)?
                 }
                 KvMutation::DeleteRange { begin, end }
-                | KvMutation::ClearUnchunkedRange { begin, end } => self.range(begin, end)?,
+                | KvMutation::ClearPhysicalRange { begin, end } => self.range(begin, end)?,
             }
         }
         Ok(())

@@ -1,3 +1,13 @@
+/// Which concurrent reads must be invalidated by a set of writes.
+pub enum KvWriteConflicts {
+    /// Register each changed key or range.
+    All,
+    /// A primary record written in this attempt protects these dependent rows.
+    Covered,
+    /// The primary keys fill one contiguous, half-open interval.
+    Range { begin: Vec<u8>, end: Vec<u8> },
+}
+
 /// One staged physical change. Key/value encoding belongs to the KV family.
 /// Deliberately lacks `Debug` so key material is not accidentally logged.
 pub enum KvMutation {
@@ -5,8 +15,8 @@ pub enum KvMutation {
         key: Vec<u8>,
         value: Vec<u8>,
     },
-    /// Store a bounded format that has never used value chunks. The lowerer
-    /// rejects values exceeding the native inline allowance.
+    /// Either the format never uses chunks or a protected absence check
+    /// proved this is a fresh insert. The lowerer enforces the size limit.
     PutUnchunked {
         key: Vec<u8>,
         value: Vec<u8>,
@@ -25,10 +35,10 @@ pub enum KvMutation {
         begin: Vec<u8>,
         end: Vec<u8>,
     },
-    /// Clear every key in `[begin, end)` of a format that never uses value
-    /// chunks (scheduled-job effect receipt groups). FoundationDB issues one
-    /// native range clear; RocksDB deletes each present key in its writer.
-    ClearUnchunkedRange {
+    /// Clear exactly these physical keys. For chunkable values the caller
+    /// must include a separate range covering all chunks of these heads.
+    /// FoundationDB uses one clear per range. RocksDB deletes present keys.
+    ClearPhysicalRange {
         begin: Vec<u8>,
         end: Vec<u8>,
     },
@@ -45,6 +55,22 @@ pub struct KvVersionstampedMutation {
 }
 
 impl KvMutation {
+    /// A protected absence check proved there are no previous chunks.
+    pub(crate) fn insert(key: Vec<u8>, value: Vec<u8>) -> Self {
+        if value.len() < crate::constants::KV_CHUNK_BYTES {
+            Self::PutUnchunked { key, value }
+        } else {
+            Self::Put { key, value }
+        }
+    }
+
+    pub(crate) fn clear_prefix(begin: Vec<u8>) -> storage_types::StorageResult<Self> {
+        let end = crate::range::prefix_upper_bound(&begin).ok_or_else(|| {
+            storage_types::StorageError::internal("KV clear prefix has no upper bound")
+        })?;
+        Ok(Self::ClearPhysicalRange { begin, end })
+    }
+
     pub(crate) fn charge_work(
         &self,
         settlement: &storage_types::NativeAttemptSettlement,
@@ -54,7 +80,7 @@ impl KvMutation {
                 (key.len(), value.len())
             }
             Self::Delete { key } | Self::DeleteUnchunked { key } => (key.len(), 0),
-            Self::DeleteRange { begin, end } | Self::ClearUnchunkedRange { begin, end } => {
+            Self::DeleteRange { begin, end } | Self::ClearPhysicalRange { begin, end } => {
                 (begin.len(), end.len())
             }
         };

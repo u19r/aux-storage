@@ -1,141 +1,32 @@
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
-use storage_types::{StorageError, StorageResult, TimestampMillis};
-use uuid::Uuid;
+use storage_types::TimestampMillis;
 
-use crate::{PublishAcceptanceInput, Subscription, TopicArn};
+use crate::{Audience, PublishAcceptanceInput, PublishCursor, TopicHttpDeliveryPolicy};
 
 /// The one claim batch size of publish chunks and deliveries (review D12):
 /// a larger request is an error, not a silent cap.
 pub const CLAIM_BATCH_LIMIT: u32 = 32;
-const MAX_PUBLISH_CHUNK_CLAIM_LIMIT: u32 = CLAIM_BATCH_LIMIT;
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct AcceptedPublication {
-    pub snapshot: SubscriptionSnapshot,
-    pub intent: PublishIntent,
+pub type AcceptedPublication<'a> = PublishIntent<&'a PublishAcceptanceInput>;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+pub struct PublishIntent<T = PublishAcceptanceInput> {
+    pub acceptance: T,
+    pub audience: Audience,
+    pub confirmed: u32,
+    pub http_delivery_policy: Option<TopicHttpDeliveryPolicy>,
 }
 
-impl AcceptedPublication {
-    #[must_use]
-    pub fn new(snapshot: SubscriptionSnapshot, acceptance: PublishAcceptanceInput) -> Self {
-        let intent = PublishIntent::new(acceptance, snapshot.root.clone());
-        Self { snapshot, intent }
-    }
-
-    pub fn validate(&self) -> StorageResult<()> {
-        if self.snapshot.root != self.intent.snapshot
-            || self.snapshot.root.topic_arn != self.intent.acceptance.request.topic_arn
-            || self.snapshot.chunks.len() != self.snapshot.root.chunk_count as usize
-            || self.intent.next_chunk != 0
-            || self.intent.lease_expires_at.is_some()
-        {
-            return Err(StorageError::internal(
-                "publication snapshot and intent differ",
-            ));
+impl<T> PublishIntent<T> {
+    pub fn cursor(&self) -> PublishCursor {
+        PublishCursor {
+            after: 0,
+            remaining: self.confirmed,
         }
-        for chunk in &self.snapshot.chunks {
-            crate::publication_transition::validate_snapshot_chunk(
-                &self.snapshot.root.topic_arn,
-                chunk,
-            )?;
-        }
-        Ok(())
     }
-
-    /// Persistence key for the publish intent: the accepted message id.
-    #[must_use]
-    pub fn intent_key(&self) -> String {
-        self.intent.acceptance.message_id.to_string()
-    }
-
-    /// Canonical JSON encoding of the publish intent for intent columns.
-    pub fn intent_json(&self) -> crate::PubsubResult<String> {
-        Ok(serde_json::to_string(&self.intent)?)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubscriptionSnapshotGeneration(Uuid);
-
-impl SubscriptionSnapshotGeneration {
-    /// Creates an identity for one immutable publish snapshot.
-    ///
-    /// Generations are compared only for equality. Publication ordering comes
-    /// from the durable intent queue, so generations do not need a global
-    /// ordering across nodes.
-    #[must_use]
-    pub fn new() -> Self {
-        Self(storage_types::ambient::uuid_now_v7())
-    }
-}
-
-impl Default for SubscriptionSnapshotGeneration {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Display for SubscriptionSnapshotGeneration {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, formatter)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubscriptionSnapshotRoot {
-    pub topic_arn: TopicArn,
-    pub generation: SubscriptionSnapshotGeneration,
-    pub chunk_count: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubscriptionSnapshot {
-    pub root: SubscriptionSnapshotRoot,
-    pub chunks: Vec<Vec<Subscription>>,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub struct PublishIntent {
-    pub acceptance: PublishAcceptanceInput,
-    pub snapshot: SubscriptionSnapshotRoot,
-    pub next_chunk: u32,
-    pub lease_expires_at: Option<TimestampMillis>,
-}
-
-impl PublishIntent {
-    /// The due time of the intent: its lease end, else its acceptance time
-    /// (review D2), so the probe reports a real age.
-    #[must_use]
-    pub fn due_at(&self) -> TimestampMillis {
-        self.lease_expires_at.unwrap_or(self.acceptance.accepted_at)
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub struct ClaimedPublishChunk {
-    pub intent: PublishIntent,
-    pub subscriptions: Vec<Subscription>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub struct PublishChunkCommit {
-    pub claimed_intent: PublishIntent,
-    pub records: Vec<crate::NewDelivery>,
-    /// Subscriptions of the chunk whose filter policy excluded the message.
-    pub filtered_out: u32,
-    pub next_intent: Option<PublishIntent>,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub struct PublishAcceptancePlan {
-    pub snapshot: SubscriptionSnapshot,
-    pub acceptance: PublishAcceptanceInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,7 +57,7 @@ impl TryFrom<u32> for PublishChunkClaimLimit {
         let limit = NonZeroU32::new(limit).ok_or_else(|| {
             crate::PubsubError::storage("publish chunk claim limit must be positive")
         })?;
-        if limit.get() > MAX_PUBLISH_CHUNK_CLAIM_LIMIT {
+        if limit.get() > CLAIM_BATCH_LIMIT {
             return Err(crate::PubsubError::storage(
                 "publish chunk claim limit exceeds its maximum",
             ));

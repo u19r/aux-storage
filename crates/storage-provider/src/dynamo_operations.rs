@@ -29,9 +29,32 @@ use storage_types::{
 /// may combine independent steps without changing the public result.
 #[async_trait]
 pub trait DynamoOperations: Send + Sync {
+    async fn describe_system_stream(
+        &self,
+        _request: storage_types::DescribeSystemStreamRequest,
+    ) -> StorageResult<storage_types::DescribeSystemStreamResponse> {
+        Err(storage_types::StorageError::unsupported(
+            "remote system stream discovery is unavailable",
+        ))
+    }
+
     async fn get_table_info(&self, table_name: TableName) -> StorageResult<Arc<StoredTableInfo>>;
     async fn create_table(&self, request: CreateTableRequest)
     -> StorageResult<CreateTableResponse>;
+    /// AWS endpoint creation keeps its initial state until durable maintenance
+    /// completes.
+    async fn create_table_endpoint(
+        &self,
+        request: CreateTableRequest,
+    ) -> StorageResult<CreateTableResponse> {
+        self.create_table(request).await
+    }
+    async fn delete_table_endpoint(
+        &self,
+        request: DeleteTableRequest,
+    ) -> StorageResult<DeleteTableResponse> {
+        self.delete_table(request).await
+    }
     async fn list_tables(&self, request: ListTablesRequest) -> StorageResult<ListTablesResponse>;
     async fn delete_table(&self, request: DeleteTableRequest)
     -> StorageResult<DeleteTableResponse>;
@@ -47,6 +70,16 @@ pub trait DynamoOperations: Send + Sync {
     async fn update_item(&self, request: UpdateItemRequest) -> StorageResult<UpdateItemResponse>;
     async fn delete_item(&self, request: DeleteItemRequest) -> StorageResult<DeleteItemResponse>;
     async fn query(&self, request: QueryRequest) -> StorageResult<QueryResponse>;
+    /// A local index occupancy hint. Remote services can omit this extension.
+    async fn find_index_partitions(
+        &self,
+        _table: TableName,
+        _index: IndexName,
+        _partitions: Arc<[String]>,
+        _upper: Option<String>,
+    ) -> StorageResult<Option<u64>> {
+        Ok(None)
+    }
     /// Internal bounded Query retains source accounting before projection.
     async fn query_page(
         &self,
@@ -80,6 +113,21 @@ pub trait DynamoOperations: Send + Sync {
         &self,
         request: TransactWriteItemsRequest,
     ) -> StorageResult<TransactWriteItemsResponse>;
+    /// Whether `transact_write_items_from_caller` uses the caller identity. A
+    /// provider that forwards the request cannot, so a wrapper must not add
+    /// anything to a tokenized request that differs between retries.
+    fn accepts_caller_identity(&self) -> bool {
+        false
+    }
+    /// `transact_write_items` for a request its wrapper rewrote; `identity`
+    /// is what the caller sent.
+    async fn transact_write_items_from_caller(
+        &self,
+        request: TransactWriteItemsRequest,
+        _identity: Option<crate::CallerRequestIdentity>,
+    ) -> StorageResult<TransactWriteItemsResponse> {
+        self.transact_write_items(request).await
+    }
     /// Commits destination effects, their replay receipt, and the current
     /// scheduled-job authority check in one native transaction.
     async fn transact_write_job_effect(

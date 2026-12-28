@@ -2,7 +2,7 @@ use std::{num::NonZeroUsize, sync::Arc};
 
 use storage_types::StorageResult;
 
-use super::{statements::NativeStatements, transaction::Session};
+use super::transaction::{Reply, Session, Statement};
 use crate::{AttemptMode, ReadProtection, SqlAttempt, SqlQueryPage, SqlStatement};
 
 /// A transaction-scoped SQLite statement executor; construction is private.
@@ -33,70 +33,67 @@ impl SqliteAttempt {
             fault_probe,
         }
     }
-
-    fn record_write(&self, wrote: bool) {
-        if wrote {
-            self.durable_write.register();
-        }
-    }
 }
 
 /// The attempt's registration as a pending durable writer. The driver takes
 /// it after the native commit or failure and settles durability with it.
 #[derive(Clone)]
 pub(super) struct DurableWriteSlot {
-    batch: Option<std::sync::Arc<storage_common::durability::DurabilityBatch>>,
-    write:
-        std::sync::Arc<std::sync::Mutex<Option<storage_common::durability::PendingDurableWrite>>>,
+    registration: Option<Arc<DurableRegistration>>,
+}
+
+struct DurableRegistration {
+    batch: Arc<storage_common::durability::DurabilityBatch>,
+    write: std::sync::Mutex<Option<storage_common::durability::PendingDurableWrite>>,
 }
 
 impl DurableWriteSlot {
-    pub(super) fn new(
-        batch: Option<std::sync::Arc<storage_common::durability::DurabilityBatch>>,
-    ) -> Self {
+    pub(super) fn new(batch: Option<Arc<storage_common::durability::DurabilityBatch>>) -> Self {
         Self {
-            batch,
-            write: std::sync::Arc::default(),
+            registration: batch.map(|batch| {
+                Arc::new(DurableRegistration {
+                    batch,
+                    write: std::sync::Mutex::new(None),
+                })
+            }),
         }
     }
 
     fn register(&self) {
-        let Some(batch) = &self.batch else {
-            return;
-        };
-        let mut write = self
-            .write
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if write.is_none() {
-            *write = Some(batch.begin_write());
+        if let Some(registration) = &self.registration {
+            registration
+                .pending()
+                .get_or_insert_with(|| registration.batch.begin_write());
         }
     }
 
     pub(super) fn is_registered(&self) -> bool {
-        self.write
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+        self.registration
+            .as_ref()
+            .is_some_and(|registration| registration.pending().is_some())
     }
 
     /// On the writer thread, right after the native commit returned success.
     pub(super) fn record_commit(&self) {
-        if let Some(write) = self
-            .write
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
+        if let Some(registration) = &self.registration
+            && let Some(write) = registration.pending().as_ref()
         {
             write.record_commit();
         }
     }
 
     pub(super) fn take(&self) -> Option<storage_common::durability::PendingDurableWrite> {
+        self.registration.as_ref()?.pending().take()
+    }
+}
+
+impl DurableRegistration {
+    fn pending(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<storage_common::durability::PendingDurableWrite>> {
         self.write
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
     }
 }
 
@@ -120,85 +117,69 @@ impl SqlAttempt for SqliteAttempt {
         statements: Vec<(SqlStatement, ReadProtection)>,
         max_bytes: NonZeroUsize,
     ) -> StorageResult<Vec<SqlQueryPage>> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            self.settlement.charge_calls(statements.len())?;
-            for (statement, _) in &statements {
-                statement.charge_work(&self.settlement)?;
-            }
-            for (_, protection) in &statements {
-                protection.validate(self.mode)?;
-            }
-            let writes = self.mode != AttemptMode::ReadOnly;
-            let fault_probe = self.fault_probe.clone();
-            let wave = match self.fault_probe.as_deref() {
-                Some(probe) => {
-                    let sql = statements
-                        .iter()
-                        .map(|(statement, _)| statement.sql())
-                        .collect::<Vec<_>>();
-                    crate::fault_injection::SqlWave::start_plain(Some(probe), &sql).await?
+        storage_types::with_native_call!(self.settlement, async {
+            let pages = {
+                SqlStatement::charge_batch_work(
+                    &self.settlement,
+                    statements.iter().map(|(statement, _)| statement),
+                )?;
+                for (_, protection) in &statements {
+                    protection.validate(self.mode)?;
                 }
-                None => None,
-            };
-            let (pages, wrote) = self
-                .session
-                .call(move |connection| {
-                    let native = NativeStatements::new(connection, writes, fault_probe.as_deref());
-                    Ok((native.query_batch(statements, max_bytes), native.wrote()))
-                })
-                .await?;
-            crate::fault_injection::end_wave(wave);
-            self.record_write(wrote);
-            pages
-        }
-        .await;
-        let result = result.and_then(|pages| {
-            for page in &pages {
-                page.charge_work(&self.settlement)?;
-            }
+                let wave = match self.fault_probe.as_deref() {
+                    Some(probe) => {
+                        let sql = statements
+                            .iter()
+                            .map(|(statement, _)| statement.sql())
+                            .collect::<Vec<_>>();
+                        crate::fault_injection::SqlWave::start_plain(Some(probe), &sql).await?
+                    }
+                    None => None,
+                };
+                let Reply::Pages(pages, wrote) = self
+                    .session
+                    .call(Statement::QueryBatch(statements, max_bytes))
+                    .await
+                else {
+                    unreachable!("SQLite query_batch_protected received another statement's reply")
+                };
+                crate::fault_injection::end_wave(wave);
+                if wrote {
+                    self.durable_write.register();
+                }
+                pages
+            }?;
+            SqlQueryPage::charge_batch_work(&pages, &self.settlement)?;
             Ok(pages)
-        });
-        call.complete(result)
+        })
     }
 
     async fn execute_batch(&mut self, statements: Vec<SqlStatement>) -> StorageResult<Vec<u64>> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            self.settlement.charge_calls(statements.len())?;
-            for statement in &statements {
-                statement.charge_work(&self.settlement)?;
-            }
-            self.mode.require_write()?;
-            self.record_write(!statements.is_empty());
-            let fault_probe = self.fault_probe.clone();
-            let wave = match self.fault_probe.as_deref() {
-                Some(probe) => {
-                    let sql = statements.iter().map(SqlStatement::sql).collect::<Vec<_>>();
-                    crate::fault_injection::SqlWave::start_plain(Some(probe), &sql).await?
+        storage_types::with_native_call!(self.settlement, async {
+            let counts = {
+                SqlStatement::charge_batch_work(&self.settlement, statements.iter())?;
+                self.mode.require_write()?;
+                if !statements.is_empty() {
+                    self.durable_write.register();
                 }
-                None => None,
-            };
-            let counts = self
-                .session
-                .call(move |connection| {
-                    let native = NativeStatements::new(connection, true, fault_probe.as_deref());
-                    native.execute_batch(statements)
-                })
-                .await;
-            crate::fault_injection::end_wave(wave);
-            counts
-        }
-        .await;
-        let result = result.and_then(|counts| {
-            let bytes = counts
-                .len()
-                .checked_mul(std::mem::size_of::<u64>())
-                .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-            self.settlement.charge_data(bytes)?;
+                let wave = match self.fault_probe.as_deref() {
+                    Some(probe) => {
+                        let sql = statements.iter().map(SqlStatement::sql).collect::<Vec<_>>();
+                        crate::fault_injection::SqlWave::start_plain(Some(probe), &sql).await?
+                    }
+                    None => None,
+                };
+                let Reply::Counts(counts) =
+                    self.session.call(Statement::ExecuteBatch(statements)).await
+                else {
+                    unreachable!("SQLite execute_batch received another statement's reply")
+                };
+                crate::fault_injection::end_wave(wave);
+                counts
+            }?;
+            SqlStatement::charge_write_counts(&self.settlement, counts.len())?;
             Ok(counts)
-        });
-        call.complete(result)
+        })
     }
 
     async fn query(
@@ -207,63 +188,53 @@ impl SqlAttempt for SqliteAttempt {
         protection: ReadProtection,
         max_bytes: NonZeroUsize,
     ) -> StorageResult<SqlQueryPage> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            statement.charge_work(&self.settlement)?;
-            protection.validate(self.mode)?;
-            let writes = self.mode != AttemptMode::ReadOnly;
-            let fault_probe = self.fault_probe.clone();
-            let wave = crate::fault_injection::SqlWave::start_plain(
-                self.fault_probe.as_deref(),
-                &[statement.sql()],
-            )
-            .await?;
-            let (page, wrote) = self
-                .session
-                .call(move |connection| {
-                    let native = NativeStatements::new(connection, writes, fault_probe.as_deref());
-                    Ok((native.query(statement, max_bytes), native.wrote()))
-                })
+        storage_types::with_native_call!(self.settlement, async {
+            let page = {
+                statement.charge_work(&self.settlement)?;
+                protection.validate(self.mode)?;
+                let wave = crate::fault_injection::SqlWave::start_plain(
+                    self.fault_probe.as_deref(),
+                    &[statement.sql()],
+                )
                 .await?;
-            crate::fault_injection::end_wave(wave);
-            self.record_write(wrote);
-            page
-        }
-        .await;
-        let result = result.and_then(|page| {
+                let Reply::Page(page, wrote) = self
+                    .session
+                    .call(Statement::Query(statement, max_bytes))
+                    .await
+                else {
+                    unreachable!("SQLite query received another statement's reply")
+                };
+                crate::fault_injection::end_wave(wave);
+                if wrote {
+                    self.durable_write.register();
+                }
+                page
+            }?;
             page.charge_work(&self.settlement)?;
             Ok(page)
-        });
-        call.complete(result)
+        })
     }
 
     async fn execute(&mut self, statement: SqlStatement) -> StorageResult<u64> {
-        let call = self.settlement.begin_call()?;
-        let result = async {
-            statement.charge_work(&self.settlement)?;
-            self.mode.require_write()?;
-            self.record_write(true);
-            let fault_probe = self.fault_probe.clone();
-            let wave = crate::fault_injection::SqlWave::start_plain(
-                self.fault_probe.as_deref(),
-                &[statement.sql()],
-            )
-            .await?;
-            let count = self
-                .session
-                .call(move |connection| {
-                    NativeStatements::new(connection, true, fault_probe.as_deref())
-                        .execute(statement)
-                })
-                .await;
-            crate::fault_injection::end_wave(wave);
-            count
-        }
-        .await;
-        let result = result.and_then(|count| {
+        storage_types::with_native_call!(self.settlement, async {
+            let count = {
+                statement.charge_work(&self.settlement)?;
+                self.mode.require_write()?;
+                self.durable_write.register();
+                let wave = crate::fault_injection::SqlWave::start_plain(
+                    self.fault_probe.as_deref(),
+                    &[statement.sql()],
+                )
+                .await?;
+                let Reply::Count(count) = self.session.call(Statement::Execute(statement)).await
+                else {
+                    unreachable!("SQLite execute received another statement's reply")
+                };
+                crate::fault_injection::end_wave(wave);
+                count
+            }?;
             self.settlement.charge_data(std::mem::size_of::<u64>())?;
             Ok(count)
-        });
-        call.complete(result)
+        })
     }
 }

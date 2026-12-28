@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::{
     AttributeDefinition, AttributeMap, BillingMode, CreateGlobalSecondaryIndex, IndexName,
@@ -8,7 +7,8 @@ use crate::{
     TableName,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct UpdateTableRequest {
     pub table_name: TableName,
@@ -85,14 +85,16 @@ impl UpdateTableRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct UpdateTableResponse {
     #[serde(rename = "TableDescription")]
     pub table_description: TableDescription,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct UpdateTimeToLiveRequest {
     pub table_name: TableName,
@@ -100,27 +102,31 @@ pub struct UpdateTimeToLiveRequest {
     pub time_to_live_specification: TimeToLiveSpecification,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct UpdateTimeToLiveResponse {
     #[serde(rename = "TimeToLiveSpecification")]
     pub time_to_live_specification: TimeToLiveSpecification,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct TimeToLiveSpecification {
     pub attribute_name: String,
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct DescribeTimeToLiveRequest {
     pub table_name: TableName,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct DescribeTimeToLiveResponse {
     #[serde(
@@ -130,7 +136,8 @@ pub struct DescribeTimeToLiveResponse {
     pub time_to_live_description: Option<TimeToLiveDescription>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct TimeToLiveDescription {
     #[serde(rename = "AttributeName", skip_serializing_if = "Option::is_none")]
@@ -139,7 +146,8 @@ pub struct TimeToLiveDescription {
     pub time_to_live_status: TimeToLiveStatus,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TimeToLiveStatus {
     Enabling,
@@ -175,7 +183,8 @@ impl std::str::FromStr for TimeToLiveStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct GlobalSecondaryIndexUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,7 +195,8 @@ pub struct GlobalSecondaryIndexUpdate {
     pub delete: Option<DeleteGlobalSecondaryIndexAction>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct UpdateGlobalSecondaryIndexAction {
     pub index_name: IndexName,
@@ -195,7 +205,8 @@ pub struct UpdateGlobalSecondaryIndexAction {
     pub provisioned_throughput: Option<ProvisionedThroughput>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields, rename_all = "PascalCase")]
 pub struct DeleteGlobalSecondaryIndexAction {
     pub index_name: IndexName,

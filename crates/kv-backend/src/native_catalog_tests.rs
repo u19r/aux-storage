@@ -1727,6 +1727,7 @@ async fn check_corrupt_candidate_authority<B: KvBackend + 'static>(
     // Undecoded primary reads of the stale try: FoundationDB pipelines the
     // primary row with the version read; RocksDB reads the version first.
     stale_raw_reads: usize,
+    corrupt_row: impl AsyncFn(&B, Vec<u8>),
 ) -> (KvStore<B>, std::thread::Result<()>) {
     use futures::FutureExt as _;
     let store = KvStore::initialize_format(backend, storage_types::InitialStreamLineages::ONE)
@@ -1758,9 +1759,7 @@ async fn check_corrupt_candidate_authority<B: KvBackend + 'static>(
     publisher.create_table(create("authority_changed")).await.unwrap();
     // Retired and matching rows both contain actual invalid physical bytes.
     let corrupt = physical[0].clone();
-    store.backend.with_attempt(AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write).start(store.backend.attempt_deadlines()), move |attempt| Box::pin(async move {
-        attempt.stage(vec![KvMutation::Put { key: corrupt, value: vec![255] }])
-    })).await.unwrap();
+    corrupt_row(&store.backend, corrupt).await;
     probe.0.lock().unwrap().clear();
     store.put_item(stream_put("authority_changed", "new-incarnation")).await.unwrap();
     let attempts = std::mem::take(&mut *probe.0.lock().unwrap());
@@ -1798,11 +1797,9 @@ async fn check_corrupt_candidate_authority<B: KvBackend + 'static>(
     publisher.delete_table(serde_json::from_value(serde_json::json!({"TableName":"authority_changed"})).unwrap()).await.unwrap();
     publisher.create_table(create("authority_changed")).await.unwrap();
     let corrupt = physical[1].clone();
-    store.backend.with_attempt(AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write).start(store.backend.attempt_deadlines()), move |attempt| Box::pin(async move {
-        attempt.stage(vec![KvMutation::Put { key: corrupt, value: vec![255] }])
-    })).await.unwrap();
+    corrupt_row(&store.backend, corrupt).await;
     probe.0.lock().unwrap().clear();
-    let result = store.transact_write_items(storage_types::TransactWriteItemsRequest::try_from(serde_json::json!({"TransactItems":[
+    let result = store.transact_write_items(serde_json::from_value::<storage_types::TransactWriteItemsRequest>(serde_json::json!({"TransactItems":[
         {"Put":{"TableName":"authority_matching","Item":{"pk":{"S":"same-key"},"value":{"S":"forbidden"}}}},
         {"Put":{"TableName":"authority_changed","Item":{"pk":{"S":"same-key"},"value":{"S":"forbidden"}}}}
     ]})).unwrap()).await;
@@ -1839,6 +1836,23 @@ async fn given_rocks_corrupt_retired_rows_when_public_stale_candidates_write_the
         rocks(root.path()).with_fault_probe(probe.clone()),
         &probe,
         0,
+        async |backend, key| {
+            backend
+                .with_attempt(
+                    AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write)
+                        .start(backend.attempt_deadlines()),
+                    move |attempt| {
+                        Box::pin(async move {
+                            attempt.stage(vec![KvMutation::Put {
+                                key,
+                                value: vec![255],
+                            }])
+                        })
+                    },
+                )
+                .await
+                .unwrap();
+        },
     )
     .await;
     if let Err(panic) = outcome {
@@ -1865,7 +1879,11 @@ async fn given_fdb_corrupt_retired_rows_when_public_stale_candidates_write_then_
     .unwrap()
     .with_fault_probe(probe.clone());
     println!("OWNED_FIXTURE created foundationdb namespace={namespace}");
-    let (store, outcome) = check_corrupt_candidate_authority(backend, &probe, 1).await;
+    let (store, outcome) =
+        check_corrupt_candidate_authority(backend, &probe, 1, async |backend, key| {
+            write_corrupt_fdb_row(backend, &key, &[255]).await;
+        })
+        .await;
     store.backend.delete_namespace_keys().await.unwrap();
     assert!(!store.backend.namespace_has_keys().await.unwrap());
     println!("OWNED_FIXTURE deleted foundationdb namespace={namespace}");
@@ -2293,18 +2311,11 @@ async fn check_moved_gate(read: GateRead) {
         .with_attempt(
             AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write)
                 .start(backend.attempt_deadlines()),
-            move |attempt| {
-                Box::pin(async move {
-                    record_protected_change(attempt).await?;
-                    attempt.stage(vec![KvMutation::Put {
-                        key: physical,
-                        value: b"not an item".to_vec(),
-                    }])
-                })
-            },
+            |attempt| Box::pin(record_protected_change(attempt)),
         )
         .await
         .unwrap();
+    write_corrupt_fdb_row(&backend, &physical, b"not an item").await;
     let current = observe(&backend).await;
     assert_ne!(current, stale);
     let (mode, class) = match read {
@@ -2388,4 +2399,26 @@ async fn given_fdb_moved_pipelined_version_when_write_observation_would_fail_the
 async fn given_fdb_moved_pipelined_version_when_range_decode_would_fail_then_attempt_answers_conflict()
  {
     check_moved_gate(GateRead::Range).await;
+}
+
+#[cfg(all(feature = "foundationdb", feature = "test-support"))]
+async fn write_corrupt_fdb_row(
+    backend: &crate::foundationdb::FoundationDbBackend,
+    key: &[u8],
+    value: &[u8],
+) {
+    // Normal mutations reject malformed item images. Inject corruption directly
+    // while retaining the physical tuple and inline-value framing.
+    let mut physical = backend.prefix.to_vec();
+    physical.extend_from_slice(key);
+    let mut head = value.to_vec();
+    head.push(crate::constants::KV_VALUE_INLINE_TAG);
+    let mut bytes = vec![0; storage_types::MAX_INDEXERS_CAPACITY as usize];
+    foundationdb_tuple::pack_into(
+        &(foundationdb_tuple::Bytes::from(head.as_slice()),),
+        &mut bytes,
+    );
+    let transaction = backend.database.create_trx().unwrap();
+    transaction.set(&physical, &bytes);
+    transaction.commit().await.unwrap();
 }

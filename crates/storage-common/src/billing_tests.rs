@@ -109,3 +109,22 @@ fn wire_payload_measurement_sums_each_item_payload() {
     assert_eq!(wire_items_payload_bytes(&[]), 0);
     assert_eq!(wire_items_payload_bytes(&items), 5);
 }
+
+#[test]
+fn given_unprocessed_batch_members_when_measured_then_their_exact_payloads_are_subtracted() {
+    let writes: Vec<storage_types::WriteRequest> = serde_json::from_value(serde_json::json!([
+        {"PutRequest": {"Item": {"pk": {"S": "saved"}, "value": {"S": "東京"}}}},
+        {"PutRequest": {"Item": {"pk": {"S": "unprocessed"}}}},
+        {"DeleteRequest": {"Key": {"pk": {"S": "also-unprocessed"}}}}
+    ]))
+    .unwrap();
+    let submitted = WriteCostTally::batch(writes.iter());
+    let pending = WriteCostTally::batch(writes[1..].iter());
+    let completed = submitted.subtract(&pending);
+    assert_eq!(completed.put_ops, 1);
+    assert_eq!(
+        completed.put_bytes,
+        writes[0].put_request.as_ref().unwrap().item.payload_len() as u64
+    );
+    assert_eq!((completed.delete_ops, completed.delete_bytes), (0, 0));
+}

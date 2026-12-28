@@ -1,21 +1,22 @@
 //! Ordered KV spans for table and GSI Query and Scan pages.
 
-use storage_provider::{BoundRangeReadPage, BoundRangeReadPlan};
+use std::ops::Bound;
+
+use storage_provider::{BoundRangeReadPage, BoundRangeReadPlan, RangeSortBounds};
 use storage_types::{
-    AttributeValue, BoundTableInfo, IndexName, ItemKey, KeyAttributeType, KeySchemaElement,
-    StorageError, StorageResult, condition::Condition,
+    AttributeValue, BoundTableInfo, IndexName, ItemKey, StorageError, StorageResult,
+    condition::Condition,
 };
 
 use crate::{
     catalog::table_id_from_history,
-    constants::GSI_PROJECTION_KEY_PREFIX_BYTES,
     gsi::ordered_projection_key,
     item_read::primary_item_key,
     range::prefix_upper_bound,
     table_key_layout::{TableSubFamily, table_prefix},
 };
 
-fn index_id(table: &BoundTableInfo, name: &IndexName) -> StorageResult<u16> {
+pub(super) fn index_id(table: &BoundTableInfo, name: &IndexName) -> StorageResult<u16> {
     table
         .binding
         .gsi(name)
@@ -56,49 +57,39 @@ fn condition_span(
     bound: &BoundRangeReadPlan<'_>,
     condition: Option<&Condition>,
 ) -> StorageResult<PhysicalSpan> {
-    let prefix = range_prefix(table, index_id, None)?;
+    if let (Some(index), Some(index_id), Some(condition)) = (&bound.index, index_id, condition) {
+        return super::index_key_layout::index_condition_span(table, index, index_id, condition);
+    }
+    let prefix = range_prefix(table, index_id)?;
     let mut span = PhysicalSpan {
         begin: prefix.clone(),
         end: prefix_upper_bound(&prefix)
             .ok_or_else(|| StorageError::internal("KV range prefix has no upper bound"))?,
     };
-    if let Some(condition) = condition {
-        let schema = bound
-            .index
-            .as_ref()
-            .map_or(bound.table.key_schema.as_slice(), |index| {
-                index.key_schema.as_slice()
-            });
-        let hash_field = KeySchemaElement::ordered(schema)
-            .next()
-            .ok_or_else(|| StorageError::internal("range schema lacks a hash key"))?;
-        let hash = hash_equality(condition, &hash_field.attribute_name)
-            .ok_or_else(|| StorageError::internal("validated query lacks a hash equality"))?;
-        let partition = range_prefix(table, index_id, Some((hash, None)))?;
+    if let Some(bounds) = bound.key_bounds(condition)? {
+        let partition = table_key_prefix(table, bounds.partition, None)?;
         span.end = prefix_upper_bound(&partition)
             .ok_or_else(|| StorageError::internal("KV range prefix has no upper bound"))?;
         span.begin = partition;
-        if let Some(sort_field) = KeySchemaElement::ordered(schema).nth(1)
-            && let Some(sort) = find_sort_condition(condition, &sort_field.attribute_name)
-        {
-            let kind = bound
-                .table
-                .attribute_definitions
-                .iter()
-                .find(|definition| definition.attribute_name == sort_field.attribute_name)
-                .ok_or_else(|| {
-                    StorageError::internal("range sort key has no attribute definition")
-                })?
-                .attribute_type;
-            span.constrain_sort(table, index_id, (hash, kind), sort)?;
+        if let Some((_, sort)) = bounds.sort {
+            let [begin, end] = encode_sort_bounds(table, bounds.partition, sort)?;
+            if let Some(begin) = begin {
+                span.begin = span.begin.max(begin);
+            }
+            if let Some(end) = end {
+                span.end = span.end.min(end);
+            }
         }
     }
     Ok(span)
 }
 
-fn hash_equality<'a>(condition: &'a Condition, field: &str) -> Option<&'a AttributeValue> {
+pub(super) fn hash_equality<'a>(
+    condition: &'a Condition,
+    field: &str,
+) -> Option<&'a AttributeValue> {
     match condition {
-        Condition::Equal { field: name, value } if name == field => Some(value),
+        Condition::Equal { field: name, value } if name.top_level() == Some(field) => Some(value),
         Condition::And { conditions } => conditions
             .iter()
             .find_map(|part| hash_equality(part, field)),
@@ -106,7 +97,10 @@ fn hash_equality<'a>(condition: &'a Condition, field: &str) -> Option<&'a Attrib
     }
 }
 
-fn find_sort_condition<'a>(condition: &'a Condition, field: &str) -> Option<&'a Condition> {
+pub(super) fn find_sort_condition<'a>(
+    condition: &'a Condition,
+    field: &str,
+) -> Option<&'a Condition> {
     match condition {
         Condition::And { conditions } => conditions
             .iter()
@@ -118,7 +112,7 @@ fn find_sort_condition<'a>(condition: &'a Condition, field: &str) -> Option<&'a 
         | Condition::GreaterThanEqual { field: name, .. }
         | Condition::Between { field: name, .. }
         | Condition::BeginsWith { field: name, .. }
-            if name == field =>
+            if name.top_level() == Some(field) =>
         {
             Some(condition)
         }
@@ -126,119 +120,52 @@ fn find_sort_condition<'a>(condition: &'a Condition, field: &str) -> Option<&'a 
     }
 }
 
-impl PhysicalSpan {
-    fn constrain_sort(
-        &mut self,
-        table: &BoundTableInfo,
-        index_id: Option<u16>,
-        key: (&AttributeValue, KeyAttributeType),
-        condition: &Condition,
-    ) -> StorageResult<()> {
-        let [begin, end] = encode_condition_bounds(table, index_id, key, condition)?;
-        if let Some(begin) = begin
-            && begin > self.begin
-        {
-            self.begin = begin;
-        }
-        if let Some(end) = end
-            && end < self.end
-        {
-            self.end = end;
-        }
-        Ok(())
-    }
-}
-
-fn encode_condition_bounds(
+fn encode_sort_bounds(
     table: &BoundTableInfo,
-    index_id: Option<u16>,
-    key: (&AttributeValue, KeyAttributeType),
-    condition: &Condition,
+    hash: &AttributeValue,
+    bounds: RangeSortBounds<'_>,
 ) -> StorageResult<[Option<Vec<u8>>; 2]> {
-    let (hash, kind) = key;
-    let exact = |value: &AttributeValue| encode_exact_sort_key(table, index_id, hash, value);
-    let raw = |value: &str| bind_sort_value(kind, value);
-    match condition {
-        Condition::Equal { value, .. } => {
+    let exact = |value: &AttributeValue| {
+        let mut key = table_key_prefix(table, hash, Some(value))?;
+        key.push(0x14);
+        Ok::<_, StorageError>(key)
+    };
+    match bounds {
+        RangeSortBounds::Equal(value) => {
             let key = exact(value)?;
-            Ok([
-                Some(key.clone()),
-                Some(advance_past_exact_sort_key(key, index_id)?),
-            ])
+            Ok([Some(key.clone()), Some(after_key(key))])
         }
-        Condition::LessThan { value, .. } => Ok([None, Some(exact(&raw(value))?)]),
-        Condition::LessThanEqual { value, .. } => {
-            let key = exact(&raw(value))?;
-            Ok([None, Some(advance_past_exact_sort_key(key, index_id)?)])
+        RangeSortBounds::Interval { lower, upper } => {
+            let lower = match lower {
+                Bound::Included(value) => Some(exact(value)?),
+                Bound::Excluded(value) => Some(after_key(exact(value)?)),
+                Bound::Unbounded => None,
+            };
+            let upper = match upper {
+                Bound::Included(value) => Some(after_key(exact(value)?)),
+                Bound::Excluded(value) => Some(exact(value)?),
+                Bound::Unbounded => None,
+            };
+            Ok([lower, upper])
         }
-        Condition::GreaterThan { value, .. } => {
-            let key = exact(&raw(value))?;
-            Ok([Some(advance_past_exact_sort_key(key, index_id)?), None])
-        }
-        Condition::GreaterThanEqual { value, .. } => Ok([Some(exact(&raw(value))?), None]),
-        Condition::Between { min, max, .. } => {
-            let low = exact(&raw(min))?;
-            let high = exact(&raw(max))?;
-            Ok([
-                Some(low),
-                Some(advance_past_exact_sort_key(high, index_id)?),
-            ])
-        }
-        Condition::BeginsWith { prefix, .. } => {
-            let low = range_prefix(table, index_id, Some((hash, Some(prefix))))?;
+        RangeSortBounds::Prefix(prefix) => {
+            let mut low = table_key_prefix(table, hash, Some(prefix))?;
+            if low.len() > table_key_prefix(table, hash, None)?.len() {
+                low.pop();
+            }
             let high = prefix_upper_bound(&low);
             Ok([Some(low), high])
         }
-        _ => Err(StorageError::internal(
-            "validated query has an unsupported sort condition",
-        )),
     }
 }
 
-fn bind_sort_value(kind: KeyAttributeType, raw: &str) -> AttributeValue {
-    match kind {
-        KeyAttributeType::S => AttributeValue::S(raw.to_owned()),
-        KeyAttributeType::N => AttributeValue::N(raw.to_owned()),
-        KeyAttributeType::B => AttributeValue::B(raw.to_owned()),
-    }
-}
-
-fn encode_exact_sort_key(
-    table: &BoundTableInfo,
-    index_id: Option<u16>,
-    hash: &AttributeValue,
-    sort: &AttributeValue,
-) -> StorageResult<Vec<u8>> {
-    let mut key = range_prefix(table, index_id, Some((hash, Some(sort))))?;
-    if index_id.is_some() {
-        // The prefix codec omits this terminator for begins_with. Exact GSI
-        // bounds need it before the table-key tie suffix.
-        key.push(0);
-    }
-    Ok(key)
-}
-
-fn advance_past_exact_sort_key(key: Vec<u8>, index_id: Option<u16>) -> StorageResult<Vec<u8>> {
-    if index_id.is_some() {
-        // One GSI sort value may have many table-key ties.
-        prefix_upper_bound(&key)
-            .ok_or_else(|| StorageError::internal("KV sort key has no upper bound"))
-    } else {
-        Ok(after_key(key))
-    }
-}
-
-fn range_prefix(
-    table: &BoundTableInfo,
-    index_id: Option<u16>,
-    key: Option<(&AttributeValue, Option<&AttributeValue>)>,
-) -> StorageResult<Vec<u8>> {
+fn range_prefix(table: &BoundTableInfo, index_id: Option<u16>) -> StorageResult<Vec<u8>> {
     let family = if index_id.is_some() {
         TableSubFamily::GsiEntry
     } else {
         TableSubFamily::Item
     };
-    let mut prefix = Vec::with_capacity(GSI_PROJECTION_KEY_PREFIX_BYTES + key.map_or(0, |_| 64));
+    let mut prefix = Vec::new();
     prefix.extend_from_slice(&table_prefix(
         table_id_from_history(table.history_id)?,
         family,
@@ -246,32 +173,19 @@ fn range_prefix(
     if let Some(index_id) = index_id {
         prefix.extend_from_slice(&index_id.to_be_bytes());
     }
-    if let Some((hash, sort_prefix)) = key {
-        let key = if let Some(index_id) = index_id {
-            let name = table
-                .binding
-                .gsis
-                .iter()
-                .find(|index| index.index_id == index_id)
-                .ok_or_else(|| StorageError::internal("KV range index binding is absent"))?
-                .name
-                .clone();
-            ItemKey::index_prefix(
-                table.table_name.clone(),
-                name,
-                hash.clone(),
-                sort_prefix.cloned(),
-            )
-        } else {
-            ItemKey::table_key(table.table_name.clone(), hash.clone(), sort_prefix.cloned())
-        };
-        let suffix = match (index_id, sort_prefix) {
-            (Some(_), Some(_)) => crate::gsi::ordered_projection_prefix(&key)?,
-            (Some(_), None) => crate::gsi::ordered_projection_suffix(&key)?,
-            (None, _) => key.sorted_storage_suffix()?,
-        };
-        prefix.extend_from_slice(&suffix);
-    }
+    Ok(prefix)
+}
+
+fn table_key_prefix(
+    table: &BoundTableInfo,
+    hash: &AttributeValue,
+    sort: Option<&AttributeValue>,
+) -> StorageResult<Vec<u8>> {
+    let mut prefix = range_prefix(table, None)?;
+    let key = ItemKey::table_key(table.table_name.clone(), hash.clone(), sort.cloned());
+    prefix.extend_from_slice(&crate::primary_key_layout::encode_suffix(
+        &key.sorted_storage_suffix()?,
+    )?);
     Ok(prefix)
 }
 

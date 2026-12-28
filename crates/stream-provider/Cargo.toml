@@ -24,7 +24,6 @@ storage-common = { path = "../storage-common" }
 storage-types = { path = "../storage-types" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-utoipa = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

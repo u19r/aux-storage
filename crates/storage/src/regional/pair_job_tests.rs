@@ -24,10 +24,14 @@ use super::{
 /// No operation is reached by `observe_lag`; every method is a test failure.
 /// With `send` set, the binding is Active and the sender answers one empty page
 /// (`caught_up` as given).
+/// With `idle` set, the sender has nothing to send and `force_unpair` records
+/// its call.
 #[derive(Default)]
 struct NoOperations {
     send: Option<bool>,
     local_error: bool,
+    idle: bool,
+    forced: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -61,6 +65,9 @@ impl RegionalSendOperations for NoOperations {
         _: u32,
         _: SendLimits,
     ) -> StorageResult<SendTurn> {
+        if self.idle {
+            return Ok(SendTurn::Idle);
+        }
         let Some(caught_up) = self.send else {
             unreachable!()
         };
@@ -198,6 +205,10 @@ impl RegionalPairingOperations for NoOperations {
 
 #[async_trait]
 impl RegionalUnpairOperations for NoOperations {
+    async fn has_markers_for_test(&self, _: &TableName) -> StorageResult<bool> {
+        unreachable!()
+    }
+
     async fn current_binding(&self, _: &TableName) -> StorageResult<Option<RegionalBinding>> {
         unreachable!()
     }
@@ -222,7 +233,10 @@ impl RegionalUnpairOperations for NoOperations {
     }
 
     async fn force_unpair(&self, _: &TableName, _: Option<PairId>) -> StorageResult<bool> {
-        unreachable!()
+        assert!(self.idle, "unexpected force_unpair");
+        self.forced
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(true)
     }
 }
 
@@ -270,10 +284,37 @@ impl RegionalRequestHandler for AckingPeer {
     }
 }
 
+/// The peer ended every pair: a Force it sent was lost.
+struct ForgottenPeer;
+
+#[async_trait]
+impl RegionalRequestHandler for ForgottenPeer {
+    async fn handle(&self, _: RegionId, request: RegionalRequest) -> RegionalResponse {
+        assert!(matches!(request, RegionalRequest::Probe(_)), "only a probe");
+        RegionalResponse::Rejected(regional_replication::message::RegionalRejection::UnknownPair)
+    }
+}
+
 /// Handler of region `a` whose peer `b` is a loopback server that acknowledges
 /// pages.
 async fn handler_with_acking_peer(
     caught_up: bool,
+) -> (RegionalPairHandler, tokio::task::JoinHandle<()>) {
+    handler_with_peer(
+        Arc::new(AckingPeer),
+        Arc::new(NoOperations {
+            send: Some(caught_up),
+            ..NoOperations::default()
+        }),
+    )
+    .await
+}
+
+/// Handler of region `a` with `operations`, whose peer `b` is a loopback
+/// server answering with `peer`.
+async fn handler_with_peer(
+    peer: Arc<dyn RegionalRequestHandler>,
+    operations: Arc<NoOperations>,
 ) -> (RegionalPairHandler, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let peer_port = listener.local_addr().unwrap().port();
@@ -291,16 +332,34 @@ async fn handler_with_acking_peer(
     };
     let config_a = Arc::new(RegionalConfig::from_json(&json("a", 1, peer_port)).unwrap());
     let config_b = Arc::new(RegionalConfig::from_json(&json("b", peer_port, 1)).unwrap());
-    let server = regional_replication::spawn_server(listener, config_b, Arc::new(AckingPeer));
-    let handler = RegionalPairHandler::new(&RegionalPair::new(
-        "test",
-        config_a,
-        Arc::new(NoOperations {
-            send: Some(caught_up),
-            ..NoOperations::default()
-        }),
-    ));
+    let server = regional_replication::spawn_server(listener, config_b, peer);
+    let handler = RegionalPairHandler::new(&RegionalPair::new("test", config_a, operations));
     (handler, server)
+}
+
+#[tokio::test]
+async fn given_idle_member_whose_peer_ended_the_pair_when_probe_is_due_then_pair_ends_here() {
+    let operations = Arc::new(NoOperations {
+        idle: true,
+        ..NoOperations::default()
+    });
+    let (handler, server) =
+        handler_with_peer(Arc::new(ForgottenPeer), Arc::clone(&operations)).await;
+    let job = PairJobPayload {
+        table: TableName::new("orders"),
+        pair: PairId::from_bytes([1; 16]),
+    };
+    let mut checkpoint = PairJobCheckpoint::default();
+    // Idle turns before the probe is due make no peer call.
+    let first = handler.send_turn(&job, &mut checkpoint).await.unwrap();
+    assert!(matches!(first, TurnEnd::Again(_)));
+    assert_eq!(checkpoint.idle_turns, 1);
+    // send_interval 750 ms: the probe is due on the 40th idle turn (30 s).
+    checkpoint.idle_turns = 39;
+    let end = handler.send_turn(&job, &mut checkpoint).await.unwrap();
+    server.abort();
+    assert!(matches!(end, TurnEnd::Done), "the pair ends here");
+    assert!(operations.forced.load(std::sync::atomic::Ordering::Relaxed));
 }
 
 #[tokio::test]

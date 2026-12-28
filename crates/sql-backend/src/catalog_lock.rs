@@ -109,6 +109,10 @@ impl CatalogLockState {
         }
     }
 
+    pub(crate) fn is_writable(&self) -> bool {
+        self.mode.is_some()
+    }
+
     /// The protection of a catalog row read after the catalog lock.
     pub(crate) fn row_protection(&self, attempt: ReadProtection) -> ReadProtection {
         match self.mode {
@@ -137,9 +141,9 @@ impl CatalogLockState {
         })
     }
 
-    pub(crate) fn catalog_prefix(
+    pub(crate) fn catalog_prefix<'name>(
         &mut self,
-        names: &[&TableName],
+        names: impl IntoIterator<Item = &'name TableName>,
         requested: Option<CatalogLockMode>,
         window: &mut Vec<(SqlStatement, ReadProtection)>,
     ) -> StorageResult<LockPrefix> {
@@ -155,7 +159,7 @@ impl CatalogLockState {
         }
         let mut needed: Vec<&TableName> = Vec::new();
         for name in names {
-            if !self.holds(name, mode) && !needed.contains(name) {
+            if !self.holds(name, mode) && !needed.contains(&name) {
                 needed.push(name);
             }
         }
@@ -340,9 +344,9 @@ impl CatalogLockState {
 impl<A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'_, A, L> {
     /// Run `statements` in one window after the catalog lock of `names` in
     /// this attempt's lock mode.
-    pub(crate) async fn query_with_catalog_lock(
+    pub(crate) async fn query_with_catalog_lock<'name>(
         &mut self,
-        names: &[&TableName],
+        names: impl IntoIterator<Item = &'name TableName> + Send,
         statements: Vec<(SqlStatement, ReadProtection)>,
         max_bytes: NonZeroUsize,
     ) -> StorageResult<storage_types::Exact<SqlQueryPage>> {
@@ -356,7 +360,7 @@ impl<A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'_, A, L> {
     ) -> StorageResult<()> {
         let pages = self
             .query_locked(
-                &[name],
+                [name],
                 Some(CatalogLockMode::Exclusive),
                 Vec::new(),
                 storage_provider::CATALOG_READ_BYTES,
@@ -380,9 +384,9 @@ impl<A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'_, A, L> {
         self.attempt.execute_batch_exact(statements).await
     }
 
-    async fn query_locked(
+    async fn query_locked<'name>(
         &mut self,
-        names: &[&TableName],
+        names: impl IntoIterator<Item = &'name TableName> + Send,
         requested: Option<CatalogLockMode>,
         statements: Vec<(SqlStatement, ReadProtection)>,
         max_bytes: NonZeroUsize,

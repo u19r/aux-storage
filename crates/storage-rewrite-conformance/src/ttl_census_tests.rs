@@ -210,7 +210,7 @@ async fn given_ttl_workload_when_public_and_maintenance_operations_run_then_nati
     }
     // A real request-window receipt becomes eligible independently of TTL
     // pages.
-    store.operations.transact_write_items(storage_types::TransactWriteItemsRequest::try_from(json!({
+    store.operations.transact_write_items(serde_json::from_value::<storage_types::TransactWriteItemsRequest>(json!({
         "ClientRequestToken": "ttl-census-receipt", "TransactItems": [{"Put": {"TableName": table, "Item": {"pk": {"S": "receipt"}}}}]
     })).unwrap()).await.unwrap();
     store.advance_time(Duration::from_secs(3600));
@@ -520,13 +520,15 @@ async fn given_dense_equal_expiry_rows_when_reopened_then_native_plans_and_token
     let remaining = read_native_primary_rows(&store)
         .await
         .into_iter()
-        .map(|row| row.get::<_, String>(0))
+        .map(|row| row.get::<_, Vec<u8>>(0))
         .collect::<std::collections::BTreeSet<_>>();
     for row in original {
-        let key: String = row.get(0);
-        if remaining.contains(&key) {
+        let native_key: Vec<u8> = row.get(0);
+        if remaining.contains(&native_key) {
             continue;
         }
+        // Postgres stores string primary keys as their UTF-8 bytes.
+        let key = String::from_utf8(native_key).unwrap();
         store
             .operations
             .put_item(
@@ -556,6 +558,37 @@ async fn given_dense_equal_expiry_rows_when_reopened_then_native_plans_and_token
         .unwrap()
         .get(0);
 
+    let ordered = client
+        .query(
+            &format!("SELECT pk, \"__aux-ttl-key\" FROM \"{relation}\" ORDER BY \"__aux-ttl-key\""),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ordered.len(),
+        1000,
+        "reopen must preserve the restored population"
+    );
+    assert_eq!(
+        *ordered[0].columns()[0].type_(),
+        tokio_postgres::types::Type::BYTEA
+    );
+    assert_eq!(
+        *ordered[0].columns()[1].type_(),
+        tokio_postgres::types::Type::BYTEA
+    );
+    let mut previous = None;
+    for row in &ordered {
+        let bytes: Vec<u8> = row.get(1);
+        if let Some(previous) = &previous {
+            assert!(previous < &bytes, "native scalar order must be strict");
+        }
+        let decoded = storage_common::TtlIndexKey::decode_ordered_bytes(bytes.clone()).unwrap();
+        assert_eq!(decoded.ttl_seconds(), 1);
+        assert_eq!(bytes.len(), 8 + decoded.token().len());
+        previous = Some(bytes);
+    }
     client
         .batch_execute(&format!("ANALYZE \"{relation}\""))
         .await
@@ -637,6 +670,20 @@ async fn given_dense_equal_expiry_rows_when_reopened_then_native_plans_and_token
         )
         .await
         .unwrap();
+    assert_eq!(bytes.get::<_, i64>(0), 1000);
+    let expected_sizes = ordered
+        .iter()
+        .map(|row| i64::try_from(row.get::<_, Vec<u8>>(1).len()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(bytes.get::<_, i64>(1), expected_sizes.iter().sum::<i64>());
+    assert_eq!(
+        i64::from(bytes.get::<_, i32>(2)),
+        *expected_sizes.iter().min().unwrap()
+    );
+    assert_eq!(
+        i64::from(bytes.get::<_, i32>(3)),
+        *expected_sizes.iter().max().unwrap()
+    );
     eprintln!(
         "ttl-native-token count={} total={} min={} max={}",
         bytes.get::<_, i64>(0),
@@ -685,6 +732,7 @@ async fn given_populated_policy_when_reenabled_on_another_attribute_then_restart
         None
     };
     for (attribute, enabled) in [("ttl", true), ("ttl", false), ("expires", true)] {
+        store.advance_time(std::time::Duration::from_secs(3600));
         store.operations.update_time_to_live(serde_json::from_value(json!({
             "TableName":table,"TimeToLiveSpecification":{"AttributeName":attribute,"Enabled":enabled}
         })).unwrap()).await.unwrap();

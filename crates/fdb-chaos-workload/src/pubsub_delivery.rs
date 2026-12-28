@@ -4,6 +4,7 @@ pub(crate) struct PubsubDeliveryWorkload {
     pub(crate) name: String,
     pub(crate) profile: String,
     pub(crate) operation_count: u64,
+    pub(crate) recreate_topic: bool,
     pub(crate) artifact_root: String,
     pub(crate) client_id: i32,
     pub(crate) client_count: i32,
@@ -53,6 +54,7 @@ impl PubsubDeliveryWorkload {
             name,
             profile,
             operation_count,
+            recreate_topic: option_or_default(&context, OPTION_RECREATE_COUNT, 0_u64) != 0,
             artifact_root,
             client_id,
             client_count,
@@ -143,7 +145,12 @@ impl PubsubDeliveryWorkload {
     }
 
     pub(crate) fn message_body(&self, sequence: u64) -> String {
-        format!("pubsub-delivery-message-{sequence}")
+        // Over half the page byte budget forces the two accepted destinations
+        // into separate commits and exposes durable cursor progress.
+        format!(
+            "pubsub-delivery-message-{sequence}:{}",
+            "x".repeat(600 * 1024)
+        )
     }
 
     pub(crate) fn trace_phase(&self, phase: &'static str) {

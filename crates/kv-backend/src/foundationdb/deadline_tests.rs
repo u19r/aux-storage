@@ -112,13 +112,16 @@ async fn given_staged_write_and_pending_native_read_when_deadline_expires_then_k
         .get_read_version()
         .await
         .unwrap();
-    backend.pin_next_read_version(version + 1_000_000_000_000);
     let reads_started = Arc::new(AtomicUsize::new(0));
     let observed_reads = Arc::clone(&reads_started);
     let deadline = deadline_after(Duration::from_millis(300), Duration::from_secs(2));
     let error = backend
         .with_attempt(
-            AttemptPlan::new(AttemptMode::ReadWrite, deadline.class).started(deadline),
+            AttemptPlan::new(AttemptMode::ReadWrite, deadline.class)
+                .with_first_read_version(storage_types::ReadVersionPolicy::Pinned(
+                    storage_types::ReadVersion::try_new(version + 1_000_000_000_000).unwrap(),
+                ))
+                .started(deadline),
             move |attempt| {
                 Box::pin(async move {
                     attempt.stage(vec![KvMutation::PutUnchunked {
@@ -190,7 +193,7 @@ async fn given_deadline_passes_before_commit_gate_when_ordinary_or_versionstampe
         let request = AttemptPlan::new(AttemptMode::ReadWrite, deadline.class).started(deadline);
         let error = if versionstamped {
             backend
-                .with_versionstamped_attempt(request, move |attempt| {
+                .with_committed_attempt(request, move |attempt| {
                     Box::pin(async move {
                         observed.fetch_add(1, Ordering::SeqCst);
                         attempt.stage(vec![KvMutation::PutUnchunked {

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::de::DeserializeOwned;
 
 use crate::{
@@ -15,14 +17,14 @@ use crate::{
         GET_STREAM_RECORDS_FIELDS, LIST_STREAMS_FIELDS, LIST_TABLES_FIELDS, MAX_LIST_TABLES_LIMIT,
     },
     dynamodb_limits::{
-        validate_attribute_name, validate_index_name, validate_index_name_lazy,
-        validate_projected_attribute_limit, validate_transaction_request_size,
+        validate_attribute_name, validate_index_name, validate_projected_attribute_limit,
+        validate_transaction_request_size,
     },
     request_expression_validation::{
         expression_kind::ExpressionKind, validate_expression_attribute_name_keys,
         validate_expression_attribute_value_keys, validate_expression_set,
         validate_expression_syntax, validate_expression_value_operands,
-        validate_transact_expression_attribute_value_keys, validation_message,
+        validate_transact_expression_set, validation_message,
     },
 };
 
@@ -185,6 +187,9 @@ fn validate_attributes_to_get(attributes: Option<&[String]>) -> Result<(), Strin
         );
     }
     for (index, attribute) in attributes.iter().enumerate() {
+        if attribute.len() > crate::constants::MAX_ATTRIBUTE_NAME_BYTES {
+            return Err(crate::dynamodb_limits::ATTRIBUTE_NAME_TOO_LARGE_MESSAGE.to_owned());
+        }
         if attributes[..index].contains(attribute) {
             return Err(format!(
                 "One or more parameter values were invalid: Duplicate value in attribute name: \
@@ -231,7 +236,6 @@ fn validate_select(
     select: Option<&str>,
     has_index: bool,
     projection: Option<&str>,
-    operation: &str,
 ) -> Result<(), String> {
     match select {
         None => Ok(()),
@@ -247,10 +251,11 @@ fn validate_select(
                 ));
             }
             if select == "ALL_PROJECTED_ATTRIBUTES" && !has_index {
-                return Err(format!(
+                return Err(
                     "1 validation error detected: ALL_PROJECTED_ATTRIBUTES can be used only when \
-                     {operation} using an IndexName"
-                ));
+                     Querying using an IndexName"
+                        .to_owned(),
+                );
             }
             Ok(())
         }
@@ -272,11 +277,7 @@ pub(super) fn validate_index_key_schema(
     key_schema: &[crate::KeySchemaElement],
     definitions: &[crate::AttributeDefinition],
 ) -> Result<(), String> {
-    validate_key_schema_shape(key_schema, "GSI KeySchema")?;
-    if key_schema.iter().any(|key| !is_defined(definitions, key)) {
-        return Err(undefined_index_keys_message(key_schema, definitions));
-    }
-    Ok(())
+    crate::GsiKeySchema::try_new(key_schema, definitions).map(|_| ())
 }
 
 /// The table `KeySchema` must name defined attributes (AWS text copied from the
@@ -287,7 +288,11 @@ fn validate_table_key_schema(
 ) -> Result<(), String> {
     validate_key_schema_shape(key_schema, "KeySchema")?;
     if key_schema.iter().any(|key| !is_defined(definitions, key)) {
-        return Err(INVALID_KEY_SCHEMA_UNDEFINED.to_string());
+        return Err(if key_schema.len() == definitions.len() {
+            undefined_table_keys_message(key_schema, definitions)
+        } else {
+            INVALID_KEY_SCHEMA_UNDEFINED.to_string()
+        });
     }
     Ok(())
 }
@@ -307,23 +312,145 @@ pub fn undefined_index_keys_message(
     key_schema: &[crate::KeySchemaElement],
     definitions: &[crate::AttributeDefinition],
 ) -> String {
-    let join = |names: Vec<&str>| names.join(", ");
+    undefined_index_key_names_message(
+        key_schema.iter().map(|key| key.attribute_name.as_str()),
+        definitions
+            .iter()
+            .map(|definition| definition.attribute_name.as_str()),
+    )
+}
+
+fn undefined_table_keys_message(
+    keys: &[crate::KeySchemaElement],
+    definitions: &[crate::AttributeDefinition],
+) -> String {
+    // The equal-count base mismatch names the undefined key and unused
+    // definition before their matched counterparts. Keep each group's request
+    // order stable.
+    let mut key_names: Vec<_> = keys.iter().collect();
+    key_names.sort_by_key(|key| is_defined(definitions, key));
+    let mut definition_names: Vec<_> = definitions.iter().collect();
+    definition_names.sort_by_key(|definition| {
+        keys.iter()
+            .any(|key| key.attribute_name == definition.attribute_name)
+    });
+    format_undefined_key_names(
+        &key_names
+            .iter()
+            .map(|key| key.attribute_name.as_str())
+            .collect::<Vec<_>>(),
+        &definition_names
+            .iter()
+            .map(|definition| definition.attribute_name.as_str())
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn undefined_index_key_names_message<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    definitions: impl Iterator<Item = &'a str>,
+) -> String {
+    format_undefined_key_names(
+        &order_index_error_names(keys),
+        &order_index_error_names(definitions),
+    )
+}
+
+fn format_undefined_key_names(keys: &[&str], definitions: &[&str]) -> String {
     format!(
         "One or more parameter values were invalid: Some index key attributes are not defined in \
          AttributeDefinitions. Keys: [{}], AttributeDefinitions: [{}]",
-        join(
-            key_schema
-                .iter()
-                .map(|key| key.attribute_name.as_str())
-                .collect()
-        ),
-        join(
-            definitions
-                .iter()
-                .map(|definition| definition.attribute_name.as_str())
-                .collect()
-        ),
+        keys.join(", "),
+        definitions.join(", "),
     )
+}
+
+// The pinned multi-name GSI and LSI diagnostics follow this hash-bucket order.
+// Keep collisions in request order; do not alphabetize or depend on randomized
+// maps.
+fn order_index_error_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut names: Vec<_> = names.collect();
+    let mask = names.len().next_power_of_two() - 1;
+    names.sort_by_key(|name| {
+        let hash = name.encode_utf16().fold(0_u32, |hash, unit| {
+            hash.wrapping_mul(31).wrapping_add(u32::from(unit))
+        });
+        ((hash ^ (hash >> 16)) as usize) & mask
+    });
+    names
+}
+
+fn validate_lsi_declarations(request: &CreateTableRequest) -> Result<(), String> {
+    let Some(indexes) = request.local_secondary_indexes.as_deref() else {
+        return Ok(());
+    };
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    if indexes.len() > 5 {
+        return Err(
+            "One or more parameter values were invalid: Number of LocalSecondaryIndexes exceeds \
+             per-table limit of 5"
+                .to_owned(),
+        );
+    }
+    if !request
+        .key_schema
+        .iter()
+        .any(|key| key.key_type == KeyType::Range)
+    {
+        return Err(
+            "One or more parameter values were invalid: Table KeySchema does not have a range \
+             key, which is required when specifying a LocalSecondaryIndex"
+                .to_owned(),
+        );
+    }
+    // The caller has already validated the table schema's single HASH key.
+    let table_hash = request
+        .key_schema
+        .iter()
+        .find(|key| key.key_type == KeyType::Hash)
+        .ok_or_else(|| "KeySchema must have a HASH key".to_owned())?;
+    for index in indexes {
+        validate_key_schema_shape(&index.key_schema, "Index KeySchema")?;
+        if !index
+            .key_schema
+            .iter()
+            .any(|key| key.key_type == KeyType::Range)
+        {
+            return Err("Index KeySchema must have a RANGE key".to_owned());
+        }
+        let index_hash = index
+            .key_schema
+            .iter()
+            .find(|key| key.key_type == KeyType::Hash)
+            .ok_or_else(|| "Index KeySchema must have a HASH key".to_owned())?;
+        if index_hash.attribute_name != table_hash.attribute_name {
+            return Err(format!(
+                "One or more parameter values were invalid: Index KeySchema does not have the \
+                 same leading hash key as table KeySchema for index: {}. index hash key: {}, \
+                 table hash key: {}",
+                index.index_name, index_hash.attribute_name, table_hash.attribute_name
+            ));
+        }
+        if index
+            .key_schema
+            .iter()
+            .any(|key| !is_defined(&request.attribute_definitions, key))
+        {
+            return Err(undefined_index_key_names_message(
+                index
+                    .key_schema
+                    .iter()
+                    .map(|key| key.attribute_name.as_str()),
+                request
+                    .attribute_definitions
+                    .iter()
+                    .map(|definition| definition.attribute_name.as_str()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_key_schema_shape(
@@ -335,6 +462,12 @@ fn validate_key_schema_shape(
     }
     if key_schema.len() > 2 {
         return Err(format!("{label} cannot have more than 2 elements"));
+    }
+    if label == "KeySchema" && matches!(key_schema, [_, second] if second.key_type == KeyType::Hash)
+    {
+        return Err(
+            "Invalid KeySchema: The second KeySchemaElement is not a RANGE key type".to_owned(),
+        );
     }
     match key_schema
         .iter()
@@ -401,41 +534,16 @@ impl PutItemRequest {
     }
 
     fn validate_write_options(&self) -> Result<(), String> {
-        validate_return_item_collection_metrics(
-            self.return_item_collection_metrics.as_deref(),
-            true,
-        )?;
-        validate_return_values_on_condition_check_failure(
-            self.return_values_on_condition_check_failure.as_deref(),
-            "returnValuesOnConditionCheckFailure",
-            true,
-        )?;
-        validate_expression_size_for_label(
-            self.condition_expression.as_deref(),
-            "ConditionExpression",
-            true,
-            false,
-        )?;
-        validate_expression_attribute_name_keys(self.expression_attribute_names.as_ref(), true)?;
-        validate_expression_attribute_value_keys(self.expression_attribute_values.as_ref(), true)?;
-        validate_condition_sources(
-            self.expected.is_some(),
-            self.conditional_operator.is_some(),
-            &present_expression_parameters([(
-                self.condition_expression.is_some(),
-                "ConditionExpression",
-            )]),
-        )?;
-        validate_expression_set(
-            [(
-                self.condition_expression.as_deref(),
-                ExpressionKind::Condition,
-            )],
-            self.expression_attribute_names.as_ref(),
-            self.expression_attribute_values.as_ref(),
-            true,
-        )?;
-        Ok(())
+        ConditionalWriteOptions {
+            return_item_collection_metrics: self.return_item_collection_metrics.as_deref(),
+            return_old_on_failure: self.return_values_on_condition_check_failure.as_deref(),
+            condition: self.condition_expression.as_deref(),
+            names: self.expression_attribute_names.as_ref(),
+            values: self.expression_attribute_values.as_ref(),
+            has_expected: self.expected.is_some(),
+            has_conditional_operator: self.conditional_operator.is_some(),
+        }
+        .validate()
     }
 }
 
@@ -468,38 +576,49 @@ impl DynamoRequestValidate for DeleteItemRequest {
         validate_table_name(&self.table_name)?;
         validate_key_not_empty(&self.key)?;
         validate_key_set_operands(&self.key, true)?;
-        validate_return_item_collection_metrics(
-            self.return_item_collection_metrics.as_deref(),
-            true,
-        )?;
+        ConditionalWriteOptions {
+            return_item_collection_metrics: self.return_item_collection_metrics.as_deref(),
+            return_old_on_failure: self.return_values_on_condition_check_failure.as_deref(),
+            condition: self.condition_expression.as_deref(),
+            names: self.expression_attribute_names.as_ref(),
+            values: self.expression_attribute_values.as_ref(),
+            has_expected: self.expected.is_some(),
+            has_conditional_operator: self.conditional_operator.is_some(),
+        }
+        .validate()
+    }
+}
+
+struct ConditionalWriteOptions<'a> {
+    return_item_collection_metrics: Option<&'a str>,
+    return_old_on_failure: Option<&'a str>,
+    condition: Option<&'a str>,
+    names: Option<&'a crate::VecMap<String, String>>,
+    values: Option<&'a crate::AttributeMap>,
+    has_expected: bool,
+    has_conditional_operator: bool,
+}
+
+impl ConditionalWriteOptions<'_> {
+    fn validate(self) -> Result<(), String> {
+        validate_return_item_collection_metrics(self.return_item_collection_metrics, true)?;
         validate_return_values_on_condition_check_failure(
-            self.return_values_on_condition_check_failure.as_deref(),
+            self.return_old_on_failure,
             "returnValuesOnConditionCheckFailure",
             true,
         )?;
-        validate_expression_size_for_label(
-            self.condition_expression.as_deref(),
-            "ConditionExpression",
-            true,
-            false,
-        )?;
-        validate_expression_attribute_name_keys(self.expression_attribute_names.as_ref(), true)?;
-        validate_expression_attribute_value_keys(self.expression_attribute_values.as_ref(), true)?;
+        validate_expression_size_for_label(self.condition, "ConditionExpression", true, false)?;
+        validate_expression_attribute_name_keys(self.names, true)?;
+        validate_expression_attribute_value_keys(self.values, true)?;
         validate_condition_sources(
-            self.expected.is_some(),
-            self.conditional_operator.is_some(),
-            &present_expression_parameters([(
-                self.condition_expression.is_some(),
-                "ConditionExpression",
-            )]),
+            self.has_expected,
+            self.has_conditional_operator,
+            &present_expression_parameters([(self.condition.is_some(), "ConditionExpression")]),
         )?;
         validate_expression_set(
-            [(
-                self.condition_expression.as_deref(),
-                ExpressionKind::Condition,
-            )],
-            self.expression_attribute_names.as_ref(),
-            self.expression_attribute_values.as_ref(),
+            [(self.condition, ExpressionKind::Condition)],
+            self.names,
+            self.values,
             true,
         )
     }
@@ -617,6 +736,10 @@ pub(crate) fn validate_query_fields(
 }
 
 impl QueryRequest {
+    pub const LIMIT_BELOW_MINIMUM: &'static str = "1 validation error detected: Value at 'Limit' \
+                                                   failed to satisfy constraint: Member must have \
+                                                   value greater than or equal to 1";
+
     /// ReadSequence input binding changes values after the graph's structural
     /// validation. Recheck only value-dependent rules, not names or syntax.
     pub fn validate_bound_values(&self) -> Result<(), String> {
@@ -708,7 +831,6 @@ impl DynamoRequestValidate for QueryRequest {
                         .is_some()
                         .then_some("AttributesToGet")
                 }),
-            "Querying",
         )
     }
 }
@@ -718,10 +840,26 @@ impl DynamoRequestValidate for BatchGetItemRequest {
         if self.request_items.is_empty() {
             return Err("The requestItems parameter is required for BatchGetItem".to_string());
         }
+        if self.request_items.len() > 100 {
+            return Err(
+                "1 validation error detected: Value at 'RequestItems' failed to satisfy \
+                 constraint: Member must have length less than or equal to 100"
+                    .to_owned(),
+            );
+        }
 
+        for (table, _) in &self.request_items {
+            if let Err(error) = validate_table_name_at(table, "requestItems") {
+                if table.as_ref().starts_with("arn:") {
+                    return Err(error);
+                }
+                let items = serde_json::to_string(&self.request_items)
+                    .map_err(|error| format!("Invalid request format: {error}"))?;
+                return Err(format_batch_table_map_error(items));
+            }
+        }
         let mut total_requests = 0;
         for (table_name, keys_and_attributes) in &self.request_items {
-            validate_table_name_not_empty(table_name)?;
             if keys_and_attributes.keys.is_empty() {
                 return Err(format!(
                     "1 validation error detected: Value at \
@@ -746,6 +884,18 @@ impl DynamoRequestValidate for BatchGetItemRequest {
                 validate_key_set_operands(key, false)?;
             }
             validate_batch_get_keys_distinct(&keys_and_attributes.keys)?;
+            if keys_and_attributes.projection_expression.is_none()
+                && keys_and_attributes
+                    .attributes_to_get
+                    .as_ref()
+                    .is_some_and(Vec::is_empty)
+            {
+                return Err(format!(
+                    "1 validation error detected: Value at \
+                     'RequestItems.{table_name}.member.AttributesToGet' failed to satisfy \
+                     constraint: Member must have length greater than or equal to 1"
+                ));
+            }
             validate_attributes_to_get_source(
                 keys_and_attributes.attributes_to_get.as_deref(),
                 keys_and_attributes.projection_expression.is_some(),
@@ -787,7 +937,7 @@ impl DynamoRequestValidate for BatchGetItemRequest {
         }
 
         if total_requests > 100 {
-            return Err("Too many items requested. Maximum allowed: 100".to_string());
+            return Err("Too many items requested for the BatchGetItem call".to_string());
         }
 
         Ok(())
@@ -799,18 +949,22 @@ impl DynamoRequestValidate for BatchGetItemRequest {
 fn validate_batch_get_keys_distinct(keys: &[KeyAttributes]) -> Result<(), String> {
     let mut seen = std::collections::HashSet::with_capacity(keys.len());
     for key in keys {
-        let mut identity = Vec::with_capacity(key.len());
+        let mut identity = smallvec::SmallVec::<[(&str, char, Cow<'_, str>); 2]>::new();
         for (name, value) in key.iter() {
-            let rendered = match value {
-                crate::AttributeValue::S(text) => format!("S{text}"),
-                crate::AttributeValue::B(text) => format!("B{text}"),
-                crate::AttributeValue::N(number) => format!(
-                    "N{}",
-                    crate::canonical_dynamodb_number(number).unwrap_or_else(|_| number.clone())
+            let (kind, text) = match value {
+                crate::AttributeValue::S(text) => ('S', Cow::Borrowed(text.as_str())),
+                crate::AttributeValue::B(text) => (
+                    'B',
+                    Cow::Borrowed(crate::dynamodb_binary::canonical_binary_text(text)),
+                ),
+                crate::AttributeValue::N(number) => (
+                    'N',
+                    crate::canonical_dynamodb_number(number)
+                        .map_or(Cow::Borrowed(number.as_str()), Cow::Owned),
                 ),
                 _ => return Ok(()),
             };
-            identity.push((name.to_owned(), rendered));
+            identity.push((name, kind, text));
         }
         identity.sort();
         if !seen.insert(identity) {
@@ -860,6 +1014,9 @@ fn validate_expression_size_for_label(
 /// PutItem reports item defects with the validation-count prefix; the batch
 /// and transactional writes carry the bare text.
 fn prefixed_item_validation_message(message: String) -> String {
+    if message.ends_with("nested attribute name cannot be empty") {
+        return "1 validation error detected: Empty attribute name".to_owned();
+    }
     if message == "The parameter cannot be converted to a numeric value" {
         return "1 validation error detected: The parameter cannot be converted to a numeric \
                 value: "
@@ -893,7 +1050,11 @@ impl DynamoRequestValidate for TransactWriteItemsRequest {
 impl DynamoRequestValidate for TransactGetItemsRequest {
     fn validate_for_dynamodb(&self) -> Result<(), String> {
         if self.transact_items.is_empty() {
-            return Err("TransactItems cannot be empty".to_string());
+            return Err(
+                "1 validation error detected: Value at 'TransactItems' failed to satisfy \
+                 constraint: Member must have length greater than or equal to 1"
+                    .to_string(),
+            );
         }
         if self.transact_items.len() > crate::constants::MAX_TRANSACTION_MEMBERS {
             return Err(
@@ -903,9 +1064,10 @@ impl DynamoRequestValidate for TransactGetItemsRequest {
             );
         }
         for (item_index, item) in self.transact_items.iter().enumerate() {
+            validate_transaction_table_identifier(&item.get.table_name, item_index, "Get")?;
             validate_table_name_at(
                 &item.get.table_name,
-                &format!("transactItems.{}.member.get.tableName", item_index + 1),
+                format_args!("transactItems.{}.member.get.tableName", item_index + 1),
             )?;
             validate_key_not_empty(&item.get.key)?;
             validate_key_set_operands(&item.get.key, false)?;
@@ -914,15 +1076,17 @@ impl DynamoRequestValidate for TransactGetItemsRequest {
                 item.get.expression_attribute_names.as_ref(),
                 false,
             )?;
-            validate_expression_set(
-                [(
-                    item.get.projection_expression.as_deref(),
-                    ExpressionKind::Projection,
-                )],
-                item.get.expression_attribute_names.as_ref(),
-                None,
-                false,
-            )?;
+            if item.get.projection_expression.is_some() {
+                validate_expression_set(
+                    [(
+                        item.get.projection_expression.as_deref(),
+                        ExpressionKind::Projection,
+                    )],
+                    item.get.expression_attribute_names.as_ref(),
+                    None,
+                    false,
+                )?;
+            }
         }
         Ok(())
     }
@@ -932,6 +1096,27 @@ impl DynamoRequestValidate for ReadSequenceRequest {
     fn validate_for_dynamodb(&self) -> Result<(), String> {
         self.validate().map_err(|error| error.to_string())
     }
+}
+
+// The modeled identifier accepts a full ARN. Check its character limit before
+// reporting the shorter resource-name constraint inside that identifier.
+fn validate_transaction_table_identifier(
+    name: &TableName,
+    index: usize,
+    member: &str,
+) -> Result<(), String> {
+    let name = name.as_ref();
+    let bound = if name.is_empty() {
+        "greater than or equal to 1"
+    } else if name.len() > 1024 && name.chars().take(1025).count() > 1024 {
+        "less than or equal to 1024"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "1 validation error detected: Value at 'TransactItems.{index}.member.{member}.TableName' \
+         failed to satisfy constraint: Member must have length {bound}"
+    ))
 }
 
 fn validate_table_name_not_empty(table_name: &TableName) -> Result<(), String> {
@@ -947,10 +1132,31 @@ fn validate_table_name(table_name: &TableName) -> Result<(), String> {
 
 /// A table name of the wrong length or alphabet is a shape violation of the
 /// member at `path`; every violated constraint is listed.
-fn validate_table_name_at(table_name: &TableName, path: &str) -> Result<(), String> {
+fn validate_table_name_at(
+    table_name: &TableName,
+    path: impl std::fmt::Display,
+) -> Result<(), String> {
     validate_table_name_not_empty(table_name)?;
     let name = table_name.as_ref();
-    let resource = table_name.dynamodb_resource_name();
+    let resource = if name.starts_with("arn:") {
+        let parts = crate::table_name::TableArnParts::parse(name).map_err(|reason| {
+            format!(
+                "1 validation error detected: Value '{name}' at '{path}' failed to satisfy \
+                 constraint: {reason}"
+            )
+        })?;
+        parts.resource_name.split('/').next().unwrap_or_default()
+    } else {
+        name
+    };
+    validate_table_name_part(name, resource, path)
+}
+
+fn validate_table_name_part(
+    name: &str,
+    resource: &str,
+    path: impl std::fmt::Display,
+) -> Result<(), String> {
     let mut constraints = smallvec::SmallVec::<[&str; 2]>::new();
     if resource.len() < 3 {
         constraints.push("Member must have length greater than or equal to 3");
@@ -980,6 +1186,58 @@ fn validate_table_name_at(table_name: &TableName, path: &str) -> Result<(), Stri
     ))
 }
 
+fn format_batch_table_map_error(value: String) -> String {
+    format!(
+        "1 validation error detected: Value '{value}' at 'requestItems' failed to satisfy \
+         constraint: Map keys must satisfy constraint: [Member must have length less than or \
+         equal to 255, Member must have length greater than or equal to 3, Member must satisfy \
+         regular expression pattern: [a-zA-Z0-9_.-]+]"
+    )
+}
+
+fn format_batch_write_items(
+    items: &crate::VecMap<TableName, Vec<crate::WriteRequest>>,
+) -> Result<String, String> {
+    let tables = items
+        .iter()
+        .map(|(table, requests)| {
+            let writes = requests
+                .iter()
+                .map(|request| {
+                    let put = match &request.put_request {
+                        None => "null".to_owned(),
+                        Some(put) => {
+                            // AWS includes unstable object identities for
+                            // attribute values. DynamoDB JSON preserves the
+                            // stable empty-map representation.
+                            let item = put
+                                .item
+                                .to_dynamo_json_string()
+                                .map_err(|error| format!("Invalid request format: {error}"))?;
+                            format!("PutRequest(item={item}, workloadProfileName=null)")
+                        }
+                    };
+                    let delete = match &request.delete_request {
+                        None => "null".to_owned(),
+                        Some(delete) => {
+                            let key = serde_json::to_string(&delete.key)
+                                .map_err(|error| format!("Invalid request format: {error}"))?;
+                            format!("DeleteRequest(key={key})")
+                        }
+                    };
+                    Ok(format!(
+                        "WriteRequest(putRequest={put}, deleteRequest={delete})"
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+                .join(", ");
+            Ok(format!("{table}=[{writes}]"))
+        })
+        .collect::<Result<Vec<_>, String>>()?
+        .join(", ");
+    Ok(format!("{{{tables}}}"))
+}
+
 /// AWS shape-checks a set-typed key operand before matching the key schema,
 /// so its empty or repeated members are reported first.
 fn validate_key_set_operands(key: &KeyAttributes, prefixed: bool) -> Result<(), String> {
@@ -1004,11 +1262,34 @@ fn validate_key_not_empty(key: &KeyAttributes) -> Result<(), String> {
     Ok(())
 }
 
-/// AWS names every too-short global and local index name of a CreateTable in
-/// one message, global indexes first. Only two or more aggregate; a single one
-/// keeps its own text.
-fn create_table_index_name_violations(value: &serde_json::Value) -> Option<String> {
+/// Collect schema-name length violations before table construction. A single
+/// short index name keeps its existing dedicated error message.
+fn create_table_name_violations(value: &serde_json::Value) -> Option<String> {
+    const MAX_SCHEMA_ATTRIBUTE_NAME_BYTES: usize = 255;
     let mut violations = Vec::new();
+    for (member, path) in [
+        ("KeySchema", "keySchema"),
+        ("AttributeDefinitions", "attributeDefinitions"),
+    ] {
+        let Some(entries) = value.get(member).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for (position, entry) in entries.iter().enumerate() {
+            if let Some(name) = entry
+                .get("AttributeName")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| name.len() > MAX_SCHEMA_ATTRIBUTE_NAME_BYTES)
+            {
+                violations.push(format!(
+                    "Value '{name}' at '{path}.{}.member.attributeName' failed to satisfy \
+                     constraint: Member must have length less than or equal to \
+                     {MAX_SCHEMA_ATTRIBUTE_NAME_BYTES}",
+                    position + 1
+                ));
+            }
+        }
+    }
+    let has_schema_name_violation = !violations.is_empty();
     for (member, path) in [
         ("GlobalSecondaryIndexes", "globalSecondaryIndexes"),
         ("LocalSecondaryIndexes", "localSecondaryIndexes"),
@@ -1030,10 +1311,11 @@ fn create_table_index_name_violations(value: &serde_json::Value) -> Option<Strin
             }
         }
     }
-    (violations.len() > 1).then(|| {
+    (has_schema_name_violation || violations.len() > 1).then(|| {
         format!(
-            "{} validation errors detected: {}",
+            "{} validation error{} detected: {}",
             violations.len(),
+            if violations.len() == 1 { "" } else { "s" },
             violations.join("; ")
         )
     })
@@ -1043,10 +1325,46 @@ impl TryFrom<serde_json::Value> for CreateTableRequest {
     type Error = String;
 
     fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        if let Some(message) = create_table_index_name_violations(&value) {
+        if value
+            .as_object()
+            .is_some_and(|request| !request.contains_key("TableName"))
+        {
+            return Err(
+                "The parameter 'TableName' is required but was not present in the request"
+                    .to_owned(),
+            );
+        }
+        if let Some(message) = create_table_name_violations(&value) {
             return Err(message);
         }
+        validate_enum_value(
+            value.get("BillingMode").and_then(serde_json::Value::as_str),
+            "billingMode",
+            &["PROVISIONED", "PAY_PER_REQUEST"],
+            true,
+        )?;
         validate_attribute_definition_types(&value)?;
+        validate_create_table_key_and_projection_types(&value)?;
+        validate_stream_view_type(&value)?;
+        validate_enum_value(
+            value
+                .pointer("/SSESpecification/SSEType")
+                .and_then(serde_json::Value::as_str),
+            "sSESpecification.sSEType",
+            &["AES256", "KMS"],
+            true,
+        )?;
+        if value
+            .get("TableClass")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !matches!(value, "STANDARD" | "STANDARD_INFREQUENT_ACCESS"))
+        {
+            return Err(
+                "Invalid table-class parameter provided. Please try again with a valid \
+                 table-class value: [STANDARD, STANDARD_INFREQUENT_ACCESS]."
+                    .to_owned(),
+            );
+        }
         let request: CreateTableRequest =
             serde_json::from_value(value).map_err(|e| format!("Invalid request format: {e}"))?;
 
@@ -1054,29 +1372,17 @@ impl TryFrom<serde_json::Value> for CreateTableRequest {
             return Err("TableName cannot be empty".to_string());
         }
 
-        if request.table_name.as_ref().len() < 3 || request.table_name.as_ref().len() > 255 {
-            return Err(format!(
-                "1 validation error detected: Value '{}' at 'tableName' failed to satisfy \
-                 constraint: Member must have length greater than or equal to 3",
-                request.table_name
-            ));
-        }
+        validate_table_name(&request.table_name)?;
 
-        if !request
-            .table_name
-            .as_ref()
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
-        {
-            return Err(format!(
-                "1 validation error detected: Value '{}' at 'tableName' failed to satisfy \
-                 constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+",
-                request.table_name
-            ));
+        if let Some(throughput) = &request.provisioned_throughput {
+            validate_provisioned_throughput_minimum(throughput, "provisionedThroughput")?;
         }
-
         if request.attribute_definitions.is_empty() {
-            return Err("AttributeDefinitions cannot be empty".to_string());
+            return Err(if request.key_schema.is_empty() {
+                "AttributeDefinitions cannot be empty".to_owned()
+            } else {
+                INVALID_KEY_SCHEMA_UNDEFINED.to_owned()
+            });
         }
         validate_attribute_definitions(&request.attribute_definitions)?;
 
@@ -1097,6 +1403,7 @@ impl TryFrom<serde_json::Value> for CreateTableRequest {
         }
 
         validate_table_key_schema(&request.key_schema, &request.attribute_definitions)?;
+        validate_lsi_declarations(&request)?;
 
         if let Some(gsi) = &request.global_secondary_indexes
             && gsi.len() > 20
@@ -1104,7 +1411,16 @@ impl TryFrom<serde_json::Value> for CreateTableRequest {
             return Err("Cannot have more than 20 Global Secondary Indexes".to_string());
         }
         if let Some(gsis) = &request.global_secondary_indexes {
-            for gsi in gsis {
+            for (position, gsi) in gsis.iter().enumerate() {
+                if let Some(throughput) = &gsi.provisioned_throughput {
+                    validate_provisioned_throughput_minimum(
+                        throughput,
+                        &format!(
+                            "globalSecondaryIndexes.{}.member.provisionedThroughput",
+                            position + 1
+                        ),
+                    )?;
+                }
                 validate_index_name(&gsi.index_name, "IndexName")?;
                 validate_index_key_schema(&gsi.key_schema, &request.attribute_definitions)?;
                 for key in &gsi.key_schema {
@@ -1112,25 +1428,52 @@ impl TryFrom<serde_json::Value> for CreateTableRequest {
                         "GSI KeySchema AttributeName".into()
                     })?;
                 }
-                validate_projection_attributes(&gsi.projection)?;
+                validate_projection_attributes(
+                    &gsi.projection,
+                    &format!("globalSecondaryIndexes.{}.member.projection", position + 1),
+                )?;
             }
         }
         if let Some(lsis) = &request.local_secondary_indexes {
-            for lsi in lsis {
+            for (position, lsi) in lsis.iter().enumerate() {
                 validate_index_name(&lsi.index_name, "IndexName")?;
                 for key in &lsi.key_schema {
                     validate_attribute_name(&key.attribute_name, || {
                         "LSI KeySchema AttributeName".into()
                     })?;
                 }
-                validate_projection_attributes(&lsi.projection)?;
+                validate_projection_attributes(
+                    &lsi.projection,
+                    &format!("localSecondaryIndexes.{}.member.projection", position + 1),
+                )?;
             }
+        }
+        let mut index_names = Vec::new();
+        for name in request
+            .global_secondary_indexes
+            .iter()
+            .flatten()
+            .map(|index| &index.index_name)
+            .chain(
+                request
+                    .local_secondary_indexes
+                    .iter()
+                    .flatten()
+                    .map(|index| &index.index_name),
+            )
+        {
+            if index_names.contains(&name) {
+                return Err(format!(
+                    "One or more parameter values were invalid: Duplicate index name: {name}"
+                ));
+            }
+            index_names.push(name);
         }
         validate_projected_attribute_limit(
             request.global_secondary_indexes.as_deref(),
             request.local_secondary_indexes.as_deref(),
         )?;
-        validate_stream_specification(request.stream_specification.as_ref())?;
+        validate_create_stream_specification(request.stream_specification.as_ref())?;
         validate_attribute_definitions_all_used(&request)?;
 
         Ok(request)
@@ -1145,12 +1488,21 @@ impl TryFrom<serde_json::Value> for ListTablesRequest {
 
         let request: ListTablesRequest =
             serde_json::from_value(value).map_err(|e| format!("Invalid request format: {e}"))?;
+        if let Some(name) = &request.exclusive_start_table_name {
+            validate_table_name_part(name.as_ref(), name.as_ref(), "exclusiveStartTableName")?;
+        }
         if let Some(limit) = request.limit
             && (limit == 0 || limit > MAX_LIST_TABLES_LIMIT)
         {
-            return Err(format!(
-                "Limit must be between 1 and {MAX_LIST_TABLES_LIMIT}"
-            ));
+            return Err(if limit > MAX_LIST_TABLES_LIMIT {
+                format!(
+                    "1 validation error detected: Value '{limit}' at 'limit' failed to satisfy \
+                     constraint: Member must have value less than or equal to \
+                     {MAX_LIST_TABLES_LIMIT}"
+                )
+            } else {
+                format!("Limit must be between 1 and {MAX_LIST_TABLES_LIMIT}")
+            });
         }
 
         Ok(request)
@@ -1164,8 +1516,10 @@ impl TryFrom<serde_json::Value> for DeleteTableRequest {
         let request: DeleteTableRequest =
             serde_json::from_value(value).map_err(|e| format!("Invalid request format: {e}"))?;
 
-        if request.table_name.as_ref().is_empty() {
-            return Err("TableName cannot be empty".to_string());
+        if request.table_name.as_ref().starts_with("arn:") {
+            validate_table_name(&request.table_name)?;
+        } else {
+            validate_table_name_not_empty(&request.table_name)?;
         }
 
         Ok(request)
@@ -1187,35 +1541,43 @@ impl TryFrom<serde_json::Value> for DescribeTableRequest {
     }
 }
 
-impl TryFrom<serde_json::Value> for PutItemRequest {
-    type Error = String;
+macro_rules! impl_validated_value_requests {
+    ($decode:expr; $($request:ty),+ $(,)?) => {
+        $(
+            impl TryFrom<serde_json::Value> for $request {
+                type Error = String;
 
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let request = deserialize_item_write_request::<PutItemRequest>(value)?;
-
-        request.validate_for_dynamodb()?;
-        Ok(request)
-    }
+                fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+                    let request: Self = ($decode)(value)?;
+                    request.validate_for_dynamodb()?;
+                    Ok(request)
+                }
+            }
+        )+
+    };
 }
 
-impl TryFrom<serde_json::Value> for GetItemRequest {
+impl_validated_value_requests!(deserialize_item_write_request; PutItemRequest, DeleteItemRequest);
+impl_validated_value_requests!(
+    |value| deserialize_request_with_return_consumed_capacity(value, true);
+    GetItemRequest,
+    ScanRequest,
+    BatchWriteItemRequest,
+    BatchGetItemRequest,
+);
+
+impl TryFrom<serde_json::Value> for QueryRequest {
     type Error = String;
 
     fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let request =
-            deserialize_request_with_return_consumed_capacity::<GetItemRequest>(value, true)?;
-
-        request.validate_for_dynamodb()?;
-        Ok(request)
-    }
-}
-
-impl TryFrom<serde_json::Value> for DeleteItemRequest {
-    type Error = String;
-
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let request = deserialize_item_write_request::<DeleteItemRequest>(value)?;
-
+        if value
+            .get("Limit")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|limit| limit < 0)
+        {
+            return Err(Self::LIMIT_BELOW_MINIMUM.to_owned());
+        }
+        let request = deserialize_request_with_return_consumed_capacity::<Self>(value, true)?;
         request.validate_for_dynamodb()?;
         Ok(request)
     }
@@ -1282,19 +1644,6 @@ impl TryFrom<serde_json::Value> for UpdateItemRequest {
     }
 }
 
-impl TryFrom<serde_json::Value> for ScanRequest {
-    type Error = String;
-
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let request =
-            deserialize_request_with_return_consumed_capacity::<ScanRequest>(value, true)?;
-
-        request.validate_for_dynamodb()?;
-
-        Ok(request)
-    }
-}
-
 impl DynamoRequestValidate for ScanRequest {
     fn validate_for_dynamodb(&self) -> Result<(), String> {
         validate_table_name(&self.table_name)?;
@@ -1342,7 +1691,6 @@ impl DynamoRequestValidate for ScanRequest {
                         .is_some()
                         .then_some("AttributesToGet")
                 }),
-            "Scanning",
         )?;
 
         for (expression, label) in [
@@ -1370,18 +1718,6 @@ impl DynamoRequestValidate for ScanRequest {
         )?;
 
         Ok(())
-    }
-}
-
-impl TryFrom<serde_json::Value> for QueryRequest {
-    type Error = String;
-
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let request =
-            deserialize_request_with_return_consumed_capacity::<QueryRequest>(value, true)?;
-
-        request.validate_for_dynamodb()?;
-        Ok(request)
     }
 }
 
@@ -1564,19 +1900,6 @@ impl TryFrom<serde_json::Value> for GetRecordsRequest {
     }
 }
 
-impl TryFrom<serde_json::Value> for BatchWriteItemRequest {
-    type Error = String;
-
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let request = deserialize_request_with_return_consumed_capacity::<BatchWriteItemRequest>(
-            value, true,
-        )?;
-
-        request.validate_for_dynamodb()?;
-        Ok(request)
-    }
-}
-
 impl DynamoRequestValidate for BatchWriteItemRequest {
     fn validate_for_dynamodb(&self) -> Result<(), String> {
         validate_enum_value(
@@ -1586,13 +1909,19 @@ impl DynamoRequestValidate for BatchWriteItemRequest {
             true,
         )?;
         if self.request_items.is_empty() {
-            return Err("RequestItems cannot be empty".to_string());
+            return Err("The requestItems parameter is required for BatchWriteItem".to_string());
+        }
+        for (table, _) in &self.request_items {
+            if let Err(error) = validate_table_name_at(table, "requestItems") {
+                if table.as_ref().starts_with("arn:") {
+                    return Err(error);
+                }
+                let items = format_batch_write_items(&self.request_items)?;
+                return Err(format_batch_table_map_error(items));
+            }
         }
         let mut total_requests = 0;
         for (table_name, write_requests) in &self.request_items {
-            if table_name.as_ref().is_empty() {
-                return Err("TableName cannot be empty".to_string());
-            }
             if write_requests.is_empty() {
                 return Err(format!(
                     "RequestItems for table '{table_name}' cannot be empty"
@@ -1604,7 +1933,18 @@ impl DynamoRequestValidate for BatchWriteItemRequest {
             }
         }
         if total_requests > 25 {
-            return Err("Too many items requested. Maximum allowed: 25".to_string());
+            let mut tables = self.request_items.iter();
+            if let (Some((table, requests)), None) = (tables.next(), tables.next()) {
+                return Err(crate::batch_write_diagnostic::format_oversized_batch(
+                    table, requests,
+                )?);
+            }
+            return Err(if self.request_items.values().any(|rows| rows.len() > 25) {
+                "Too many items requested. Maximum allowed: 25"
+            } else {
+                "Too many items requested for the BatchWriteItem call"
+            }
+            .to_owned());
         }
         Ok(())
     }
@@ -1636,48 +1976,35 @@ fn validate_batch_write_member(request: &crate::WriteRequest) -> Result<(), Stri
     Ok(())
 }
 
-impl TryFrom<serde_json::Value> for BatchGetItemRequest {
-    type Error = String;
-
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let request =
-            deserialize_request_with_return_consumed_capacity::<BatchGetItemRequest>(value, true)?;
-
-        request.validate_for_dynamodb()?;
-        Ok(request)
+/// Explains a TransactWriteItems body whose typed decode rejected
+/// `ReturnConsumedCapacity`. AWS reports an overlength token alone, and an
+/// action naming no operation together with the invalid capacity.
+#[must_use]
+pub fn transact_write_capacity_error(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Member {
+        Actions(std::collections::HashMap<String, serde::de::IgnoredAny>),
+        Other(serde::de::IgnoredAny),
     }
-}
-
-impl TryFrom<serde_json::Value> for TransactWriteItemsRequest {
-    type Error = String;
-
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        if let Some(message) = transact_write_shape_violations(&value) {
-            return Err(message);
-        }
-        let request = deserialize_request_with_return_consumed_capacity::<TransactWriteItemsRequest>(
-            value, true,
-        )?;
-
-        request.validate_for_dynamodb()?;
-        Ok(request)
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Fields<'a> {
+        #[serde(borrow)]
+        client_request_token: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default)]
+        transact_items: Vec<Member>,
+        #[serde(borrow)]
+        return_consumed_capacity: Option<std::borrow::Cow<'a, str>>,
     }
-}
-
-/// Top-level shape violations that AWS reports before any member is looked at:
-/// an overlength token hides every other violation, and an action naming no
-/// operation is listed together with an invalid ReturnConsumedCapacity.
-fn transact_write_shape_violations(value: &serde_json::Value) -> Option<String> {
-    let token_too_long = value
-        .get("ClientRequestToken")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|token| {
-            token
-                .chars()
-                .take(DYNAMODB_CLIENT_REQUEST_TOKEN_MAX_CHARS + 1)
-                .count()
-                > DYNAMODB_CLIENT_REQUEST_TOKEN_MAX_CHARS
-        });
+    let fields = serde_json::from_slice::<Fields>(body).ok()?;
+    let token_too_long = fields.client_request_token.is_some_and(|token| {
+        token
+            .chars()
+            .take(DYNAMODB_CLIENT_REQUEST_TOKEN_MAX_CHARS + 1)
+            .count()
+            > DYNAMODB_CLIENT_REQUEST_TOKEN_MAX_CHARS
+    });
     if token_too_long {
         return Some(
             "1 validation error detected: Value at 'ClientRequestToken' failed to satisfy \
@@ -1685,25 +2012,21 @@ fn transact_write_shape_violations(value: &serde_json::Value) -> Option<String> 
                 .to_owned(),
         );
     }
-    let empty_action = value
-        .get("TransactItems")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.as_object().is_some_and(|members| {
-                    !["Put", "Update", "Delete", "ConditionCheck"]
-                        .iter()
-                        .any(|operation| members.contains_key(*operation))
-                })
-            })
-        });
-    let invalid_capacity = value
-        .get("ReturnConsumedCapacity")
-        .and_then(serde_json::Value::as_str)
-        .filter(|capacity| !crate::ReturnConsumedCapacity::VALID_WIRE_VALUES.contains(capacity));
-    let (true, Some(capacity)) = (empty_action, invalid_capacity) else {
+    let capacity = fields.return_consumed_capacity?;
+    if crate::ReturnConsumedCapacity::VALID_WIRE_VALUES.contains(&capacity.as_ref()) {
         return None;
-    };
+    }
+    let empty_action = fields.transact_items.iter().any(|member| {
+        let Member::Actions(actions) = member else {
+            return false;
+        };
+        !["Put", "Update", "Delete", "ConditionCheck"]
+            .iter()
+            .any(|operation| actions.contains_key(*operation))
+    });
+    if !empty_action {
+        return validate_return_consumed_capacity(Some(&capacity), true).err();
+    }
     Some(format!(
         "2 validation errors detected: Value '' at 'transactItems' failed to satisfy constraint: \
          TransactWriteRequest should contain Delete or Put or Update or ConditionCheck; Value \
@@ -1711,6 +2034,16 @@ fn transact_write_shape_violations(value: &serde_json::Value) -> Option<String> 
          satisfy enum value set: [{}]",
         crate::ReturnConsumedCapacity::VALID_WIRE_VALUES.join(", ")
     ))
+}
+
+/// Decodes a TransactWriteItems body as the DynamoDB route does. The provider
+/// validates the decoded request before execution.
+#[cfg(any(test, feature = "test-support"))]
+pub fn decode_transact_write_items(body: &[u8]) -> Result<TransactWriteItemsRequest, String> {
+    serde_json::from_slice(body).map_err(|error| {
+        transact_write_capacity_error(body)
+            .unwrap_or_else(|| format!("Invalid request format: {error}"))
+    })
 }
 
 impl TryFrom<serde_json::Value> for TransactGetItemsRequest {
@@ -1758,7 +2091,11 @@ fn validate_transact_write_items_request(
     }
 
     if request.transact_items.len() > crate::constants::MAX_TRANSACTION_MEMBERS {
-        return Err("TransactItems cannot contain more than 100 operations".to_string());
+        return Err(
+            "1 validation error detected: Value at 'TransactItems' failed to satisfy constraint: \
+             Member must have length less than or equal to 100"
+                .to_string(),
+        );
     }
 
     let mut payload_bytes = 0_u64;
@@ -1781,176 +2118,73 @@ fn validate_transact_write_items_request(
             );
         }
         if let Some(put) = &item.put {
-            validate_transact_write_return_values_on_condition_check_failure(
+            validate_transact_member_header(
                 put.return_values_on_condition_check_failure.as_deref(),
+                &put.table_name,
                 "put",
                 item_index,
             )?;
-            validate_table_name_at(
-                &put.table_name,
-                &format!("transactItems.{}.member.put.tableName", item_index + 1),
-            )?;
-            payload_bytes += u64::from(put.item.validate_for_write("TransactItems Put Item")?);
-            // A Put member reports the PutItem text; the recorded
-            // ConditionCheck text carries the size.
-            validate_expression_size_for_label(
+            payload_bytes += u64::from(put.item.validate_for_write("TransactItems Put Item")?)
+                + expression_value_bytes(put.expression_attribute_values.as_ref())?;
+            validate_transact_write_expressions(
+                None,
                 put.condition_expression.as_deref(),
-                "ConditionExpression",
-                false,
-                false,
-            )?;
-            validate_expression_attribute_name_keys(
                 put.expression_attribute_names.as_ref(),
+                put.expression_attribute_values.as_ref(),
                 false,
             )?;
-            validate_transact_expression_attribute_value_keys(
-                put.expression_attribute_values.as_ref(),
-            )?;
-            validate_transact_expression_attribute_value_payloads(
-                put.expression_attribute_values.as_ref(),
-            )?;
-            // Unlike PutItem, a transactional member accepts placeholders
-            // without an expression.
-            if put.condition_expression.is_some() {
-                validate_expression_set(
-                    [(
-                        put.condition_expression.as_deref(),
-                        ExpressionKind::Condition,
-                    )],
-                    put.expression_attribute_names.as_ref(),
-                    put.expression_attribute_values.as_ref(),
-                    false,
-                )?;
-            }
         }
         if let Some(update) = &item.update {
-            validate_transact_write_return_values_on_condition_check_failure(
+            validate_transact_member_header(
                 update.return_values_on_condition_check_failure.as_deref(),
+                &update.table_name,
                 "update",
                 item_index,
             )?;
-            validate_table_name_at(
-                &update.table_name,
-                &format!("transactItems.{}.member.update.tableName", item_index + 1),
-            )?;
             validate_key_not_empty(&update.key)?;
-            validate_expression_size_for_label(
+            payload_bytes +=
+                carried_bytes(&update.key, update.expression_attribute_values.as_ref())?;
+            validate_transact_write_expressions(
                 Some(&update.update_expression),
-                "UpdateExpression",
-                false,
-                false,
-            )?;
-            validate_expression_size_for_label(
                 update.condition_expression.as_deref(),
-                "ConditionExpression",
-                false,
+                update.expression_attribute_names.as_ref(),
+                update.expression_attribute_values.as_ref(),
                 true,
-            )?;
-            validate_expression_attribute_name_keys(
-                update.expression_attribute_names.as_ref(),
-                false,
-            )?;
-            validate_transact_expression_attribute_value_keys(
-                update.expression_attribute_values.as_ref(),
-            )?;
-            validate_transact_expression_attribute_value_payloads(
-                update.expression_attribute_values.as_ref(),
-            )?;
-            validate_expression_set(
-                [
-                    (
-                        Some(update.update_expression.as_str()),
-                        ExpressionKind::Update,
-                    ),
-                    (
-                        update.condition_expression.as_deref(),
-                        ExpressionKind::Condition,
-                    ),
-                ],
-                update.expression_attribute_names.as_ref(),
-                update.expression_attribute_values.as_ref(),
-                false,
             )?;
         }
         if let Some(delete) = &item.delete {
-            validate_transact_write_return_values_on_condition_check_failure(
+            validate_transact_member_header(
                 delete.return_values_on_condition_check_failure.as_deref(),
+                &delete.table_name,
                 "delete",
                 item_index,
             )?;
-            validate_table_name_at(
-                &delete.table_name,
-                &format!("transactItems.{}.member.delete.tableName", item_index + 1),
-            )?;
             validate_key_not_empty(&delete.key)?;
-            validate_expression_size_for_label(
+            payload_bytes +=
+                carried_bytes(&delete.key, delete.expression_attribute_values.as_ref())?;
+            validate_transact_write_expressions(
+                None,
                 delete.condition_expression.as_deref(),
-                "ConditionExpression",
-                false,
+                delete.expression_attribute_names.as_ref(),
+                delete.expression_attribute_values.as_ref(),
                 true,
             )?;
-            validate_expression_attribute_name_keys(
-                delete.expression_attribute_names.as_ref(),
-                false,
-            )?;
-            validate_transact_expression_attribute_value_keys(
-                delete.expression_attribute_values.as_ref(),
-            )?;
-            validate_transact_expression_attribute_value_payloads(
-                delete.expression_attribute_values.as_ref(),
-            )?;
-            // Unlike PutItem, a transactional member accepts placeholders
-            // without an expression.
-            if delete.condition_expression.is_some() {
-                validate_expression_set(
-                    [(
-                        delete.condition_expression.as_deref(),
-                        ExpressionKind::Condition,
-                    )],
-                    delete.expression_attribute_names.as_ref(),
-                    delete.expression_attribute_values.as_ref(),
-                    false,
-                )?;
-            }
         }
         if let Some(check) = &item.condition_check {
-            validate_transact_write_return_values_on_condition_check_failure(
+            validate_transact_member_header(
                 check.return_values_on_condition_check_failure.as_deref(),
+                &check.table_name,
                 "conditionCheck",
                 item_index,
             )?;
-            validate_table_name_at(
-                &check.table_name,
-                &format!(
-                    "transactItems.{}.member.conditionCheck.tableName",
-                    item_index + 1
-                ),
-            )?;
             validate_key_not_empty(&check.key)?;
-            validate_expression_size_for_label(
+            payload_bytes += carried_bytes(&check.key, check.expression_attribute_values.as_ref())?;
+            validate_transact_write_expressions(
+                None,
                 Some(&check.condition_expression),
-                "ConditionExpression",
-                false,
+                check.expression_attribute_names.as_ref(),
+                check.expression_attribute_values.as_ref(),
                 true,
-            )?;
-            validate_expression_attribute_name_keys(
-                check.expression_attribute_names.as_ref(),
-                false,
-            )?;
-            validate_transact_expression_attribute_value_keys(
-                check.expression_attribute_values.as_ref(),
-            )?;
-            validate_transact_expression_attribute_value_payloads(
-                check.expression_attribute_values.as_ref(),
-            )?;
-            validate_expression_set(
-                [(
-                    Some(check.condition_expression.as_str()),
-                    ExpressionKind::Condition,
-                )],
-                check.expression_attribute_names.as_ref(),
-                check.expression_attribute_values.as_ref(),
-                false,
             )?;
         }
     }
@@ -1963,52 +2197,63 @@ fn validate_transact_write_items_request(
     Ok(())
 }
 
-fn validate_transact_expression_attribute_value_payloads(
+/// The bytes a keyed transaction member carries toward the request's 4 MB
+/// limit: its key and expression values. Stored item sizes never count.
+fn carried_bytes(
+    key: &crate::KeyAttributes,
     values: Option<&crate::AttributeMap>,
-) -> Result<(), String> {
-    let Some(values) = values else {
-        return Ok(());
-    };
-    for (key, value) in values.iter() {
-        if let Err(message) =
-            crate::validate_attribute_value_for_write(value, "ExpressionAttributeValues")
-        {
-            return Err(transact_expression_attribute_value_error(
-                key, value, &message,
-            ));
-        }
-    }
-    Ok(())
+) -> Result<u64, String> {
+    let key_bytes = crate::LogicalItemSize::sum_attribute_bytes(key.iter())
+        .map_err(|error| error.to_string())?;
+    Ok(key_bytes + expression_value_bytes(values)?)
 }
 
-fn transact_expression_attribute_value_error(
-    key: &str,
-    value: &crate::AttributeValue,
-    message: &str,
-) -> String {
-    if message == crate::dynamodb_limits::NESTING_LEVELS_MESSAGE {
-        return message.to_owned();
-    }
-    // AWS reports a duplicate-bearing binary set unwrapped.
-    if matches!(value, crate::AttributeValue::BS(_)) && message.contains("contains duplicates") {
-        return message.to_owned();
-    }
-    let message = match value {
-        crate::AttributeValue::NS(_)
-            if message.ends_with("Input collection contains duplicates.") =>
-        {
-            "Input collection contains duplicates".to_string()
-        }
-        crate::AttributeValue::SS(values) if message.contains("contains duplicates") => {
-            format!(
-                "One or more parameter values were invalid: Input collection [{}] contains \
-                 duplicates.",
-                values.join(", ")
-            )
-        }
-        _ => message.to_string(),
+fn expression_value_bytes(values: Option<&crate::AttributeMap>) -> Result<u64, String> {
+    let values = values.into_iter().flat_map(|values| values.iter());
+    crate::LogicalItemSize::sum_attribute_bytes(values.map(|(_, value)| ("", value)))
+        .map_err(|error| error.to_string())
+}
+
+fn validate_transact_member_header(
+    return_values: Option<&str>,
+    table_name: &TableName,
+    member: &str,
+    item_index: usize,
+) -> Result<(), String> {
+    validate_transact_write_return_values_on_condition_check_failure(
+        return_values,
+        member,
+        item_index,
+    )?;
+    let action = match member {
+        "put" => "Put",
+        "update" => "Update",
+        "delete" => "Delete",
+        _ => "ConditionCheck",
     };
-    format!("ExpressionAttributeValues contains invalid value: {message} for key {key}")
+    validate_transaction_table_identifier(table_name, item_index, action)?;
+    validate_table_name_at(
+        table_name,
+        format_args!("transactItems.{}.member.{member}.tableName", item_index + 1),
+    )
+}
+
+fn validate_transact_write_expressions(
+    update: Option<&str>,
+    condition: Option<&str>,
+    names: Option<&crate::VecMap<String, String>>,
+    values: Option<&crate::AttributeMap>,
+    include_condition_size: bool,
+) -> Result<(), String> {
+    validate_expression_size_for_label(update, "UpdateExpression", false, false)?;
+    // A Put member uses the PutItem text. Other members include the size.
+    validate_expression_size_for_label(
+        condition,
+        "ConditionExpression",
+        false,
+        include_condition_size,
+    )?;
+    validate_transact_expression_set(update, condition, names, values)
 }
 
 fn validate_return_consumed_capacity(value: Option<&str>, prefixed: bool) -> Result<(), String> {
@@ -2091,6 +2336,94 @@ fn validate_enum_value(
     }
 }
 
+fn validate_stream_view_type(request: &serde_json::Value) -> Result<(), String> {
+    validate_enum_value(
+        request
+            .pointer("/StreamSpecification/StreamViewType")
+            .and_then(serde_json::Value::as_str),
+        "streamSpecification.streamViewType",
+        &["OLD_IMAGE", "KEYS_ONLY", "NEW_AND_OLD_IMAGES", "NEW_IMAGE"],
+        true,
+    )
+}
+
+fn validate_key_type_values(schema: Option<&serde_json::Value>, path: &str) -> Result<(), String> {
+    let Some(keys) = schema.and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+    for (position, key) in keys.iter().enumerate() {
+        validate_enum_value(
+            key.get("KeyType").and_then(serde_json::Value::as_str),
+            &format!("{path}.{}.member.keyType", position + 1),
+            &["HASH", "RANGE"],
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+fn minimum_capacity_unit_violation(units: i64, path: &str) -> Option<String> {
+    (units < 1).then(|| {
+        format!(
+            "Value '{units}' at '{path}' failed to satisfy constraint: Member must have value \
+             greater than or equal to 1"
+        )
+    })
+}
+
+fn validate_provisioned_throughput_minimum(
+    throughput: &crate::ProvisionedThroughput,
+    path: &str,
+) -> Result<(), String> {
+    let violations: Vec<_> = [
+        (throughput.read_capacity_units, "readCapacityUnits"),
+        (throughput.write_capacity_units, "writeCapacityUnits"),
+    ]
+    .into_iter()
+    .filter_map(|(units, member)| {
+        minimum_capacity_unit_violation(units, &format!("{path}.{member}"))
+    })
+    .collect();
+    if violations.is_empty() {
+        return Ok(());
+    }
+    let count = violations.len();
+    Err(format!(
+        "{count} validation error{} detected: {}",
+        if count == 1 { "" } else { "s" },
+        violations.join("; ")
+    ))
+}
+
+fn validate_create_table_key_and_projection_types(
+    request: &serde_json::Value,
+) -> Result<(), String> {
+    validate_key_type_values(request.get("KeySchema"), "keySchema")?;
+    for (member, path) in [
+        ("GlobalSecondaryIndexes", "globalSecondaryIndexes"),
+        ("LocalSecondaryIndexes", "localSecondaryIndexes"),
+    ] {
+        let Some(indexes) = request.get(member).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for (position, index) in indexes.iter().enumerate() {
+            validate_key_type_values(
+                index.get("KeySchema"),
+                &format!("{path}.{}.member.keySchema", position + 1),
+            )?;
+            validate_enum_value(
+                index
+                    .pointer("/Projection/ProjectionType")
+                    .and_then(serde_json::Value::as_str),
+                &format!("{path}.{}.member.projection.projectionType", position + 1),
+                &["ALL", "INCLUDE", "KEYS_ONLY"],
+                true,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// A scalar key type is the only `AttributeType` AWS accepts; the position is
 /// one-based.
 fn validate_attribute_definition_types(value: &serde_json::Value) -> Result<(), String> {
@@ -2117,9 +2450,16 @@ fn validate_attribute_definition_types(value: &serde_json::Value) -> Result<(), 
     Ok(())
 }
 
-fn validate_stream_specification(
+fn validate_create_stream_specification(
     specification: Option<&crate::StreamSpecification>,
 ) -> Result<(), String> {
+    if specification.is_some_and(|spec| spec.stream_enabled && spec.stream_view_type.is_none()) {
+        return Err(
+            "One or more parameter values were invalid: Table is being created with a stream \
+             enabled, UpdateViewType is required"
+                .into(),
+        );
+    }
     if let Some(specification) = specification
         && !specification.stream_enabled
         && specification.stream_view_type.is_some()
@@ -2164,7 +2504,10 @@ fn validate_attribute_definitions_all_used(request: &CreateTableRequest) -> Resu
     )
 }
 
-fn validate_projection_attributes(projection: &crate::Projection) -> Result<(), String> {
+fn validate_projection_attributes(
+    projection: &crate::Projection,
+    path: &str,
+) -> Result<(), String> {
     let has_non_key = projection.non_key_attributes.is_some();
     match projection.projection_type {
         Some(crate::ProjectionType::KeysOnly) if has_non_key => {
@@ -2184,6 +2527,13 @@ fn validate_projection_attributes(projection: &crate::Projection) -> Result<(), 
         _ => {}
     }
     if let Some(attributes) = &projection.non_key_attributes {
+        if attributes.len() > 20 {
+            return Err(format!(
+                "1 validation error detected: Value '[{}]' at '{path}.nonKeyAttributes' failed to \
+                 satisfy constraint: Member must have length less than or equal to 20",
+                attributes.join(", ")
+            ));
+        }
         for attribute in attributes {
             validate_attribute_name(attribute, || {
                 "Projection NonKeyAttributes attribute name".into()
@@ -2193,15 +2543,128 @@ fn validate_projection_attributes(projection: &crate::Projection) -> Result<(), 
     Ok(())
 }
 
+// Read modeled index actions before deserialization. Update capacity nulls and
+// invalid names are reported together in AWS member order.
+fn validate_gsi_update_shapes(value: &serde_json::Value) -> Result<(), String> {
+    let mut violations = Vec::new();
+    for (index, update) in value
+        .get("GlobalSecondaryIndexUpdates")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        for (action, label) in [
+            ("Create", "create"),
+            ("Update", "update"),
+            ("Delete", "delete"),
+        ] {
+            let Some(update) = update.get(action).filter(|value| !value.is_null()) else {
+                continue;
+            };
+            let path = format!("globalSecondaryIndexUpdates.{}.member.{label}", index + 1);
+            if let Some(name) = update.get("IndexName").and_then(serde_json::Value::as_str) {
+                if name.len() < 3 {
+                    violations.push(format!(
+                        "Value '{name}' at '{path}.indexName' failed to satisfy constraint: \
+                         Member must have length greater than or equal to 3"
+                    ));
+                }
+                if name.len() > 255 {
+                    violations.push(format!(
+                        "Value '{name}' at '{path}.indexName' failed to satisfy constraint: \
+                         Member must have length less than or equal to 255"
+                    ));
+                }
+                if !name.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+                }) {
+                    violations.push(format!(
+                        "Value '{name}' at '{path}.indexName' failed to satisfy constraint: \
+                         Member must satisfy regular expression pattern: [a-zA-Z0-9_.-]+"
+                    ));
+                }
+            }
+            if action != "Update" {
+                continue;
+            }
+            if let Some(throughput) = update
+                .get("ProvisionedThroughput")
+                .filter(|value| value.is_object())
+            {
+                for (member, label) in [
+                    ("WriteCapacityUnits", "writeCapacityUnits"),
+                    ("ReadCapacityUnits", "readCapacityUnits"),
+                ] {
+                    let member_path = format!("{path}.provisionedThroughput.{label}");
+                    match throughput.get(member) {
+                        None | Some(serde_json::Value::Null) => violations.push(format!(
+                            "Value null at '{member_path}' failed to satisfy constraint: Member \
+                             must not be null"
+                        )),
+                        Some(value) => {
+                            if let Some(message) = value.as_i64().and_then(|units| {
+                                minimum_capacity_unit_violation(units, &member_path)
+                            }) {
+                                violations.push(message);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if violations.is_empty() {
+        return Ok(());
+    }
+    let count = violations.len();
+    let plural = if count == 1 { "" } else { "s" };
+    Err(format!(
+        "{count} validation error{plural} detected: {}",
+        violations.join("; ")
+    ))
+}
+
 impl TryFrom<serde_json::Value> for UpdateTableRequest {
     type Error = String;
 
     fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        validate_stream_view_type(&value)?;
+        validate_gsi_update_shapes(&value)?;
         let request: UpdateTableRequest =
             serde_json::from_value(value).map_err(|e| format!("Invalid request format: {e}"))?;
 
         if request.table_name.as_ref().trim().is_empty() {
             return Err("TableName cannot be empty".to_string());
+        }
+        if let Some(throughput) = &request.provisioned_throughput {
+            validate_provisioned_throughput_minimum(throughput, "provisionedThroughput")?;
+        }
+
+        if request
+            .stream_specification
+            .as_ref()
+            .is_some_and(|spec| spec.stream_enabled && spec.stream_view_type.is_none())
+        {
+            return Err(
+                "One or more parameter values were invalid: If stream is being enabled then \
+                 UpdateViewType is required"
+                    .into(),
+            );
+        }
+
+        if let Some(definitions) = &request.attribute_definitions {
+            for (position, definition) in definitions.iter().enumerate() {
+                if definitions[..position]
+                    .iter()
+                    .any(|previous| previous.attribute_name == definition.attribute_name)
+                {
+                    return Err(format!(
+                        "Attribute Name is duplicated: {}",
+                        definition.attribute_name
+                    ));
+                }
+            }
         }
 
         if let Some(updates) = &request.global_secondary_index_updates {
@@ -2225,44 +2688,28 @@ impl TryFrom<serde_json::Value> for UpdateTableRequest {
                     ));
                 }
                 if let Some(create) = &u.create {
-                    if create.index_name.as_ref().trim().is_empty() {
-                        return Err(format!(
-                            "GlobalSecondaryIndexUpdates[{i}].Create.IndexName cannot be empty"
-                        ));
+                    if let Some(throughput) = &create.provisioned_throughput {
+                        validate_provisioned_throughput_minimum(
+                            throughput,
+                            &format!(
+                                "globalSecondaryIndexUpdates.{}.member.create.\
+                                 provisionedThroughput",
+                                i + 1
+                            ),
+                        )?;
                     }
                     if create.key_schema.is_empty() {
                         return Err(format!(
                             "GlobalSecondaryIndexUpdates[{i}].Create.KeySchema cannot be empty"
                         ));
                     }
-                    validate_index_name_lazy(&create.index_name, || {
-                        format!("GlobalSecondaryIndexUpdates[{i}].Create.IndexName")
-                    })?;
-                    validate_projection_attributes(&create.projection)?;
-                }
-                if let Some(update) = &u.update
-                    && update.index_name.as_ref().trim().is_empty()
-                {
-                    return Err(format!(
-                        "GlobalSecondaryIndexUpdates[{i}].Update.IndexName cannot be empty"
-                    ));
-                }
-                if let Some(update) = &u.update {
-                    validate_index_name_lazy(&update.index_name, || {
-                        format!("GlobalSecondaryIndexUpdates[{i}].Update.IndexName")
-                    })?;
-                }
-                if let Some(delete) = &u.delete
-                    && delete.index_name.as_ref().trim().is_empty()
-                {
-                    return Err(format!(
-                        "GlobalSecondaryIndexUpdates[{i}].Delete.IndexName cannot be empty"
-                    ));
-                }
-                if let Some(delete) = &u.delete {
-                    validate_index_name_lazy(&delete.index_name, || {
-                        format!("GlobalSecondaryIndexUpdates[{i}].Delete.IndexName")
-                    })?;
+                    validate_projection_attributes(
+                        &create.projection,
+                        &format!(
+                            "globalSecondaryIndexUpdates.{}.member.create.projection",
+                            i + 1
+                        ),
+                    )?;
                 }
             }
         }

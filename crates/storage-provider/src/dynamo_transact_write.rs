@@ -4,21 +4,21 @@ use std::{future::Future, sync::Arc};
 
 use storage_backfill::GsiProjectionLifecycle;
 use storage_types::{
-    BoundTableInfo, CancellationReason, DeleteItemRequest, DynamoRequestValidate as _,
-    KeyAttributes, PutItemRequest, StorageEnum, StorageError, StorageResult, TableName,
-    TimestampMillis, TransactConditionCheckRequest, TransactWriteItem, TransactWriteItemsRequest,
-    TransactWriteItemsResponse, UpdateItemRequest, condition::CompiledCondition,
-    context::WrappedError as _, return_values_on_condition_check_failure_all_old,
-    transact_key_fingerprint, transaction_canceled_for_indexed_reasons,
-    transaction_cancellation_reason_at, transaction_write_binding_error_with_len,
-    validate_transact_key,
+    AttemptDeadline, BoundTableInfo, CancellationReason, DeleteItemRequest,
+    DynamoRequestValidate as _, KeyAttributes, PutItemRequest, StorageEnum, StorageError,
+    StorageResult, TableName, TimestampMillis, TransactConditionCheckRequest, TransactWriteItem,
+    TransactWriteItemsRequest, TransactWriteItemsResponse, UpdateItemRequest,
+    condition::CompiledCondition, context::WrappedError as _,
+    return_values_on_condition_check_failure_all_old, transact_key_fingerprint,
+    transaction_canceled_for_indexed_reasons, transaction_cancellation_reason_at,
+    transaction_write_binding_error_with_len, validate_transact_key,
 };
 
 use crate::{
-    AcceptedDeleteItem, AcceptedUpsert, BoundDeleteItem, BoundPutItem, BoundUpdateItem,
-    DeleteItemShape, ItemWriteAttempt, ItemWriteObservation, ItemWriteObservationRead,
-    PutItemShape, SemanticDecision, UpdateItemShape, prepare_accepted_delete,
-    prepare_accepted_upsert,
+    BoundDeleteItem, BoundPutItem, BoundUpdateItem, DeleteItemShape, ItemWriteAttempt,
+    ItemWriteObservation, ItemWriteObservationRead, PutItemShape, SemanticDecision,
+    UpdateItemShape,
+    dynamo_write_execution::AcceptedWriteMember,
     transact_idempotency::{TransactTokenRequest, encode_transact_receipt},
 };
 
@@ -68,7 +68,7 @@ pub trait DynamoTransactWriteAttempt: ItemWriteAttempt + crate::CatalogAttempt {
 }
 
 pub struct DynamoTransactWriteShape {
-    members: Arc<[MemberShape]>,
+    members: Vec<MemberShape>,
     token: Option<TransactTokenRequest>,
     effect_authority: Option<crate::job_write_authority::JobWriteAuthority>,
 }
@@ -89,7 +89,6 @@ struct ConditionCheckShape {
 
 struct BoundConditionCheck {
     table: Arc<BoundTableInfo>,
-    key: KeyAttributes,
     shape: Arc<ConditionCheckShape>,
 }
 
@@ -100,18 +99,7 @@ enum BoundMember {
     Check(BoundConditionCheck),
 }
 
-pub enum AcceptedTransactWriteMember {
-    Put(Box<AcceptedUpsert>),
-    Update(Box<AcceptedUpsert>),
-    Delete(Box<AcceptedDeleteItem>),
-    ConditionCheck(Box<AcceptedTransactConditionCheck>),
-}
-
-/// The successful condition's protected observation survives acceptance.
-/// Regional capture must not re-read the checked item or invent a mutation.
-pub struct AcceptedTransactConditionCheck {
-    pub old_item: Option<storage_types::VerifiedWireItem>,
-}
+type AcceptedTransactWriteMember = AcceptedWriteMember<()>;
 
 impl MemberShape {
     fn table_name(&self) -> &TableName {
@@ -124,6 +112,11 @@ impl MemberShape {
     }
 
     fn bind(&self, table: Arc<BoundTableInfo>) -> StorageResult<BoundMember> {
+        if matches!(self, Self::Check(_)) {
+            table.require_data_readable()?;
+        } else {
+            table.require_local_writes()?;
+        }
         let key = match &self {
             Self::Put(_) => None,
             Self::Update(shape) => Some(shape.key()),
@@ -131,21 +124,23 @@ impl MemberShape {
             Self::Check(shape) => Some(&shape.key),
         };
         if let Some(key) = key {
-            validate_transact_key(&table.info, key)?;
+            validate_transact_key(&table.info, key)
+                .map_err(storage_types::batch_write_key_validation_error)?;
         }
         match self {
             Self::Put(shape) => Arc::clone(shape)
-                .bind_table(Arc::clone(&table))
+                .bind_table(table)
                 .map(Box::new)
                 .map(BoundMember::Put),
-            Self::Update(shape) => Arc::clone(shape).bind_table(table).map(BoundMember::Update),
+            Self::Update(shape) => Arc::clone(shape)
+                .bind_validated_key(table)
+                .map(BoundMember::Update),
             Self::Delete(shape) => Arc::clone(shape)
-                .bind_table(table)
+                .bind_validated_key(table)
                 .map(Box::new)
                 .map(BoundMember::Delete),
             Self::Check(shape) => Ok(BoundMember::Check(BoundConditionCheck {
                 table,
-                key: shape.key.clone(),
                 shape: Arc::clone(shape),
             })),
         }
@@ -158,24 +153,30 @@ impl BoundMember {
             Self::Put(bound) => (&bound.table, &bound.key),
             Self::Update(bound) => (&bound.table, &bound.key),
             Self::Delete(bound) => (&bound.table, &bound.key),
-            Self::Check(bound) => (&bound.table, &bound.key),
+            Self::Check(bound) => (&bound.table, &bound.shape.key),
         }
     }
 }
 
 impl DynamoTransactWriteShape {
-    pub fn try_from_request(request: TransactWriteItemsRequest) -> StorageResult<Self> {
+    pub fn try_from_request(
+        request: TransactWriteItemsRequest,
+        endpoint: &storage_types::MessagingIdentity,
+        caller_identity: Option<crate::CallerRequestIdentity>,
+    ) -> StorageResult<Self> {
         request
             .validate_for_dynamodb()
             .map_err(StorageError::raw_validation)?;
-        let token = TransactTokenRequest::try_from_request(&request)?;
-        let members = request
-            .transact_items
-            .into_iter()
-            .map(MemberShape::try_from)
-            .collect::<StorageResult<Vec<_>>>()?;
+        let token = TransactTokenRequest::try_from_request(&request, caller_identity)?;
+        let mut members = Vec::with_capacity(request.transact_items.len());
+        for (index, item) in request.transact_items.into_iter().enumerate() {
+            if let Some((action, table)) = item.named_table() {
+                table.validate_transaction_region(endpoint, index + 1, action)?;
+            }
+            members.push(MemberShape::try_from(item)?);
+        }
         Ok(Self {
-            members: members.into(),
+            members,
             token,
             effect_authority: None,
         })
@@ -198,19 +199,9 @@ impl DynamoTransactWriteShape {
     pub fn bind(
         self: Arc<Self>,
         lookup: StorageResult<impl Fn(&TableName) -> StorageResult<Arc<BoundTableInfo>>>,
-        captured_at: TimestampMillis,
+        deadline: AttemptDeadline,
     ) -> BoundTransactWrite {
-        let receipt = self
-            .token
-            .as_ref()
-            .map(|request| {
-                let bytes = encode_transact_receipt(request, captured_at)?;
-                Ok(PreparedTransactReceipt {
-                    shape: Arc::clone(&self),
-                    bytes,
-                })
-            })
-            .transpose();
+        let receipt = self.token.is_some().then(|| Arc::clone(&self));
         let members = match lookup {
             Ok(lookup) => bind_members(&self.members, lookup),
             Err(error) if matches!(error.as_ref(), StorageEnum::TableNotFound { .. }) => {
@@ -221,6 +212,7 @@ impl DynamoTransactWriteShape {
         BoundTransactWrite {
             members,
             receipt,
+            deadline,
             effect_authority: self.effect_authority.clone(),
         }
     }
@@ -231,7 +223,7 @@ impl DynamoTransactWriteShape {
 
     pub fn table_names(&self) -> Vec<TableName> {
         let mut names = Vec::new();
-        for member in self.members.iter() {
+        for member in &self.members {
             if !names.contains(member.table_name()) {
                 names.push(member.table_name().clone());
             }
@@ -240,12 +232,13 @@ impl DynamoTransactWriteShape {
     }
 }
 
+/// The first member that fails its table's schema cancels the transaction;
+/// duplicate items are rejected only after every member has bound.
 fn bind_members(
     members: &[MemberShape],
     lookup: impl Fn(&TableName) -> StorageResult<Arc<BoundTableInfo>>,
 ) -> StorageResult<SemanticDecision<Vec<BoundMember>>> {
     let total = members.len();
-    let mut seen = Vec::with_capacity(total);
     let mut bound = Vec::with_capacity(total);
     for (ordinal, member) in members.iter().enumerate() {
         let table = match lookup(member.table_name()) {
@@ -255,8 +248,8 @@ fn bind_members(
             }
             Err(error) => return Err(error),
         };
-        let item = match member.bind(table) {
-            Ok(item) => item,
+        match member.bind(table) {
+            Ok(item) => bound.push(item),
             Err(error)
                 if matches!(
                     error.as_ref(),
@@ -270,38 +263,68 @@ fn bind_members(
                 ));
             }
             Err(error) => return Err(error),
-        };
-        let (table, key) = item.target();
-        let fingerprint = transact_key_fingerprint(&table.info, key)?;
-        if seen.contains(&fingerprint) {
-            return Ok(SemanticDecision::Rejected(StorageError::validation(
-                "Transaction request cannot include multiple operations on one item",
-            )));
         }
-        seen.push(fingerprint);
-        bound.push(item);
+    }
+    if has_duplicate_targets(&bound)? {
+        return Ok(SemanticDecision::Rejected(
+            storage_types::duplicate_transact_item_error(),
+        ));
     }
     Ok(SemanticDecision::Accepted(bound))
 }
 
+fn has_duplicate_targets(members: &[BoundMember]) -> StorageResult<bool> {
+    // String keys already compare by value regardless of attribute order.
+    // Binary and numeric spellings still need canonical fingerprints.
+    if members.iter().all(|member| {
+        member
+            .target()
+            .1
+            .iter()
+            .all(|(_, value)| matches!(value, storage_types::AttributeValue::S(_)))
+    }) {
+        return Ok(members.iter().enumerate().any(|(index, member)| {
+            let (table, key) = member.target();
+            members[..index].iter().any(|previous| {
+                let (other, other_key) = previous.target();
+                table.info.table_name.dynamodb_resource_name()
+                    == other.info.table_name.dynamodb_resource_name()
+                    && key == other_key
+            })
+        }));
+    }
+    let mut seen = Vec::with_capacity(members.len());
+    for member in members {
+        let (table, key) = member.target();
+        let fingerprint = transact_key_fingerprint(&table.info, key)?;
+        if seen.contains(&fingerprint) {
+            return Ok(true);
+        }
+        seen.push(fingerprint);
+    }
+    Ok(false)
+}
+
 pub struct BoundTransactWrite {
-    receipt: StorageResult<Option<PreparedTransactReceipt>>,
+    /// The shape of a tokenized request, whose receipt is staged.
+    receipt: Option<Arc<DynamoTransactWriteShape>>,
+    /// The attempt's deadline, which bounds when it can commit.
+    deadline: AttemptDeadline,
     members: StorageResult<SemanticDecision<Vec<BoundMember>>>,
     effect_authority: Option<crate::job_write_authority::JobWriteAuthority>,
 }
 
 impl BoundTransactWrite {
-    pub fn put_items(&self) -> Vec<&BoundPutItem> {
-        let Ok(SemanticDecision::Accepted(members)) = &self.members else {
+    pub(crate) fn indexed_put_items(&mut self) -> Vec<&BoundPutItem> {
+        let Ok(SemanticDecision::Accepted(members)) = &mut self.members else {
             return Vec::new();
         };
-        members
-            .iter()
-            .filter_map(|member| match member {
-                BoundMember::Put(item) => Some(item.as_ref()),
+        crate::dynamo_bound_write::index_put_items(members.iter_mut().filter_map(|member| {
+            match member {
+                BoundMember::Put(item) => Some(item.as_mut()),
                 _ => None,
-            })
-            .collect()
+            }
+        }))
     }
 
     pub(crate) async fn accept_observations<A: DynamoTransactWriteAttempt>(
@@ -327,7 +350,11 @@ impl BoundTransactWrite {
             SemanticDecision::Accepted(members) => members,
             SemanticDecision::Rejected(error) => return Ok(SemanticDecision::Rejected(error)),
         };
-        let receipt = self.receipt?;
+        // The receipt records the latest instant this attempt can still commit.
+        let receipt = self
+            .receipt
+            .map(|shape| PreparedTransactReceipt::try_new(shape, self.deadline, clock))
+            .transpose()?;
         Ok(SemanticDecision::Accepted(AcceptedTransactWrite {
             members,
             receipt,
@@ -395,27 +422,32 @@ struct PreparedTransactReceipt {
     bytes: Vec<u8>,
 }
 
+impl PreparedTransactReceipt {
+    fn try_new(
+        shape: Arc<DynamoTransactWriteShape>,
+        deadline: AttemptDeadline,
+        clock: &dyn storage_types::Clock,
+    ) -> StorageResult<Self> {
+        let token = shape
+            .token
+            .as_ref()
+            .ok_or_else(|| StorageError::internal("prepared receipt lacks a token"))?;
+        let remaining = deadline.settle().remaining().as_millis();
+        let commit_by = clock.now() + i64::try_from(remaining).unwrap_or(i64::MAX);
+        let bytes = encode_transact_receipt(token, commit_by)?;
+        Ok(Self { shape, bytes })
+    }
+}
+
 impl AcceptedTransactWrite {
     pub async fn apply<A: DynamoTransactWriteAttempt>(
         self,
         attempt: &mut A,
         captured_at: TimestampMillis,
     ) -> StorageResult<TransactWriteItemsResponse> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(attempt);
-        let attempt = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(attempt, attempt, {
             for member in self.members {
-                match member {
-                    AcceptedTransactWriteMember::Put(item)
-                    | AcceptedTransactWriteMember::Update(item) => {
-                        prepare_accepted_upsert(attempt, *item, captured_at).await?;
-                    }
-                    AcceptedTransactWriteMember::Delete(mut item) => {
-                        prepare_accepted_delete(attempt, &mut item, captured_at).await?;
-                    }
-                    AcceptedTransactWriteMember::ConditionCheck(_) => {}
-                }
+                member.prepare_effects(attempt, captured_at).await?;
             }
 
             let response = TransactWriteItemsResponse {
@@ -431,9 +463,7 @@ impl AcceptedTransactWrite {
                 attempt.stage_transact_receipt(request.slot(), receipt.bytes)?;
             }
             Ok(response)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }
 
@@ -443,7 +473,7 @@ fn accept_members(
 ) -> StorageResult<SemanticDecision<Vec<AcceptedTransactWriteMember>>> {
     let total = bound.len();
     let mut accepted = Vec::with_capacity(total);
-    let mut reasons = vec![None; total];
+    let mut reasons = None;
     for (ordinal, (item, observation)) in bound.into_iter().zip(observations).enumerate() {
         match accept_member(item, observation)? {
             SemanticDecision::Accepted(member) => accepted.push(member),
@@ -452,50 +482,17 @@ fn accept_members(
                     Ok(validation) => return Err(validation),
                     Err(error) => error,
                 };
+                let reasons = reasons.get_or_insert_with(|| vec![None; total]);
                 reasons[ordinal] = Some(cancellation_reason(&error).ok_or_else(|| {
                     StorageError::internal("transaction rejection has no cancellation reason")
                 })?);
             }
         }
     }
-    if let Some(error) = transaction_canceled_for_indexed_reasons(reasons) {
-        return Ok(SemanticDecision::Rejected(error));
-    }
-    if let Err(error) = require_resolved_write_capacity(&accepted) {
+    if let Some(error) = reasons.and_then(transaction_canceled_for_indexed_reasons) {
         return Ok(SemanticDecision::Rejected(error));
     }
     Ok(SemanticDecision::Accepted(accepted))
-}
-
-fn require_resolved_write_capacity(members: &[AcceptedTransactWriteMember]) -> StorageResult<()> {
-    let mut remaining = storage_types::MAX_TRANSACTION_ITEM_BYTES;
-    for (ordinal, member) in members.iter().enumerate() {
-        let bytes = match member {
-            AcceptedTransactWriteMember::Put(item) | AcceptedTransactWriteMember::Update(item) => {
-                u64::from(item.item_size)
-            }
-            AcceptedTransactWriteMember::Delete(item) => item
-                .old_item
-                .as_deref()
-                .map(storage_types::WireItem::logical_size)
-                .transpose()?
-                .map_or(0, u64::from),
-            AcceptedTransactWriteMember::ConditionCheck(item) => item
-                .old_item
-                .as_deref()
-                .map(storage_types::WireItem::logical_size)
-                .transpose()?
-                .map_or(0, u64::from),
-        };
-        remaining = remaining.checked_sub(bytes).ok_or_else(|| {
-            transaction_write_binding_error_with_len(
-                ordinal,
-                members.len(),
-                StorageError::validation("Aggregate size of transaction write items exceeds 4 MB"),
-            )
-        })?;
-    }
-    Ok(())
 }
 
 fn accept_member(
@@ -505,29 +502,33 @@ fn accept_member(
     Ok(match member {
         BoundMember::Put(bound) => bound
             .accept_old(observed, lifecycle)?
-            .map(|(accepted, _)| AcceptedTransactWriteMember::Put(Box::new(accepted))),
-        BoundMember::Update(bound) => bound
-            .accept_old(observed, lifecycle)?
-            .map(|(accepted, _)| AcceptedTransactWriteMember::Update(Box::new(accepted))),
+            .map(|(accepted, _)| AcceptedTransactWriteMember::Upsert(Box::new(accepted))),
+        BoundMember::Update(bound) => {
+            bound.accept_old(observed, lifecycle)?.map(|(accepted, _)| {
+                accepted.map_or(AcceptedTransactWriteMember::NoChange, |item| {
+                    AcceptedTransactWriteMember::Upsert(Box::new(item))
+                })
+            })
+        }
         BoundMember::Delete(bound) => bound
             .accept_old(observed, lifecycle)?
             .map(|accepted| AcceptedTransactWriteMember::Delete(Box::new(accepted))),
-        BoundMember::Check(bound) => check_condition(bound, observed)?
-            .map(|accepted| AcceptedTransactWriteMember::ConditionCheck(Box::new(accepted))),
+        BoundMember::Check(bound) => {
+            check_condition(bound, observed)?.map(AcceptedTransactWriteMember::ConditionCheck)
+        }
     })
 }
 
 fn check_condition(
     bound: BoundConditionCheck,
     observed: ItemWriteObservation,
-) -> StorageResult<SemanticDecision<AcceptedTransactConditionCheck>> {
-    let old = crate::dynamo_put_item::ObservedWrite::try_new(observed, &bound.key)?;
-    Ok(crate::dynamo_put_item::check_write_condition(
+) -> StorageResult<SemanticDecision<()>> {
+    let old = crate::dynamo_put_item::ObservedWrite::try_new(observed, &bound.shape.key)?;
+    crate::dynamo_put_item::check_write_condition(
         Some(&bound.shape.condition),
         old.item.as_deref(),
         bound.shape.return_old_on_failure,
-    )?
-    .map(|()| AcceptedTransactConditionCheck { old_item: old.item }))
+    )
 }
 
 fn cancellation_reason(error: &StorageError) -> Option<CancellationReason> {
@@ -607,7 +608,7 @@ fn condition_check_shape(
         check.expression_attribute_values,
     )?
     .ok_or_else(|| StorageError::validation("ConditionCheck requires a condition"))?;
-    check.key.normalize_numbers_for_write();
+    check.key.normalize_for_write();
     Ok(ConditionCheckShape {
         table_name: check.table_name,
         key: check.key,

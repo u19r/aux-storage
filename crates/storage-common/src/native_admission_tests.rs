@@ -197,3 +197,23 @@ async fn given_background_lane_when_request_names_work_then_only_recovery_is_kep
         ["background", "background", "recovery"]
     );
 }
+
+#[tokio::test]
+async fn given_a_large_attempt_when_admitted_then_only_one_copy_is_reserved() {
+    let admission = Arc::new(RecordingAdmission::default());
+    let lane = AttemptAdmission::Foreground(binding(&admission));
+    let bytes = [0_u8; 4096];
+    let attempt = async move {
+        std::hint::black_box(bytes);
+        Ok(())
+    };
+    let size = std::mem::size_of_val(&attempt);
+    let settled = lane.settle(
+        request(AttemptMode::ReadOnly).start(AttemptDeadlines::default()),
+        attempt,
+    );
+    assert!(std::mem::size_of_val(&settled) < size * 2);
+    assert!(admission.works.lock().unwrap().is_empty());
+    settled.await.expect("attempt succeeds");
+    assert_eq!(*admission.permit.lock().unwrap(), Some(false));
+}

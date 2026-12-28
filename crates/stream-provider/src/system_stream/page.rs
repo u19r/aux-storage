@@ -14,31 +14,28 @@ use storage_types::{
 /// is included at this boundary so conformance adapters can compare the
 /// canonical state without decoding provider-specific rows; API adapters only
 /// expose [`Self::token`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SystemStreamIssuedCheckpoint {
     token: SystemStreamCheckpointToken,
+    #[serde(serialize_with = "serialize_checkpoint")]
     checkpoint: SystemStreamCheckpoint,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IssuedCheckpointWire {
     token: SystemStreamCheckpointToken,
     checkpoint: Vec<u8>,
 }
 
-impl Serialize for SystemStreamIssuedCheckpoint {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let checkpoint = self
-            .checkpoint
-            .encode_state()
-            .map_err(serde::ser::Error::custom)?;
-        IssuedCheckpointWire {
-            token: self.token.clone(),
-            checkpoint,
-        }
+fn serialize_checkpoint<S: Serializer>(
+    checkpoint: &SystemStreamCheckpoint,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    checkpoint
+        .encode_state()
+        .map_err(serde::ser::Error::custom)?
         .serialize(serializer)
-    }
 }
 
 impl<'de> Deserialize<'de> for SystemStreamIssuedCheckpoint {
@@ -71,18 +68,10 @@ impl SystemStreamIssuedCheckpoint {
 }
 
 /// A validated provider page request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SystemStreamPageRequest {
     source_scope: SystemStreamScope,
     checkpoint: Option<SystemStreamCheckpointToken>,
-    limit: u32,
-}
-
-#[derive(Serialize)]
-#[serde(deny_unknown_fields)]
-struct PageRequestWire<'a> {
-    source_scope: &'a SystemStreamScope,
-    checkpoint: &'a Option<SystemStreamCheckpointToken>,
     limit: u32,
 }
 
@@ -126,17 +115,6 @@ impl SystemStreamPageRequest {
     }
 }
 
-impl Serialize for SystemStreamPageRequest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        PageRequestWire {
-            source_scope: &self.source_scope,
-            checkpoint: &self.checkpoint,
-            limit: self.limit,
-        }
-        .serialize(serializer)
-    }
-}
-
 impl<'de> Deserialize<'de> for SystemStreamPageRequest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = OwnedPageRequestWire::deserialize(deserializer)?;
@@ -145,7 +123,7 @@ impl<'de> Deserialize<'de> for SystemStreamPageRequest {
 }
 
 /// A provider-owned logical SystemStream page.
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct SystemStreamPage {
     source_scope: SystemStreamScope,
@@ -154,7 +132,7 @@ pub struct SystemStreamPage {
     terminal: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PageWire {
     source_scope: SystemStreamScope,
@@ -227,18 +205,6 @@ impl SystemStreamPage {
             self.records,
             Some(self.issued_checkpoint.token),
         )
-    }
-}
-
-impl Serialize for SystemStreamPage {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        PageWire {
-            source_scope: self.source_scope.clone(),
-            records: self.records.clone(),
-            issued_checkpoint: self.issued_checkpoint.clone(),
-            terminal: self.terminal,
-        }
-        .serialize(serializer)
     }
 }
 

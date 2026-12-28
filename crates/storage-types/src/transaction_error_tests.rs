@@ -10,6 +10,7 @@ fn key_cases() -> Vec<(&'static str, StoredTableInfo, KeyAttributes)> {
     for (label, value) in [
         ("valid", "123.45"),
         ("invalid", "x"),
+        ("empty_number", ""),
         ("precision", "123456789012345678901234567890123456789"),
         ("underflow", "1e-131"),
         ("overflow", "1e126"),
@@ -76,9 +77,18 @@ fn given_transaction_key_failures_when_preflighted_then_preserve_top_level_and_m
         };
         let write = preflight_transact_write_key_with_table_info(&table, &key);
         let read = preflight_transact_get_item_key_with_table_info(&get, &table);
+        if label == "empty_number" {
+            assert!(
+                matches!(write.unwrap_err().to_enum(), StorageEnum::RawValidation { message } if message == "The parameter cannot be converted to a numeric value")
+            );
+            assert!(
+                matches!(read.unwrap_err().to_enum(), StorageEnum::RawValidation { message } if message == "The parameter cannot be converted to a numeric value: ")
+            );
+            continue;
+        }
         if matches!(
             label,
-            "invalid" | "precision" | "underflow" | "empty_string" | "empty_binary"
+            "invalid" | "precision" | "underflow" | "overflow" | "empty_string" | "empty_binary"
         ) {
             assert!(
                 matches!(
@@ -93,7 +103,15 @@ fn given_transaction_key_failures_when_preflighted_then_preserve_top_level_and_m
                 "{label}"
             );
         }
-        if matches!(label, "empty_string" | "empty_binary") {
+        if matches!(label, "invalid" | "overflow") {
+            assert!(
+                matches!(
+                    read.unwrap_err().to_enum(),
+                    StorageEnum::RawValidation { .. }
+                ),
+                "{label}"
+            );
+        } else if matches!(label, "empty_string" | "empty_binary") {
             assert!(
                 matches!(read.unwrap_err().to_enum(), StorageEnum::Validation { .. }),
                 "{label}"
@@ -137,6 +155,7 @@ fn number_table_info() -> StoredTableInfo {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: crate::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,

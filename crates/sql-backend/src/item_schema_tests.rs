@@ -24,17 +24,15 @@ fn given_reversed_key_schema_when_rendering_then_primary_key_order_is_preserved(
             attribute_type: KeyAttributeType::S,
         })
         .to_vec();
-    let root = render_item_table(
-        SqlEngine::Postgres,
-        &table.info,
-        &table.binding,
-        table.history_id,
-    );
-    assert!(root.contains("PRIMARY KEY (\"pk\", \"sk\")"));
     for engine in [SqlEngine::Postgres, SqlEngine::Sqlite, SqlEngine::Turso] {
-        assert!(
-            !render_item_table(engine, &table.info, &table.binding, table.history_id)
-                .contains("PARTITION BY")
-        );
+        let ddl = render_item_table(engine, &table.info, &table.binding, table.history_id);
+        assert!(!ddl.contains("PARTITION BY"));
+        if engine == SqlEngine::Postgres {
+            assert!(ddl.contains(r#""pk" BYTEA NOT NULL"#));
+            assert!(ddl.contains(r#""sk" BYTEA NOT NULL"#));
+            assert!(ddl.contains(r#"PRIMARY KEY ("__aux-primary-key")"#));
+        } else {
+            assert!(ddl.contains(r#"PRIMARY KEY ("pk", "sk")"#));
+        }
     }
 }

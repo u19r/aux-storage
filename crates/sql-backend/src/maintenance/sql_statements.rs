@@ -26,11 +26,10 @@ pub(super) fn create_identity(engine: impl SqlLayout) -> SqlStatement {
 
 pub(super) fn seed_identity(engine: impl SqlLayout) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "INSERT INTO {relation_sys_maintenance_identity} (singleton, incarnation) VALUES (1, \
-             {}) ON CONFLICT (singleton) DO NOTHING",
-            engine.engine().placeholder(1),
-            relation_sys_maintenance_identity = engine.relation_name("sys_maintenance_identity"),
+        crate::sql_template::sql_template!(engine,
+            "INSERT INTO " ["sys_maintenance_identity"],
+            " (singleton, incarnation) VALUES (1, " {1},
+            ") ON CONFLICT (singleton) DO NOTHING",
         ),
         vec![SqlValue::Blob(uuid::Uuid::now_v7().as_bytes().to_vec())],
     )
@@ -76,11 +75,9 @@ pub(super) fn create_progress(engine: impl SqlLayout) -> SqlStatement {
 
 pub(super) fn read_progress(engine: impl SqlLayout, kind: MaintenanceKind) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "SELECT target_incarnation, revision, progress FROM {relation_sys_maintenance_task} \
-             WHERE kind = {}",
-            engine.engine().placeholder(1),
-            relation_sys_maintenance_task = engine.relation_name("sys_maintenance_task"),
+        crate::sql_template::sql_template!(engine,
+            "SELECT target_incarnation, revision, progress FROM " ["sys_maintenance_task"],
+            " WHERE kind = " {1},
         ),
         vec![SqlValue::Integer(i64::from(kind.storage_tag()))],
     )
@@ -94,11 +91,10 @@ pub(super) fn insert_progress(
     progress: Vec<u8>,
 ) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "INSERT INTO {relation_sys_maintenance_task} (kind, target_incarnation, revision, \
-             progress) VALUES ({}) ON CONFLICT (kind) DO NOTHING",
-            engine.engine().placeholders(4),
-            relation_sys_maintenance_task = engine.relation_name("sys_maintenance_task"),
+        crate::sql_template::sql_template!(engine,
+            "INSERT INTO " ["sys_maintenance_task"],
+            " (kind, target_incarnation, revision, progress) VALUES (" {1}, ", " {2},
+            ", " {3}, ", " {4}, ") ON CONFLICT (kind) DO NOTHING",
         ),
         vec![
             SqlValue::Integer(i64::from(kind.storage_tag())),
@@ -118,15 +114,9 @@ pub(super) fn update_progress(
     progress: Vec<u8>,
 ) -> SqlStatement {
     SqlStatement::new(
-        format!(
-            "UPDATE {relation_sys_maintenance_task} SET revision = {}, progress = {} WHERE kind = \
-             {} AND target_incarnation = {} AND revision = {}",
-            engine.engine().placeholder(1),
-            engine.engine().placeholder(2),
-            engine.engine().placeholder(3),
-            engine.engine().placeholder(4),
-            engine.engine().placeholder(5),
-            relation_sys_maintenance_task = engine.relation_name("sys_maintenance_task"),
+        crate::sql_template::sql_template!(engine,
+            "UPDATE " ["sys_maintenance_task"], " SET revision = " {1}, ", progress = " {2},
+            " WHERE kind = " {3}, " AND target_incarnation = " {4}, " AND revision = " {5},
         ),
         vec![
             SqlValue::Integer(revision),

@@ -122,6 +122,20 @@ fn given_body_policies_when_matched_then_rows_16_to_18_hold() {
 }
 
 #[test]
+fn given_or_property_without_branch_objects_when_matched_then_it_is_an_ordinary_key() {
+    for policy in [
+        r#"{"$or":["created","updated"]}"#,
+        r#"{"$or":[{"prefix":"cre"}]}"#,
+        r#"{"$or":[{"prefix":"cre"},{"suffix":"ted"}]}"#,
+    ] {
+        assert!(matches(policy, &[("$or", text("created"))]));
+        assert!(!matches(policy, &[("event", text("created"))]));
+        assert!(body_matches(policy, r#"{"$or":"created"}"#));
+        assert!(!body_matches(policy, r#"{"event":"created"}"#));
+    }
+}
+
+#[test]
 fn given_policy_limits_when_parsed_then_rows_19_to_24_follow_section_14() {
     assert_eq!(
         reason(r#"{"a":["1"],"b":["1"],"c":["1"],"d":["1"],"e":["1"],"f":["1"]}"#),
@@ -275,4 +289,121 @@ fn given_decimal_numbers_when_compared_then_five_fraction_digits_are_exact() {
         "0.0e20"
     );
     assert!(above("-1", "0e100"));
+}
+
+#[test]
+fn given_declared_custom_number_when_filtering_then_checked_numeric_value_is_used() {
+    let policy = FilterPolicy::parse(r#"{"price":[{"numeric":["=",5]}]}"#).unwrap();
+    let attribute = MessageAttribute::try_from_wire("Number.price", "5.00".to_owned()).unwrap();
+    assert!(policy.matches_attributes(&HashMap::from([("price".to_owned(), attribute)])));
+}
+
+#[test]
+fn given_wildcard_patterns_when_checked_then_pattern_and_point_boundaries_hold() {
+    let policy = |count| {
+        serde_json::json!({"file": (0..count).map(|index| serde_json::json!({"wildcard": format!("file{index}*")})).collect::<Vec<_>>()}).to_string()
+    };
+    assert!(
+        FilterPolicy::parse(&policy(10)).is_ok(),
+        "100 points are accepted"
+    );
+    assert!(
+        FilterPolicy::parse(&policy(11)).is_err(),
+        "121 points are rejected"
+    );
+    assert!(FilterPolicy::parse(r#"{"file":[{"wildcard":"a*b*c*d"}]}"#).is_ok());
+    assert!(FilterPolicy::parse(r#"{"file":[{"wildcard":"a*b*c*d*e"}]}"#).is_err());
+    assert!(
+        FilterPolicy::parse(r#"{"file":[{"anything-but":{"wildcard":"a*b*c*d*e"}}]}"#).is_err()
+    );
+}
+
+#[test]
+fn given_nested_body_policy_when_checked_then_leaf_depth_weights_combinations() {
+    let raw = r#"{"key_a":{"key_b":{"key_c":["one","two","three","four"]}},"key_d":{"key_e":["one","two","three"]}}"#;
+    FilterPolicy::parse(raw)
+        .unwrap()
+        .validate_scope(crate::FilterPolicyScope::MessageBody)
+        .unwrap();
+    let mut policy = serde_json::json!({"leaf": (0..10).collect::<Vec<_>>()});
+    for _ in 0..14 {
+        policy = serde_json::json!({"level": policy});
+    }
+    FilterPolicy::parse(&policy.to_string())
+        .unwrap()
+        .validate_scope(crate::FilterPolicyScope::MessageBody)
+        .unwrap();
+    let mut policy = serde_json::json!({"leaf": (0..11).collect::<Vec<_>>()});
+    for _ in 0..14 {
+        policy = serde_json::json!({"level": policy});
+    }
+    let parsed = FilterPolicy::parse(&policy.to_string()).unwrap();
+    assert!(
+        parsed
+            .validate_scope(crate::FilterPolicyScope::MessageBody)
+            .is_err()
+    );
+    parsed
+        .validate_scope(crate::FilterPolicyScope::MessageAttributes)
+        .unwrap();
+}
+
+#[test]
+fn given_quoted_backslash_and_unicode_values_when_matched_then_decoded_text_is_compared_once() {
+    assert!(matches(r#"{"value":["a\\b"]}"#, &[("value", text("a\\b"))]));
+    assert!(matches(r#"{"value":["a\"b"]}"#, &[("value", text("a\"b"))]));
+    assert!(matches(
+        r#"{"value":[{"wildcard":"雪*.csv"}]}"#,
+        &[("value", text("雪-data.csv"))]
+    ));
+    assert!(!matches(
+        r#"{"value":[{"numeric":[">",10]}]}"#,
+        &[("value", text("11"))]
+    ));
+    assert!(body_matches(
+        r#"{"value":[{"numeric":[">",10]}]}"#,
+        r#"{"value":11}"#
+    ));
+    assert!(!body_matches(
+        r#"{"value":[{"numeric":[">",10]}]}"#,
+        r#"{"value":"11"}"#
+    ));
+}
+
+// AWS behavioral/sns__sqs/
+// check_attribute_cidr_filter_with_prefix_length_32_is_rejected_and_31_delivers_its_pair.
+// py
+#[test]
+fn given_ipv4_host_mask_when_submitted_then_rejected_while_stored_host_filters_still_match() {
+    let host = r#"{"origin":[{"cidr":"192.168.40.7/32"}]}"#;
+    assert_eq!(
+        reason(host),
+        "Invalid parameter: FilterPolicy: IPv4 mask bits must be < 32"
+    );
+    let pair = FilterPolicy::parse(r#"{"origin":[{"cidr":"192.168.40.6/31"}]}"#).unwrap();
+    let stored = FilterPolicy::from_stored(host).unwrap();
+    for (octet, matches_pair, matches_host) in [
+        (5, false, false),
+        (6, true, false),
+        (7, true, true),
+        (8, false, false),
+    ] {
+        let attrs = attributes(&[("origin", text(&format!("192.168.40.{octet}")))]);
+        assert_eq!(pair.matches_attributes(&attrs), matches_pair);
+        assert_eq!(stored.matches_attributes(&attrs), matches_host);
+    }
+}
+
+/// Specular MC-4: a Binary attribute counts as absent, so a message with only
+/// Binary attributes has no attributes to match, as an empty one has none.
+#[test]
+fn given_only_binary_attributes_when_exists_false_then_message_does_not_match() {
+    let absent = r#"{"c":[{"exists":false}]}"#;
+    let binary = MessageAttribute::Binary(vec![1]);
+    assert!(!matches(absent, &[]));
+    assert!(!matches(absent, &[("other", binary.clone())]));
+    assert!(matches(
+        absent,
+        &[("other", binary), ("text", text("value"))]
+    ));
 }

@@ -14,7 +14,9 @@ mod data_schema;
 mod data_schema_tests;
 mod ddl;
 mod delete_table;
+mod execution;
 mod expiration;
+pub use execution::SqlExecutionAttempt;
 mod fault_injection;
 #[cfg(all(
     test,
@@ -33,19 +35,21 @@ mod item_stream;
 mod item_write;
 mod job_store;
 mod maintenance;
+mod named_blob_catalog;
 mod physical_name;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 mod pubsub;
 mod pubsub_publication;
 mod pubsub_schedule;
+mod pubsub_schedule_sql_statements;
 mod pubsub_subscription;
 mod pubsub_topic;
 mod queue;
 mod queue_catalog;
 mod queue_catalog_check;
 mod queue_message;
-mod queue_wake_publish;
+mod queue_retention;
 mod range_read;
 mod regional;
 #[cfg(test)]
@@ -53,6 +57,7 @@ mod regional_tests;
 mod relation_layout;
 pub mod retention;
 mod row_view;
+mod schema_columns;
 mod sql_template;
 #[cfg(test)]
 mod sql_template_tests;
@@ -140,9 +145,28 @@ mod pubsub_schedule_tests;
 mod pubsub_subscription_tests;
 #[cfg(test)]
 mod queue_catalog_tests;
+#[cfg(test)]
+mod queue_message_tests;
 
 #[cfg(test)]
 mod write_batch_tests;
 
 #[cfg(all(test, feature = "sqlite"))]
 mod store_tests;
+
+#[cfg(all(
+    test,
+    any(
+        feature = "sqlite",
+        all(feature = "postgres", feature = "test-support")
+    )
+))]
+mod queue_retention_tests;
+
+mod ordered_index;
+mod primary_key_layout;
+
+#[cfg(feature = "test-support")]
+mod delayed_indexes_test_support;
+#[cfg(feature = "test-support")]
+pub use delayed_indexes_test_support::DelayedIndexes;

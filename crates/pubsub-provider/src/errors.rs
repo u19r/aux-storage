@@ -1,5 +1,4 @@
 use http_error::{AwsQueryAnswer, AwsQueryInternal, HttpApiError};
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::constants::{
@@ -16,178 +15,120 @@ const SNS_STORAGE_INTERNAL: AwsQueryInternal = AwsQueryInternal {
     message: "Internal server error: storage",
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PubsubValidationKind {
-    InvalidTopicName,
-    InvalidTopicArn,
-    InvalidSubscriptionArn,
-    InvalidEndpoint,
-    UnsupportedProtocol,
-    UnsupportedAttribute,
-    EmptyMessage,
-    InvalidToken,
-    InvalidMessageAttribute,
-    MessageTooLarge,
-    InvalidSubject,
-    InvalidSqsEndpoint,
+http_error::query_validation_catalog! {
+    pub enum PubsubValidationKind;
+    default_error_type SNS_INVALID_PARAMETER_ERROR_TYPE;
+    pub fn aws_query_message(detail);
+
+    InvalidTopicName, "invalid_topic_name" => "Invalid parameter: Topic Name".to_string();
+    InvalidTopicArn, "invalid_topic_arn" =>
+        "Invalid parameter: TopicArn Reason: An ARN must have at \
+        least 6 elements, not 1"
+        .to_string();
+    InvalidSubscriptionArn, "invalid_subscription_arn" =>
+        "Invalid parameter: SubscriptionArn Reason: An ARN \
+        must have at least 6 elements, not 1"
+        .to_string();
+    InvalidEndpoint, "invalid_endpoint" => "Invalid parameter: Endpoint".to_string();
+    UnsupportedProtocol, "unsupported_protocol" =>
+        format!(
+            "Invalid parameter: {COMPAT_PRODUCT_NAME} does not support this protocol string: \
+            {}",
+            detail.unwrap_or_default()
+        );
+    UnsupportedAttribute, "unsupported_attribute" =>
+        "Invalid parameter: AttributeName".to_string();
+    EmptyMessage, "empty_message" => "Invalid parameter: Empty message".to_string();
+    InvalidToken, "invalid_token" => "Invalid token".to_string();
+    InvalidMessageAttribute, "invalid_message_attribute" =>
+        "Invalid parameter: MessageAttributes".to_string();
+    MessageTooLarge, "message_too_large" => "Invalid parameter: Message too long".to_string();
+    InvalidSubject, "invalid_subject" => "Invalid parameter: Subject".to_string();
+    MessageAttributeNumberParse, "message_attribute_number_parse", "ParameterValueInvalid" =>
+        "Invalid parameter: MessageAttributes".to_string();
+    MessageAttributeNumberPrecision, "message_attribute_number_precision", "ParameterValueInvalid" =>
+        "Invalid parameter: MessageAttributes".to_string();
+    MessageAttributeNumberScale, "message_attribute_number_scale", "ParameterValueInvalid" =>
+        "Invalid parameter: MessageAttributes".to_string();
+    TagLimitExceeded, "tag_limit_exceeded", "TagLimitExceeded" =>
+        "Could not complete request: tag quota of per resource exceeded".to_string();
+    TagMemberConstraint, "tag_member_constraint", "ValidationError" => detail.unwrap_or_default().to_string();
+    InvalidMessageGroupId, "invalid_message_group_id" =>
+        "Invalid parameter: The MessageGroupId parameter can only include alphanumeric and punctuation characters. 1 to 128 in length".to_string();
+    MessageDeduplicationIdOnStandardTopic, "message_deduplication_id_on_standard_topic" =>
+        "Invalid parameter: MessageDeduplicationId Reason: The request includes MessageDeduplicationId parameter that is not valid for this topic type".to_string();
+    FilterPolicyLimitExceeded, "filter_policy_limit_exceeded", "FilterPolicyLimitExceeded" =>
+        "The number of filter policies for this topic exceeds the limit.".to_owned();
+    InvalidSqsEndpoint, "invalid_sqs_endpoint" =>
+        "Invalid parameter: SQS endpoint ARN".to_string();
     /// A supported attribute or parameter with an invalid value; the detail
     /// is the AWS reason text.
-    InvalidAttributeValue,
-    ProtocolNotImplemented,
-    SubscriptionExists,
-    TopicExists,
+    InvalidAttributeValue, "invalid_attribute_value" =>
+        format!("Invalid parameter: {}", detail.unwrap_or_default());
+    ProtocolNotImplemented, "protocol_not_implemented" =>
+        format!(
+            "Invalid parameter: Protocol Reason: {} is not supported by this service",
+            detail.unwrap_or_default()
+        );
+    SubscriptionExists, "subscription_exists" =>
+        "Invalid parameter: Attributes Reason: Subscription \
+        already exists with different attributes"
+        .to_string();
+    TopicExists, "topic_exists" =>
+        "Invalid parameter: Attributes Reason: Topic already exists with \
+        different attributes"
+        .to_string();
     /// A required batch member is absent; the detail is its request path.
-    MissingBatchMember,
-    TooManyEntriesInBatchRequest,
+    MissingBatchMember, "missing_batch_member", "ValidationError" =>
+        format!(
+            "1 validation error detected: Value null at '{}' failed to satisfy constraint: \
+            Member must not be null",
+            detail.unwrap_or_default()
+        );
+    TooManyEntriesInBatchRequest, "too_many_entries_in_batch_request",
+        "TooManyEntriesInBatchRequest" =>
+        "The batch request contains more entries than permissible.".to_string();
     /// The request names `PublishBatchRequestEntries` with an empty list
     /// (an absent parameter is `MissingBatchMember`).
-    EmptyBatchRequest,
-    BatchEntryIdsNotDistinct,
+    EmptyBatchRequest, "empty_batch_request", "EmptyBatchRequest" =>
+        "The batch request doesn't contain any entries.".to_string();
+    BatchEntryIdsNotDistinct, "batch_entry_ids_not_distinct", "BatchEntryIdsNotDistinct" =>
+        "Two or more batch entries in the request have the same Id.".to_string();
+    BatchEntryIdTooLong, "batch_entry_id_too_long", "InvalidBatchEntryId" =>
+        format!(
+            "The Id of a batch entry in the batch request is too long: {}",
+            detail.unwrap_or_default()
+        );
     /// The detail is the entry `Id`.
-    BatchEntryIdTooLong,
-    /// The detail is the entry `Id`.
-    BatchEntryIdCharacter,
-    BatchRequestTooLong,
+    BatchEntryIdCharacter, "batch_entry_id_character", "InvalidBatchEntryId" =>
+        format!(
+            "The Id of a batch entry in the batch request contains an impermissible \
+            character: {}",
+            detail.unwrap_or_default()
+        );
+    BatchRequestTooLong, "batch_request_too_long", "BatchRequestTooLong" =>
+        "The length of all the messages put together is more than the limit.".to_string();
     /// The detail is the attribute name.
-    InvalidMessageAttributeType,
+    InvalidMessageAttributeType, "invalid_message_attribute_type", "ParameterValueInvalid" =>
+        format!(
+            "The message attribute '{}' has an invalid message attribute type, the set of \
+            supported type prefixes is Binary, Number, and String.",
+            detail.unwrap_or_default()
+        );
     /// A message attribute rule with its own text; the detail is the whole
     /// AWS message.
-    MessageAttributeRule,
+    MessageAttributeRule, "message_attribute_rule", "ParameterValueInvalid" =>
+        detail.unwrap_or_default().to_string();
     /// The detail is the token.
-    InvalidNextToken,
+    InvalidNextToken, "invalid_next_token" => "Invalid parameter: NextToken".to_string();
     /// A batch member field name that is not `<index>.<name>`; the detail
     /// is the field name.
-    InvalidBatchMember,
-}
-
-impl PubsubValidationKind {
-    #[must_use]
-    pub const fn as_code(self) -> &'static str {
-        match self {
-            Self::InvalidTopicName => "invalid_topic_name",
-            Self::InvalidTopicArn => "invalid_topic_arn",
-            Self::InvalidSubscriptionArn => "invalid_subscription_arn",
-            Self::InvalidEndpoint => "invalid_endpoint",
-            Self::UnsupportedProtocol => "unsupported_protocol",
-            Self::UnsupportedAttribute => "unsupported_attribute",
-            Self::EmptyMessage => "empty_message",
-            Self::InvalidToken => "invalid_token",
-            Self::InvalidMessageAttribute => "invalid_message_attribute",
-            Self::MessageTooLarge => "message_too_large",
-            Self::InvalidSubject => "invalid_subject",
-            Self::InvalidSqsEndpoint => "invalid_sqs_endpoint",
-            Self::InvalidAttributeValue => "invalid_attribute_value",
-            Self::ProtocolNotImplemented => "protocol_not_implemented",
-            Self::SubscriptionExists => "subscription_exists",
-            Self::TopicExists => "topic_exists",
-            Self::MissingBatchMember => "missing_batch_member",
-            Self::TooManyEntriesInBatchRequest => "too_many_entries_in_batch_request",
-            Self::EmptyBatchRequest => "empty_batch_request",
-            Self::BatchEntryIdsNotDistinct => "batch_entry_ids_not_distinct",
-            Self::BatchEntryIdTooLong => "batch_entry_id_too_long",
-            Self::BatchEntryIdCharacter => "batch_entry_id_character",
-            Self::BatchRequestTooLong => "batch_request_too_long",
-            Self::InvalidMessageAttributeType => "invalid_message_attribute_type",
-            Self::MessageAttributeRule => "message_attribute_rule",
-            Self::InvalidNextToken => "invalid_next_token",
-            Self::InvalidBatchMember => "invalid_batch_member",
-        }
-    }
-
-    #[must_use]
-    pub const fn aws_query_error_type(self) -> &'static str {
-        match self {
-            Self::MissingBatchMember | Self::InvalidBatchMember => "ValidationError",
-            Self::TooManyEntriesInBatchRequest => "TooManyEntriesInBatchRequest",
-            Self::EmptyBatchRequest => "EmptyBatchRequest",
-            Self::BatchEntryIdsNotDistinct => "BatchEntryIdsNotDistinct",
-            Self::BatchEntryIdTooLong | Self::BatchEntryIdCharacter => "InvalidBatchEntryId",
-            Self::BatchRequestTooLong => "BatchRequestTooLong",
-            Self::InvalidMessageAttributeType | Self::MessageAttributeRule => {
-                "ParameterValueInvalid"
-            }
-            _ => SNS_INVALID_PARAMETER_ERROR_TYPE,
-        }
-    }
-
-    #[must_use]
-    pub fn aws_query_message(self, detail: Option<&str>) -> String {
-        match self {
-            Self::InvalidTopicName => "Invalid parameter: Topic Name".to_string(),
-            Self::InvalidTopicArn => "Invalid parameter: TopicArn Reason: An ARN must have at \
-                                      least 6 elements, not 1"
-                .to_string(),
-            Self::InvalidSubscriptionArn => "Invalid parameter: SubscriptionArn Reason: An ARN \
-                                             must have at least 6 elements, not 1"
-                .to_string(),
-            Self::InvalidEndpoint => "Invalid parameter: Endpoint".to_string(),
-            Self::UnsupportedProtocol => format!(
-                "Invalid parameter: {COMPAT_PRODUCT_NAME} does not support this protocol string: \
-                 {}",
-                detail.unwrap_or_default()
-            ),
-            Self::UnsupportedAttribute => "Invalid parameter: AttributeName".to_string(),
-            Self::EmptyMessage => "Invalid parameter: Empty message".to_string(),
-            Self::InvalidToken => "Invalid token".to_string(),
-            Self::InvalidMessageAttribute => "Invalid parameter: MessageAttributes".to_string(),
-            Self::MessageTooLarge => "Invalid parameter: Message too long".to_string(),
-            Self::InvalidSubject => "Invalid parameter: Subject".to_string(),
-            Self::InvalidSqsEndpoint => "Invalid parameter: SQS endpoint ARN".to_string(),
-            Self::InvalidAttributeValue => {
-                format!("Invalid parameter: {}", detail.unwrap_or_default())
-            }
-            Self::ProtocolNotImplemented => format!(
-                "Invalid parameter: Protocol Reason: {} is not supported by this service",
-                detail.unwrap_or_default()
-            ),
-            Self::SubscriptionExists => "Invalid parameter: Attributes Reason: Subscription \
-                                         already exists with different attributes"
-                .to_string(),
-            Self::TopicExists => "Invalid parameter: Attributes Reason: Topic already exists with \
-                                  different attributes"
-                .to_string(),
-            // Texts from AWS run 2, probe A7.
-            Self::MissingBatchMember => format!(
-                "1 validation error detected: Value null at '{}' failed to satisfy constraint: \
-                 Member must not be null",
-                detail.unwrap_or_default()
-            ),
-            Self::TooManyEntriesInBatchRequest => {
-                "The batch request contains more entries than permissible.".to_string()
-            }
-            Self::EmptyBatchRequest => "The batch request doesn't contain any entries.".to_string(),
-            Self::BatchEntryIdsNotDistinct => {
-                "Two or more batch entries in the request have the same Id.".to_string()
-            }
-            Self::BatchEntryIdTooLong => format!(
-                "The Id of a batch entry in the batch request is too long: {}",
-                detail.unwrap_or_default()
-            ),
-            Self::BatchEntryIdCharacter => format!(
-                "The Id of a batch entry in the batch request contains an impermissible \
-                 character: {}",
-                detail.unwrap_or_default()
-            ),
-            Self::BatchRequestTooLong => {
-                "The length of all the messages put together is more than the limit.".to_string()
-            }
-            Self::InvalidMessageAttributeType => format!(
-                "The message attribute '{}' has an invalid message attribute type, the set of \
-                 supported type prefixes is Binary, Number, and String.",
-                detail.unwrap_or_default()
-            ),
-            Self::MessageAttributeRule => detail.unwrap_or_default().to_string(),
-            // Not probed: AWS tokens are opaque (design 8.4, probe A11).
-            Self::InvalidNextToken => "Invalid parameter: NextToken".to_string(),
-            // Not probed.
-            Self::InvalidBatchMember => format!(
-                "1 validation error detected: Value at '{}' failed to satisfy constraint: Member \
-                 name is invalid",
-                detail.unwrap_or_default()
-            ),
-        }
-    }
+    InvalidBatchMember, "invalid_batch_member", "ValidationError" =>
+        format!(
+            "1 validation error detected: Value at '{}' failed to satisfy constraint: Member \
+            name is invalid",
+            detail.unwrap_or_default()
+        );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +190,51 @@ impl PubsubError {
         Self::Validation {
             kind,
             detail: Some(detail.to_string()),
+        }
+    }
+
+    pub fn for_message_attribute(self, name: &str) -> Self {
+        let Self::Validation { kind, detail } = self else {
+            return self;
+        };
+        let message = match kind {
+            PubsubValidationKind::MessageAttributeNumberParse => {
+                format!("Could not cast message attribute '{name}' value to number.")
+            }
+            PubsubValidationKind::MessageAttributeNumberPrecision => format!(
+                "Message attribute '{name}' number value [{}] must have less than 38 precision \
+                 digits.",
+                detail.as_deref().unwrap_or_default()
+            ),
+            PubsubValidationKind::MessageAttributeNumberScale => format!(
+                "Message attribute '{name}' number value [{}] scale must be 10^-128 and 10^126.",
+                detail.as_deref().unwrap_or_default()
+            ),
+            _ => return Self::Validation { kind, detail },
+        };
+        Self::validation_with_detail(PubsubValidationKind::MessageAttributeRule, message)
+    }
+
+    pub(crate) fn for_attributes_parameter(self) -> Self {
+        match self {
+            Self::Validation {
+                kind: PubsubValidationKind::UnsupportedAttribute,
+                detail,
+            } => Self::validation_with_detail(
+                PubsubValidationKind::InvalidAttributeValue,
+                format!(
+                    "Attributes Reason: Unknown attribute {}",
+                    detail.unwrap_or_default()
+                ),
+            ),
+            Self::Validation {
+                kind: PubsubValidationKind::InvalidAttributeValue,
+                detail,
+            } => Self::validation_with_detail(
+                PubsubValidationKind::InvalidAttributeValue,
+                format!("Attributes Reason: {}", detail.unwrap_or_default()),
+            ),
+            other => other,
         }
     }
 
@@ -360,6 +346,10 @@ impl PubsubError {
             Self::DeliveryClaimLost { .. } | Self::Internal { .. } | Self::Serialization(_) => 500,
             // Probe run 1: AWS answers a missing topic with HTTP 404.
             Self::ResourceNotFound { .. } => 404,
+            Self::Validation {
+                kind: PubsubValidationKind::FilterPolicyLimitExceeded,
+                ..
+            } => 403,
             Self::Validation { .. } => 400,
         }
     }

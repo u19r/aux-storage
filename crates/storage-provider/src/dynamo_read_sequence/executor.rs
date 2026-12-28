@@ -1,23 +1,24 @@
 //! One validated ReadSequence graph over a caller-owned read context.
 
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::{cmp::Reverse, collections::BTreeSet, sync::OnceLock};
 
 use async_trait::async_trait;
 use storage_types::{
     BatchGetItemRequest, BatchGetItemResponse, ExclusiveStartKey, GetItemRequest, GetItemResponse,
-    KeyAttributes, QueryRequest, QueryResponse, READ_SEQUENCE_DEFAULT_MAX_FANOUT_PER_STEP,
-    READ_SEQUENCE_DEFAULT_MAX_INTERMEDIATE_ITEMS, READ_SEQUENCE_DEFAULT_MAX_ROOT_ITEMS,
-    READ_SEQUENCE_DEFAULT_MAX_TOTAL_READ_ITEMS, ReadSequenceInvocationPayload, ReadSequenceNodeId,
-    ReadSequencePlan, ReadSequenceQueryContinuation, ReadSequenceReplayPage, ReadSequenceRequest,
-    ReadSequenceResponse, ReadSequenceToken, ReadSequenceValidationCapabilities,
-    ReadSequenceValidationError, StorageError, StorageResult, encode_read_sequence_token,
-    invocation_bindings, plan_read_sequence_with_capabilities, prepare_resume_token,
-    read_sequence_request_digest, resolve_inputs, validate_resume_token_shape,
+    KeyAttributes, PreparedReadSequenceInputs, QueryRequest, QueryResponse,
+    READ_SEQUENCE_DEFAULT_MAX_FANOUT_PER_STEP, READ_SEQUENCE_DEFAULT_MAX_INTERMEDIATE_ITEMS,
+    READ_SEQUENCE_DEFAULT_MAX_ROOT_ITEMS, READ_SEQUENCE_DEFAULT_MAX_TOTAL_READ_ITEMS,
+    ReadSequenceInvocationPayload, ReadSequenceInvocationResult, ReadSequenceNodeId,
+    ReadSequenceNodeResultView, ReadSequencePlan, ReadSequenceQueryContinuation,
+    ReadSequenceReplayPage, ReadSequenceRequest, ReadSequenceResponse, ReadSequenceToken,
+    ReadSequenceValidationCapabilities, ReadSequenceValidationError, StorageError, StorageResult,
+    encode_read_sequence_token, invocation_bindings, plan_read_sequence_with_capabilities,
+    prepare_resume_token, validate_resume_token_shape,
 };
 
 use super::{
     node::{NodeExecution, NodeOutcome},
-    response::{enforce_response_limit, response},
+    response::{ResponseNodes, enforce_response_limit, response},
 };
 use crate::{
     CachePublication, ItemReadAttempt, ReadSequenceStepReader, TableMetadataCache,
@@ -28,8 +29,8 @@ use crate::{
 struct Execution<'a> {
     request: &'a ReadSequenceRequest,
     plan: &'a ReadSequencePlan,
-    resume: Option<ReadSequenceToken>,
-    request_digest: String,
+    prepared: &'a PreparedReadSequence,
+    resume: Option<&'a ReadSequenceToken>,
     active: BTreeSet<ReadSequenceNodeId>,
     outcomes: Vec<Option<NodeOutcome>>,
     completed: BTreeSet<usize>,
@@ -39,23 +40,41 @@ struct Execution<'a> {
     publications: Vec<CachePublication>,
 }
 
+/// Where a node's page began, as a replay must read it again.
+struct PageStart {
+    invocation_ordinal: u32,
+    cursor: Option<ExclusiveStartKey>,
+    item_limit: u32,
+}
+
 /// Executes every selected graph node within the same native read attempt.
 /// The caller commits the attempt before publishing returned cache entries.
 pub async fn read_sequence_in_attempt<A>(
     attempt: &mut A,
     cache: &TableMetadataCache,
     bindings: &crate::RequestTableBindings,
-    request: &PreparedReadSequence,
+    prepared: &PreparedReadSequence,
 ) -> StorageResult<(ReadSequenceResponse, Vec<CachePublication>)>
 where
     A: ItemReadAttempt,
 {
+    let request = &prepared.plan.request;
+    if request.read_consistency == storage_types::ReadSequenceConsistency::Transactional
+        && !attempt.has_immediate_gsi_consistency()
+        && request.nodes.iter().any(|node| match &node.operation {
+            storage_types::ReadSequenceNodeOperation::Query(query) => query.index_name.is_some(),
+            _ => false,
+        })
+    {
+        return Err(storage_types::ReadSequenceValidationError::TransactionalGsiRejected.into());
+    }
+    attempt.map_query_get(prepared.mapping(cache))?;
     let mut reader = NativeReadSequenceReader {
         attempt,
         cache,
         bindings,
     };
-    execute_read_sequence(&mut reader, request).await
+    execute_read_sequence(&mut reader, prepared).await
 }
 
 struct NativeReadSequenceReader<'a, A> {
@@ -115,32 +134,58 @@ pub async fn read_sequence_with_reader<R: ReadSequenceStepReader>(
 }
 
 pub(crate) struct PreparedReadSequence {
-    request: ReadSequenceRequest,
-    plan: ReadSequencePlan,
+    pub(super) plan: ReadSequencePlan,
+    execution_order: Vec<ReadSequenceNodeId>,
+    inputs: Vec<PreparedReadSequenceInputs>,
     resume: Option<ReadSequenceToken>,
-    request_digest: String,
+    continuation_digests: OnceLock<StorageResult<(String, String)>>,
 }
 
 impl PreparedReadSequence {
     pub(crate) fn try_new(
-        mut request: ReadSequenceRequest,
+        request: ReadSequenceRequest,
         capabilities: ReadSequenceValidationCapabilities,
     ) -> StorageResult<Self> {
-        let plan = plan_read_sequence_with_capabilities(&request, capabilities)?;
-        let (resume, digest) = prepare_resume_token(&mut request, &plan.graph.structural_digest)?;
+        let mut plan = plan_read_sequence_with_capabilities(request, capabilities)?;
+        let resume = prepare_resume_token(&mut plan.request)?;
         if let Some(token) = &resume {
             validate_resume_token_shape(token, &plan)?;
         }
-        let request_digest = match digest {
-            Some(digest) => digest,
-            None => read_sequence_request_digest(&request)?,
-        };
+        let execution_order = dependent_first_order(&plan)?;
+        let inputs = plan
+            .request
+            .nodes
+            .iter()
+            .map(|node| PreparedReadSequenceInputs::new(node, &plan.graph.node_names))
+            .collect();
         Ok(Self {
-            request,
             plan,
+            execution_order,
+            inputs,
             resume,
-            request_digest,
+            continuation_digests: OnceLock::new(),
         })
+    }
+
+    fn continuation_token(&self) -> StorageResult<ReadSequenceToken> {
+        let request = &self.plan.request;
+        let (request_digest, metadata_digest) = if let Some(resume) = &self.resume {
+            (&resume.request_digest, &resume.metadata_digest)
+        } else {
+            // Fitting a response can try many shorter prefixes. Serialize the
+            // original request once, and only if a continuation is needed.
+            let (request_digest, metadata_digest) = self
+                .continuation_digests
+                .get_or_init(|| request.continuation_digests())
+                .as_ref()
+                .map_err(Clone::clone)?;
+            (request_digest, metadata_digest)
+        };
+        Ok(ReadSequenceToken::new(
+            request_digest,
+            metadata_digest,
+            request.read_consistency,
+        ))
     }
 }
 
@@ -148,56 +193,36 @@ async fn execute_read_sequence<R: ReadSequenceStepReader>(
     reader: &mut R,
     prepared: &PreparedReadSequence,
 ) -> StorageResult<(ReadSequenceResponse, Vec<CachePublication>)> {
-    let mut execution = Execution::new(
-        &prepared.request,
-        &prepared.plan,
-        prepared.resume.clone(),
-        prepared.request_digest.clone(),
-    );
+    let mut execution = Execution::new(prepared);
     let next = execution.run(reader).await?;
-    let prior_completed = execution
-        .resume
-        .as_ref()
-        .map_or(&[][..], |token| token.completed_nodes.as_slice());
-    let result = response(
-        execution.request,
-        execution.plan,
-        &execution.outcomes,
-        prior_completed,
-        next,
-    );
-    enforce_response_limit(execution.request, &result)?;
+    let result = execution.response_for(next)?;
     Ok((result, execution.publications))
 }
 
 impl<'a> Execution<'a> {
-    fn new(
-        request: &'a ReadSequenceRequest,
-        plan: &'a ReadSequencePlan,
-        resume: Option<ReadSequenceToken>,
-        request_digest: String,
-    ) -> Self {
-        let active = resume.as_ref().map_or_else(
+    fn new(prepared: &'a PreparedReadSequence) -> Self {
+        let plan = &prepared.plan;
+        let resume = prepared.resume.as_ref();
+        let active = resume.map_or_else(
             || {
-                (0..plan.nodes.len())
+                (0..plan.request.nodes.len())
                     .map(ReadSequenceNodeId::from_index)
                     .collect()
             },
             |token| active_nodes(plan, token),
         );
-        let completed = resume.as_ref().map_or_else(BTreeSet::new, |token| {
+        let completed = resume.map_or_else(BTreeSet::new, |token| {
             token.completed_nodes.iter().copied().collect()
         });
         let replay_pages = resume
-            .as_ref()
             .and_then(|token| token.replay_pages.clone())
             .unwrap_or_default();
-        let outcomes = (0..plan.nodes.len()).map(|_| None).collect();
+        let outcomes = (0..plan.request.nodes.len()).map(|_| None).collect();
         Self {
-            request,
+            request: &plan.request,
             plan,
+            prepared,
             resume,
-            request_digest,
             active,
             outcomes,
             completed,
@@ -212,22 +237,20 @@ impl<'a> Execution<'a> {
         &mut self,
         reader: &mut R,
     ) -> StorageResult<Option<String>> {
-        for node_id in dependent_first_order(self.plan)? {
+        for &node_id in &self.prepared.execution_order {
             if !self.active.contains(&node_id) {
                 continue;
             }
             if let Some(parent) = self.replay_pages.last()
                 && node_id.index() != parent.node_ordinal
-                && !depends_on(
-                    &self.plan.graph.dependencies,
-                    node_id.index(),
-                    parent.node_ordinal,
-                )
-                && !depends_on(
-                    &self.plan.graph.dependencies,
-                    parent.node_ordinal,
-                    node_id.index(),
-                )
+                && !self
+                    .plan
+                    .graph
+                    .depends_on(node_id.index(), parent.node_ordinal)
+                && !self
+                    .plan
+                    .graph
+                    .depends_on(parent.node_ordinal, node_id.index())
             {
                 continue;
             }
@@ -244,10 +267,11 @@ impl<'a> Execution<'a> {
                 }
                 return self.frontier(node_id.index(), None);
             };
-            let page_start = (
-                execution.resume_ordinal.unwrap_or(0),
-                execution.cursor.clone(),
-            );
+            let page_start = PageStart {
+                invocation_ordinal: execution.resume_ordinal.unwrap_or(0),
+                cursor: execution.cursor.clone(),
+                item_limit: execution.item_limit,
+            };
             let mut outcome = execution.execute(reader).await?;
             self.record_item_count(
                 outcome.item_count,
@@ -255,7 +279,7 @@ impl<'a> Execution<'a> {
                 outcome.continuation.is_some(),
                 node_id,
             )?;
-            let continuation = outcome.continuation.clone();
+            let continuation = outcome.continuation.take();
             self.publications.append(&mut outcome.publications);
             self.outcomes[node_id.index()] = Some(outcome);
             if let Some(cursor) = continuation {
@@ -273,7 +297,7 @@ impl<'a> Execution<'a> {
                             invocation_ordinal: cursor.0,
                             query_cursor,
                         });
-                    if self.response_for(None).is_ok() {
+                    if self.check_response_for(None).is_ok() {
                         continue;
                     }
                     self.query_continuations.pop();
@@ -287,15 +311,18 @@ impl<'a> Execution<'a> {
                     }
                 }
                 let token = self.frontier(node_id.index(), Some(cursor))?;
-                return self.fit_response(node_id, token);
+                return match self.check_response_for(token.as_deref()) {
+                    Ok(()) => Ok(token),
+                    Err(error) => self.fit_response(node_id, error),
+                };
             }
             self.completed.insert(node_id.index());
             self.remember_page(node_id, page_start, None);
-            if self.response_for(None).is_err() {
+            if let Err(error) = self.check_response_for(None) {
                 if !self.replay_pages.is_empty() {
-                    self.response_for(None)?;
+                    return Err(error);
                 }
-                return self.fit_response(node_id, None);
+                return self.fit_response(node_id, error);
             }
         }
         self.finish_pending_pages()
@@ -304,15 +331,15 @@ impl<'a> Execution<'a> {
     fn remember_page(
         &mut self,
         node_id: ReadSequenceNodeId,
-        start: (u32, Option<ExclusiveStartKey>),
+        start: PageStart,
         next: Option<(u32, Option<ExclusiveStartKey>)>,
     ) {
         let index = node_id.index();
         if !matches!(
-            self.plan.nodes[index].operation,
+            self.request.nodes[index].operation,
             storage_types::ReadSequenceNodeOperation::Query(_)
         ) || self.plan.graph.consumers[index].is_empty()
-            || next.is_none() && start.0 == 0 && start.1.is_none()
+            || next.is_none() && start.invocation_ordinal == 0 && start.cursor.is_none()
             || self
                 .replay_pages
                 .iter()
@@ -322,8 +349,9 @@ impl<'a> Execution<'a> {
         }
         self.replay_pages.push(ReadSequenceReplayPage {
             node_ordinal: index,
-            start_invocation_ordinal: start.0,
-            start_cursor: start.1,
+            start_invocation_ordinal: start.invocation_ordinal,
+            start_cursor: start.cursor,
+            item_limit: start.item_limit,
             next_invocation_ordinal: next.as_ref().map(|cursor| cursor.0),
             next_cursor: next.and_then(|cursor| cursor.1),
         });
@@ -332,22 +360,25 @@ impl<'a> Execution<'a> {
     fn finish_pending_pages(&mut self) -> StorageResult<Option<String>> {
         if let Some(first) = self.query_continuations.first() {
             let token = self.frontier(first.node_ordinal, None)?;
-            self.response_for(token.clone())?;
+            self.check_response_for(token.as_deref())?;
             return Ok(token);
         }
         while let Some(page) = self.replay_pages.pop() {
             if let Some(ordinal) = page.next_invocation_ordinal {
                 let token = self.frontier(page.node_ordinal, Some((ordinal, page.next_cursor)))?;
-                self.response_for(token.clone())?;
+                self.check_response_for(token.as_deref())?;
                 return Ok(token);
             }
         }
-        if let Some(node) = dependent_first_order(self.plan)?
-            .into_iter()
+        if let Some(node) = self
+            .prepared
+            .execution_order
+            .iter()
+            .copied()
             .find(|node| self.active.contains(node) && !self.completed.contains(&node.index()))
         {
             let token = self.frontier(node.index(), None)?;
-            self.response_for(token.clone())?;
+            self.check_response_for(token.as_deref())?;
             return Ok(token);
         }
         Ok(None)
@@ -361,7 +392,6 @@ impl<'a> Execution<'a> {
         // time can leave the child with no budget on every continuation page.
         let replay = self
             .resume
-            .as_ref()
             .is_some_and(|token| token.completed_nodes.contains(&node_id.index()));
         let total_limit = self
             .request
@@ -428,164 +458,122 @@ impl<'a> Execution<'a> {
         Ok(())
     }
 
-    fn response_for(&self, token: Option<String>) -> StorageResult<ReadSequenceResponse> {
-        let prior_completed = self
-            .resume
-            .as_ref()
-            .map_or(&[][..], |resume| resume.completed_nodes.as_slice());
-        let result = response(
+    fn response_for(&mut self, token: Option<String>) -> StorageResult<ReadSequenceResponse> {
+        self.check_response_for(token.as_deref())?;
+        Ok(response(
             self.request,
             self.plan,
-            &self.outcomes,
-            prior_completed,
+            &mut self.outcomes,
+            prior_completed(self.resume),
             token,
-        );
-        enforce_response_limit(self.request, &result)?;
-        Ok(result)
+        ))
+    }
+
+    fn check_response_for(&self, token: Option<&str>) -> StorageResult<()> {
+        self.check_response(token, None)
+    }
+
+    fn check_response(
+        &self,
+        token: Option<&str>,
+        candidate: Option<(usize, ReadSequenceNodeResultView<'_>)>,
+    ) -> StorageResult<()> {
+        enforce_response_limit(
+            self.request,
+            ResponseNodes {
+                plan: self.plan,
+                outcomes: &self.outcomes,
+                prior_completed: prior_completed(self.resume),
+                candidate,
+            },
+            token,
+        )
     }
 
     fn fit_response(
         &mut self,
         node_id: ReadSequenceNodeId,
-        token: Option<String>,
+        size_error: StorageError,
     ) -> StorageResult<Option<String>> {
-        if self.response_for(token.clone()).is_ok() {
-            return Ok(token);
+        let index = node_id.index();
+        let returned = prior_completed(self.resume);
+        // A replayed ancestor supplies inputs but was charged on an earlier
+        // page.
+        if returned.contains(&index) {
+            return Err(size_error);
         }
-        // A completed ancestor is replayed only to bind pending children. It
-        // was charged and returned on an earlier page, so trimming it here
-        // would subtract uncharged items and could return it twice.
-        if self
-            .resume
+        let original_count = self.outcomes[index]
             .as_ref()
-            .is_some_and(|resume| resume.completed_nodes.contains(&node_id.index()))
-        {
-            return self.response_for(token).map(|_| None);
-        }
+            .map_or(0, |outcome| outcome.item_count);
         if self.query_continuations.is_empty()
-            && let Some(token) = self.fit_query_prefix(node_id)?
-        {
-            return Ok(Some(token));
-        }
-        if self.has_prior_output(node_id) {
-            let count = self.outcomes[node_id.index()]
-                .as_ref()
-                .map_or(0, |outcome| outcome.item_count);
-            self.outcomes[node_id.index()] = None;
-            self.completed.remove(&node_id.index());
-            self.total_read_items -= count;
-            let token = self.frontier(node_id.index(), None)?;
-            self.response_for(token.clone())?;
-            return Ok(token);
-        }
-        self.response_for(token).map(|_| None)
-    }
-
-    fn has_prior_output(&self, node_id: ReadSequenceNodeId) -> bool {
-        self.plan.graph.outputs.iter().any(|output| {
-            output.index() != node_id.index()
-                && self.outcomes[output.index()].is_some()
-                && !self
-                    .resume
-                    .as_ref()
-                    .is_some_and(|token| token.completed_nodes.contains(&output.index()))
-        })
-    }
-
-    fn fit_query_prefix(&mut self, node_id: ReadSequenceNodeId) -> StorageResult<Option<String>> {
-        if !self.plan.graph.outputs.contains(&node_id)
-            || !matches!(
-                self.plan.nodes[node_id.index()].operation,
+            && self.plan.graph.outputs.contains(&node_id)
+            && matches!(
+                self.request.nodes[index].operation,
                 storage_types::ReadSequenceNodeOperation::Query(_)
             )
+            && let Some(mut candidate) = self.outcomes[index].take()
+            && let Some(token) = self.fit_query_prefix(index, &mut candidate)?
         {
-            return Ok(None);
-        }
-        let index = node_id.index();
-        let Some(outcome) = self.outcomes[index].as_ref() else {
-            return Ok(None);
-        };
-        let original = outcome.result.clone();
-        let item_cursors = outcome.item_cursors.clone();
-        let original_count = outcome.item_count;
-        let original_total = self.total_read_items;
-        for kept in (1..original.invocations.len()).rev() {
-            let mut candidate = original.clone();
-            candidate.invocations.truncate(kept);
-            let reduced = candidate
+            candidate.item_count = candidate
+                .result
                 .invocations
                 .iter()
                 .map(|invocation| invocation.result.item_count())
-                .sum::<u32>();
-            self.outcomes[index]
-                .as_mut()
-                .ok_or_else(|| StorageError::internal("read sequence query outcome disappeared"))?
-                .result = candidate;
-            self.total_read_items = original_total - original_count + reduced;
-            let next_ordinal = original.invocations[kept].ordinal;
-            let token = self.frontier(index, Some((next_ordinal, None)))?;
-            if self.response_for(token.clone()).is_ok() {
-                self.completed.remove(&index);
+                .sum();
+            self.total_read_items = self.total_read_items - original_count + candidate.item_count;
+            self.outcomes[index] = Some(candidate);
+            self.completed.remove(&index);
+            return Ok(Some(token));
+        }
+        if self.plan.graph.outputs.iter().any(|output| {
+            output.index() != index
+                && self.outcomes[output.index()].is_some()
+                && !returned.contains(&output.index())
+        }) {
+            self.outcomes[index] = None;
+            self.completed.remove(&index);
+            self.total_read_items -= original_count;
+            let token = self.frontier(index, None)?;
+            self.check_response_for(token.as_deref())?;
+            return Ok(token);
+        }
+        Err(size_error)
+    }
+
+    fn fit_query_prefix(
+        &self,
+        index: usize,
+        candidate: &mut NodeOutcome,
+    ) -> StorageResult<Option<String>> {
+        let result = &mut candidate.result;
+        for retained in (1..result.invocations.len()).rev() {
+            let token = self.frontier(index, Some((result.invocations[retained].ordinal, None)))?;
+            if self
+                .check_response(token.as_deref(), Some((index, result.prefix(retained))))
+                .is_ok()
+            {
+                result.invocations.truncate(retained);
                 return Ok(token);
             }
         }
-        for (invocation_index, (invocation, cursors)) in original
-            .invocations
-            .iter()
-            .zip(&item_cursors)
-            .enumerate()
-            .rev()
-        {
-            let ReadSequenceInvocationPayload::Query(query) = &invocation.result else {
+        // No whole-invocation prefix fit. Each later trial is a strict prefix
+        // of the detached outcome, so discarded suffixes never need restoring.
+        let with_cursors = result.invocations.len().min(candidate.item_cursors.len());
+        for tail in (0..with_cursors).rev() {
+            result.invocations.truncate(tail + 1);
+            let Some(cursors) = &mut candidate.item_cursors[tail] else {
                 continue;
             };
-            let Some((items, cursors)) = query.items.as_ref().zip(cursors.as_ref()) else {
-                continue;
-            };
-            if items.len() < 2
-                || items.len() != cursors.len()
-                || query.count as usize != items.len()
-            {
-                continue;
-            }
-            for prefix in (1..items.len()).rev() {
-                let cursor = cursors[prefix - 1].clone();
-                let mut candidate = original.clone();
-                candidate.invocations.truncate(invocation_index + 1);
-                let invocation = &mut candidate.invocations[invocation_index];
-                let invocation_ordinal = invocation.ordinal;
-                if let ReadSequenceInvocationPayload::Query(query) = &mut invocation.result {
-                    query.items = Some(items[..prefix].to_vec());
-                    query.count = prefix as u32;
-                    query.last_evaluated_key = Some(cursor.clone());
-                }
-                let reduced = candidate
-                    .invocations
-                    .iter()
-                    .map(|invocation| invocation.result.item_count())
-                    .sum::<u32>();
-                self.outcomes[index]
-                    .as_mut()
-                    .ok_or_else(|| {
-                        StorageError::internal("read sequence query outcome disappeared")
-                    })?
-                    .result = candidate;
-                self.total_read_items = original_total - original_count + reduced;
-                let token = self.frontier(
-                    index,
-                    Some((invocation_ordinal, Some(ExclusiveStartKey::Key(cursor)))),
-                )?;
-                if self.response_for(token.clone()).is_ok() {
-                    self.completed.remove(&index);
+            while let Some(cursor) = shorten_query(&mut result.invocations[tail], cursors) {
+                let token = self.frontier(index, Some(cursor))?;
+                if self
+                    .check_response(token.as_deref(), Some((index, result.prefix(tail + 1))))
+                    .is_ok()
+                {
                     return Ok(token);
                 }
             }
         }
-        self.outcomes[index]
-            .as_mut()
-            .ok_or_else(|| StorageError::internal("read sequence query outcome disappeared"))?
-            .result = original;
-        self.total_read_items = original_total;
         Ok(None)
     }
 
@@ -595,13 +583,12 @@ impl<'a> Execution<'a> {
         remaining_total: u32,
     ) -> StorageResult<NodeExecution<'_>> {
         let index = node_id.index();
-        let node = &self.plan.nodes[index];
-        let results = self
-            .outcomes
-            .iter()
-            .map(|outcome| outcome.as_ref().map(|outcome| &outcome.result))
-            .collect::<Vec<_>>();
-        let resolved = resolve_inputs(node, &results, &self.plan.graph.node_names)?;
+        let node = &self.request.nodes[index];
+        let resolved = self.prepared.inputs[index].resolve(node, |source_index| {
+            self.outcomes[source_index]
+                .as_ref()
+                .map(|outcome| &outcome.result)
+        })?;
         let bindings = invocation_bindings(node, &resolved)?;
         let root = self.plan.graph.dependencies[index].is_empty();
         let item_limit = if root {
@@ -621,12 +608,18 @@ impl<'a> Execution<'a> {
         } else {
             item_limit
         };
+        let item_limit = self
+            .replay_pages
+            .iter()
+            .find(|page| page.node_ordinal == index)
+            .map_or(item_limit, |page| page.item_limit);
+        let (resume_ordinal, cursor) = self.resume_position(index);
         Ok(NodeExecution {
             node,
             bindings,
             consistency: self.request.read_consistency,
-            resume_ordinal: self.resume_ordinal(index),
-            cursor: self.resume_cursor(index),
+            resume_ordinal,
+            cursor,
             item_limit,
             fanout_limit: self
                 .request
@@ -635,15 +628,20 @@ impl<'a> Execution<'a> {
         })
     }
 
-    fn resume_ordinal(&self, index: usize) -> Option<u32> {
+    fn resume_position(&self, index: usize) -> (Option<u32>, Option<ExclusiveStartKey>) {
         if let Some(page) = self
             .replay_pages
             .iter()
             .find(|page| page.node_ordinal == index)
         {
-            return Some(page.start_invocation_ordinal);
+            return (
+                Some(page.start_invocation_ordinal),
+                page.start_cursor.clone(),
+            );
         }
-        let token = self.resume.as_ref()?;
+        let Some(token) = self.resume else {
+            return (None, None);
+        };
         if let Some(continuation) = token
             .query_continuations
             .as_ref()
@@ -653,37 +651,16 @@ impl<'a> Execution<'a> {
                     .find(|continuation| continuation.node_ordinal == index)
             })
         {
-            return Some(continuation.invocation_ordinal);
+            return (
+                Some(continuation.invocation_ordinal),
+                Some(continuation.query_cursor.clone()),
+            );
         }
-        if token.next_node_ordinal != index {
-            return None;
+        if token.next_node_ordinal == index {
+            (token.invocation_ordinal, token.query_cursor.clone())
+        } else {
+            (None, None)
         }
-        token.invocation_ordinal
-    }
-
-    fn resume_cursor(&self, index: usize) -> Option<storage_types::ExclusiveStartKey> {
-        if let Some(page) = self
-            .replay_pages
-            .iter()
-            .find(|page| page.node_ordinal == index)
-        {
-            return page.start_cursor.clone();
-        }
-        let token = self.resume.as_ref()?;
-        if let Some(continuation) = token
-            .query_continuations
-            .as_ref()
-            .and_then(|continuations| {
-                continuations
-                    .iter()
-                    .find(|continuation| continuation.node_ordinal == index)
-            })
-        {
-            return Some(continuation.query_cursor.clone());
-        }
-        (token.next_node_ordinal == index)
-            .then(|| token.query_cursor.clone())
-            .flatten()
     }
 
     fn frontier(
@@ -691,11 +668,7 @@ impl<'a> Execution<'a> {
         next: usize,
         cursor: Option<(u32, Option<storage_types::ExclusiveStartKey>)>,
     ) -> StorageResult<Option<String>> {
-        let mut token = ReadSequenceToken::new(
-            &self.request_digest,
-            &self.plan.graph.structural_digest,
-            self.request.read_consistency,
-        );
+        let mut token = self.prepared.continuation_token()?;
         token.next_node_ordinal = self
             .query_continuations
             .first()
@@ -707,15 +680,15 @@ impl<'a> Execution<'a> {
         if let Some((ordinal, query_cursor)) = cursor {
             token.invocation_ordinal = Some(ordinal);
             token.query_cursor = query_cursor;
-            token.completed_nodes.retain(|index| {
-                *index != next && !depends_on(&self.plan.graph.dependencies, *index, next)
-            });
+            token
+                .completed_nodes
+                .retain(|index| *index != next && !self.plan.graph.depends_on(*index, next));
         }
         Ok(Some(encode_read_sequence_token(&token)?))
     }
 
     fn independent_root_queries(&self) -> bool {
-        self.plan.nodes.iter().enumerate().all(|(index, node)| {
+        self.request.nodes.iter().enumerate().all(|(index, node)| {
             self.plan.graph.dependencies[index].is_empty()
                 && matches!(
                     node.operation,
@@ -725,14 +698,31 @@ impl<'a> Execution<'a> {
     }
 }
 
-fn depends_on(dependencies: &[Vec<ReadSequenceNodeId>], node: usize, ancestor: usize) -> bool {
-    dependencies[node].iter().any(|dependency| {
-        dependency.index() == ancestor || depends_on(dependencies, dependency.index(), ancestor)
-    })
+fn prior_completed(resume: Option<&ReadSequenceToken>) -> &[usize] {
+    resume.map_or(&[], |resume| resume.completed_nodes.as_slice())
+}
+
+fn shorten_query(
+    invocation: &mut ReadSequenceInvocationResult,
+    cursors: &mut Vec<KeyAttributes>,
+) -> Option<(u32, Option<ExclusiveStartKey>)> {
+    let ReadSequenceInvocationPayload::Query(query) = &mut invocation.result else {
+        return None;
+    };
+    let items = query.items.as_mut()?;
+    if items.len() < 2 || items.len() != cursors.len() || query.count as usize != items.len() {
+        return None;
+    }
+    items.pop();
+    cursors.pop();
+    query.count -= 1;
+    let key = cursors.last()?.clone();
+    query.last_evaluated_key = Some(key.clone());
+    Some((invocation.ordinal, Some(ExclusiveStartKey::Key(key))))
 }
 
 fn dependent_first_order(plan: &ReadSequencePlan) -> StorageResult<Vec<ReadSequenceNodeId>> {
-    let mut depths = vec![0; plan.nodes.len()];
+    let mut depths = vec![0; plan.request.nodes.len()];
     for node in &plan.graph.topological_order {
         depths[node.index()] = plan.graph.dependencies[node.index()]
             .iter()
@@ -766,7 +756,7 @@ fn active_nodes(
     plan: &ReadSequencePlan,
     token: &ReadSequenceToken,
 ) -> BTreeSet<ReadSequenceNodeId> {
-    let mut active = (0..plan.nodes.len())
+    let mut active = (0..plan.request.nodes.len())
         .filter(|index| !token.completed_nodes.contains(index))
         .map(ReadSequenceNodeId::from_index)
         .collect::<BTreeSet<_>>();

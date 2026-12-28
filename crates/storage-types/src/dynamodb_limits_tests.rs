@@ -4,8 +4,7 @@ use crate::{
     AttributeMap, AttributeValue, KeySchemaElement, KeyType, StorageEnum,
     context::WrappedError,
     dynamodb_limits::{
-        attribute_map_numbers_need_write_normalization, dynamodb_number_size,
-        normalize_attribute_map_numbers_for_write, normalize_dynamodb_number_for_write,
+        dynamodb_number_size, normalize_dynamodb_number_for_write,
         validate_item_key_attributes_for_schema, validate_key_attributes_for_schema,
     },
 };
@@ -47,60 +46,21 @@ fn normalize_dynamodb_number_for_write_expands_scientific_notation() {
 }
 
 #[test]
-fn normalize_attribute_map_numbers_for_write_walks_nested_values() {
-    let mut item = HashMap::from([
-        ("pk".to_string(), AttributeValue::N("1E2".to_string())),
-        (
-            "nested".to_string(),
-            AttributeValue::M(AttributeMap::from(HashMap::from([(
-                "numbers".to_string(),
-                AttributeValue::NS(vec!["2E2".to_string(), "3".to_string()]),
-            )]))),
-        ),
-        (
-            "list".to_string(),
-            AttributeValue::L(vec![AttributeValue::N("-4E-2".to_string())]),
-        ),
-    ]);
-
-    assert!(attribute_map_numbers_need_write_normalization(&item));
-    assert!(normalize_attribute_map_numbers_for_write(&mut item));
-    assert_eq!(item.get("pk"), Some(&AttributeValue::N("100".to_string())));
-    assert_eq!(
-        item.get("nested"),
-        Some(&AttributeValue::M(AttributeMap::from(HashMap::from([(
-            "numbers".to_string(),
-            AttributeValue::NS(vec!["200".to_string(), "3".to_string()])
-        )]))))
-    );
-    assert_eq!(
-        item.get("list"),
-        Some(&AttributeValue::L(vec![AttributeValue::N(
-            "-0.04".to_string()
-        )]))
-    );
-
-    assert!(!attribute_map_numbers_need_write_normalization(&item));
-    assert!(!normalize_attribute_map_numbers_for_write(&mut item));
-}
-
-#[test]
-fn normalized_attribute_map_for_write_borrows_plain_numbers_and_owns_expanded_numbers() {
-    use std::borrow::Cow;
-
-    let plain = HashMap::from([("pk".to_owned(), AttributeValue::N("12.3".to_owned()))]);
-    assert!(matches!(
-        crate::normalized_attribute_map_for_write(&plain),
-        Cow::Borrowed(_)
-    ));
-
-    let scientific = HashMap::from([("pk".to_owned(), AttributeValue::N("1E2".to_owned()))]);
-    let normalized = crate::normalized_attribute_map_for_write(&scientific);
-    assert!(matches!(normalized, Cow::Owned(_)));
-    assert_eq!(
-        normalized.get("pk"),
-        Some(&AttributeValue::N("100".to_owned()))
-    );
+fn given_nested_numbers_and_unpadded_binary_when_normalized_then_every_level_has_the_stored_form() {
+    let map = |values: serde_json::Value| serde_json::from_value::<AttributeMap>(values).unwrap();
+    let mut item = map(serde_json::json!({
+        "pk": {"N": "1E2"}, "bin": {"B": "YQ"}, "text": {"S": "YQ"},
+        "nested": {"M": {"numbers": {"NS": ["2E2", "3"]}, "bins": {"BS": ["YWI", "YWJj", "YQ=="]}}},
+        "list": {"L": [{"N": "-4E-2"}, {"B": "YWI"}]}
+    }));
+    let stored = map(serde_json::json!({
+        "pk": {"N": "100"}, "bin": {"B": "YQ=="}, "text": {"S": "YQ"},
+        "nested": {"M": {"numbers": {"NS": ["200", "3"]}, "bins": {"BS": ["YWI=", "YWJj", "YQ=="]}}},
+        "list": {"L": [{"N": "-0.04"}, {"B": "YWI="}]}
+    }));
+    assert!(item.normalize_for_write());
+    assert!(item == stored);
+    assert!(!item.normalize_for_write());
 }
 
 #[test]
@@ -111,7 +71,7 @@ fn validate_key_attributes_rejects_invalid_dynamodb_numbers() {
     }];
 
     for (value, expected) in [
-        ("", "The parameter cannot be converted to a numeric value"),
+        ("", "The parameter cannot be converted to a numeric value: "),
         (
             "999999999999999999999999999999999999999",
             "Attempting to store more than 38 significant digits in a Number",
@@ -157,4 +117,20 @@ fn assert_validation_message(err: &crate::StorageError, expected: &str) {
         panic!("expected validation error, got {err:?}");
     };
     assert_eq!(message, expected);
+}
+
+#[test]
+fn given_one_binary_member_in_two_spellings_when_validated_then_the_set_has_duplicates() {
+    for count in [0, 40] {
+        let mut members = (0..count)
+            .map(|index| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(format!("member-{index}"))
+            })
+            .collect::<Vec<_>>();
+        members.extend(["YQ==".to_string(), "YQ".to_string()]);
+        let error = crate::validate_attribute_value_for_write(&AttributeValue::BS(members), "Item")
+            .expect_err("duplicate binary set members");
+        assert!(error.contains("contains duplicates"), "{error}");
+    }
 }

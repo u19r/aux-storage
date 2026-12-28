@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use uuid::Uuid;
-
 use crate::{
     DynamoRequestValidate, ReadSequenceConsistency, ReadSequenceNode, ReadSequenceNodeId,
     ReadSequenceNodeOperation, ReadSequenceStringTemplatePart, ReadSequenceStringTemplateParts,
@@ -339,11 +337,6 @@ pub(super) fn deterministic_cycle(
             .min()
             .unwrap_or(start);
     }
-}
-
-pub(super) fn graph_digest(nodes: &[ReadSequenceNode], outputs: Option<&[String]>) -> String {
-    let payload = serde_json::to_vec(&(nodes, outputs)).unwrap_or_default();
-    Uuid::new_v5(&Uuid::NAMESPACE_OID, &payload).to_string()
 }
 
 pub(super) fn validate_node_name(name: &str) -> Result<(), ReadSequenceValidationError> {

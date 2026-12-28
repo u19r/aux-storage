@@ -4,5 +4,8 @@
 #![doc(hidden)]
 
 mod api_error;
+mod query_xml;
+
+pub use query_xml::QueryXml;
 
 pub use crate::api_error::*;

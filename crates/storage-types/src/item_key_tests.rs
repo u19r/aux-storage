@@ -99,6 +99,7 @@ fn round_trip_pagination_token() {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: crate::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,
@@ -173,6 +174,7 @@ fn key_consistency_across_methods() {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: crate::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,
@@ -305,6 +307,7 @@ fn gsi_round_trip_hash_only() {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: crate::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,
@@ -353,10 +356,10 @@ fn gsi_round_trip_hash_only() {
     assert_eq!(index_key.table_name.as_ref(), "test_table");
     assert_eq!(index_key.index_id, IndexName::new("test_gsi"));
     assert_eq!(
-        index_key.hash_key,
+        index_key.values.partition()[0],
         AttributeValue::S("gsi_hash".to_string())
     );
-    assert!(index_key.range_key.is_none());
+    assert!(index_key.values.sort().is_empty());
 
     let table_key = index_key.table_key;
     assert_eq!(
@@ -414,6 +417,7 @@ fn gsi_round_trip_with_gsi_range() {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: crate::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,
@@ -459,11 +463,11 @@ fn gsi_round_trip_with_gsi_range() {
     assert_eq!(index_key.table_name.as_ref(), "test_table");
     assert_eq!(index_key.index_id, IndexName::new("test_gsi"));
     assert_eq!(
-        index_key.hash_key,
+        index_key.values.partition()[0],
         AttributeValue::S("gsi_hash".to_string())
     );
     assert_eq!(
-        index_key.range_key,
+        index_key.values.sort().first().cloned(),
         Some(AttributeValue::N("123".to_string()))
     );
 
@@ -530,6 +534,7 @@ fn gsi_round_trip_all_keys() {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: crate::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,
@@ -579,11 +584,11 @@ fn gsi_round_trip_all_keys() {
     assert_eq!(index_key.table_name.as_ref(), "test_table");
     assert_eq!(index_key.index_id, IndexName::new("test_gsi"));
     assert_eq!(
-        index_key.hash_key,
+        index_key.values.partition()[0],
         AttributeValue::S("gsi_hash".to_string())
     );
     assert_eq!(
-        index_key.range_key,
+        index_key.values.sort().first().cloned(),
         Some(AttributeValue::N("456".to_string()))
     );
 
@@ -627,6 +632,7 @@ fn gsi_invalid_token_parts() {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: crate::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,
@@ -703,4 +709,46 @@ fn keys_for_schema_error_texts_unchanged() {
         format!("{error:?}").contains("Missing hash key schema"),
         "{error:?}"
     );
+}
+
+#[test]
+fn given_legacy_index_json_when_new_client_reads_and_writes_then_scalar_wire_contract_is_unchanged()
+{
+    let fixture = serde_json::json!({"Index":{
+        "table_name":"test_table","index_id":"test_gsi","hash_key":{"S":"gsi_hash"},"range_key":{"N":"2"},
+        "table_key":{"table_name":"test_table","hash_key":{"S":"table_hash"},"range_key":null}
+    }});
+    let decoded: ItemKey = serde_json::from_value(fixture.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), fixture);
+    let expected = ItemKey::index_key(
+        TableName::new("test_table"),
+        IndexName::new("test_gsi"),
+        AttributeValue::S("gsi_hash".into()),
+        Some(AttributeValue::N("2".into())),
+        crate::TableKey::new(
+            TableName::new("test_table"),
+            AttributeValue::S("table_hash".into()),
+            None,
+        ),
+    );
+    assert_eq!(
+        decoded.sorted_storage_suffix().unwrap(),
+        expected.sorted_storage_suffix().unwrap()
+    );
+    assert_eq!(
+        decoded.next_page_token().unwrap(),
+        expected.next_page_token().unwrap()
+    );
+}
+
+#[test]
+fn given_legacy_index_prefix_json_when_new_client_reads_and_writes_then_optional_scalar_shape_is_unchanged()
+ {
+    for range in [serde_json::Value::Null, serde_json::json!({"B":"AAA="})] {
+        let fixture = serde_json::json!({"IndexPrefix":{
+            "table_name":"test_table","index_id":"test_gsi","hash_key":{"S":"gsi_hash"},"range_key":range
+        }});
+        let decoded: ItemKey = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), fixture);
+    }
 }

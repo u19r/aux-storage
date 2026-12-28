@@ -6,6 +6,8 @@
 
 mod backend;
 pub mod catalog;
+#[cfg(test)]
+mod catalog_format_tests;
 mod constants;
 pub mod create_table;
 mod delete_table;
@@ -33,19 +35,32 @@ mod native_catalog_tests;
 #[cfg(any(feature = "rocksdb", feature = "foundationdb"))]
 mod native_deadline;
 mod native_layout;
+mod native_read;
+pub use native_read::{NativeRead, NativeReadResult, RangeConflict};
 mod pubsub;
 pub mod pubsub_publication;
+mod pubsub_publication_key_layout;
 mod pubsub_schedule;
+mod pubsub_schedule_key_layout;
 mod pubsub_subscription;
 #[cfg(test)]
 mod pubsub_subscription_tests;
 mod pubsub_topic;
 mod queue;
 mod queue_catalog;
+mod queue_format;
+#[cfg(any(feature = "simulation", test))]
+mod queue_layout_audit;
+#[cfg(test)]
+mod queue_layout_audit_tests;
+#[cfg(any(feature = "simulation", test))]
+pub use queue_layout_audit::{QueueLayoutCounts, audit_queue_message_layout};
+mod execution;
 mod queue_message;
+mod queue_message_row;
 #[cfg(test)]
 mod queue_message_tests;
-mod queue_wake_layout;
+mod queue_retention;
 mod range;
 mod range_read;
 mod recovery_source;
@@ -76,7 +91,6 @@ pub mod stream_history;
 #[cfg(test)]
 mod stream_history_tests;
 mod stream_label_clock;
-mod stream_partition;
 mod stream_read;
 mod stream_split;
 mod stream_trim;
@@ -101,13 +115,14 @@ mod work_admission;
 
 pub use backend::{AttemptMode, KvAttempt, KvBackend, KvTopology, ReadProtection};
 pub use constants::{
-    PUBSUB_DELIVERY_PAYLOAD_PREFIX, PUBSUB_DELIVERY_STATE_PREFIX, PUBSUB_PUBLISH_INTENT_PREFIX,
+    PUBSUB_AUDIENCE_MEMBER_PREFIX, PUBSUB_DELIVERY_PAYLOAD_PREFIX, PUBSUB_DELIVERY_STATE_PREFIX,
+    PUBSUB_PUBLISH_DUE_PREFIX, PUBSUB_PUBLISH_INTENT_PREFIX, PUBSUB_PUBLISH_REFERENCE_PREFIX,
 };
 pub use fault_injection::{
     KvAccess, KvAccessKind, KvCommitBoundary, KvFaultCall, KvFaultOperation, KvFaultProbe,
     KvNativeEvent, KvWave, KvWaveKind, is_value_chunk_key, key_family,
 };
-pub use mutation::{KvMutation, KvVersionstampedMutation};
+pub use mutation::{KvMutation, KvVersionstampedMutation, KvWriteConflicts};
 pub use native_layout::{KvNativeLayout, NativeConflictRangeLayout};
 pub use range::{KvEntry, KvEntryBounds, KvRange, KvRangePage};
 pub use store::KvStore;
@@ -115,3 +130,20 @@ pub use value_allowance::KvValueAllowance;
 pub use value_prefix::KvValuePrefix;
 
 mod write_preparation;
+
+#[cfg(all(
+    test,
+    feature = "fault-injection",
+    any(feature = "rocksdb", feature = "foundationdb")
+))]
+mod gsi_tuple_tests;
+
+#[cfg(all(test, feature = "rocksdb"))]
+mod queue_retention_tests;
+
+mod primary_key_layout;
+
+#[cfg(test)]
+mod primary_key_layout_tests;
+
+pub use execution::attempt::KvExecutionAttempt;

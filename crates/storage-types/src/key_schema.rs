@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::{AttributeDefinition, KeyAttributeType, KeyType};
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct KeySchemaElement {
     #[serde(rename = "AttributeName")]
     pub attribute_name: String,
@@ -73,4 +73,84 @@ pub fn planned_key_columns<'a>(
         }
     }
     planned
+}
+
+/// A secondary index schema with complete, ordered and typed components.
+/// Base tables retain their separate one-partition/optional-sort contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GsiKeySchema {
+    partition: Vec<AttributeDefinition>,
+    sort: Vec<AttributeDefinition>,
+}
+
+impl GsiKeySchema {
+    pub fn try_new(
+        schema: &[KeySchemaElement],
+        definitions: &[AttributeDefinition],
+    ) -> Result<Self, String> {
+        Self::try_new_with_error_definitions(schema, definitions, definitions)
+    }
+
+    /// Resolve merged definitions while reporting missing keys against the
+    /// request's list.
+    pub fn try_new_with_error_definitions(
+        schema: &[KeySchemaElement],
+        definitions: &[AttributeDefinition],
+        error_definitions: &[AttributeDefinition],
+    ) -> Result<Self, String> {
+        let partition_count = schema
+            .iter()
+            .filter(|field| field.key_type == KeyType::Hash)
+            .count();
+        let sort_count = schema.len() - partition_count;
+        if partition_count > 4 {
+            return Err(
+                "One or more parameter values were invalid: The KeySchema exceeds the maximum \
+                 allowed number of HASH key attributes"
+                    .into(),
+            );
+        }
+        if !(1..=4).contains(&partition_count) || sort_count > 4 {
+            return Err(
+                "GSI KeySchema requires one to four HASH and zero to four RANGE attributes".into(),
+            );
+        }
+        let mut partition = Vec::with_capacity(partition_count);
+        let mut sort = Vec::with_capacity(sort_count);
+        for (position, field) in schema.iter().enumerate() {
+            if schema[..position]
+                .iter()
+                .any(|previous| previous.attribute_name == field.attribute_name)
+            {
+                return Err("GSI KeySchema has duplicate attributes".into());
+            }
+            let definition = definitions
+                .iter()
+                .find(|definition| definition.attribute_name == field.attribute_name)
+                .ok_or_else(|| crate::undefined_index_keys_message(schema, error_definitions))?;
+            match field.key_type {
+                KeyType::Hash => {
+                    if !sort.is_empty() {
+                        return Err("One or more parameter values were invalid: All HASH key \
+                                    attributes must precede RANGE key attributes in the \
+                                    KeySchema"
+                            .into());
+                    }
+                    partition.push(definition.clone());
+                }
+                KeyType::Range => sort.push(definition.clone()),
+            }
+        }
+        Ok(Self { partition, sort })
+    }
+
+    #[must_use]
+    pub fn partition(&self) -> &[AttributeDefinition] {
+        &self.partition
+    }
+
+    #[must_use]
+    pub fn sort(&self) -> &[AttributeDefinition] {
+        &self.sort
+    }
 }

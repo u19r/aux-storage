@@ -10,7 +10,7 @@ use storage_types::ReadSequenceRequest;
 async fn given_gsi_query_when_strong_read_sequence_is_parsed_then_validation_rejects_without_io() {
     let private_key = "private_partition_marker_7b1c";
     let parsed = observe(async {
-        ReadSequenceRequest::try_from(json!({
+        serde_json::from_value::<ReadSequenceRequest>(json!({
             "ReadConsistency": "STRONG",
             "Nodes": [{"Name": "gsi", "Operation": {"Query": {
                 "TableName": "Customers",
@@ -20,6 +20,9 @@ async fn given_gsi_query_when_strong_read_sequence_is_parsed_then_validation_rej
             }}}],
             "Outputs": ["gsi"]
         }))
+        .expect("wire shape decodes")
+        .validate()
+        .map_err(|error| error.to_string())
     })
     .await;
     parsed.assert_no_warning_or_error();

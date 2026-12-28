@@ -11,7 +11,9 @@ use crate::{
     pubsub_port::read_topic,
 };
 
-pub(crate) async fn create_topic<P: PubsubPort>(port: &P, topic: Topic) -> PubsubResult<Topic> {
+pub(crate) async fn create_topic<P: PubsubPort>(port: &P, mut topic: Topic) -> PubsubResult<Topic> {
+    // The creation time comes from the store clock.
+    topic.created_at = port.now();
     let proposed = TopicRecord::new(topic);
     port.run(CATALOG_WRITE, Arc::new(proposed), |attempt, input, _| {
         Box::pin(async move {
@@ -89,18 +91,7 @@ async fn list_topics_in_attempt<A: PubsubAttempt>(
     let page = attempt
         .read_topic_page(after.as_ref(), PUBSUB_PAGE_LIMIT)
         .await?;
-    if page.rows.len() > PUBSUB_PAGE_LIMIT.get() as usize + 1 || page.more && page.rows.is_empty() {
-        return Err(StorageError::internal(
-            "topic catalog page has invalid bounds",
-        ));
-    }
-    let mut previous = after.as_ref().map(TopicArn::as_str);
-    for record in &page.rows {
-        if previous.is_some_and(|prev| record.topic.topic_arn.as_str() <= prev) {
-            return Err(StorageError::internal("topic catalog page is unordered"));
-        }
-        previous = Some(record.topic.topic_arn.as_str());
-    }
+    validate_topic_page(&page, after.as_ref())?;
     let more = page.more || page.rows.len() > PUBSUB_PAGE_LIMIT.get() as usize;
     let topics = page
         .rows
@@ -181,6 +172,57 @@ pub async fn set_topic_attributes_in_attempt<A: PubsubAttempt>(
     if let Some(display_name) = request.attributes.get("DisplayName") {
         record.topic.display_name = Some(display_name.clone());
     }
+    if let Some(raw) = request.attributes.get("MaximumMessageSize") {
+        let maximum = match crate::topic_attributes::parse_maximum_message_size(raw) {
+            Ok(maximum) => maximum,
+            Err(error) => return Ok(Err(error)),
+        };
+        if maximum > crate::constants::SNS_DEFAULT_MAX_MESSAGE_SIZE_BYTES
+            && let Err(error) = check_large_message_membership(attempt, &record, false).await?
+        {
+            return Ok(Err(error));
+        }
+        record.topic.maximum_message_size = Some(maximum);
+    }
+    if let Some(raw) = request.attributes.get("DeliveryPolicy") {
+        record.topic.http_delivery_policy =
+            Some(match crate::TopicHttpDeliveryPolicy::parse(raw) {
+                Ok(policy) => policy,
+                Err(error) => return Ok(Err(error)),
+            });
+    }
+    if request.attributes.contains_key("DeliveryPolicy") {
+        let mut after = None;
+        loop {
+            let page = attempt
+                .read_subscription_page(crate::SubscriptionPageRequest {
+                    topic: Some(record.identity()),
+                    after: after.as_ref(),
+                    limit: PUBSUB_PAGE_LIMIT,
+                })
+                .await?;
+            crate::subscription_operations::validate_page(&page, after.as_ref())?;
+            let more = page.more || page.rows.len() > PUBSUB_PAGE_LIMIT.get() as usize;
+            for row in page.rows.into_iter().take(PUBSUB_PAGE_LIMIT.get() as usize) {
+                let subscription = row.subscription;
+                if subscription.protocol != crate::SubscriptionProtocol::Queue
+                    && let Err(error) = crate::HttpDeliveryPolicy::effective(
+                        record.topic.http_delivery_policy.as_ref(),
+                        subscription.delivery_policy.as_deref(),
+                    )
+                    .and_then(|policy| {
+                        policy.validate_raw_delivery(subscription.raw_message_delivery)
+                    })
+                {
+                    return Ok(Err(error));
+                }
+                after = Some(subscription.subscription_arn);
+            }
+            if !more {
+                break;
+            }
+        }
+    }
     let topic = record.topic.clone();
     let incarnation = record.incarnation;
     attempt.write_topic(record, Some(incarnation)).await?;
@@ -229,4 +271,54 @@ async fn change_tags_in_attempt<A: PubsubAttempt>(
     let incarnation = record.incarnation;
     attempt.write_topic(record, Some(incarnation)).await?;
     Ok(Ok(topic))
+}
+
+/// One bounded page protects large-topic eligibility while the caller holds
+/// the topic catalog record. A new member needs one of the 100 available slots.
+pub(crate) async fn check_large_message_membership<A: PubsubAttempt>(
+    attempt: &mut A,
+    topic: &TopicRecord,
+    adding_subscription: bool,
+) -> StorageResult<PubsubResult<()>> {
+    let page = attempt
+        .read_subscription_page(crate::SubscriptionPageRequest {
+            topic: Some(topic.identity()),
+            after: None,
+            limit: crate::constants::PUBSUB_PAGE_LIMIT,
+        })
+        .await?;
+    crate::subscription_operations::validate_page(&page, None)?;
+    if page.more
+        || page.rows.len() > 100
+        || (adding_subscription && page.rows.len() == 100)
+        || page
+            .rows
+            .iter()
+            .any(|row| row.subscription.protocol != crate::SubscriptionProtocol::Queue)
+    {
+        return Ok(Err(PubsubError::validation_with_detail(
+            crate::PubsubValidationKind::InvalidAttributeValue,
+            "MaximumMessageSize above 262144 requires no more than 100 SQS subscriptions",
+        )));
+    }
+    Ok(Ok(()))
+}
+
+pub(crate) fn validate_topic_page(
+    page: &crate::TopicPage,
+    after: Option<&TopicArn>,
+) -> StorageResult<()> {
+    if page.rows.len() > PUBSUB_PAGE_LIMIT.get() as usize + 1 || page.more && page.rows.is_empty() {
+        return Err(StorageError::internal(
+            "topic catalog page has invalid bounds",
+        ));
+    }
+    let mut previous = after.map(TopicArn::as_str);
+    for record in &page.rows {
+        if previous.is_some_and(|prev| record.topic.topic_arn.as_str() <= prev) {
+            return Err(StorageError::internal("topic catalog page is unordered"));
+        }
+        previous = Some(record.topic.topic_arn.as_str());
+    }
+    Ok(())
 }

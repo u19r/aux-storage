@@ -10,11 +10,10 @@ pub(in crate::gsi) fn insert_build_statement(
     build: &GsiBuild<()>,
     state: GsiStateRecord,
 ) -> SqlStatement {
-    let sql = format!(
-        "INSERT INTO {relation_sys_gsi_builds} (table_id, table_name, index_name, incarnation, \
-         phase, state) VALUES ({})",
-        engine.engine().placeholders(6),
-        relation_sys_gsi_builds = engine.relation_name("sys_gsi_builds"),
+    let sql = crate::sql_template::sql_template!(engine,
+        "INSERT INTO " ["sys_gsi_builds"],
+        " (table_id, table_name, index_name, incarnation, phase, state) VALUES (" {1},
+        ", " {2}, ", " {3}, ", " {4}, ", " {5}, ", " {6}, ")",
     );
     SqlStatement::new(
         sql,

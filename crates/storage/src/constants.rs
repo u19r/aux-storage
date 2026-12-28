@@ -27,9 +27,29 @@ pub(crate) const REGIONAL_WARN_EVERY: u32 = 20;
 /// The lag gauge forgets a pair this many longest retry delays (plus one claim
 /// lease) after its last turn in this process.
 pub(crate) const REGIONAL_LAG_WINDOW_TURNS: u32 = 3;
+/// An idle pair member probes its peer after this long without a peer call,
+/// so a member that missed the peer's Force still ends the pair. Bounds how
+/// long an orphaned member keeps its binding; one small call per idle pair.
+pub(crate) const REGIONAL_IDLE_PROBE: std::time::Duration = std::time::Duration::from_secs(30);
 /// Base expression-attribute name placeholder used when injecting `updated_at`.
 pub(crate) const UPDATED_AT_NAME_PLACEHOLDER_BASE: &str = "#__updated_at";
 
 /// Base expression-attribute value placeholder used when injecting
 /// `updated_at`.
 pub(crate) const UPDATED_AT_VALUE_PLACEHOLDER_BASE: &str = ":__updated_at";
+
+/// Base expression-attribute name placeholder used when injecting the entity
+/// format version.
+pub(crate) const FORMAT_VERSION_NAME_PLACEHOLDER_BASE: &str = "#__fv";
+
+/// Base expression-attribute value placeholder used when injecting the entity
+/// format version.
+pub(crate) const FORMAT_VERSION_VALUE_PLACEHOLDER_BASE: &str = ":__fv";
+
+/// Base expression-attribute name placeholder used when injecting the table
+/// stamp.
+pub(crate) const TABLE_STAMP_NAME_PLACEHOLDER_BASE: &str = "#__tn";
+
+/// Base expression-attribute value placeholder used when injecting the table
+/// stamp.
+pub(crate) const TABLE_STAMP_VALUE_PLACEHOLDER_BASE: &str = ":__tn";

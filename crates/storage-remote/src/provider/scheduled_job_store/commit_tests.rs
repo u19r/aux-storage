@@ -183,6 +183,27 @@ async fn given_a_conditional_request_when_native_dispatch_succeeds_then_only_the
 }
 
 #[tokio::test]
+async fn given_a_conflict_only_cancellation_when_dispatched_then_the_attempt_is_retried() {
+    let server = MockServer::start_async().await;
+    let provider = provider_for(&server).await;
+    server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .header("x-amz-target", "DynamoDB_20120810.TransactWriteItems");
+            then.status(400).json_body(serde_json::json!({
+                "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+                "CancellationReasons": [{"Code": "TransactionConflict"}]
+            }));
+        })
+        .await;
+    let input = absent_transaction();
+    let outcome = run_attempt(provider, &input, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("a known abort");
+    assert!(matches!(outcome, super::commit::AttemptDecision::Retry));
+}
+
+#[tokio::test]
 async fn given_a_definitive_native_condition_failure_when_dispatched_then_the_attempt_returns_conflict()
  {
     let server = MockServer::start_async().await;

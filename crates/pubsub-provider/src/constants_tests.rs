@@ -27,14 +27,6 @@ fn given_pubsub_request_constants_when_read_then_each_has_its_mode_class_durabil
             NativeWork::PointRead,
         ),
         (
-            "TOPIC_ATTRIBUTES_READ",
-            TOPIC_ATTRIBUTES_READ,
-            ReadOnly,
-            DeadlineClass::PointRead,
-            Durable,
-            NativeWork::RangeRead,
-        ),
-        (
             "CATALOG_RANGE_READ",
             CATALOG_RANGE_READ,
             ReadOnly,

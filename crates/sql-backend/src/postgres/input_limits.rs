@@ -9,7 +9,9 @@ pub(super) fn require_statement_input(
     protection: ReadProtection,
 ) -> StorageResult<()> {
     let shape = statement.input_shape()?;
-    let suffix = super::statements::query_protection_suffix(protection).len();
+    let suffix = crate::SqlEngine::Postgres
+        .query_protection_suffix(protection)
+        .len();
     let sql = shape
         .sql_bytes
         .checked_add(suffix)

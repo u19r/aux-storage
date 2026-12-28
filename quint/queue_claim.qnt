@@ -1,7 +1,4 @@
-/// Design-level protocol model of the W2/W12 SQS claim design
-/// (docs/plans/incomplete/fable-w2-sqs-claim-design.md, D1-D11 and section 3).
-/// It checks abstract transitions and the stated transaction assumptions, not
-/// a provider, a driver, or crash durability.
+/// SQS claims on multiple API nodes, subject to the transaction rules below.
 ///
 /// Shape: two queues (1 = source with a redrive policy to 2, 2 = dead-letter
 /// target), three message identities, three concurrent operation slots on two

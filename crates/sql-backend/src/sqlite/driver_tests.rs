@@ -632,7 +632,7 @@ fn stopped_sqlite_write(
             SqliteBackend::initialize(&opened, storage_types::AttemptDeadlines::default())
                 .await
                 .unwrap();
-        crate::fault_injection_tests::initialize_probe_table(&backend).await;
+        crate::test_support::initialize_probe_table(&backend).await;
         backend.with_fault_probe(hold)
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -758,7 +758,7 @@ async fn given_read_only_attempt_when_query_writes_then_it_is_refused_before_it_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn given_another_connection_holds_the_write_lock_when_write_attempt_begins_then_it_ends_at_its_deadline()
+async fn given_another_connection_holds_the_write_lock_when_write_attempt_begins_then_its_busy_wait_is_bounded_by_the_deadline()
  {
     let (first, path) = new_store("sqlite-busy-begin").await;
     drop(first);
@@ -795,11 +795,29 @@ async fn given_another_connection_holds_the_write_lock_when_write_attempt_begins
         .await;
     let elapsed = started.elapsed();
     let error = result.expect_err("the busy BEGIN fails");
-    assert_eq!(
-        deadline_phase(&error),
-        Some(storage_types::AttemptPhase::Begin)
+    // rusqlite truncates the busy timeout to whole milliseconds. BEGIN can
+    // therefore return SQLITE_BUSY just before the deadline; only an expired
+    // deadline changes that native conflict into Deadline(Begin). The exact
+    // mapping on either side is covered by the backend deadline tests.
+    assert!(
+        deadline_phase(&error) == Some(storage_types::AttemptPhase::Begin)
+            || matches!(
+                error.attempt_failure(),
+                Some(storage_types::AttemptFailure::Conflict(
+                    storage_types::ConflictCause::Native(storage_types::NativeCause {
+                        engine: storage_types::NativeEngine::Sqlite,
+                        code: storage_types::NativeCode::Sqlite(rusqlite::ffi::SQLITE_BUSY),
+                        phase: storage_types::NativeCallPhase::Begin,
+                    })
+                ))
+            ),
+        "the held write lock must fail BEGIN: {error:?}"
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(299),
+        "the attempt returned before its busy wait elapsed: {elapsed:?}"
+    );
     assert!(
         elapsed < std::time::Duration::from_secs(2),
         "the attempt waited {elapsed:?}"

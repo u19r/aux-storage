@@ -1,14 +1,11 @@
-use std::{
-    collections::BTreeSet,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::BTreeSet;
 
 use scheduled_bg_jobs::{JobCatalog, Timestamp};
 use storage_common::{DatabaseJobIntervals, StorageJob};
 use storage_provider::{StorageBackend, StorageConfig};
 
 use super::catalog::MaintenanceJobCatalog;
-use crate::provider_bundle::{CallerMaintenance, open_store};
+use crate::provider_bundle::{models_test_support::CallerMaintenance, open_store};
 
 #[cfg(any(
     feature = "sqlite",
@@ -17,6 +14,8 @@ use crate::provider_bundle::{CallerMaintenance, open_store};
     feature = "foundationdb"
 ))]
 fn fixture_scope() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -62,13 +61,7 @@ fn assert_catalog(bundle: CallerMaintenance, backend: &StorageBackend) {
     .0;
     let expected = StorageJob::ALL
         .into_iter()
-        .filter(|job| {
-            *job != StorageJob::PartitionReconciliation
-                || matches!(
-                    backend,
-                    StorageBackend::RocksDB | StorageBackend::FoundationDb
-                )
-        })
+        .filter(|job| *job != StorageJob::TableLifecycle)
         .map(|job| (job.as_str().into(), 1))
         .collect();
     assert_eq!(registered_identities(&catalog), expected, "{backend:?}");
@@ -110,7 +103,6 @@ async fn given_absent_optional_maintenance_repositories_when_catalog_is_assemble
         .unwrap()
         .caller_maintenance();
     let mut repositories = bundle.maintenance.unwrap();
-    repositories.partition_reconciliation_repository = None;
     repositories.queue_message_cleanup_repository = None;
     repositories.pubsub_stale_subscriptions = None;
     let catalog = MaintenanceJobCatalog::try_new(
@@ -127,6 +119,8 @@ async fn given_absent_optional_maintenance_repositories_when_catalog_is_assemble
             matches!(
                 job,
                 StorageJob::GsiBackfill
+                    | StorageJob::UserStreamCleanup
+                    | StorageJob::TableStatistics
                     | StorageJob::TransactReceiptTrim
                     | StorageJob::TtlSweep
                     | StorageJob::StreamTrim
@@ -137,8 +131,11 @@ async fn given_absent_optional_maintenance_repositories_when_catalog_is_assemble
         .collect();
     assert_eq!(registered_identities(&catalog), expected);
     let manifest = catalog.manifest().expect("complete namespace manifest");
-    assert_eq!(manifest.seed_ids().len(), StorageJob::ALL.len());
-    for job in StorageJob::ALL {
+    assert_eq!(manifest.seed_ids().len(), StorageJob::ALL.len() - 1);
+    for job in StorageJob::ALL
+        .into_iter()
+        .filter(|job| *job != StorageJob::TableLifecycle)
+    {
         assert!(manifest.seed_ids().contains(&job.job_id()));
     }
     std::fs::remove_dir_all(directory).unwrap();
@@ -186,4 +183,32 @@ async fn given_native_foundationdb_when_maintenance_catalog_is_assembled_then_kv
         .unwrap()
         .caller_maintenance();
     assert_catalog(bundle, &StorageBackend::FoundationDb);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn given_mandatory_table_catalog_when_built_then_only_lifecycle_is_registered_and_seeded() {
+    let directory = tempfile::tempdir().unwrap();
+    let bundle = open_store(
+        build_config(&StorageBackend::SQLite, directory.path()),
+        &Default::default(),
+        "default",
+    )
+    .await
+    .unwrap()
+    .caller_maintenance();
+    let catalog = MaintenanceJobCatalog::try_new_table_lifecycle(
+        bundle.maintenance.unwrap().operations,
+        DatabaseJobIntervals::default(),
+        Timestamp::ZERO,
+    )
+    .unwrap();
+    assert_eq!(
+        registered_identities(&catalog),
+        BTreeSet::from([(StorageJob::TableLifecycle.as_str().into(), 1)])
+    );
+    assert_eq!(
+        catalog.manifest().unwrap().seed_ids(),
+        &[StorageJob::TableLifecycle.job_id()]
+    );
 }

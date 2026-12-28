@@ -14,10 +14,23 @@ use crate::{
 impl<A: SqlAttempt, L: SqlLayout> DynamoStreamWriteAttempt for SqlCatalogAttempt<'_, A, L> {
     async fn prepare_gsi_writes(
         &mut self,
-        _table: &BoundTableInfo,
-        _writes: GsiProjectionWriteBatch,
+        table: &BoundTableInfo,
+        writes: GsiProjectionWriteBatch,
     ) -> StorageResult<()> {
-        Ok(())
+        let mut operation =
+            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
+        let catalog = operation.as_mut();
+        let result = (|| {
+            let projections = crate::ordered_index::projection_writes(table, writes)?;
+            #[cfg(feature = "test-support")]
+            if catalog.is_index_publication_delayed {
+                catalog.delayed_index_writes.extend(projections);
+                return Ok(());
+            }
+            catalog.ordered_writes.extend(projections);
+            Ok(())
+        })();
+        operation.complete(result)
     }
 
     async fn prepare_logical_stream_write(
@@ -26,16 +39,14 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoStreamWriteAttempt for SqlCatalogAttempt
         entry: StreamEntryInput<'_>,
         routing_key: &[u8],
     ) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = (|| {
-            let history = catalog
-                .dynamo_history
-                .as_mut()
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, sync {
+            let writer = catalog
+                .stream_writer
+                .as_deref_mut()
                 .ok_or_else(|| StorageError::internal("SQL stream history was not prepared"))?;
+            let history = &mut writer.history;
             let scope = history.as_ref().source_scope();
-            match &mut catalog.dynamo_positions {
+            match &mut writer.positions {
                 DynamoStreamPositions::Native(allocation, transaction_offset) => {
                     if catalog.catalog_lock.xid_before_ordering_lock() {
                         return Err(StorageError::internal(
@@ -45,7 +56,8 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoStreamWriteAttempt for SqlCatalogAttempt
                     let lineage = history.as_ref().writer_lineage(routing_key)?;
                     let event = (allocation.reserve()?, *transaction_offset);
                     catalog.dynamo_writes.stage(
-                        || {
+                        (),
+                        |()| {
                             Ok((
                                 stream_write::sql_statements::native_entry(
                                     catalog.engine,
@@ -58,7 +70,7 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoStreamWriteAttempt for SqlCatalogAttempt
                                 SqlDynamoWriteKind::Stream,
                             ))
                         },
-                        || {
+                        |()| {
                             stream_write::sql_statements::counted_native_entry(
                                 catalog.engine,
                                 table,
@@ -85,7 +97,8 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoStreamWriteAttempt for SqlCatalogAttempt
                         ));
                     }
                     catalog.dynamo_writes.stage(
-                        || {
+                        (),
+                        |()| {
                             Ok((
                                 stream_write::sql_statements::entry(
                                     catalog.engine,
@@ -97,7 +110,7 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoStreamWriteAttempt for SqlCatalogAttempt
                                 SqlDynamoWriteKind::Stream,
                             ))
                         },
-                        || {
+                        |()| {
                             stream_write::sql_statements::counted_entry(
                                 catalog.engine,
                                 table,
@@ -109,8 +122,7 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoStreamWriteAttempt for SqlCatalogAttempt
                 }
             }
             Ok(())
-        })();
-        settlement.complete(result)
+        })
     }
 
     async fn finish_dynamo_write(&mut self) -> StorageResult<()> {
@@ -118,10 +130,10 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoStreamWriteAttempt for SqlCatalogAttempt
     }
 
     async fn flush_dynamo_write(&mut self) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = catalog.flush_dynamo_statements().await;
-        settlement.complete(result)
+        infrastructure_provider::with_physical_record_attempt!(
+            self,
+            catalog,
+            await catalog.flush_dynamo_statements()
+        )
     }
 }

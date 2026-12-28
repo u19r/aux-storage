@@ -1,6 +1,6 @@
 //! W3 test 24 at the attempt boundary: the durability class of each pubsub
-//! attempt (design section 6). Publish is `Durable`; the chunk claim, the
-//! chunk commit, the delivery claim and the local delivery are `Relaxed`.
+//! attempt (design section 6). Publish is `Durable`; publication
+//! materialization, the delivery claim and the local delivery are `Relaxed`.
 //! The SQLite and RocksDB drivers skip the barrier wait of a `Relaxed`
 //! attempt (`storage-common` durability tests); this test proves that each
 //! pubsub attempt asks for the class.
@@ -123,15 +123,18 @@ async fn given_sns_path_when_each_attempt_runs_then_only_publish_is_durable() {
         .unwrap();
     let endpoint = "arn:aws:sqs:us-east-1:000000000000:classes";
     port.create_subscription(
-        Subscription::try_new(
-            SubscribeRequest {
-                topic_arn: topic.topic_arn.clone(),
-                protocol: SubscriptionProtocol::Queue,
-                endpoint: endpoint.to_owned(),
-                attributes: HashMap::new(),
-                extra_json: serde_json::Value::Null,
-            },
-            &identity,
+        pubsub_provider::SubscriptionAcceptanceInput::capture(
+            Subscription::try_new(
+                SubscribeRequest {
+                    topic_arn: topic.topic_arn.clone(),
+                    protocol: SubscriptionProtocol::Queue,
+                    endpoint: endpoint.to_owned(),
+                    attributes: HashMap::new(),
+                    extra_json: serde_json::Value::Null,
+                },
+                &identity,
+            )
+            .unwrap(),
         )
         .unwrap(),
     )
@@ -144,6 +147,7 @@ async fn given_sns_path_when_each_attempt_runs_then_only_publish_is_durable() {
 
     port.accept_publish(
         PublishRequest {
+            message_group_id: None,
             topic_arn: topic.topic_arn,
             message: "x".to_owned(),
             subject: None,
@@ -159,11 +163,7 @@ async fn given_sns_path_when_each_attempt_runs_then_only_publish_is_durable() {
         port.materialize_publish_intents(10).await.unwrap().records,
         1
     );
-    assert_eq!(
-        port.take(),
-        [Relaxed, Relaxed],
-        "chunk claim and chunk commit"
-    );
+    assert_eq!(port.take(), [Relaxed], "atomic materialization");
     let now = Clock::now(&port);
     let claimed = port
         .claim_deliveries(DeliveryClaimRequest {
@@ -192,6 +192,8 @@ async fn given_sns_path_when_each_attempt_runs_then_only_publish_is_durable() {
                 fence: claimed.fence,
                 message_id: claimed.payload.message_id,
                 message: RenderedQueueMessage {
+                    message_group_id: None,
+                    publication_bytes: 0,
                     body: "x".to_owned(),
                     attributes: None,
                 },
@@ -280,14 +282,28 @@ async fn given_batch_with_one_invalid_entry_when_published_then_one_durable_atte
     });
     let manager = crate::PubsubManager::builder()
         .provider(port.clone())
+        .queue_wake(queue::QueueManager::new(port.store.clone()).wake_handle())
         .build()
         .unwrap();
     let topic = manager.create_topic("batch").await.unwrap();
+    manager
+        .subscribe(SubscribeRequest {
+            topic_arn: topic.topic_arn.clone(),
+            protocol: SubscriptionProtocol::Queue,
+            endpoint: "arn:aws:sqs:us-east-1:000000000000:batch".to_owned(),
+            attributes: HashMap::new(),
+            extra_json: serde_json::Value::Null,
+        })
+        .await
+        .unwrap();
     port.take();
     let entries = (0..10)
         .map(|index| pubsub_provider::PublishBatchEntry {
+            message_deduplication_id: None,
+            message_group_id: None,
             id: format!("e{index}"),
             request: PublishRequest {
+                message_group_id: None,
                 topic_arn: topic.topic_arn.clone(),
                 message: if index == 4 {
                     String::new()
@@ -326,6 +342,9 @@ async fn given_batch_with_one_invalid_entry_when_published_then_one_durable_atte
         port.next_publish_due().await.unwrap().is_some(),
         "nine intents wait for materialization"
     );
+    let materialized = port.materialize_publish_intents(10).await.unwrap();
+    assert_eq!(materialized.chunks, 9);
+    assert_eq!(materialized.records, 9);
     let missing =
         pubsub_provider::TopicArn::new("arn:aws:sns:us-east-1:000000000000:none").unwrap();
     assert!(matches!(

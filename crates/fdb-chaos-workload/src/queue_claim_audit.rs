@@ -21,8 +21,10 @@ pub(crate) enum ReleaseKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReleaseOutcome {
     Acked,
-    /// Unknown, aborted, or a stale-receipt answer: the effect is not known.
+    /// Unknown commit: the release may have changed the lease.
     Undetermined,
+    /// A known abort or stale-receipt answer changed nothing.
+    Unchanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +43,8 @@ pub(crate) struct ClaimEvidence {
     pub(crate) acked_bodies: BTreeSet<String>,
     pub(crate) unknown_bodies: BTreeSet<String>,
     pub(crate) claims: Vec<ClaimSeen>,
+    /// Send acknowledgements and receive observations must retain one ID.
+    pub(crate) message_ids: Vec<(String, String)>,
     pub(crate) releases: Vec<ReleaseSeen>,
     /// Bodies returned by the final drain.
     pub(crate) drained: BTreeSet<String>,
@@ -58,6 +62,15 @@ pub(crate) fn audit_claims(
     visibility_millis: i64,
     skew_millis: i64,
 ) -> Result<ClaimAuditCounts, String> {
+    let mut message_ids = BTreeMap::new();
+    for (body, id) in &evidence.message_ids {
+        if message_ids
+            .insert(body, id)
+            .is_some_and(|previous| previous != id)
+        {
+            return Err("C7 message ID changed between send and receive or redelivery".to_owned());
+        }
+    }
     let mut by_body: BTreeMap<&str, BTreeMap<u64, &ClaimSeen>> = BTreeMap::new();
     for claim in &evidence.claims {
         if claim.receive_count == 0 {
@@ -81,6 +94,15 @@ pub(crate) fn audit_claims(
     }
     let mut first_release: BTreeMap<(&str, u64), i64> = BTreeMap::new();
     for release in &evidence.releases {
+        if !by_body
+            .get(release.body.as_str())
+            .is_some_and(|claims| claims.contains_key(&release.receive_count))
+        {
+            return Err("C8 release of an unobserved claim".to_owned());
+        }
+        if release.outcome == ReleaseOutcome::Unchanged {
+            continue;
+        }
         let entry = first_release
             .entry((release.body.as_str(), release.receive_count))
             .or_insert(release.called_at);
@@ -115,15 +137,7 @@ pub(crate) fn audit_claims(
         .iter()
         .filter(|release| release.kind == ReleaseKind::Delete)
     {
-        let Some(held) = by_body
-            .get(release.body.as_str())
-            .and_then(|claims| claims.get(&release.receive_count))
-        else {
-            return Err(format!(
-                "delete of an unobserved claim: body={} count={}",
-                release.body, release.receive_count
-            ));
-        };
+        let held = by_body[release.body.as_str()][&release.receive_count];
         let effective = release.outcome == ReleaseOutcome::Acked
             && release.returned_at < held.called_at + visibility_millis + skew_millis;
         if effective {
@@ -147,7 +161,9 @@ pub(crate) fn audit_claims(
         } else {
             counts.undetermined_deletes += 1;
         }
-        settled.insert(release.body.as_str());
+        if release.outcome != ReleaseOutcome::Unchanged {
+            settled.insert(release.body.as_str());
+        }
     }
     for body in &evidence.acked_bodies {
         if !settled.contains(body.as_str()) && !evidence.drained.contains(body) {

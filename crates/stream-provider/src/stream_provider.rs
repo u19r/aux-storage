@@ -5,9 +5,10 @@ use crate::{
 };
 
 /// Validate that a limit is between 1 and 1000 inclusive
-pub fn validate_limit(limit: u32) -> StreamResult<()> {
+pub fn validate_limit(limit: u32) -> StreamResult<std::num::NonZeroU32> {
     STREAM_LIMITS
         .validate(limit)
-        .map_err(|_| StreamError::validation(StreamValidationKind::InvalidLimit))
-        .map(|_| ())
+        .ok()
+        .and_then(std::num::NonZeroU32::new)
+        .ok_or_else(|| StreamError::validation(StreamValidationKind::InvalidLimit))
 }

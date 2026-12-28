@@ -54,6 +54,7 @@ mod dynamo_delete_item;
 mod dynamo_delete_table;
 mod dynamo_describe_table;
 mod dynamo_get_item;
+mod dynamo_index_partitions;
 mod dynamo_list_streams;
 mod dynamo_list_tables;
 mod dynamo_operation_port;
@@ -61,6 +62,7 @@ mod dynamo_operation_port;
 mod dynamo_operation_port_tests;
 mod dynamo_operations;
 mod dynamodb_streams;
+pub mod table_statistics;
 pub(crate) use dynamodb_streams::{
     DescribeDynamoStream, GetDynamoShardIterator, GetDynamoStreamRecords,
 };
@@ -114,8 +116,6 @@ mod point_read;
 mod primary_state;
 mod primary_state_scan;
 mod projection_scan;
-#[cfg(test)]
-mod quint_partition_tests;
 mod range_read;
 mod raw_ordered_job_store;
 #[cfg(any(test, feature = "test-support"))]
@@ -140,6 +140,7 @@ mod transact_idempotency;
 #[cfg(test)]
 mod transact_idempotency_tests;
 mod transact_request_identity;
+pub use transact_request_identity::CallerRequestIdentity;
 mod update_logic;
 
 pub use constants::{
@@ -154,7 +155,10 @@ pub use dynamo_catalog::{
     CachePublication, CatalogAttempt, CatalogStamp, TableMetadataCache,
     prepare_writer_routes_in_attempt, resolve_table_in_attempt,
 };
+#[cfg(not(feature = "test-support"))]
 pub(crate) use dynamo_create_table::create_table_in_attempt;
+#[cfg(feature = "test-support")]
+pub use dynamo_create_table::create_table_in_attempt;
 pub use dynamo_create_table::{CreateTableAttempt, CreateTableLayout};
 pub use dynamo_delete_item::AcceptedDeleteItem;
 pub(crate) use dynamo_delete_item::{BoundDeleteItem, DeleteItemShape};
@@ -163,7 +167,7 @@ pub(crate) use dynamo_delete_table::delete_table_in_attempt;
 pub(crate) use dynamo_describe_table::describe_table_in_attempt;
 pub(crate) use dynamo_get_item::get_item_in_attempt;
 pub use dynamo_get_item::{
-    ItemReadAttempt, PrimaryReadBatch, ReadObservationResult, TableReadCandidate,
+    ItemReadAttempt, MappedQueryGet, PrimaryReadBatch, ReadObservationResult, TableReadCandidate,
     finish_primary_read_default,
 };
 pub(crate) use dynamo_list_streams::list_streams_in_attempt;
@@ -197,7 +201,7 @@ pub use job_terminal_projection::JobTerminalProjection;
 pub use maintenance::StreamRetentionPort;
 pub(crate) use name_reservation::name_is_locked;
 pub use name_reservation::name_locked_until;
-pub use primary_state::{PrimaryStateRow, UpsertImage};
+pub use primary_state::{PreparedImages, PrimaryStateRow, UpsertImage};
 pub use stream_label_clock::StreamLabelClockAttempt;
 pub(crate) use stream_label_clock::issue_stream_enable_stamp;
 mod live_item_metadata;
@@ -237,8 +241,9 @@ pub use crate::{
         BatchGetKeyIdentity, BatchGetPlan, BatchGetTablePlan, BatchGetTableResult, PointReadTable,
     },
     range_read::{
-        BoundRangeReadPage, BoundRangeReadPlan, RangeAdmission, RangeReadBudget, RangeReadItem,
-        RangeReadPage, RangeReadPlan, RangeReadProgress, RangeReadTarget, RangeReadiness,
+        BoundRangeReadPage, BoundRangeReadPlan, RangeAdmission, RangeKeyBounds, RangeReadBudget,
+        RangeReadItem, RangeReadPage, RangeReadPlan, RangeReadProgress, RangeReadTarget,
+        RangeReadiness, RangeSortBounds,
     },
     table_update_transaction::{
         IndexRetirement, TableUpdateChange, TableUpdateRetention, TableUpdateTime,
@@ -262,3 +267,8 @@ mod dynamo_catalog_tests;
 
 #[cfg(test)]
 mod dynamo_update_item_tests;
+
+mod public_stream_history;
+pub use public_stream_history::{DESCRIPTORS as PUBLIC_STREAM_DESCRIPTORS, PublicStreamHistory};
+
+pub mod table_lifecycle;

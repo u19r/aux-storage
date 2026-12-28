@@ -319,3 +319,36 @@ async fn given_native_child_start_beyond_snapshot_when_split_then_store_is_uncha
         catalog
     );
 }
+
+/// Invoked twice across a format upgrade with the preserved earlier executable.
+/// The caller supplies an owned persistent path and optionally saves this
+/// binary.
+#[tokio::test]
+#[ignore = "explicit cross-version native format probe"]
+async fn native_format_restart_probe() {
+    let path = std::env::var("SNS_FORMAT_PROBE_PATH").expect("owned probe path");
+    if let Ok(destination) = std::env::var("SNS_FORMAT_PROBE_BINARY") {
+        std::fs::copy(std::env::current_exe().unwrap(), destination).unwrap();
+    }
+    let backend =
+        RocksDbBackend::initialize(path.into(), storage_types::AttemptDeadlines::default(), 256)
+            .unwrap();
+    let result =
+        KvStore::initialize_format(backend, storage_types::InitialStreamLineages::ONE).await;
+    if std::env::var("SNS_FORMAT_PROBE_REJECT").as_deref() == Ok("1") {
+        assert!(
+            result.is_err(),
+            "the earlier binary accepted the advanced native format"
+        );
+    } else {
+        let store = result.unwrap();
+        use stream_provider::StreamOperations as _;
+        let scope = store.system_stream_scope().await.unwrap();
+        let expected = std::env::var("SNS_FORMAT_PROBE_SCOPE").ok();
+        let actual = format!("{scope:?}");
+        if let Some(expected) = expected {
+            assert_eq!(actual, expected);
+        }
+        println!("native probe scope={actual}");
+    }
+}

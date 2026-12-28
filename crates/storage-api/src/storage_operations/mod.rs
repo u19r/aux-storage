@@ -22,9 +22,7 @@ mod get_stream_records_tests;
 mod run_background_job_tests;
 
 #[cfg(any(test, feature = "internal-test-routes"))]
-pub(crate) use append_table_stream_record::{
-    append_table_stream_record, reconcile_table_stream_record,
-};
+pub(crate) use append_table_stream_record::append_table_stream_record;
 #[cfg(any(test, feature = "internal-test-routes"))]
 pub(crate) use clear_all_tables::clear_all_tables;
 pub use describe_system_stream::describe_system_stream;

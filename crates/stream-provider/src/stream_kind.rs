@@ -28,14 +28,12 @@ pub(crate) async fn resolve_stream_layout<A: StreamAttempt>(
             )),
         };
     }
-    let stream_name = stream;
     attempt
-        .read_stream_record(StreamCatalogLookup::Id(stream_name))
+        .read_stream_record(StreamCatalogLookup::Id(stream))
         .await?
-        .filter(|record| !record.deleted)
-        .map(|record| record.stream.partitioning_mode)
+        .map(|record| record.partitioning_mode)
         .ok_or_else(|| {
-            StreamError::stream_not_found(String::from_utf8_lossy(stream_name.as_ref()))
+            StreamError::stream_not_found(String::from_utf8_lossy(stream.as_ref()))
                 .into_storage_error()
         })
 }
@@ -55,8 +53,7 @@ pub(crate) async fn resolve_stream<A: StreamAttempt>(
         StreamAddress::User(name) => attempt
             .read_stream_record(StreamCatalogLookup::Name(name.as_str()))
             .await?
-            .filter(|record| !record.deleted)
-            .map(|record| (record.stream.internal_id, record.stream.partitioning_mode))
+            .map(|record| (record.internal_id, record.partitioning_mode))
             .ok_or_else(|| StreamError::stream_not_found(name.as_str()).into_storage_error()),
     }
 }

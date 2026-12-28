@@ -7,6 +7,8 @@ mod inputs;
 mod planner;
 mod request;
 mod response;
+#[cfg(test)]
+mod response_tests;
 mod selector;
 #[cfg(test)]
 mod selector_tests;
@@ -23,7 +25,9 @@ pub use graph::{
     read_sequence_operation_contains_literal_escape, read_sequence_string_template,
     read_sequence_string_template_name,
 };
-pub use inputs::{ResolvedInput, ResolvedInputs, bind_operation, resolve_inputs};
+pub use inputs::{
+    PreparedReadSequenceInputs, ResolvedInput, ResolvedInputs, bind_operation, resolve_inputs,
+};
 pub use planner::{ReadSequencePlan, plan_read_sequence, plan_read_sequence_with_capabilities};
 pub use request::*;
 pub use response::*;

@@ -1,6 +1,7 @@
 use std::num::NonZeroU64;
 
 use storage_types::{AttemptPlan, DeadlineClass, SystemStreamScope};
+use stream_provider::SystemStreamHistoryOrdering;
 
 use super::lineage_rows::sealed_row;
 use crate::{
@@ -8,6 +9,45 @@ use crate::{
     constants::SYSTEM_STREAM_LINEAGE_PREFIX as LINEAGE_PREFIX, rocksdb::RocksDbBackend,
     stream_history::*,
 };
+
+#[tokio::test]
+async fn given_history_without_compact_catalog_format_when_opened_then_store_is_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend = RocksDbBackend::initialize(
+        directory.path().to_path_buf(),
+        storage_types::AttemptDeadlines::default(),
+        256,
+    )
+    .unwrap();
+    backend
+        .with_attempt(
+            AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write)
+                .start(backend.attempt_deadlines()),
+            |attempt| {
+                Box::pin(async move {
+                    initialize_system_stream(attempt, storage_types::InitialStreamLineages::ONE)
+                        .await?;
+                    attempt.stage(vec![KvMutation::Put {
+                key: crate::constants::SYSTEM_STREAM_SCHEMA_KEY.to_vec(),
+                value: storage_types::storage_serde::to_bytes(&serde_json::json!({
+                    "version": storage_types::SYSTEM_STREAM_SCOPE_VERSION, "record_format": 1,
+                }))?,
+            }])
+                })
+            },
+        )
+        .await
+        .unwrap();
+    let error =
+        crate::KvStore::initialize_format(backend, storage_types::InitialStreamLineages::ONE)
+            .await
+            .err()
+            .expect("old history format must be rejected");
+    assert!(matches!(
+        error.as_ref(),
+        storage_types::StorageEnum::HistoryUnavailable
+    ));
+}
 
 #[tokio::test]
 async fn given_multiple_native_positions_when_flushed_then_next_snapshot_covers_every_offset() {
@@ -84,9 +124,69 @@ fn given_sparse_lineage_when_snapshot_or_end_is_invalid_then_history_is_rejected
     let mut row = sealed_row();
     row.sealed_after_offset = Some(43);
     let key = segmented_key(LINEAGE_PREFIX, &row.lineage_id).unwrap();
-    assert!(decode_sparse_history(scope.clone(), vec![(key.clone(), row)], 41).is_err());
+    assert!(
+        decode_history(
+            scope.clone(),
+            vec![(key.clone(), row)],
+            41,
+            SystemStreamHistoryOrdering::SparseNumeric
+        )
+        .is_err()
+    );
     let mut row = sealed_row();
     row.sealed = false;
     row.initial_sequence = NonZeroU64::new(43).unwrap();
-    assert!(decode_sparse_history(scope, vec![(key, row)], 41).is_err());
+    assert!(
+        decode_history(
+            scope,
+            vec![(key, row)],
+            41,
+            SystemStreamHistoryOrdering::SparseNumeric
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn given_remains_of_another_history_when_the_scope_is_absent_then_bootstrap_is_refused() {
+    for remains in [
+        crate::constants::SYSTEM_STREAM_SCHEMA_KEY.to_vec(),
+        [LINEAGE_PREFIX, b"orphan"].concat(),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let backend = RocksDbBackend::initialize(
+            directory.path().to_path_buf(),
+            storage_types::AttemptDeadlines::default(),
+            256,
+        )
+        .unwrap();
+        let start = || {
+            AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write)
+                .start(backend.attempt_deadlines())
+        };
+        backend
+            .with_attempt(start(), |attempt| {
+                Box::pin(async move {
+                    attempt.stage(vec![KvMutation::Put {
+                        key: remains,
+                        value: vec![1],
+                    }])
+                })
+            })
+            .await
+            .unwrap();
+        let error = backend
+            .with_attempt(start(), |attempt| {
+                Box::pin(initialize_system_stream(
+                    attempt,
+                    storage_types::InitialStreamLineages::ONE,
+                ))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.as_ref(),
+            storage_types::StorageEnum::HistoryUnavailable
+        ));
+    }
 }

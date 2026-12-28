@@ -240,3 +240,99 @@ fn given_fixed_templates_when_sqlite_prepares_and_binds_then_preserve_parameter_
         .unwrap();
     assert_eq!(values, (22, 11, 22));
 }
+
+#[test]
+fn given_catalog_listings_when_rendered_then_predicates_and_bind_slots_keep_their_order() {
+    use std::num::NonZeroU32;
+
+    futures::executor::block_on(async {
+        let limit = NonZeroU32::new(7).unwrap();
+        let topic = pubsub_provider::TopicArn::new("arn:aws:sns:us-east-1:123:topic").unwrap();
+        let subscription =
+            pubsub_provider::SubscriptionArn::new("arn:aws:sns:us-east-1:123:topic:subscription")
+                .unwrap();
+        let incarnation = pubsub_provider::TopicIncarnation::try_from(&[9; 16][..]).unwrap();
+        for (engine, marker) in [
+            (SqlEngine::Sqlite, "?"),
+            (SqlEngine::Turso, "?"),
+            (SqlEngine::Postgres, "$"),
+        ] {
+            let mut attempt = CaptureAttempt::default();
+            crate::queue_catalog::read_queue_page(
+                &mut attempt,
+                engine,
+                &queue_provider::QueueCatalogRequest {
+                    prefix: Some("pre".to_owned()),
+                    exclusive_start: Some("prev".to_owned()),
+                    limit,
+                },
+            )
+            .await
+            .unwrap();
+            crate::pubsub_topic::read_topic_page(&mut attempt, engine, None, limit)
+                .await
+                .unwrap();
+            crate::pubsub_topic::read_topic_page(&mut attempt, engine, Some(&topic), limit)
+                .await
+                .unwrap();
+            crate::pubsub_subscription::read_subscription_page(
+                &mut attempt,
+                engine,
+                pubsub_provider::SubscriptionPageRequest {
+                    topic: Some((&topic, incarnation)),
+                    after: Some(&subscription),
+                    limit,
+                },
+            )
+            .await
+            .unwrap();
+
+            let [queue, first_topic, next_topic, subscription_page] =
+                <[_; 4]>::try_from(attempt.statements).ok().unwrap();
+            let (sql, binds) = queue.into_parts();
+            assert_eq!(
+                sql,
+                format!(
+                    "SELECT queue_name, incarnation, row_blob FROM sys_queue_catalog WHERE \
+                     queue_name >= {marker}1 AND queue_name < {marker}2 AND queue_name > \
+                     {marker}3 ORDER BY queue_name ASC LIMIT {marker}4"
+                ),
+            );
+            assert!(matches!(
+                binds.as_slice(),
+                [SqlValue::Text(start), SqlValue::Text(end), SqlValue::Text(after), SqlValue::Integer(8)]
+                    if start == "pre" && end == "prf" && after == "prev"
+            ));
+
+            let select = "SELECT topic_arn, incarnation, row_blob FROM sys_pubsub_topics";
+            let (sql, binds) = first_topic.into_parts();
+            assert_eq!(sql, format!("{select} ORDER BY topic_arn LIMIT {marker}1"));
+            assert!(matches!(binds.as_slice(), [SqlValue::Integer(8)]));
+            let (sql, binds) = next_topic.into_parts();
+            assert_eq!(
+                sql,
+                format!("{select} WHERE topic_arn > {marker}1 ORDER BY topic_arn LIMIT {marker}2"),
+            );
+            assert!(matches!(
+                binds.as_slice(),
+                [SqlValue::Text(after), SqlValue::Integer(8)] if after == topic.as_str()
+            ));
+
+            let (sql, binds) = subscription_page.into_parts();
+            assert_eq!(
+                sql,
+                format!(
+                    "SELECT subscription_arn, topic_arn, topic_incarnation, protocol, endpoint, \
+                     token, row_blob FROM sys_pubsub_subscriptions WHERE topic_incarnation = \
+                     {marker}1 AND subscription_arn > {marker}2 ORDER BY subscription_arn LIMIT \
+                     {marker}3"
+                ),
+            );
+            assert!(matches!(
+                binds.as_slice(),
+                [SqlValue::Blob(topic_id), SqlValue::Text(after), SqlValue::Integer(8)]
+                    if topic_id.as_slice() == incarnation.as_bytes() && after == subscription.as_str()
+            ));
+        }
+    });
+}

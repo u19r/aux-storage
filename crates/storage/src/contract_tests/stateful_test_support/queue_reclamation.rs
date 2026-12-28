@@ -133,12 +133,10 @@ impl StatefulTestBackend {
 fn queue_message(queue_url: &str, message_id: MessageId, body: &str) -> QueueMessage {
     let now = TimestampMillis::now();
     QueueMessage {
-        receive_count: 0,
         message_id,
         queue_url: queue_url.to_owned(),
         body: body.to_owned(),
         message_attributes: None,
-        receipt_handle: None,
         created_at: now,
         visibility_timestamp: Some(now),
         ..Default::default()

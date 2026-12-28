@@ -80,26 +80,18 @@ impl TryFrom<BatchWriteItemEncodeRequest> for BatchWriteItemRequest {
     type Error = crate::StorageError;
 
     fn try_from(value: BatchWriteItemEncodeRequest) -> Result<Self, Self::Error> {
-        let mut request_items = VecMap::with_capacity(value.request_items.len());
-        for (table_name, write_requests) in value.request_items {
-            let mut converted = Vec::with_capacity(write_requests.len());
-            for write_request in write_requests {
-                let put_request = match write_request.put_request {
-                    Some(put_request) => {
-                        let (item, indexers) = put_request.item.into_write_parts();
-                        Some(PutRequest { item, indexers })
-                    }
-                    None => None,
-                };
-
-                converted.push(WriteRequest {
-                    put_request,
-                    delete_request: write_request.delete_request,
-                });
-            }
-            request_items.insert(table_name, converted);
-        }
-
+        let request_items = value.request_items.map_values(|writes| {
+            writes
+                .into_iter()
+                .map(|write| WriteRequest {
+                    put_request: write.put_request.map(|put| {
+                        let (item, indexers) = put.item.into_write_parts();
+                        PutRequest { item, indexers }
+                    }),
+                    delete_request: write.delete_request,
+                })
+                .collect()
+        });
         Ok(BatchWriteItemRequest {
             request_items,
             return_consumed_capacity: value.return_consumed_capacity,
@@ -112,25 +104,17 @@ impl TryFrom<BatchWriteItemRequest> for BatchWriteItemEncodeRequest {
     type Error = crate::StorageError;
 
     fn try_from(value: BatchWriteItemRequest) -> Result<Self, Self::Error> {
-        let mut request_items = VecMap::with_capacity(value.request_items.len());
-        for (table_name, write_requests) in value.request_items {
-            let mut converted = Vec::with_capacity(write_requests.len());
-            for write_request in write_requests {
-                let put_request = match write_request.put_request {
-                    Some(put_request) => Some(EncodePutRequest {
-                        item: WireEntity::from_write_parts(put_request.item, put_request.indexers),
+        let request_items = value.request_items.map_values(|writes| {
+            writes
+                .into_iter()
+                .map(|write| EncodeWriteRequest {
+                    put_request: write.put_request.map(|put| EncodePutRequest {
+                        item: WireEntity::from_write_parts(put.item, put.indexers),
                     }),
-                    None => None,
-                };
-
-                converted.push(EncodeWriteRequest {
-                    put_request,
-                    delete_request: write_request.delete_request,
-                });
-            }
-            request_items.insert(table_name, converted);
-        }
-
+                    delete_request: write.delete_request,
+                })
+                .collect()
+        });
         Ok(BatchWriteItemEncodeRequest {
             request_items,
             return_consumed_capacity: value.return_consumed_capacity,
@@ -179,33 +163,30 @@ impl TryFrom<TransactWriteItemsEncodeRequest> for TransactWriteItemsRequest {
     type Error = crate::StorageError;
 
     fn try_from(value: TransactWriteItemsEncodeRequest) -> Result<Self, Self::Error> {
-        let mut transact_items = Vec::with_capacity(value.transact_items.len());
-        for item in value.transact_items {
-            let put = match item.put {
-                Some(put_request) => {
-                    let (item, indexers) = put_request.item.into_write_parts();
-                    Some(TransactPutRequest {
-                        table_name: put_request.table_name,
+        // Consuming the vector lets Vec reuse its allocation for these equally
+        // sized members. Leave malformed combinations for request validation.
+        let transact_items = value
+            .transact_items
+            .into_iter()
+            .map(|item| TransactWriteItem {
+                put: item.put.map(|put| {
+                    let (item, indexers) = put.item.into_write_parts();
+                    TransactPutRequest {
+                        table_name: put.table_name,
                         item,
                         indexers,
-                        condition_expression: put_request.condition_expression,
-                        expression_attribute_names: put_request.expression_attribute_names,
-                        expression_attribute_values: put_request.expression_attribute_values,
-                        return_values_on_condition_check_failure: put_request
+                        condition_expression: put.condition_expression,
+                        expression_attribute_names: put.expression_attribute_names,
+                        expression_attribute_values: put.expression_attribute_values,
+                        return_values_on_condition_check_failure: put
                             .return_values_on_condition_check_failure,
-                    })
-                }
-                None => None,
-            };
-
-            transact_items.push(TransactWriteItem {
-                put,
+                    }
+                }),
                 update: item.update,
                 delete: item.delete,
                 condition_check: item.condition_check,
-            });
-        }
-
+            })
+            .collect();
         Ok(TransactWriteItemsRequest {
             transact_items,
             client_request_token: value.client_request_token,

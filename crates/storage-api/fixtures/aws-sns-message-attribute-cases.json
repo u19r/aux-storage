@@ -1,0 +1,32 @@
+{
+  "rejected": [
+    {"attribute": {"name": "broken", "data_type": "Number", "value": ["StringValue", "not-a-number"]}, "error": "Could not cast message attribute 'broken' value to number."},
+    {"attribute": {"name": "payload", "data_type": "Binary", "value": ["StringValue", "aGVsbG8="]}, "error": "The message attribute 'payload' with type 'Binary' must use field 'Binary'."},
+    {"attribute": {"name": "label", "data_type": "String", "value": ["BinaryValue", "Ymx1ZQ=="]}, "error": "The message attribute 'label' with type 'String' must use field 'String'."},
+    {"attribute": {"name": "label", "data_type": "String", "value": null}, "error": "The message attribute 'label' must contain non-empty message attribute value for message attribute type 'String'."},
+    {"attribute": {"name": "count", "data_type": "Number", "value": null}, "error": "The message attribute 'count' must contain non-empty message attribute value for message attribute type 'Number'."},
+    {"attribute": {"name": "marker", "data_type": "String", "value": ["StringValue", ""]}, "error": "The message attribute 'marker' must contain non-empty message attribute value for message attribute type 'String'."},
+    {"attribute": {"name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "data_type": "String", "value": ["StringValue", "v"]}, "error": "Length of message attribute name must be less than 256 bytes."},
+    {"attribute": {"name": ".lead", "data_type": "String", "value": ["StringValue", "v"]}, "error": "Invalid message attribute name starting with character '.' was found."},
+    {"attribute": {"name": "trail.", "data_type": "String", "value": ["StringValue", "v"]}, "error": "Invalid message attribute name ending with character '.' was found."},
+    {"attribute": {"name": "a..b", "data_type": "String", "value": ["StringValue", "v"]}, "error": "Message attribute name can not have successive '.' character."},
+    {"attribute": {"name": "category", "data_type": "Strin", "value": ["StringValue", "promo"]}, "error": "The message attribute 'category' has an invalid message attribute type, the set of supported type prefixes is Binary, Number, and String."},
+    {"attribute": {"name": "AWS.tenant", "data_type": "String", "value": ["StringValue", "blue"]}, "error": "Message attribute names starting with 'AWS.' or 'Amazon.' are reserved for use by Amazon."},
+    {"attribute": {"name": "a b", "data_type": "String", "value": ["StringValue", "v"]}, "error": "Invalid non-alphanumeric character '#x20' was found in the message attribute name. Can only include alphanumeric characters, hyphens, underscores, or dots."},
+    {"attribute": {"name": "a\tb", "data_type": "String", "value": ["StringValue", "v"]}, "error": "Invalid non-alphanumeric character '#x9' was found in the message attribute name. Can only include alphanumeric characters, hyphens, underscores, or dots."},
+    {"attribute": {"name": "a#b", "data_type": "String", "value": ["StringValue", "v"]}, "error": "Invalid non-alphanumeric character '#x23' was found in the message attribute name. Can only include alphanumeric characters, hyphens, underscores, or dots."},
+    {"attribute": {"name": "a/b", "data_type": "String", "value": ["StringValue", "v"]}, "error": "Invalid non-alphanumeric character '#x2F' was found in the message attribute name. Can only include alphanumeric characters, hyphens, underscores, or dots."},
+    {"attribute": {"name": "a:b", "data_type": "String", "value": ["StringValue", "v"]}, "error": "Invalid non-alphanumeric character '#x3A' was found in the message attribute name. Can only include alphanumeric characters, hyphens, underscores, or dots."},
+    {"attribute": {"name": "a~b", "data_type": "String", "value": ["StringValue", "v"]}, "error": "Invalid non-alphanumeric character '#x7E' was found in the message attribute name. Can only include alphanumeric characters, hyphens, underscores, or dots."}
+  ],
+  "accepted": [
+    {"name": "payload", "data_type": "Binary", "value": ["BinaryValue", "AP9oZWxsbw=="]},
+    {"name": "label", "data_type": "String", "value": ["StringValue", "blue"]},
+    {"name": "count", "data_type": "Number", "value": ["StringValue", "3"]},
+    {"name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "data_type": "String", "value": ["StringValue", "long"]},
+    {"name": "a.b.c", "data_type": "String", "value": ["StringValue", "dotted"]},
+    {"name": "A-b_c.d9", "data_type": "String", "value": ["StringValue", "punct"]},
+    {"name": "category", "data_type": "String.custom", "value": ["StringValue", "promo"]},
+    {"name": "app.tenant", "data_type": "String", "value": ["StringValue", "blue"]}
+  ]
+}

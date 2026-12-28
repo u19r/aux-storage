@@ -145,7 +145,7 @@ async fn assert_transact_get_case(store: &TestStore, case: &Value) {
             .expect("read seeded item after TransactGetItems");
         let mut expected_item: AttributeMap =
             serde_json::from_value(item.clone()).expect("parse seeded item");
-        expected_item.normalize_numbers_for_write();
+        expected_item.normalize_for_write();
         assert_eq!(
             serde_json::to_value(read).expect("serialize seeded item")["Item"],
             serde_json::to_value(expected_item).expect("serialize expected item"),

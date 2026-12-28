@@ -124,22 +124,33 @@ async fn given_configured_identity_when_topics_and_endpoints_are_used_then_they_
 #[tokio::test]
 async fn given_create_and_tag_requests_when_executed_then_one_attribute_rule_applies() {
     let manager = manager(MessagingIdentity::default()).await;
-    for attribute in ["Policy", "DeliveryPolicy", "KmsMasterKeyId", "Bogus"] {
+    for attribute in ["Policy", "KmsMasterKeyId", "Bogus"] {
         let query = format!(
             "Action=CreateTopic&Name=rule&Attributes.entry.1.key={attribute}&Attributes.entry.1.\
              value=x"
         );
         assert_eq!(
             reason(call(&manager, &query).await),
-            "Invalid parameter: AttributeName",
+            format!("Invalid parameter: Attributes Reason: Unknown attribute {attribute}"),
             "{attribute}"
         );
     }
+    assert_eq!(
+        reason(
+            call(
+                &manager,
+                "Action=CreateTopic&Name=rule&Attributes.entry.1.key=DeliveryPolicy&Attributes.\
+                 entry.1.value=x"
+            )
+            .await
+        ),
+        "Invalid parameter: Attributes Reason: DeliveryPolicy: failed to parse JSON"
+    );
     let fifo = "Action=CreateTopic&Name=rule&Attributes.entry.1.key=FifoTopic&Attributes.entry.1.\
                 value=true";
     assert_eq!(
         reason(call(&manager, fifo).await),
-        "Invalid parameter: AttributeName"
+        "Invalid parameter: Attributes Reason: Unknown attribute FifoTopic"
     );
     let created = call(
         &manager,

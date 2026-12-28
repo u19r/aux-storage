@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use axum::{
     body::Bytes,
-    extract::{RawQuery, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{RawQuery, State, rejection::BytesRejection},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use http_error::HttpApiError;
@@ -13,13 +13,30 @@ use uuid::Uuid;
 
 use crate::types::AppState;
 
-#[utoipa::path(
+#[cfg_attr(feature = "openapi", utoipa::path(
     post,
     path = "/pubsub",
     request_body(content = String, content_type = "application/x-www-form-urlencoded"),
     responses((status = 200, description = "SNS-compatible response"))
-)]
-pub async fn pubsub_endpoint(State(app_state): State<Arc<AppState>>, body: Bytes) -> Response {
+))]
+pub async fn pubsub_endpoint(
+    State(app_state): State<Arc<AppState>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            let error = HttpApiError::aws_query_error(
+                "InvalidParameter",
+                "The request body is too large.",
+                rejection.status().as_u16(),
+            );
+            return render_xml_response(
+                rejection.status(),
+                render_query_api_error(&error, &Uuid::now_v7().to_string()),
+            );
+        }
+    };
     run_query_request(&app_state, &body).await
 }
 
@@ -38,11 +55,10 @@ async fn run_query_request(app_state: &AppState, body: &[u8]) -> Response {
     let Some(manager) = app_state.pubsub_manager.as_ref() else {
         let error =
             HttpApiError::aws_query_error("InvalidAction", "pubsub route is not enabled", 404);
-        return (
+        return render_xml_response(
             StatusCode::NOT_FOUND,
             render_query_api_error(&error, &request_id),
-        )
-            .into_response();
+        );
     };
     let action = match decode_query_request(body) {
         Ok(action) => action,
@@ -66,22 +82,21 @@ async fn run_query_request(app_state: &AppState, body: &[u8]) -> Response {
     };
     match result {
         Ok(success) => {
-            (StatusCode::OK, render_query_success(&success, &request_id)).into_response()
+            render_xml_response(StatusCode::OK, render_query_success(&success, &request_id))
         }
         Err(error) => pubsub_error_response(&error, &request_id),
     }
 }
 
-fn add_error_headers(headers: &mut HeaderMap, error: &HttpApiError) {
-    for (name, value) in &error.response_headers {
-        let Ok(name) = name.parse::<header::HeaderName>() else {
-            continue;
-        };
-        let Ok(value) = HeaderValue::from_str(value) else {
-            continue;
-        };
-        headers.insert(name, value);
-    }
+/// Both successful and failed AWS Query replies carry XML, not Axum's default
+/// text media type.
+fn render_xml_response(status: StatusCode, body: String) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        body,
+    )
+        .into_response()
 }
 
 fn pubsub_error_response(error: &pubsub::PubsubError, request_id: &str) -> Response {
@@ -91,7 +106,14 @@ fn pubsub_error_response(error: &pubsub::PubsubError, request_id: &str) -> Respo
     let error = HttpApiError::from(error);
     let status =
         StatusCode::from_u16(error.status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut response = (status, render_query_api_error(&error, request_id)).into_response();
-    add_error_headers(response.headers_mut(), &error);
+    let mut response = render_xml_response(status, render_query_api_error(&error, request_id));
+    for (name, value) in &error.response_headers {
+        if let (Ok(name), Ok(value)) = (
+            name.parse::<header::HeaderName>(),
+            HeaderValue::from_str(value),
+        ) {
+            response.headers_mut().insert(name, value);
+        }
+    }
     response
 }

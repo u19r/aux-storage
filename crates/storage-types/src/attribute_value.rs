@@ -6,7 +6,6 @@ use serde::{
 };
 use serde_json::Value as JsonValue;
 use thiserror::Error;
-use utoipa::ToSchema;
 
 use crate::{
     constants::{
@@ -16,9 +15,10 @@ use crate::{
     dynamodb_binary::SENTINEL_KEY,
 };
 
-#[derive(Clone, ToSchema, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-#[schema(no_recursion)]
+#[cfg_attr(feature = "openapi", schema(no_recursion))]
 pub enum AttributeValue {
     S(String),
     N(String),
@@ -29,7 +29,7 @@ pub enum AttributeValue {
     BOOL(bool),
     NULL(bool),
     L(Vec<AttributeValue>),
-    #[schema(value_type = HashMap<String, AttributeValue>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, AttributeValue>))]
     M(crate::AttributeMap),
 }
 

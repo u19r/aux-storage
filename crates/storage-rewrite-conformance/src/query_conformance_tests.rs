@@ -116,7 +116,7 @@ async fn run_case(store: &TestStore, case: &Value) {
             .unwrap();
         let read = serde_json::to_value(read).unwrap();
         let mut expected_item: AttributeMap = serde_json::from_value(item.clone()).unwrap();
-        expected_item.normalize_numbers_for_write();
+        expected_item.normalize_for_write();
         assert_eq!(
             read["Item"],
             serde_json::to_value(expected_item).unwrap(),
@@ -1005,4 +1005,319 @@ query_case!(
 query_case!(
     given_string_sort_key_orders_by_utf8_bytes_bounded_to_replacement_when_query_runs_then_aws_response_is_exact,
     "local/aws-behav/check_string_sort_key_orders_by_utf8_bytes.bounded_to_replacement.json"
+);
+
+macro_rules! query_filter_family {
+    ($name:ident, $source:literal, $count:literal) => {
+        #[tokio::test]
+        async fn $name() {
+            let store = TestStore::new().await;
+            let result = AssertUnwindSafe(async {
+                for n in 1..=$count {
+                    let source = format!("aws-query-filters/{}.{n}.json", $source);
+                    run_case(&store, &fixture(&source)).await;
+                }
+            })
+            .catch_unwind()
+            .await;
+            store.finish().await;
+            if let Err(panic) = result {
+                resume_unwind(panic);
+            }
+        }
+    };
+}
+query_filter_family!(
+    query_filter_source_query_filter_and_binds_tighter_than_or,
+    "check_query_filter_and_binds_tighter_than_or",
+    3
+);
+query_filter_family!(
+    query_filter_source_query_filter_between_chains_with_and,
+    "check_query_filter_between_chains_with_and",
+    3
+);
+query_filter_family!(
+    query_filter_source_query_filter_not_begins_with_or_precedence,
+    "check_query_filter_not_begins_with_or_precedence",
+    3
+);
+query_filter_family!(
+    query_filter_source_query_filter_not_over_missing_attribute_equality,
+    "check_query_filter_not_over_missing_attribute_equality",
+    2
+);
+query_filter_family!(
+    query_filter_source_query_filter_attribute_exists_and_contains_compound,
+    "check_query_filter_attribute_exists_and_contains_compound",
+    2
+);
+query_filter_family!(
+    query_filter_source_query_filter_begins_with_binary_attribute,
+    "check_query_filter_begins_with_binary_attribute",
+    4
+);
+query_filter_family!(
+    query_filter_source_query_filter_begins_with_non_string_binary_operand_rejected,
+    "check_query_filter_begins_with_non_string_binary_operand_rejected",
+    4
+);
+query_filter_family!(
+    query_filter_source_query_filter_contains_on_list_by_element_type,
+    "check_query_filter_contains_on_list_by_element_type",
+    2
+);
+query_filter_family!(
+    query_filter_source_query_filter_contains_ns_member_type_strict,
+    "check_query_filter_contains_ns_member_type_strict",
+    3
+);
+query_filter_family!(
+    query_filter_source_query_filter_contains_empty_string_set_member_matches_the_holder,
+    "check_query_filter_contains_empty_string_set_member_matches_the_holder",
+    1
+);
+query_filter_family!(
+    query_filter_source_query_filter_expression_null_type_equality,
+    "check_query_filter_expression_null_type_equality",
+    3
+);
+query_filter_family!(
+    query_filter_source_query_filter_expression_number_comparators_and_in,
+    "check_query_filter_expression_number_comparators_and_in",
+    4
+);
+query_filter_family!(
+    query_filter_source_query_filter_expression_ordering_comparison_non_orderable_operand_rejected,
+    "check_query_filter_expression_ordering_comparison_non_orderable_operand_rejected",
+    6
+);
+query_filter_family!(
+    query_filter_source_query_filter_dangling_logical_operator_rejected,
+    "check_query_filter_dangling_logical_operator_rejected",
+    3
+);
+query_filter_family!(
+    query_filter_source_query_filter_expression_in_operator_empty_list_rejected,
+    "check_query_filter_expression_in_operator_empty_list_rejected",
+    2
+);
+query_filter_family!(
+    query_filter_source_ddb_query_filter_size_counts_bytes_elements_or_keys_by_attribute_type,
+    "check_ddb_query_filter_size_counts_bytes_elements_or_keys_by_attribute_type",
+    8
+);
+query_filter_family!(query_filter_source_ddb_query_filter_size_counts_binary_set_number_set_elements_and_nested_map_keys, "check_ddb_query_filter_size_counts_binary_set_number_set_elements_and_nested_map_keys", 7);
+
+#[tokio::test]
+async fn given_gsi_queries_when_filtering_primary_and_index_keys_then_only_the_index_key_filters_are_refused()
+ {
+    use super::aws_behavioral_item_a_tests::{assert_ok, assert_validation, call, put};
+    let store = TestStore::new().await;
+    let table = unique_table_name();
+    store
+        .create_conformance_table("basic_with_gsi", table.clone())
+        .await;
+    let table = table.as_ref();
+    let row = |pk: &str, sk: &str, note: &str, gsk: &str| json!({"pk":{"S":pk},"sk":{"S":sk},"note":{"S":note},"gsi_pk":{"S":"g"},"gsi_sk":{"S":gsk}});
+    let rows = [
+        row("p1", "skip", "alpha", "01"),
+        row("p2", "keep", "beta", "02"),
+        row("p3", "pass", "gamma", "03"),
+    ];
+    for item in &rows[..2] {
+        assert_ok(put(&store, table, item.clone()).await);
+    }
+    let base = json!({"TableName":table,"IndexName":"gsi1","KeyConditionExpression":"gsi_pk = :g","ExpressionAttributeValues":{":g":{"S":"g"}}});
+    let visible = assert_ok(call(&store, "Query", base.clone()).await);
+    assert_eq!(visible["Items"], json!(&rows[..2]));
+    for (expression, value, expected) in [
+        ("sk = :v", "keep", &rows[1]),
+        ("#f = :v", "alpha", &rows[0]),
+    ] {
+        let mut request = base.clone();
+        request["FilterExpression"] = json!(expression);
+        request["ExpressionAttributeValues"][":v"] = json!({"S":value});
+        if expression.starts_with('#') {
+            request["ExpressionAttributeNames"] = json!({"#f":"note"});
+        }
+        let result = assert_ok(call(&store, "Query", request).await);
+        assert_eq!(result["Items"], json!([expected]));
+        assert_eq!(result["Count"], 1);
+        assert_eq!(result["ScannedCount"], 2);
+    }
+    for field in ["gsi_pk", "gsi_sk"] {
+        for aliased in [false, true] {
+            let mut req = base.clone();
+            req["FilterExpression"] = json!(format!("{} = :v", if aliased { "#f" } else { field }));
+            if aliased {
+                req["ExpressionAttributeNames"] = json!({"#f":field});
+            }
+            req["ExpressionAttributeValues"][":v"] = rows[0][field].clone();
+            assert_validation(
+                &call(&store, "Query", req).await,
+                &format!(
+                    "Filter Expression can only contain non-primary key attributes: Primary key \
+                     attribute: {field}"
+                ),
+            );
+        }
+    }
+    let all = assert_ok(
+        call(
+            &store,
+            "Scan",
+            json!({"TableName":table,"ConsistentRead":true}),
+        )
+        .await,
+    );
+    let actual = all["Items"].as_array().unwrap();
+    assert_eq!(actual.len(), 2);
+    assert!(rows[..2].iter().all(|row| actual.contains(row)));
+    assert_ok(put(&store, table, rows[2].clone()).await);
+    let visible = assert_ok(call(&store, "Query", base.clone()).await);
+    assert_eq!(visible["Items"], json!(rows));
+    assert_eq!(visible["Count"], 3);
+    for (expression, key, index) in [("sk = :v", "keep", 1), ("pk = :v", "p3", 2)] {
+        let mut request = base.clone();
+        request["FilterExpression"] = json!(expression);
+        request["ExpressionAttributeValues"][":v"] = json!({"S":key});
+        let result = assert_ok(call(&store, "Query", request).await);
+        assert_eq!(result["Items"], json!([rows[index]]));
+        assert_eq!(result["Count"], 1);
+        assert_eq!(result["ScannedCount"], 3);
+    }
+    store.finish().await;
+}
+
+// Additional AWS range request cases.
+query_case!(
+    source_query_begins_with,
+    "aws-range/check_query_begins_with.json"
+);
+query_case!(
+    source_query_key_condition,
+    "aws-range/check_query_key_condition.json"
+);
+query_case!(
+    source_query_scan_index_forward_false,
+    "aws-range/check_query_scan_index_forward_false.json"
+);
+query_case!(
+    source_query_negative_limit_rejected_invalid,
+    "aws-range/check_query_negative_limit_rejected.invalid.json"
+);
+query_case!(
+    source_query_negative_limit_rejected_control,
+    "aws-range/check_query_negative_limit_rejected.control.json"
+);
+query_case!(
+    source_query_key_condition_empty_string_key_value_rejected_pk,
+    "aws-range/check_query_key_condition_empty_string_key_value_rejected.pk.json"
+);
+query_case!(
+    source_query_key_condition_empty_string_key_value_rejected_sk,
+    "aws-range/check_query_key_condition_empty_string_key_value_rejected.sk.json"
+);
+query_case!(
+    source_query_key_condition_empty_string_key_value_rejected_control,
+    "aws-range/check_query_key_condition_empty_string_key_value_rejected.control.json"
+);
+query_case!(
+    source_query_attribute_type_filter_selects_collection_and_null_types_ns,
+    "aws-range/check_query_attribute_type_filter_selects_collection_and_null_types.ns.json"
+);
+query_case!(
+    source_query_attribute_type_filter_selects_collection_and_null_types_bs,
+    "aws-range/check_query_attribute_type_filter_selects_collection_and_null_types.bs.json"
+);
+query_case!(
+    source_query_attribute_type_filter_selects_collection_and_null_types_l,
+    "aws-range/check_query_attribute_type_filter_selects_collection_and_null_types.l.json"
+);
+query_case!(
+    source_query_attribute_type_filter_selects_collection_and_null_types_m,
+    "aws-range/check_query_attribute_type_filter_selects_collection_and_null_types.m.json"
+);
+query_case!(
+    source_query_attribute_type_filter_selects_collection_and_null_types_null,
+    "aws-range/check_query_attribute_type_filter_selects_collection_and_null_types.null.json"
+);
+query_case!(
+    source_query_attribute_type_filter_selects_collection_and_null_types_ss,
+    "aws-range/check_query_attribute_type_filter_selects_collection_and_null_types.ss.json"
+);
+query_case!(
+    source_legacy_keyconditions_sort_key_operators_select_and_order_items_eq,
+    "aws-range/check_legacy_keyconditions_sort_key_operators_select_and_order_items.eq.json"
+);
+query_case!(
+    source_legacy_keyconditions_sort_key_operators_select_and_order_items_le,
+    "aws-range/check_legacy_keyconditions_sort_key_operators_select_and_order_items.le.json"
+);
+query_case!(
+    source_legacy_keyconditions_sort_key_operators_select_and_order_items_lt,
+    "aws-range/check_legacy_keyconditions_sort_key_operators_select_and_order_items.lt.json"
+);
+query_case!(
+    source_legacy_keyconditions_sort_key_operators_select_and_order_items_ge,
+    "aws-range/check_legacy_keyconditions_sort_key_operators_select_and_order_items.ge.json"
+);
+query_case!(
+    source_legacy_keyconditions_sort_key_operators_select_and_order_items_gt,
+    "aws-range/check_legacy_keyconditions_sort_key_operators_select_and_order_items.gt.json"
+);
+query_case!(
+    source_legacy_keyconditions_sort_key_operators_select_and_order_items_begins_with,
+    "aws-range/check_legacy_keyconditions_sort_key_operators_select_and_order_items.begins_with.\
+     json"
+);
+query_case!(
+    source_legacy_keyconditions_sort_key_operators_select_and_order_items_between,
+    "aws-range/check_legacy_keyconditions_sort_key_operators_select_and_order_items.between.json"
+);
+query_case!(
+    source_legacy_queryfilter_scanfilter_keyconditions_argument_rules_expression_control,
+    "aws-range/check_legacy_queryfilter_scanfilter_keyconditions_argument_rules.\
+     expression_control.json"
+);
+query_case!(
+    source_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected_mix_1,
+    "aws-range/check_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected.mix_1.\
+     json"
+);
+query_case!(
+    source_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected_mix_3,
+    "aws-range/check_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected.mix_3.\
+     json"
+);
+query_case!(
+    source_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected_mix_6,
+    "aws-range/check_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected.mix_6.\
+     json"
+);
+query_case!(
+    source_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected_mix_7,
+    "aws-range/check_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected.mix_7.\
+     json"
+);
+query_case!(
+    source_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected_mix_8,
+    "aws-range/check_scan_query_legacy_and_expression_mixing_names_every_parameter_rejected.mix_8.\
+     json"
+);
+query_case!(
+    source_query_key_condition_duplicate_sort_key_clause_and_nested_path_rejected_sort_path,
+    "aws-range/check_query_key_condition_duplicate_sort_key_clause_and_nested_path_rejected.\
+     sort_path.json"
+);
+query_case!(
+    source_query_key_condition_duplicate_sort_key_clause_and_nested_path_rejected_partition_path,
+    "aws-range/check_query_key_condition_duplicate_sort_key_clause_and_nested_path_rejected.\
+     partition_path.json"
+);
+query_case!(
+    source_query_key_condition_syntax_error_and_attribute_type_function_rejected_dangling,
+    "aws-range/check_query_key_condition_syntax_error_and_attribute_type_function_rejected.\
+     dangling.json"
 );

@@ -1,62 +1,143 @@
-# DynamoDB-compatible storage benchmarks
+# Benchmarks for DynamoDB-compatible databases
 
-Preload: 25 million 800-byte items, three ALL GSIs: 20 GB of main-table data and approximately 80 GB of total logical data.
+How much does the mix of reads and writes matter? In these November 2026 measurements,
+Aux Storage with PostgreSQL handled about 2,585 requests per second in the last passing
+stage with 90% reads. With 90% writes, that figure was about 1,804.
 
-## Stop points and comparisons
+**Each stage lasted five seconds.** These results show where each system crossed a
+latency or error threshold during a rising load. They cannot tell you what rate a
+deployment can sustain for an hour or during a failure.
 
-Splits are **read/write**. Each ramp stopped when pooled read p90 exceeded 50 ms, pooled write p90 exceeded 80 ms, or unexpected errors exceeded 2%. Rates are API requests/s, not items/s.
+## Last stage within the limits
 
-Each row is one backend's terminal stage. Cells show **offered → achieved req/s; read / write p90 ms; unexpected errors %**. Bold cells identify the backend stopping. At ExtendDB's early stops, other backends use their closest measured offered rate, shown explicitly. “—” means the other backend's ramp had already ended. “Unavailable” means pooled write p90 is absent from the retained report at that rate. No values are extrapolated. AuxStorage/PostgreSQL stopped on admission queue-timeout 503s in all splits. FoundationDB stopped on read p90 in all splits; its 90/10 terminal stage also exceeded the error cutoff. AuxStorage/SQLite stopped on write p90 in all splits, with read p90 also over the cutoff in 10/90.
+Each cell shows **requested → achieved requests per second**. A batch or transaction
+counts as one request even when it touches several items. The first three rows use
+Aux Storage.
 
-### 90% read / 10% write
+| Database or service | 90% reads, 10% writes | 50% reads, 50% writes | 10% reads, 90% writes |
+| --- | ---: | ---: | ---: |
+| PostgreSQL | 2610 → 2585.37 | 2146 → 2099.92 | 1842 → 1804.47 |
+| FoundationDB | 2562 → 2552.56 | 1394 → 1356.11 | 818 → 814.61 |
+| SQLite | 1154 → 1152.26 | 258 → 255.63 | 146 → 145.83 |
+| Dynoxide | 834 → 833.14 | 370 → 368.78 | 242 → 241.21 |
+| ExtendDB | 37 → 36.99 | 261 → 258.08 | No passing stage |
 
-| Backend stopping        | AuxStorage/PostgreSQL                    | AuxStorage/FoundationDB                  | AuxStorage/SQLite                        | Dynoxide                                 | ExtendDB                              |
-| ----------------------- | ---------------------------------------- | ---------------------------------------- | ---------------------------------------- | ---------------------------------------- | ------------------------------------- |
-| ExtendDB                | 50 → 49.98; 5.23 / 28.96; 0.00%          | 50 → 49.99; 4.55 / 14.24; 0.00%          | 50 → 49.99; 10.75 / 22.10; 0.00%         | 50 → 49.98; 3.01 / 10.13; 0.00%          | **53 → 52.99; 15.91 / 149.43; 0.00%** |
-| Dynoxide                | 850 → 848.80; 4.73 / 17.60; 0.00%        | 850 → 847.47; 4.70 / 7.93; 0.00%         | 850 → 847.61; 8.55 / 26.02; 0.00%        | **850 → 804.38; 272.34 / 341.76; 0.00%** | —                                     |
-| AuxStorage/SQLite       | 1170 → 1167.93; 4.78 / 16.92; 0.00%      | 1170 → 1168.34; 5.72 / 9.97; 0.00%       | **1170 → 1149.09; 9.52 / 137.44; 0.00%** | —                                        | —                                     |
-| AuxStorage/FoundationDB | 2578 → 2535.40; 35.09 / 49.73; 1.00%     | **2578 → 2446.42; 52.93 / 62.76; 3.84%** | —                                        | —                                        | —                                     |
-| AuxStorage/PostgreSQL   | **2626 → 2554.59; 35.69 / 51.25; 2.03%** | —                                        | —                                        | —                                        | —                                     |
+At each stage, 90% of reads had to finish within 50 ms and 90% of writes within
+80 ms. The allowed unexpected error rate was 2%. The first stage to exceed any
+of these limits ended that run.
 
-### 50% read / 50% write
+For the write-heavy workload, ExtendDB exceeded the write limit at its starting
+rate of 5 requests per second. That stage included just 25 requests and one query,
+so it tells us little about query performance.
 
-| Backend stopping        | AuxStorage/PostgreSQL                    | AuxStorage/FoundationDB                  | AuxStorage/SQLite                      | Dynoxide                               | ExtendDB                               |
-| ----------------------- | ---------------------------------------- | ---------------------------------------- | -------------------------------------- | -------------------------------------- | -------------------------------------- |
-| AuxStorage/SQLite       | 274 → 273.82; 5.10 / 15.18; 0.00%        | 274 → 273.86; 4.82 / 6.57; 0.00%         | **274 → 267.09; 9.04 / 147.02; 0.00%** | 274 → 273.88; 12.93 / 14.34; 0.00%     | 277 → 274.48; 11.18 / 81.57; 0.00%     |
-| ExtendDB                | 274 → 273.82; 5.10 / 15.18; 0.00%        | 274 → 273.86; 4.82 / 6.57; 0.00%         | —                                      | 274 → 273.88; 12.93 / 14.34; 0.00%     | **277 → 274.48; 11.18 / 81.57; 0.00%** |
-| Dynoxide                | 386 → 385.69; 5.20 / 15.22; 0.00%        | 386 → 385.81; 5.61 / 7.20; 0.00%         | —                                      | **386 → 382.79; 88.99 / 96.08; 0.00%** | —                                      |
-| AuxStorage/FoundationDB | 1410 → 1406.68; 6.39 / 15.93; 0.00%      | **1410 → 1370.86; 63.19 / 63.33; 1.84%** | —                                      | —                                      | —                                      |
-| AuxStorage/PostgreSQL   | **2162 → 2090.47; 34.96 / 45.70; 2.53%** | —                                        | —                                      | —                                      | —                                      |
+## Workload and conditions
 
-### 10% read / 90% write
+The table held 25 million items of 800 bytes each, spread evenly across 10,000
+partition keys. Three global secondary indexes each contained a complete copy of
+every item. That gives about 20 GB of table data and 80 GB including the indexes,
+before storage overhead. Index updates were immediate. Streams and time to live
+were off.
 
-| Backend stopping        | AuxStorage/PostgreSQL                    | AuxStorage/FoundationDB                | AuxStorage/SQLite                       | Dynoxide                                 | ExtendDB                          |
-| ----------------------- | ---------------------------------------- | -------------------------------------- | --------------------------------------- | ---------------------------------------- | --------------------------------- |
-| ExtendDB                | 50 → 49.99; 5.53 / 10.10; 0.00%          | 50 → 49.98; 4.38 / 6.58; 0.00%         | 50 → 49.99; 7.65 / 21.67; 0.00%         | 50 → 49.98; 5.06 / 13.89; 0.00%          | **5 → 5.00; 8.71 / 98.19; 0.00%** |
-| AuxStorage/SQLite       | 162 → 161.86; 4.77 / 10.87; 0.00%        | 162 → 161.71; 4.56 / 6.64; 0.00%       | **162 → 154.61; 57.02 / 230.46; 0.00%** | 162 → 161.80; 7.57 / unavailable; 0.00%  | —                                 |
-| Dynoxide                | 258 → 257.85; 5.83 / 12.39; 0.00%        | 258 → 257.83; 5.50 / 9.26; 0.00%       | —                                       | **258 → 239.83; 325.24 / 338.61; 0.00%** | —                                 |
-| AuxStorage/FoundationDB | 834 → 832.27; 6.11 / 12.05; 0.00%        | **834 → 823.96; 52.83 / 59.28; 0.00%** | —                                       | —                                        | —                                 |
-| AuxStorage/PostgreSQL   | **1858 → 1805.33; 35.54 / 41.96; 2.12%** | —                                      | —                                       | —                                        | —                                 |
+- **Reads** were split equally between `GetItem`, ten-item `BatchGetItem` requests
+  and queries returning 20 to 100 full items from the table or an index.
+- **Writes** were split equally between `PutItem`, `UpdateItem`, ten-item transactions
+  and 25-item batches. A quarter of the conditional puts deliberately failed their
+  condition. Those expected failures are excluded from the error rate.
+- **Load** increased by 16 requests per second every five seconds after a two-minute
+  rest. Most runs started at 50 requests per second. ExtendDB started at 5.
+  Latency includes client scheduling, network time and response checks.
 
-### Last passing stages
+Each system had six CPU cores and 24 GiB of memory. Separate databases had four
+cores and 16 GiB, with the rest for the application and any connection pool.
+Embedded databases shared the full allowance with the application. The client ran on
+a separate machine in the same availability zone. ExtendDB used HTTPS. The other
+systems used HTTP.
 
-| Backend                 | 90/10 offered → achieved req/s | 50/50 offered → achieved req/s | 10/90 offered → achieved req/s |
-| ----------------------- | -----------------------------: | -----------------------------: | -----------------------------: |
-| AuxStorage/PostgreSQL   |                 2610 → 2585.37 |                 2146 → 2099.92 |                 1842 → 1804.47 |
-| AuxStorage/FoundationDB |                 2562 → 2552.56 |                 1394 → 1356.11 |                   818 → 814.61 |
-| AuxStorage/SQLite       |                 1154 → 1152.26 |                   258 → 255.63 |                   146 → 145.83 |
-| Dynoxide                |                   834 → 833.14 |                   370 → 368.78 |                   242 → 241.21 |
-| ExtendDB                |                     37 → 36.99 |                   261 → 258.08 |                           None |
+The comparison used PostgreSQL 18.6, FoundationDB 7.4.8 configured to keep one copy
+of the data, Dynoxide 1.5.0 and ExtendDB 0.1.14. Aux Storage limited PostgreSQL to 16
+concurrent requests with up to 25 ms of waiting. With FoundationDB and SQLite the
+limit adjusted to load, starting at 100.
 
-ExtendDB started at 5 req/s after the original 50 req/s 90/10 attempt immediately exceeded the write cutoff. Its 10/90 result contains only 25 requests and one query returning 21 items from gsi1; it establishes neither a passing rate nor measured coverage of all query sources.
+## Where each run stopped
 
-## Capacity and 50/50 latency charts
+**Bold rows** show the first stage outside the limits for each system. The other
+rows show systems still running at the same requested rate, or the closest measured
+rate for ExtendDB comparisons. In particular, 5 and 50 requests per second are
+different loads. No rates have been estimated between stages.
 
-RCU/WCU are calculated logical capacity equivalents from validated successful work, including index work; they are not native billing or physical I/O. Capacity timelines concatenate 90/10, 50/50 and 10/90 windows, omitting rests and runner replacement gaps. Latency bars show p50/p90/p99 and are capped at 100 ms.
+The p90 columns show how long 90% of reads or writes took to finish, in milliseconds.
+Each percentage counts unexpected errors across all requests in that stage.
 
-### AuxStorage/PostgreSQL
+### 90% reads, 10% writes
 
-[Source report](../docs/benchmarks/2026-11-15/aux-postgres.md).
+| System | Requested/s | Achieved/s | Read p90 (ms) | Write p90 (ms) | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL | 50 | 49.98 | 5.23 | 28.96 | 0.00% |
+| FoundationDB | 50 | 49.99 | 4.55 | 14.24 | 0.00% |
+| SQLite | 50 | 49.99 | 10.75 | 22.10 | 0.00% |
+| Dynoxide | 50 | 49.98 | 3.01 | 10.13 | 0.00% |
+| **ExtendDB** | **53** | **52.99** | **15.91** | **149.43** | **0.00%** |
+| PostgreSQL | 850 | 848.80 | 4.73 | 17.60 | 0.00% |
+| FoundationDB | 850 | 847.47 | 4.70 | 7.93 | 0.00% |
+| SQLite | 850 | 847.61 | 8.55 | 26.02 | 0.00% |
+| **Dynoxide** | **850** | **804.38** | **272.34** | **341.76** | **0.00%** |
+| PostgreSQL | 1170 | 1167.93 | 4.78 | 16.92 | 0.00% |
+| FoundationDB | 1170 | 1168.34 | 5.72 | 9.97 | 0.00% |
+| **SQLite** | **1170** | **1149.09** | **9.52** | **137.44** | **0.00%** |
+| PostgreSQL | 2578 | 2535.40 | 35.09 | 49.73 | 1.00% |
+| **FoundationDB** | **2578** | **2446.42** | **52.93** | **62.76** | **3.84%** |
+| **PostgreSQL** | **2626** | **2554.59** | **35.69** | **51.25** | **2.03%** |
+
+### 50% reads, 50% writes
+
+| System | Requested/s | Achieved/s | Read p90 (ms) | Write p90 (ms) | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL | 274 | 273.82 | 5.10 | 15.18 | 0.00% |
+| FoundationDB | 274 | 273.86 | 4.82 | 6.57 | 0.00% |
+| **SQLite** | **274** | **267.09** | **9.04** | **147.02** | **0.00%** |
+| Dynoxide | 274 | 273.88 | 12.93 | 14.34 | 0.00% |
+| **ExtendDB** | **277** | **274.48** | **11.18** | **81.57** | **0.00%** |
+| PostgreSQL | 386 | 385.69 | 5.20 | 15.22 | 0.00% |
+| FoundationDB | 386 | 385.81 | 5.61 | 7.20 | 0.00% |
+| **Dynoxide** | **386** | **382.79** | **88.99** | **96.08** | **0.00%** |
+| PostgreSQL | 1410 | 1406.68 | 6.39 | 15.93 | 0.00% |
+| **FoundationDB** | **1410** | **1370.86** | **63.19** | **63.33** | **1.84%** |
+| **PostgreSQL** | **2162** | **2090.47** | **34.96** | **45.70** | **2.53%** |
+
+### 10% reads, 90% writes
+
+| System | Requested/s | Achieved/s | Read p90 (ms) | Write p90 (ms) | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **ExtendDB** | **5** | **5.00** | **8.71** | **98.19** | **0.00%** |
+| PostgreSQL | 50 | 49.99 | 5.53 | 10.10 | 0.00% |
+| FoundationDB | 50 | 49.98 | 4.38 | 6.58 | 0.00% |
+| SQLite | 50 | 49.99 | 7.65 | 21.67 | 0.00% |
+| Dynoxide | 50 | 49.98 | 5.06 | 13.89 | 0.00% |
+| PostgreSQL | 162 | 161.86 | 4.77 | 10.87 | 0.00% |
+| FoundationDB | 162 | 161.71 | 4.56 | 6.64 | 0.00% |
+| **SQLite** | **162** | **154.61** | **57.02** | **230.46** | **0.00%** |
+| Dynoxide | 162 | 161.80 | 7.57 | Unavailable | 0.00% |
+| PostgreSQL | 258 | 257.85 | 5.83 | 12.39 | 0.00% |
+| FoundationDB | 258 | 257.83 | 5.50 | 9.26 | 0.00% |
+| **Dynoxide** | **258** | **239.83** | **325.24** | **338.61** | **0.00%** |
+| PostgreSQL | 834 | 832.27 | 6.11 | 12.05 | 0.00% |
+| **FoundationDB** | **834** | **823.96** | **52.83** | **59.28** | **0.00%** |
+| **PostgreSQL** | **1858** | **1805.33** | **35.54** | **41.96** | **2.12%** |
+
+Dynoxide's write p90 was unavailable at 162 requests per second.
+
+## Capacity and latency charts
+
+The first chart for each database shows the work completed during the three workloads,
+in order from 90% reads to 90% writes. Gaps between runs are omitted. Read and write
+capacity units (RCUs and WCUs) estimate the successful work, including index updates.
+They do not measure physical disk activity or predict a bill.
+
+The second chart shows latency for the workload with equal numbers of reads and writes.
+Each group of bars shows the median, 90th and 99th percentiles at the request rate
+the database achieved. Bars stop at 100 ms even when a response took longer.
+
+### Aux Storage with PostgreSQL
 
 <svg viewBox="0 0 980 540" role="img" aria-label="RCU and WCU equivalent timeline" xmlns="http://www.w3.org/2000/svg">
 <rect width="100%" height="100%" fill="white" />
@@ -1868,9 +1949,7 @@ RCU/WCU are calculated logical capacity equivalents from validated successful wo
 <rect x="805.0" y="408.0" width="12" height="12" fill="#ddd6fe" /><text x="823.0" y="418.0" font-size="11" fill="#334155">update/tx p99</text>
 </svg>
 
-### AuxStorage/FoundationDB
-
-[Source report](../docs/benchmarks/2026-11-15b/aux-foundationdb.md).
+### Aux Storage with FoundationDB
 
 <svg viewBox="0 0 980 540" role="img" aria-label="RCU and WCU equivalent timeline" xmlns="http://www.w3.org/2000/svg">
 <rect width="100%" height="100%" fill="white" />
@@ -3071,9 +3150,7 @@ RCU/WCU are calculated logical capacity equivalents from validated successful wo
 <rect x="805.0" y="408.0" width="12" height="12" fill="#ddd6fe" /><text x="823.0" y="418.0" font-size="11" fill="#334155">update/tx p99</text>
 </svg>
 
-### AuxStorage/SQLite
-
-[Source report](../docs/benchmarks/2026-11-15/aux-sqlite.md).
+### Aux Storage with SQLite
 
 <svg viewBox="0 0 980 540" role="img" aria-label="RCU and WCU equivalent timeline" xmlns="http://www.w3.org/2000/svg">
 <rect width="100%" height="100%" fill="white" />
@@ -3352,8 +3429,6 @@ RCU/WCU are calculated logical capacity equivalents from validated successful wo
 </svg>
 
 ### Dynoxide
-
-[Source report](../docs/benchmarks/2026-11-04/write80/dynoxide.md).
 
 <svg viewBox="0 0 980 540" role="img" aria-label="RCU and WCU equivalent timeline" xmlns="http://www.w3.org/2000/svg">
 <rect width="100%" height="100%" fill="white" />
@@ -3724,8 +3799,6 @@ RCU/WCU are calculated logical capacity equivalents from validated successful wo
 
 ### ExtendDB
 
-[Source report](../docs/benchmarks/2026-11-04/write80/extenddb.md).
-
 <svg viewBox="0 0 980 540" role="img" aria-label="RCU and WCU equivalent timeline" xmlns="http://www.w3.org/2000/svg">
 <rect width="100%" height="100%" fill="white" />
 <line x1="64" y1="395.0" x2="894" y2="395.0" stroke="#e2e8f0" stroke-width="1" />
@@ -4041,62 +4114,16 @@ RCU/WCU are calculated logical capacity equivalents from validated successful wo
 <rect x="805.0" y="408.0" width="12" height="12" fill="#ddd6fe" /><text x="823.0" y="418.0" font-size="11" fill="#334155">update/tx p99</text>
 </svg>
 
-## Preload and table readiness
+## Loading the table
 
-All preloads used ordinary APIs with 25-item batches. The latest AuxStorage runs used 16 concurrent batch writers and reported zero HTTP retries. No native bulk import was used.
+All systems loaded the 25 million items through the API in batches of 25. Aux Storage
+used 16 concurrent writers. The figures below cover loading only. In particular,
+the Dynoxide measurement excludes the time to describe the finished table.
 
-| Backend                 | Preload seconds | Minutes | Storage measurement                                                   |
-| ----------------------- | --------------: | ------: | --------------------------------------------------------------------- |
-| AuxStorage/PostgreSQL   |          967.75 |   16.13 | 82.25 GB data directory including WAL, after splits; no native census |
-| AuxStorage/FoundationDB |        1,401.11 |   23.35 | 111.811 GB KV data; 128.006 GB disk used, after splits                |
-| AuxStorage/SQLite       |        1,449.68 |   24.16 | 130.73 GB main.db plus 210 MB WAL; 130.94 GB directory, after splits  |
-| Dynoxide                |        4,209.65 |   70.16 | 114.98 GB SQLite file at qualification                                |
-| ExtendDB                |        7,690.39 |  128.17 | 151.45 GB database at qualification                                   |
-
-A historical Dynoxide setup attempt spent **more than 17 minutes in DescribeTable** on the 25-million-item table before measurement began. The inspected implementation recounts the main table and calculates index sizes through joins. These measured runs bypassed DescribeTable.
-
-## System configuration
-
-| Setting                  | Configuration                                                                                                                      |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Hosts                    | AWS Spot m8gd.4xlarge, eu-north-1; local NVMe                                                                                      |
-| Placement                | one separate same-AZ test runner m8gd.4xlarge runner for all splits                                                                |
-| Native database budget   | Four cores / 16 GiB                                                                                                                |
-| Application budget       | Two cores / 8 GiB; PostgreSQL applications shared this budget with PgBouncer                                                       |
-| AuxStorage/SQLite budget | Embedded database and application shared six cores / 24 GiB, swap disabled                                                         |
-| Dynoxide budget          | Embedded SQLite and application shared six cores / 24 GiB                                                                          |
-| Versions                 | PostgreSQL 18.6; FoundationDB 7.4.8; Dynoxide 1.5.0; ExtendDB 0.1.14                                                               |
-| FoundationDB             | Four pinned processes, single redundancy, ssd-redwood-1; each --memory 8GiB --cache-memory 2GiB, combined four-core / 16 GiB slice |
-| Transport                | HTTP for AuxStorage and Dynoxide; HTTPS for ExtendDB                                                                               |
-| Index consistency        | Immediate GSI maintenance; ExtendDB index_propagation_delay_ms=0                                                                   |
-| Streams / TTL            | Disabled; no TTL values supplied                                                                                                   |
-
-AuxStorage/PostgreSQL used fixed admission: 16 foreground slots and a 25 ms queue wait. FoundationDB and SQLite used adaptive admission with initial limit 100. FoundationDB run b recovered to 100 within 10 seconds after each overloaded split; SQLite remained stable at 100 with no admission rejections. AuxStorage database slices used CPUs 0–3 / 16 GiB and application slices CPUs 4–5 / 8 GiB; embedded SQLite used CPUs 0–5 / 24 GiB. Swap was disabled.
-
-The fixture used 10,000 partition keys, 2,500 items per partition, and every item populated all three ALL GSIs. Reads mixed GetItem, ten-item BatchGetItem and Query equally; queries sampled the main table and all three GSIs, returning 20–100 full items. Writes mixed PutItem, UpdateItem, ten-item transactions and 25-item batches equally. Every PutItem was conditioned and one quarter intentionally failed: 25% of write requests were conditioned, with 6.25% intentional condition failures over complete schedule cycles.
-
-Each split rested 120 seconds after readiness, then added 16 req/s every five seconds. AuxStorage and Dynoxide started at 50 req/s; ExtendDB started at 5 req/s. Latency includes runner scheduling, network and response validation. Operations sampled the full fixed keyspace; payloads varied by item and revision. Seeds were 1, 1000000007 and 2000000011 for 90/10, 50/50 and 10/90 respectively.
-
-## PostgreSQL configuration
-
-Both AuxStorage/PostgreSQL and ExtendDB used these PostgreSQL settings:
-
-| Setting                                       | Value    |
-| --------------------------------------------- | -------- |
-| shared_buffers                                | 4 GiB    |
-| effective_cache_size                          | 9830 MiB |
-| work_mem                                      | 8 MB     |
-| maintenance_work_mem                          | 512 MB   |
-| max_wal_size                                  | 8 GB     |
-| checkpoint_timeout                            | 15 min   |
-| checkpoint_completion_target                  | 0.9      |
-| random_page_cost                              | 1.25     |
-| effective_io_concurrency                      | 64       |
-| autovacuum_max_workers                        | 4        |
-| Vacuum / analyze scale factors                | 0.02     |
-| wal_compression                               | lz4      |
-| default_statistics_target                     | 100      |
-| pg_stat_statements                            | Enabled  |
-| fsync / full_page_writes / synchronous_commit | Enabled  |
-
-PgBouncer used transaction pooling with prepared-statement support. AuxStorage used 20 ordinary server connections plus four reserve connections and a 20-connection application pool. ExtendDB used 24 total native server connections, with both catalog and data connections through PgBouncer.
+| System | Load time (minutes) |
+| --- | ---: |
+| PostgreSQL | 16.13 |
+| FoundationDB | 23.35 |
+| SQLite | 24.16 |
+| Dynoxide | 70.16 |
+| ExtendDB | 128.17 |

@@ -4,7 +4,9 @@ use std::vec;
 
 use crate::{
     AttributeMap, AttributeValue,
-    condition::{AttributePath, Condition, PathElement, SizeComparison, evaluate_condition},
+    condition::{
+        AttributePath, Condition, Operand, PathElement, SizeComparison, evaluate_condition,
+    },
 };
 
 /// An unaliased path from its text; `.` separates map member names.
@@ -67,19 +69,19 @@ fn less_than_equal_condition() {
 
     let condition = Condition::LessThanEqual {
         field: attr_path("name"),
-        value: "John".to_string(),
+        value: AttributeValue::S("John".to_string()),
     };
     assert!(evaluate_condition(&item, &condition));
 
     let condition = Condition::LessThanEqual {
         field: attr_path("name"),
-        value: "Alice".to_string(),
+        value: AttributeValue::S("Alice".to_string()),
     };
     assert!(!evaluate_condition(&item, &condition));
 
     let condition = Condition::LessThanEqual {
         field: attr_path("age"),
-        value: "30".to_string(),
+        value: AttributeValue::N("30".to_string()),
     };
     assert!(evaluate_condition(&item, &condition));
 }
@@ -91,20 +93,20 @@ fn greater_than_condition() {
     // String comparison
     let condition = Condition::GreaterThan {
         field: attr_path("name"),
-        value: "Alice".to_string(),
+        value: AttributeValue::S("Alice".to_string()),
     };
     assert!(evaluate_condition(&item, &condition));
 
     let condition = Condition::GreaterThan {
         field: attr_path("name"),
-        value: "Zebra".to_string(),
+        value: AttributeValue::S("Zebra".to_string()),
     };
     assert!(!evaluate_condition(&item, &condition));
 
     // Number comparison
     let condition = Condition::GreaterThan {
         field: attr_path("age"),
-        value: "20".to_string(),
+        value: AttributeValue::N("20".to_string()),
     };
     assert!(evaluate_condition(&item, &condition));
 }
@@ -115,19 +117,19 @@ fn greater_than_equal_condition() {
 
     let condition = Condition::GreaterThanEqual {
         field: attr_path("name"),
-        value: "John".to_string(),
+        value: AttributeValue::S("John".to_string()),
     };
     assert!(evaluate_condition(&item, &condition));
 
     let condition = Condition::GreaterThanEqual {
         field: attr_path("name"),
-        value: "Zebra".to_string(),
+        value: AttributeValue::S("Zebra".to_string()),
     };
     assert!(!evaluate_condition(&item, &condition));
 
     let condition = Condition::GreaterThanEqual {
         field: attr_path("age"),
-        value: "25".to_string(),
+        value: AttributeValue::N("25".to_string()),
     };
     assert!(evaluate_condition(&item, &condition));
 }
@@ -139,23 +141,23 @@ fn between_condition() {
     // String between
     let condition = Condition::Between {
         field: attr_path("name"),
-        min: "Alice".to_string(),
-        max: "Zebra".to_string(),
+        min: AttributeValue::S("Alice".to_string()),
+        max: AttributeValue::S("Zebra".to_string()),
     };
     assert!(evaluate_condition(&item, &condition));
 
     let condition = Condition::Between {
         field: attr_path("name"),
-        min: "Zebra".to_string(),
-        max: "Zzz".to_string(),
+        min: AttributeValue::S("Zebra".to_string()),
+        max: AttributeValue::S("Zzz".to_string()),
     };
     assert!(!evaluate_condition(&item, &condition));
 
     // Number between
     let condition = Condition::Between {
         field: attr_path("age"),
-        min: "20".to_string(),
-        max: "30".to_string(),
+        min: AttributeValue::N("20".to_string()),
+        max: AttributeValue::N("30".to_string()),
     };
     assert!(evaluate_condition(&item, &condition));
 }
@@ -213,9 +215,10 @@ fn given_duplicate_sets_when_comparing_membership_then_existing_asymmetric_seman
 
     assert!(!evaluate_condition(
         &HashMap::new(),
-        &Condition::ValueEqual {
-            left: AttributeValue::SS(vec!["a".to_string(), "b".to_string()]),
-            right: AttributeValue::SS(vec!["a".to_string(), "a".to_string()]),
+        &Condition::Compare {
+            left: Operand::Value(AttributeValue::SS(vec!["a".to_string(), "b".to_string()])),
+            operator: SizeComparison::Equal,
+            right: Operand::Value(AttributeValue::SS(vec!["a".to_string(), "a".to_string()])),
         }
     ));
 }
@@ -224,15 +227,17 @@ fn given_duplicate_sets_when_comparing_membership_then_existing_asymmetric_seman
 fn literal_value_equality_condition() {
     let item = HashMap::new();
 
-    let condition = Condition::ValueEqual {
-        left: AttributeValue::S("same".to_string()),
-        right: AttributeValue::S("same".to_string()),
+    let condition = Condition::Compare {
+        left: Operand::Value(AttributeValue::S("same".to_string())),
+        operator: SizeComparison::Equal,
+        right: Operand::Value(AttributeValue::S("same".to_string())),
     };
     assert!(evaluate_condition(&item, &condition));
 
-    let condition = Condition::ValueNotEqual {
-        left: AttributeValue::S("same".to_string()),
-        right: AttributeValue::S("other".to_string()),
+    let condition = Condition::Compare {
+        left: Operand::Value(AttributeValue::S("same".to_string())),
+        operator: SizeComparison::NotEqual,
+        right: Operand::Value(AttributeValue::S("other".to_string())),
     };
     assert!(evaluate_condition(&item, &condition));
 }
@@ -643,7 +648,7 @@ fn condition_with_missing_fields() {
 
     let condition = Condition::LessThan {
         field: attr_path("missing"),
-        value: "value".to_string(),
+        value: AttributeValue::S("value".to_string()),
     };
     assert!(!evaluate_condition(&item, &condition));
 }
@@ -665,11 +670,11 @@ fn numeric_conditions_preserve_exact_order_and_equivalent_spellings() {
         for condition in [
             Condition::GreaterThan {
                 field: attr_path("n"),
-                value: lower.to_string(),
+                value: AttributeValue::N(lower.to_string()),
             },
             Condition::GreaterThanEqual {
                 field: attr_path("n"),
-                value: upper.to_string(),
+                value: AttributeValue::N(upper.to_string()),
             },
             Condition::NotEqual {
                 field: attr_path("n"),
@@ -677,8 +682,8 @@ fn numeric_conditions_preserve_exact_order_and_equivalent_spellings() {
             },
             Condition::Between {
                 field: attr_path("n"),
-                min: lower.to_string(),
-                max: upper.to_string(),
+                min: AttributeValue::N(lower.to_string()),
+                max: AttributeValue::N(upper.to_string()),
             },
         ] {
             assert_numeric_condition_paths(&item, &condition, true);
@@ -686,11 +691,11 @@ fn numeric_conditions_preserve_exact_order_and_equivalent_spellings() {
         for condition in [
             Condition::LessThan {
                 field: attr_path("n"),
-                value: lower.to_string(),
+                value: AttributeValue::N(lower.to_string()),
             },
             Condition::LessThanEqual {
                 field: attr_path("n"),
-                value: lower.to_string(),
+                value: AttributeValue::N(lower.to_string()),
             },
             Condition::Equal {
                 field: attr_path("n"),
@@ -698,8 +703,8 @@ fn numeric_conditions_preserve_exact_order_and_equivalent_spellings() {
             },
             Condition::Between {
                 field: attr_path("n"),
-                min: lower.to_string(),
-                max: lower.to_string(),
+                min: AttributeValue::N(lower.to_string()),
+                max: AttributeValue::N(lower.to_string()),
             },
         ] {
             assert_numeric_condition_paths(&item, &condition, false);
@@ -796,4 +801,17 @@ fn given_dotted_alias_and_nested_map_when_evaluating_then_alias_reads_top_level_
         &item,
         &Condition::Exists { field: top("a.c") }
     ));
+}
+
+#[test]
+fn given_another_base64_spelling_when_a_binary_set_is_searched_then_the_member_is_found() {
+    let item = HashMap::from([(
+        "bins".to_string(),
+        AttributeValue::BS(vec!["YQ==".to_string()]),
+    )]);
+    let condition = Condition::Contains {
+        field: attr_path("bins"),
+        value: AttributeValue::B("YQ".to_string()),
+    };
+    assert!(evaluate_condition(&item, &condition));
 }

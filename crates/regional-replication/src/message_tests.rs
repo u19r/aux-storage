@@ -126,3 +126,22 @@ fn given_each_message_when_json_round_trip_then_equal_fields() {
         RegionalResponse::Rejected(RegionalRejection::ParentNotSealed)
     ));
 }
+
+#[test]
+fn given_envelope_over_frame_limit_when_checked_then_request_does_not_fit() {
+    let mut config = crate::RegionalConfig::from_json(
+        r#"{"local_region":"a","listen":"127.0.0.1:7000","regions":[{"name":"a","rank":1,"address":"a:1"},{"name":"b","rank":2,"address":"b:1"}]}"#,
+    ).unwrap();
+    let request = RegionalRequest::Scan(crate::message::ScanPage {
+        pair: PairId::from_bytes([7; 16]),
+        table: TableName::new("example"),
+        items: Vec::new(),
+    });
+    let request_size = serde_json::to_vec(&request).unwrap().len();
+    config.frame_limit_bytes = request_size;
+    let client = crate::RegionalPeerClient::new(std::sync::Arc::new(config.clone()));
+    assert!(!client.request_fits(&request).unwrap());
+    config.frame_limit_bytes = request_size + 1024;
+    let client = crate::RegionalPeerClient::new(std::sync::Arc::new(config));
+    assert!(client.request_fits(&request).unwrap());
+}

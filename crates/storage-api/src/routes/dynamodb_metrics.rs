@@ -148,35 +148,29 @@ pub(super) fn status_label_for_parse<T>(result: &Result<T, DynamoError>) -> &'st
     }
 }
 
-pub(super) fn dynamodb_operation_label(target: &str) -> &'static str {
-    match target {
-        "DynamoDB_20120810.BatchGetItem" => "batch_get_item",
-        "DynamoDB_20120810.BatchWriteItem" => "batch_write_item",
-        "DynamoDB_20120810.CreateTable" => "create_table",
-        "DynamoDB_20120810.DeleteItem" => "delete_item",
-        "DynamoDB_20120810.DeleteTable" => "delete_table",
-        "DynamoDB_20120810.DescribeTable" => "describe_table",
-        "DynamoDB_20120810.DescribeTimeToLive" => "describe_time_to_live",
-        "DynamoDB_20120810.GetItem" => "get_item",
-        "DynamoDB_20120810.GetStreamRecords" => "get_stream_records",
-        "DynamoDB_20120810.QuerySourcePage" => "query_source_page",
-        "DynamoDBStreams_20120810.DescribeStream" => "describe_stream",
-        "DynamoDBStreams_20120810.GetRecords" => "get_records",
-        "DynamoDBStreams_20120810.GetShardIterator" => "get_shard_iterator",
-        "DynamoDBStreams_20120810.ListStreams" => "list_streams",
-        "DynamoDB_20120810.ListTables" => "list_tables",
-        "DynamoDB_20120810.PutItem" => "put_item",
-        "DynamoDB_20120810.Query" => "query",
-        "DynamoDB_20120810.Scan" => "scan",
-        "DynamoDB_20120810.TransactGetItems" => "transact_get_items",
-        "DynamoDB_20120810.TransactWriteItems" => "transact_write_items",
-        "DynamoDB_20120810.UpdateContinuousBackups" => "update_continuous_backups",
-        "DynamoDB_20120810.UpdateItem" => "update_item",
-        "DynamoDB_20120810.UpdateTable" => "update_table",
-        "DynamoDB_20120810.UpdateTimeToLive" => "update_time_to_live",
-        _ => UNKNOWN_OPERATION,
-    }
+macro_rules! label_dynamo_operation {
+    ($(
+        $action:ident: $target:literal,
+        $remote:ident, $manager:ident, $request:ident, $response:ident,
+        $decoder:ident, $metric:literal, $replay:ident, $admission:ident;
+    )+) => {
+        pub(super) fn dynamodb_operation_label(target: &str) -> &'static str {
+            match target {
+                $($target => $metric,)+
+                "DynamoDB_20120810.CreateTable" => "create_table",
+                    "DynamoDB_20120810.DescribeEndpoints" => "describe_endpoints",
+                "DynamoDB_20120810.GetStreamRecords" => "get_stream_records",
+                "DynamoDB_20120810.QuerySourcePage" => "query_source_page",
+                "DynamoDB_20120810.UpdateContinuousBackups" => "update_continuous_backups",
+                "DynamoDB_20120810.UpdateTable" => "update_table",
+                _ => UNKNOWN_OPERATION,
+            }
+        }
+
+    };
 }
+
+storage_types::dynamo_operation_contract!(label_dynamo_operation);
 
 fn record_dynamodb_request(operation: &'static str, status: &'static str, started: Instant) {
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;

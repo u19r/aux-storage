@@ -47,7 +47,7 @@ async fn given_failing_middle_check_when_transaction_runs_then_items_and_cdc_rem
             .await.unwrap();
         assert_eq!(before.len(), 2);
 
-        let request = TransactWriteItemsRequest::try_from(json!({
+        let request = serde_json::from_value::<TransactWriteItemsRequest>(json!({
             "TransactItems": [
                 {"Put": {
                     "TableName": table.as_ref(),
@@ -107,7 +107,7 @@ async fn given_failing_middle_check_when_transaction_runs_then_items_and_cdc_rem
 }
 
 fn put_request(table: &TableName, token: &str, key: &str) -> TransactWriteItemsRequest {
-    TransactWriteItemsRequest::try_from(json!({
+    serde_json::from_value::<TransactWriteItemsRequest>(json!({
         "ClientRequestToken": token,
         "TransactItems": [{"Put": {
             "TableName": table.as_ref(),
@@ -300,7 +300,16 @@ async fn given_completed_token_when_window_expires_then_changed_transaction_can_
         );
         assert!(read_item(&store, table.clone(), "second").await.is_null());
 
+        // The window is measured from the latest instant the first attempt
+        // could commit, so it still holds ten minutes after the request began.
         store.advance_time(Duration::from_secs(1));
+        store
+            .operations
+            .transact_write_items(changed.clone())
+            .await
+            .unwrap_err();
+        // The fixture budget (120 s) and commit grace later it has ended.
+        store.advance_time(Duration::from_secs(122));
         let after_expiry = observe(store.operations.transact_write_items(changed)).await;
         after_expiry.assert_no_warning_or_error();
         assert_eq!(
@@ -332,7 +341,7 @@ async fn given_failed_tokenized_transaction_when_retried_then_token_and_items_ca
     let store = TestStore::new().await;
     let outcome = AssertUnwindSafe(async {
         let table = store.create_standard_table().await;
-        let failing = TransactWriteItemsRequest::try_from(json!({
+        let failing = serde_json::from_value::<TransactWriteItemsRequest>(json!({
             "ClientRequestToken": "failed-token",
             "TransactItems": [
                 {"Put": {
@@ -403,7 +412,7 @@ async fn given_receipt_trim_passes_after_window_when_retry_captured_inside_windo
     let store = TestStore::new().await;
     let outcome = AssertUnwindSafe(async {
         let table = store.create_standard_table().await;
-        let request = TransactWriteItemsRequest::try_from(json!({
+        let request = serde_json::from_value::<TransactWriteItemsRequest>(json!({
             "ClientRequestToken": "trim-window-retry",
             "TransactItems": [{"Update": {
                 "TableName": table.as_ref(),
@@ -443,9 +452,11 @@ async fn given_receipt_trim_passes_after_window_when_retry_captured_inside_windo
         retry_inside_window("1").await;
         trim_receipts_at(&store, at(4 * 60_000 + 59_000)).await;
         retry_inside_window("1").await;
-        // At window + 5 min the receipt is trimmed: the same in-window retry
-        // now finds no receipt and applies again, which proves the trim.
-        trim_receipts_at(&store, at(5 * 60_000)).await;
+        // At window + 5 min after the latest commit instant (the request time
+        // plus at most the fixture budget (120 s) and grace) the receipt is
+        // trimmed: the same in-window retry now finds no receipt and applies
+        // again, which proves the trim.
+        trim_receipts_at(&store, at(5 * 60_000 + 122_000)).await;
         retry_inside_window("2").await;
     })
     .catch_unwind()

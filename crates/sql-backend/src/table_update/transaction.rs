@@ -20,17 +20,14 @@ use crate::{
 
 impl<A: SqlAttempt, L: SqlLayout> TableUpdateTransaction for SqlCatalogAttempt<'_, A, L> {
     async fn load_stream_source(&mut self) -> StorageResult<stream_provider::SystemStreamHistory> {
-        stream_provider::StreamAttempt::read_system_page_start_snapshot(self).await
+        crate::stream_history::read_committed_history_tails(self.attempt, self.engine).await
     }
 
     async fn observe_table_update(
         &mut self,
         name: &TableName,
     ) -> StorageResult<Option<BoundTableInfo>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let Some(stamp) = catalog.read_catalog_stamp(name).await? else {
                 return Ok(None);
             };
@@ -41,19 +38,14 @@ impl<A: SqlAttempt, L: SqlLayout> TableUpdateTransaction for SqlCatalogAttempt<'
                     .as_ref()
                     .clone(),
             ))
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn observe_table_retention(
         &mut self,
         table: &BoundTableInfo,
     ) -> StorageResult<TableUpdateRetention> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let scope = StreamTrimScope::table(
                 table_retention_scope_id(table.history_id),
                 table.info.table_name.clone(),
@@ -68,9 +60,7 @@ impl<A: SqlAttempt, L: SqlLayout> TableUpdateTransaction for SqlCatalogAttempt<'
             .pop()
             .flatten();
             Ok(TableUpdateRetention { scope, state })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn load_index_name_lock(
@@ -78,10 +68,7 @@ impl<A: SqlAttempt, L: SqlLayout> TableUpdateTransaction for SqlCatalogAttempt<'
         table: &BoundTableInfo,
         name: &IndexName,
     ) -> StorageResult<Option<TimestampMillis>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let page = catalog
                 .attempt
                 .query(
@@ -90,13 +77,7 @@ impl<A: SqlAttempt, L: SqlLayout> TableUpdateTransaction for SqlCatalogAttempt<'
                     CATALOG_READ_BYTES,
                 )
                 .await?;
-            if page.more || page.rows.len() > 1 {
-                return Err(StorageError::internal(
-                    "SQL GSI name reservation is invalid",
-                ));
-            }
-            page.rows
-                .first()
+            page.optional_row("SQL GSI name reservation is invalid")?
                 .map(|row| match row.value(ColumnIndex::new(0))? {
                     SqlValue::Integer(value) => Ok(TimestampMillis::from_timestamp(*value)),
                     _ => Err(StorageError::internal(
@@ -104,9 +85,7 @@ impl<A: SqlAttempt, L: SqlLayout> TableUpdateTransaction for SqlCatalogAttempt<'
                     )),
                 })
                 .transpose()
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn persist_table_update(
@@ -114,21 +93,16 @@ impl<A: SqlAttempt, L: SqlLayout> TableUpdateTransaction for SqlCatalogAttempt<'
         current: BoundTableInfo,
         change: TableUpdateChange,
     ) -> StorageResult<BoundTableInfo> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             catalog
                 .take_exclusive_catalog_lock(&current.info.table_name)
                 .await?;
             let (plan, retention, name_locked_until) = change.into_parts();
             let targets = storage_provider::gsi_build_targets_from_catalog(&current)?;
             // SQL keeps a native index per GSI; reclaim drops it.
-            if let Some(retirement) = storage_provider::deleted_index_retirement(
-                &current,
-                &plan,
-                <Self as storage_provider::maintenance::GsiPort>::NATIVE_INDEX,
-            )? {
+            if let Some(retirement) =
+                storage_provider::deleted_index_retirement(&current, &plan, false)?
+            {
                 storage_provider::register_index_retirement(
                     catalog,
                     current.history_id,
@@ -182,8 +156,6 @@ impl<A: SqlAttempt, L: SqlLayout> TableUpdateTransaction for SqlCatalogAttempt<'
             }
             catalog.stage_layout_ddl(alters)?;
             Ok(next)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }

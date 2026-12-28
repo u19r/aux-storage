@@ -1,0 +1,117 @@
+[
+  {
+    "id": {
+      "S": "user-001"
+    },
+    "timestamp": {
+      "N": "1700000000"
+    },
+    "status": {
+      "S": "active"
+    },
+    "category": {
+      "S": "premium"
+    },
+    "score": {
+      "N": "95"
+    },
+    "name": {
+      "S": "John Doe"
+    },
+    "email": {
+      "S": "john@example.com"
+    }
+  },
+  {
+    "id": {
+      "S": "user-002"
+    },
+    "timestamp": {
+      "N": "1700000001"
+    },
+    "status": {
+      "S": "inactive"
+    },
+    "category": {
+      "S": "basic"
+    },
+    "score": {
+      "N": "67"
+    },
+    "name": {
+      "S": "Jane Smith"
+    },
+    "email": {
+      "S": "jane@example.com"
+    }
+  },
+  {
+    "id": {
+      "S": "user-003"
+    },
+    "timestamp": {
+      "N": "1700000002"
+    },
+    "status": {
+      "S": "pending"
+    },
+    "category": {
+      "S": "standard"
+    },
+    "score": {
+      "N": "78"
+    },
+    "name": {
+      "S": "Bob Wilson"
+    },
+    "email": {
+      "S": "bob@example.com"
+    }
+  },
+  {
+    "id": {
+      "S": "user-004"
+    },
+    "timestamp": {
+      "N": "1700000003"
+    },
+    "status": {
+      "S": "suspended"
+    },
+    "category": {
+      "S": "basic"
+    },
+    "score": {
+      "N": "45"
+    },
+    "name": {
+      "S": "Alice Brown"
+    },
+    "email": {
+      "S": "alice@example.com"
+    }
+  },
+  {
+    "id": {
+      "S": "user-005"
+    },
+    "timestamp": {
+      "N": "1700000004"
+    },
+    "status": {
+      "S": "active"
+    },
+    "category": {
+      "S": "premium"
+    },
+    "score": {
+      "N": "92"
+    },
+    "name": {
+      "S": "Charlie Davis"
+    },
+    "email": {
+      "S": "charlie@example.com"
+    }
+  }
+]

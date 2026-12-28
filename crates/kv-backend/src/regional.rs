@@ -24,7 +24,7 @@ use crate::{
     table_key_layout::{TableSubFamily, table_key, table_prefix},
 };
 
-/// `T | table_id | 'D' | sorted primary key suffix`.
+/// `TABLE_ROOT | table_id | 'D' | sorted primary key suffix`.
 pub(crate) fn regional_marker_key(
     table_id: u32,
     table: &BoundTableInfo,
@@ -200,18 +200,14 @@ impl<A: KvAttempt> RegionalProgressAttempt for KvCatalogAttempt<'_, A> {
         let page = self
             .attempt
             .scan_unchunked(
-                KvRange {
-                    begin: begin.clone(),
+                KvRange::forward(
+                    begin.clone(),
                     end,
-                    reverse: false,
-                    limit: NonZeroU32::new(PROGRESS_LIST_LIMIT).ok_or_else(invalid_progress)?,
-                    max_bytes: NonZeroUsize::new(
-                        PROGRESS_LIST_LIMIT as usize * (PROGRESS_VALUE_BYTES + 512),
-                    )
-                    .ok_or_else(invalid_progress)?,
-                    entry_bounds: None,
-                },
-                ReadProtection::Snapshot,
+                    NonZeroU32::new(PROGRESS_LIST_LIMIT).ok_or_else(invalid_progress)?,
+                    NonZeroUsize::new(PROGRESS_LIST_LIMIT as usize * (PROGRESS_VALUE_BYTES + 512))
+                        .ok_or_else(invalid_progress)?,
+                ),
+                self.protection,
                 NonZeroUsize::new(PROGRESS_VALUE_BYTES).ok_or_else(invalid_progress)?,
             )
             .await?;
@@ -252,16 +248,6 @@ impl<A: KvAttempt> RegionalProgressAttempt for KvCatalogAttempt<'_, A> {
         }])
     }
 
-    fn clear_regional_progress(
-        &mut self,
-        table: &BoundTableInfo,
-        pair: PairId,
-    ) -> StorageResult<()> {
-        let begin = progress_prefix(table_id_from_history(table.history_id)?, pair, None)?;
-        let end = prefix_upper_bound(&begin).ok_or_else(invalid_progress)?;
-        self.append_dynamo_mutations(vec![KvMutation::ClearUnchunkedRange { begin, end }])
-    }
-
     fn clear_table_regional_progress(&mut self, table: &BoundTableInfo) -> StorageResult<()> {
         let begin = table_prefix(
             table_id_from_history(table.history_id)?,
@@ -269,7 +255,7 @@ impl<A: KvAttempt> RegionalProgressAttempt for KvCatalogAttempt<'_, A> {
         )
         .to_vec();
         let end = prefix_upper_bound(&begin).ok_or_else(invalid_progress)?;
-        self.append_dynamo_mutations(vec![KvMutation::ClearUnchunkedRange { begin, end }])
+        self.append_dynamo_mutations(vec![KvMutation::ClearPhysicalRange { begin, end }])
     }
 }
 
@@ -308,15 +294,13 @@ impl<A: KvAttempt> RegionalMarkerAttempt for KvCatalogAttempt<'_, A> {
         let page = self
             .attempt
             .scan_unchunked(
-                KvRange {
+                KvRange::forward(
                     begin,
                     end,
-                    reverse: false,
                     limit,
-                    max_bytes: NonZeroUsize::new(limit.get() as usize * 2_048)
+                    NonZeroUsize::new(limit.get() as usize * 2_048)
                         .ok_or_else(|| StorageError::internal("marker range"))?,
-                    entry_bounds: None,
-                },
+                ),
                 ReadProtection::Snapshot,
                 NonZeroUsize::new(64)
                     .ok_or_else(|| StorageError::internal("marker value bound"))?,
@@ -351,6 +335,6 @@ impl<A: KvAttempt> RegionalMarkerAttempt for KvCatalogAttempt<'_, A> {
         .to_vec();
         let end =
             prefix_upper_bound(&begin).ok_or_else(|| StorageError::internal("marker range"))?;
-        self.append_dynamo_mutations(vec![KvMutation::ClearUnchunkedRange { begin, end }])
+        self.append_dynamo_mutations(vec![KvMutation::ClearPhysicalRange { begin, end }])
     }
 }

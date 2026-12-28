@@ -29,6 +29,9 @@ impl From<&StorageError> for FailureDisposition {
         {
             return Self::KnownAborted;
         }
+        if error.is_transaction_conflict_cancellation() {
+            return Self::KnownAborted;
+        }
         match error.recursive_context(Vec::new()).0 {
             StorageEnum::Attempt(storage_types::AttemptFailure::Conflict(_)) => Self::KnownAborted,
             _ => Self::Unexpected,

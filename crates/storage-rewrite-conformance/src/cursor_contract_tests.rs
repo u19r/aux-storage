@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use storage_types::{
     AttributeDefinition, AttributeValue, BillingMode, CreateTableRequest, DeleteItemRequest,
     ExclusiveStartKey, KeyAttributeType, KeyAttributes, KeySchemaElement, KeyType, PutItemRequest,
-    QueryRequest, ScanRequest, TableName, WireItem,
+    QueryRequest, ScanRequest, StorageEnum, TableName, WireItem, context::WrappedError as _,
 };
 
 use super::test_support::{TestStore, hash_table_request};
@@ -74,8 +74,9 @@ async fn given_hash_only_query_at_consumed_key_when_resumed_then_page_is_empty()
                 ],
             "scan fixture order: {cursors:?}"
         );
-        for (forward, expected) in [(true, [true, false, false]), (false, [false, false, true])] {
-            for (index, should_return) in expected.into_iter().enumerate() {
+        // Only a cursor in the queried partition resumes (AWS rejects others).
+        for forward in [true, false] {
+            for (index, cursor) in cursors.iter().enumerate().take(3) {
                 let result = fixture
                     .operations
                     .query(QueryRequest {
@@ -84,20 +85,28 @@ async fn given_hash_only_query_at_consumed_key_when_resumed_then_page_is_empty()
                             AttributeValue::S("k1".into()),
                         )]))),
                         limit: Some(1),
-                        exclusive_start_key: cursors[index].1.clone(),
+                        exclusive_start_key: cursor.1.clone(),
                         scan_index_forward: Some(forward),
                         consistent_read: Some(false),
                         ..QueryRequest::new(table.clone(), "pk = :pk".into())
                     })
-                    .await
-                    .map_err(|error| {
-                        anyhow::anyhow!("hash resume query {forward} {index}: {error:?}")
-                    })?;
-                let page = result.items.unwrap_or_default();
-                let next = result.last_evaluated_key.map(ExclusiveStartKey::Key);
+                    .await;
+                if index == 1 {
+                    let result = result?;
+                    anyhow::ensure!(
+                        result.items.unwrap_or_default().is_empty()
+                            && result.last_evaluated_key.is_none(),
+                        "consumed cursor forward={forward}"
+                    );
+                    continue;
+                }
+                let Err(error) = result else {
+                    anyhow::bail!("foreign cursor forward={forward} index={index} accepted");
+                };
                 anyhow::ensure!(
-                    page.len() == usize::from(should_return) && next.is_some() == should_return,
-                    "hash cursor forward={forward} index={index}: page={page:?} next={next:?}"
+                    matches!(error.to_enum(), StorageEnum::Validation { message, .. }
+                        if message.starts_with("The provided starting key is outside")),
+                    "foreign cursor forward={forward} index={index}: {error:?}"
                 );
             }
         }
@@ -128,7 +137,7 @@ async fn given_hash_only_query_at_consumed_key_when_resumed_then_page_is_empty()
 }
 
 #[tokio::test]
-async fn given_partition_only_query_with_other_partition_cursor_when_resumed_then_members_follow_order()
+async fn given_partition_only_query_with_other_partition_cursor_when_resumed_then_it_is_rejected()
 -> anyhow::Result<()> {
     let fixture = TestStore::new().await;
     fixture
@@ -171,8 +180,9 @@ async fn given_partition_only_query_with_other_partition_cursor_when_resumed_the
             start = next.clone();
             cursors.push(next);
         }
-        for (forward, expected) in [(true, [true, false, false]), (false, [false, false, true])] {
-            for (index, should_return) in expected.into_iter().enumerate() {
+        // Only a cursor in the queried partition resumes (AWS rejects others).
+        for forward in [true, false] {
+            for (index, cursor) in cursors.iter().enumerate().take(3) {
                 let result = fixture
                     .operations
                     .query(QueryRequest {
@@ -181,17 +191,28 @@ async fn given_partition_only_query_with_other_partition_cursor_when_resumed_the
                             AttributeValue::S("b".into()),
                         )]))),
                         limit: Some(1),
-                        exclusive_start_key: cursors[index].clone(),
+                        exclusive_start_key: cursor.clone(),
                         scan_index_forward: Some(forward),
                         consistent_read: Some(false),
                         ..QueryRequest::new(table.clone(), "pk = :pk".into())
                     })
-                    .await?;
-                let page = result.items.unwrap_or_default();
-                let next = result.last_evaluated_key.map(ExclusiveStartKey::Key);
+                    .await;
+                if index == 1 {
+                    let result = result?;
+                    anyhow::ensure!(
+                        result.items.unwrap_or_default().is_empty()
+                            && result.last_evaluated_key.is_none(),
+                        "consumed cursor forward={forward}"
+                    );
+                    continue;
+                }
+                let Err(error) = result else {
+                    anyhow::bail!("foreign cursor forward={forward} index={index} accepted");
+                };
                 anyhow::ensure!(
-                    page.len() == usize::from(should_return) && next.is_some() == should_return,
-                    "composite cursor forward={forward} index={index}: page={page:?} next={next:?}"
+                    matches!(error.to_enum(), StorageEnum::Validation { message, .. }
+                        if message.starts_with("The provided starting key is outside")),
+                    "foreign cursor forward={forward} index={index}: {error:?}"
                 );
             }
         }

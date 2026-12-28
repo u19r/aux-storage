@@ -684,6 +684,10 @@ impl RustWorkload for QueueDeadLetterWorkload {
                 self.push_poll_count,
             ),
             metric_val_u64("aux_storage_queue_dead_letter_moved", self.moved_count),
+            metric_val_u64(
+                "aux_storage_queue_dead_letter_incomplete",
+                self.incomplete_count,
+            ),
             metric_val_u64("aux_storage_queue_dead_letter_error", self.error_count),
         ]);
     }

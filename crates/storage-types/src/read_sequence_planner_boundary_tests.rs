@@ -49,7 +49,7 @@ impl Scenario {
 }
 
 fn check_scenario(scenario: Scenario) -> anyhow::Result<()> {
-    let result = plan_read_sequence(&request_for(scenario));
+    let result = plan_read_sequence(request_for(scenario));
     if scenario_is_accepted(scenario) {
         verify_accepted_plan(scenario, &result?)
     } else {
@@ -59,7 +59,7 @@ fn check_scenario(scenario: Scenario) -> anyhow::Result<()> {
 
 fn verify_accepted_plan(scenario: Scenario, plan: &crate::ReadSequencePlan) -> anyhow::Result<()> {
     let (node_count, wave_count) = (
-        i64::try_from(plan.nodes.len())?,
+        i64::try_from(plan.request.nodes.len())?,
         i64::try_from(plan.graph.waves.len())?,
     );
     let expected = scenario.expected_shape();

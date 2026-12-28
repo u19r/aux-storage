@@ -19,7 +19,7 @@ pub(crate) async fn load_table_retention<A: KvAttempt>(
     scope: &StreamTrimScope,
 ) -> StorageResult<Option<StreamTrimState>> {
     if scope.table_name != identity.table_name
-        || scope.scope_id != table_retention_scope_id(identity.table_id.into())
+        || scope.scope_id != table_retention_scope_id(identity.history_id())
     {
         return Err(StorageError::internal(
             "KV table retention scope is invalid",
@@ -49,14 +49,7 @@ pub(crate) async fn list_due_stream_trim_markers<A: KvAttempt>(
     let (begin, end) = key_layout::due_bounds(due_before)?;
     let page = attempt
         .scan(
-            KvRange {
-                entry_bounds: None,
-                begin,
-                end,
-                reverse: false,
-                limit,
-                max_bytes: RETENTION_READ_BYTES,
-            },
+            KvRange::forward(begin, end, limit, RETENTION_READ_BYTES),
             ReadProtection::Snapshot,
         )
         .await?;
@@ -67,7 +60,7 @@ pub(crate) async fn list_due_stream_trim_markers<A: KvAttempt>(
 }
 
 pub(crate) async fn load_stream_trim_states<A: KvAttempt>(
-    attempt: &mut A,
+    attempt: &A,
     scopes: &[StreamTrimScope],
     protection: ReadProtection,
 ) -> StorageResult<Vec<Option<StreamTrimState>>> {
@@ -113,7 +106,7 @@ pub(crate) async fn load_stream_trim_observations<A: KvAttempt>(
         .zip(states)
         .map(|((marker, value), state)| {
             if let Some(bytes) = value
-                && bytes.as_slice() != key_layout::due_value(marker).as_slice()
+                && bytes.as_slice() != key_layout::due_value(marker)
             {
                 return Err(StorageError::internal(
                     "KV stream trim marker payload differs",

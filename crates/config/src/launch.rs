@@ -2,7 +2,10 @@ use std::{ffi::OsString, path::PathBuf, sync::Arc};
 
 use clap::Parser;
 
-use crate::{Config, ConfigError, constants::VARIABLES, load_optional_with_overrides};
+use crate::{
+    Config, ConfigError, load_optional_with_overrides, model::storage_deadline_fields,
+    storage_admission_fields,
+};
 
 #[derive(Parser)]
 #[command(name = "local-dynamodb-server")]
@@ -18,38 +21,10 @@ struct StorageApiArgs {
     postgres_max_pool_size: Option<usize>,
     #[arg(long)]
     postgres_tls: Option<bool>,
-    #[arg(long)]
-    storage_admission_enabled: Option<bool>,
-    #[arg(long)]
-    storage_admission_initial_sustainable_throughput_rps: Option<u64>,
-    #[arg(long)]
-    storage_admission_initial_latency_estimate_ms: Option<u64>,
-    #[arg(long)]
-    storage_admission_minimum_concurrency: Option<usize>,
-    #[arg(long)]
-    storage_admission_maximum_concurrency: Option<usize>,
-    #[arg(long)]
-    storage_admission_control_reserve_concurrency: Option<usize>,
-    #[arg(long)]
-    storage_admission_queue_capacity: Option<usize>,
-    #[arg(long)]
-    storage_admission_max_queue_wait_ms: Option<u64>,
-    #[arg(long)]
-    storage_deadlines_point_read_ms: Option<u64>,
-    #[arg(long)]
-    storage_deadlines_range_read_ms: Option<u64>,
-    #[arg(long)]
-    storage_deadlines_write_ms: Option<u64>,
-    #[arg(long)]
-    storage_deadlines_transaction_ms: Option<u64>,
-    #[arg(long)]
-    storage_deadlines_schema_change_ms: Option<u64>,
-    #[arg(long)]
-    storage_deadlines_background_page_ms: Option<u64>,
-    #[arg(long)]
-    storage_deadlines_long_poll_probe_ms: Option<u64>,
-    #[arg(long)]
-    storage_deadlines_commit_grace_ms: Option<u64>,
+    #[command(flatten)]
+    admission: StorageAdmissionFlags,
+    #[command(flatten)]
+    deadlines: StorageDeadlineFlags,
     #[arg(short, long)]
     port: Option<String>,
     #[arg(long)]
@@ -59,6 +34,47 @@ struct StorageApiArgs {
     #[arg(long = "overrides", value_name = "PATH=VALUE")]
     overrides: Vec<String>,
 }
+
+type EnvironmentOverride = (&'static str, &'static str, bool);
+
+macro_rules! define_flags {
+    ($name:ident, $environment:ident, $prefix:literal; $(
+        $field:ident: $kind:ty, $flag:ident, $env:literal, $is_bool:literal,
+        $default:ident, $default_path:literal = $value:expr;
+    )+) => {
+        #[derive(clap::Args)]
+        struct $name {
+            $(
+                #[arg(long)]
+                $flag: Option<$kind>,
+            )+
+        }
+
+        impl $name {
+            fn collect_overrides(&self, overrides: &mut Vec<(String, String)>) {
+                $(push_optional_override(overrides, concat!($prefix, stringify!($field)), self.$flag);)+
+            }
+        }
+
+        const $environment: [EnvironmentOverride; [$($env),+].len()] = [
+            $(($env, concat!($prefix, stringify!($field)), $is_bool),)+
+        ];
+    };
+}
+
+storage_admission_fields!(
+    define_flags,
+    StorageAdmissionFlags,
+    ADMISSION_ENVIRONMENT,
+    "features.storage_admission."
+);
+
+storage_deadline_fields!(
+    define_flags,
+    StorageDeadlineFlags,
+    DEADLINE_ENVIRONMENT,
+    "features.storage_deadlines."
+);
 
 #[derive(clap::ValueEnum, Clone, Debug, PartialEq, Eq)]
 pub enum StorageBackendArg {
@@ -178,86 +194,8 @@ fn collect_top_level_overrides(args: &StorageApiArgs, overrides: &mut Vec<(Strin
             tls.to_string(),
         ));
     }
-    push_optional_override(
-        overrides,
-        "features.storage_admission.enabled",
-        args.storage_admission_enabled,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_admission.initial_sustainable_throughput_rps",
-        args.storage_admission_initial_sustainable_throughput_rps,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_admission.initial_latency_estimate_ms",
-        args.storage_admission_initial_latency_estimate_ms,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_admission.minimum_concurrency",
-        args.storage_admission_minimum_concurrency,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_admission.maximum_concurrency",
-        args.storage_admission_maximum_concurrency,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_admission.control_reserve_concurrency",
-        args.storage_admission_control_reserve_concurrency,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_admission.queue_capacity",
-        args.storage_admission_queue_capacity,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_admission.max_queue_wait_ms",
-        args.storage_admission_max_queue_wait_ms,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_deadlines.point_read_ms",
-        args.storage_deadlines_point_read_ms,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_deadlines.range_read_ms",
-        args.storage_deadlines_range_read_ms,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_deadlines.write_ms",
-        args.storage_deadlines_write_ms,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_deadlines.transaction_ms",
-        args.storage_deadlines_transaction_ms,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_deadlines.schema_change_ms",
-        args.storage_deadlines_schema_change_ms,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_deadlines.background_page_ms",
-        args.storage_deadlines_background_page_ms,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_deadlines.long_poll_probe_ms",
-        args.storage_deadlines_long_poll_probe_ms,
-    );
-    push_optional_override(
-        overrides,
-        "features.storage_deadlines.commit_grace_ms",
-        args.storage_deadlines_commit_grace_ms,
-    );
+    args.admission.collect_overrides(overrides);
+    args.deadlines.collect_overrides(overrides);
 }
 
 fn push_optional_override<T: ToString>(
@@ -278,7 +216,18 @@ pub(crate) fn collect_storage_admission_environment_overrides<F>(
 ) -> Result<Vec<(String, String)>, ConfigError>
 where F: for<'a> Fn(&'a str) -> Result<String, std::env::VarError> {
     let mut overrides = Vec::new();
-    for (variable, path, is_bool) in VARIABLES {
+    let [enabled, throughput, remaining @ ..] = ADMISSION_ENVIRONMENT;
+    let legacy_throughput = (
+        "AUX_STORAGE_INITIAL_SUSTAINABLE_THROUGHPUT_RPS",
+        throughput.1,
+        false,
+    );
+    // Validate the old throughput alias before the canonical alias, which wins.
+    let variables = [legacy_throughput, throughput, enabled]
+        .into_iter()
+        .chain(remaining)
+        .chain(DEADLINE_ENVIRONMENT);
+    for (variable, path, is_bool) in variables {
         let Ok(value) = lookup(variable) else {
             continue;
         };
@@ -288,16 +237,13 @@ where F: for<'a> Fn(&'a str) -> Result<String, std::env::VarError> {
                 "environment variable {variable} for {path} must not be empty"
             )));
         }
-        if *is_bool {
+        if is_bool {
             if !matches!(value, "true" | "false" | "1" | "0") {
                 return Err(ConfigError::argument(format!(
                     "environment variable {variable} for {path} must be true or false"
                 )));
             }
-            overrides.push((
-                (*path).to_string(),
-                matches!(value, "true" | "1").to_string(),
-            ));
+            overrides.push((path.to_string(), matches!(value, "true" | "1").to_string()));
         } else {
             let parsed = value.parse::<u128>().map_err(|_| {
                 ConfigError::argument(format!(
@@ -314,7 +260,7 @@ where F: for<'a> Fn(&'a str) -> Result<String, std::env::VarError> {
                     "environment variable {variable} for {path} is out of range"
                 ))
             })?;
-            overrides.push(((*path).to_string(), parsed.to_string()));
+            overrides.push((path.to_string(), parsed.to_string()));
         }
     }
     Ok(overrides)

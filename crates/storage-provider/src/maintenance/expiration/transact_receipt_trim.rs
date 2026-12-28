@@ -104,13 +104,10 @@ impl JobHandler for TransactReceiptTrimHandler {
         context: ExecutionContext<'a>,
         _payload: &'a [u8],
     ) -> HandlerFuture<'a> {
-        let now = context.wall_now();
-        let checkpoint = context.checkpoint().unwrap_or_default().to_vec();
-        storage_common::maintenance_continuation::defer_unavailable_turn(
-            async move {
-                if context.is_cancelled() {
-                    return Ok(JobOutcome::Cancelled);
-                }
+        storage_common::maintenance_continuation::run_maintenance_turn(
+            context,
+            self.interval,
+            move |context| async move {
                 let after = context
                     .checkpoint()
                     .filter(|bytes| !bytes.is_empty())
@@ -122,9 +119,6 @@ impl JobHandler for TransactReceiptTrimHandler {
                     .await?;
                 Ok(Self::outcome(next, self.interval, context.wall_now())?)
             },
-            now,
-            self.interval,
-            checkpoint,
         )
     }
 }

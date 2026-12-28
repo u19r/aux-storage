@@ -23,21 +23,9 @@ pub(crate) fn derive_wire_item_encode_impl(input: TokenStream) -> TokenStream {
     quote! {
         impl storage::types::TryIntoWireItem for #struct_name {
             fn try_into_wire_item(&self) -> storage::types::StorageResult<storage::types::WireItem> {
-                let mut data = Vec::new();
-                {
-                    use serde::ser::SerializeMap as _;
-                    let mut serializer = serde_json::Serializer::new(&mut data);
-                    let mut map = serde::Serializer::serialize_map(&mut serializer, None).map_err(
-                        |err| storage::types::StorageError::internal(
-                            &format!("encode wire item map start failed: {err}"),
-                        ),
-                    )?;
-                    #(#entries)*
-                    map.end().map_err(|err| storage::types::StorageError::internal(
-                        &format!("encode wire item map finish failed: {err}"),
-                    ))?;
-                }
-                Ok(storage::types::WireItem::dynamo_json(data))
+                let mut item = storage::types::WireItemWriter::new();
+                #(#entries)*
+                Ok(item.finish())
             }
         }
     }.into()
@@ -74,8 +62,7 @@ fn encode_field_entry(
             attrs.serialize_with.as_ref(),
             &name,
         );
-        let entry = serialize_field_entry(&name, encoded);
-        return Ok(quote! { if let Some(value) = self.#ident.as_ref() { #entry } });
+        return Ok(quote! { if let Some(value) = self.#ident.as_ref() { #encoded } });
     }
     let encoded = encode_attribute(
         &field.ty,
@@ -83,10 +70,9 @@ fn encode_field_entry(
         attrs.serialize_with.as_ref(),
         &name,
     );
-    let entry = serialize_field_entry(&name, encoded);
     Ok(match attrs.skip_serializing_if {
-        Some(predicate) => quote! { if !#predicate(&self.#ident) { #entry } },
-        None => quote! { #entry },
+        Some(predicate) => quote! { if !#predicate(&self.#ident) { #encoded } },
+        None => quote! { #encoded },
     })
 }
 
@@ -97,20 +83,11 @@ fn encode_attribute(
     name: &LitStr,
 ) -> impl ToTokens {
     if let Some(custom) = custom {
-        quote! { #custom(#value, #name)? }
+        quote! { item.encoded(#name, &#custom(#value, #name)?)?; }
     } else if let Some(scalar) = encode_scalar(ty, &value) {
-        quote! { #scalar }
+        quote! { item.scalar(#name, #scalar); }
     } else {
-        quote! { storage::types::encode_wire_attribute(#value, #name)? }
-    }
-}
-
-fn serialize_field_entry(name: &LitStr, encoded: impl ToTokens) -> impl ToTokens {
-    quote! {
-        let attr = #encoded;
-        map.serialize_entry(#name, &attr).map_err(|err| storage::types::StorageError::internal(
-            &format!("encode wire item field {} failed: {err}", #name),
-        ))?;
+        quote! { item.attribute(#name, #value)?; }
     }
 }
 
@@ -155,6 +132,17 @@ pub(crate) fn order_wire_fields<'a>(
     for field in fields {
         let attributes = parse_wire_item_field_attributes(field, rename_all)?;
         let name = attributes.wire_name.as_str();
+        if [
+            storage_types::single_table_entity::ENTITY_FORMAT_VERSION_ATTR,
+            storage_types::single_table_entity::TABLE_STAMP_ATTR,
+        ]
+        .contains(&name)
+        {
+            return Err(syn::Error::new_spanned(
+                field,
+                format!("wire attribute `{name}` is reserved for the storage envelope"),
+            ));
+        }
         if !names.insert(attributes.wire_name.clone()) {
             return Err(syn::Error::new_spanned(
                 field,

@@ -36,7 +36,7 @@ fn block_on<F>(future: F) -> F::Output
 where F: Future {
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     loop {
         match future.as_mut().poll(&mut context) {
             Poll::Ready(output) => return output,
@@ -47,6 +47,13 @@ where F: Future {
 
 #[async_trait]
 impl MaintenanceOperations for FakeBackend {
+    async fn advance_table_statistics(
+        &self,
+        _: crate::table_statistics::StatisticsCursor,
+    ) -> storage_types::StorageResult<Option<crate::table_statistics::StatisticsCursor>> {
+        unreachable!()
+    }
+
     async fn advance_expiration(
         &self,
         _: crate::maintenance::ExpirationRequest,
@@ -162,6 +169,13 @@ struct PendingSystemBackend {
 
 #[async_trait]
 impl MaintenanceOperations for PendingSystemBackend {
+    async fn advance_table_statistics(
+        &self,
+        _: crate::table_statistics::StatisticsCursor,
+    ) -> storage_types::StorageResult<Option<crate::table_statistics::StatisticsCursor>> {
+        unreachable!()
+    }
+
     async fn advance_expiration(
         &self,
         _: crate::maintenance::ExpirationRequest,

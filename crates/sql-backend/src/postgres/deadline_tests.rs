@@ -15,7 +15,7 @@ use storage_types::{
 use super::test_support::NativeFixture;
 use crate::{
     ReadProtection, SqlAttempt, SqlBackend, SqlCommitBoundary, SqlFaultCall, SqlFaultProbe,
-    SqlNativeEvent, SqlStatement, SqlWaveStatement,
+    SqlNativeEvent, SqlStatement, SqlWaveStatement, write_batch::WriteShape as _,
 };
 
 fn deadline() -> AttemptDeadline {
@@ -267,8 +267,12 @@ async fn given_no_database_work_when_callback_expires_then_no_abort_or_commit_is
 #[ignore = "requires TEST_POSTGRES_DSN"]
 async fn given_held_native_query_when_deadline_expires_then_connection_drop_preserves_no_writes() {
     let fixture = NativeFixture::open().await;
-    let backend = fixture.open_independent_backend().await;
-    let cutoff = deadline();
+    let clock = Arc::new(crate::test_support::ManualClock::default());
+    let backend = fixture
+        .open_independent_backend()
+        .await
+        .with_clock(clock.clone());
+    let cutoff = manual_write_deadline();
     let probe = Arc::new(DeadlineProbe::new(cutoff));
     let backend = backend.with_fault_probe(probe.clone());
     let (sent, received) = tokio::sync::oneshot::channel();
@@ -329,7 +333,13 @@ async fn given_held_native_query_when_deadline_expires_then_connection_drop_pres
     })
     .await
     .expect("query reached actual server wait");
+    // Expire the client while the server is still waiting. With real timers,
+    // statement_timeout can answer first and legitimately allow ROLLBACK
+    // within the remaining budget, which tests a different settlement path.
+    tokio::time::pause();
+    clock.pass(cutoff.expires_at).await;
     let (backend, result) = task.await.unwrap();
+    tokio::time::resume();
     assert!(
         result
             .unwrap_err()
@@ -343,6 +353,25 @@ async fn given_held_native_query_when_deadline_expires_then_connection_drop_pres
     );
     assert_eq!(probe.commits.load(Ordering::Relaxed), 0);
     assert_eq!(backend.pool.status().size, 0);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let is_present: bool = fixture
+                .admin
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                    &[&pid],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if !is_present {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the disconnected server session ended its query and transaction");
     assert_eq!(fixture.count_records().await, 0);
     drop(backend);
     fixture.close().await;
@@ -1197,13 +1226,9 @@ async fn given_commit_held_by_deferred_trigger_when_grace_passes_then_unknown_co
     fixture.close().await;
 }
 
-/// Decides finding R1 of specs/C4-corrections.md section 9r. The clock never
-/// moves, so only the server can end the transaction. The BEGIN batch sets
-/// `transaction_timeout` to remaining + grace (500 ms). If that SET LOCAL has
-/// no effect the session value (2 x the longest budget) applies and all four
-/// sleeps complete.
-// expected to fail if R1 is true; runner copies the `transaction_timeout_probe` stderr line
-// (completed sleeps and the returned error) and the assertion message.
+/// Only the server can expire the transaction while the test clock is frozen.
+/// A transaction-local timeout should interrupt the sleeps before the longer
+/// session timeout takes effect.
 #[tokio::test]
 #[ignore = "requires TEST_POSTGRES_DSN"]
 async fn given_attempt_transaction_timeout_when_statements_outlast_it_then_server_ends_transaction()

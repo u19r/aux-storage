@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::{IndexName, ItemKey, KeyAttributes, StorageError, StoredTableInfo};
 
@@ -8,7 +7,8 @@ use crate::{IndexName, ItemKey, KeyAttributes, StorageError, StoredTableInfo};
 /// schema.
 pub const INVALID_STARTING_KEY: &str = "The provided starting key is invalid";
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(untagged)]
 pub enum ExclusiveStartKey {

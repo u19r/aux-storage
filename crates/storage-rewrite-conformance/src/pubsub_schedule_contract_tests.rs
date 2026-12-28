@@ -21,8 +21,8 @@ use super::{
     pubsub_delivery_contract_tests::{
         claim_asks, https_subscription, materialize, settle, sqs_subscription, unique,
     },
-    queue_claim_tests::{ClaimProbe, probed_store},
     test_support::TestStore,
+    transaction_test_support::{ClaimProbe, probed_store},
 };
 
 const HOUR_MILLIS: i64 = 3_600_000;
@@ -58,6 +58,7 @@ pub(super) async fn publish_all(store: &TestStore, topic: &TopicArn, publishes: 
             .pubsub_provider
             .accept_publish(
                 PublishRequest {
+                    message_group_id: None,
                     topic_arn: topic.clone(),
                     message: body.to_owned(),
                     subject: None,
@@ -398,5 +399,45 @@ async fn given_leased_records_when_a_larger_ask_takes_none_then_next_due_is_the_
         .unwrap();
     assert!(claims[0].claimed.is_empty());
     assert_eq!(claims[0].next_due, Some(leased[0].state.due_at));
+    store.finish().await;
+}
+
+/// Specular MC-6: a claim that only defers an expired record for its rate
+/// ends the old lease, so its owner's late settle is lost on every backend.
+#[tokio::test]
+async fn given_expired_record_deferred_for_its_rate_when_old_owner_settles_then_claim_is_lost() {
+    let store = TestStore::new().await;
+    let topic = create_topic(&store, &unique("deferred"), HashMap::new())
+        .await
+        .unwrap();
+    let policy = r#"{"throttlePolicy":{"maxReceivesPerSecond":1}}"#;
+    let subscription =
+        https_subscription(&store, &topic.topic_arn, &[("DeliveryPolicy", policy)]).await;
+    let destination = DestinationKey::of_endpoint(subscription.protocol, &subscription.endpoint);
+    store.advance_time(Duration::from_secs(2));
+    publish_all(&store, &topic.topic_arn, 1, "first").await;
+    let first = claim_asks(
+        &store,
+        "node-1",
+        store.now(),
+        ask(&destination, 8, AskMode::Due),
+    )
+    .await;
+    assert_eq!(first.len(), 1);
+
+    // A second record spends the rate window that covers the lease end.
+    store.advance_time(Duration::from_millis(1_000));
+    publish_all(&store, &topic.topic_arn, 1, "second").await;
+    let taken = claim_asks(
+        &store,
+        "node-2",
+        store.now(),
+        ask(&destination, 8, AskMode::Due),
+    )
+    .await;
+    assert_eq!(taken.len(), 1, "one record of the two fits the rate");
+
+    let report = settle(&store, &first[0], DeliveryAttemptResult::Delivered, None).await;
+    assert_eq!(report.outcome, SettleOutcome::ClaimLost);
     store.finish().await;
 }

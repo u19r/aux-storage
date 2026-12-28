@@ -35,7 +35,7 @@ pub(crate) async fn write_cursor<A: KvAttempt>(
     _expected_position: Option<StreamItemId>,
 ) -> StorageResult<()> {
     let key = cursor_key(&cursor.stream_name, &cursor.name)?;
-    native.stage(vec![KvMutation::Put {
+    native.stage(vec![KvMutation::PutUnchunked {
         key,
         value: storage_serde::to_bytes(&cursor)?,
     }])
@@ -46,7 +46,7 @@ pub(crate) async fn delete_cursor<A: KvAttempt>(
     stream_name: &StreamName,
     cursor_name: &CursorName,
 ) -> StorageResult<()> {
-    native.stage(vec![KvMutation::Delete {
+    native.stage(vec![KvMutation::DeleteUnchunked {
         key: cursor_key(stream_name, cursor_name)?,
     }])
 }

@@ -10,31 +10,25 @@ use storage_types::{
 };
 
 use crate::{
-    KvAttempt, KvMutation, KvRange,
+    KvAttempt, KvEntry, KvMutation, KvRange,
     catalog::{
         KvCatalogAttempt, decode_index_incarnation, metadata_key, table_id_from_history,
         verify_deleted_metadata,
     },
     constants::{CATALOG_BYTES, GSI_RUNNABLE_FAMILY, TABLE_RECLAIM_PREFIX},
+    expiration::key_layout::TtlIndexScope,
     range::prefix_upper_bound,
     table_key_layout::{TableSubFamily, table_data_range, table_prefix, table_stream_range},
 };
 
 const RECLAIM_PAGE_ROWS: NonZeroU32 = NonZeroU32::MIN.saturating_add(64 - 1);
 
-/// How a reclaimed family stores values: a chunkable head is deleted with its
-/// chunk span; an unchunked key is deleted alone.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReclaimValues {
-    Chunkable,
-    Unchunked,
-}
-
 impl<A: KvAttempt> ReclaimAttempt for KvCatalogAttempt<'_, A> {
     fn load_reclaim_target(
         &mut self,
+        after: Option<TableHistoryId>,
     ) -> impl Future<Output = StorageResult<Option<TableReclaimTarget>>> + Send {
-        load_target(self.attempt)
+        load_target(self.attempt, after)
     }
 
     fn delete_reclaim_page(
@@ -74,6 +68,9 @@ impl<A: KvAttempt> ReclaimAttempt for KvCatalogAttempt<'_, A> {
                 KvMutation::Delete {
                     key: metadata_key(table_id),
                 },
+                KvMutation::DeleteUnchunked {
+                    key: crate::catalog::history_state_key(table_id),
+                },
                 KvMutation::Delete { key },
             ],
         };
@@ -112,12 +109,13 @@ impl<A: KvAttempt> ReclaimAttempt for KvCatalogAttempt<'_, A> {
             ));
         }
         let index_id = u16::from_be_bytes([scope[4], scope[5]]);
-        let prefix = crate::gsi::index_entry_prefix(table_id, index_id)?;
-        crate::table_reclaim::delete_family_pages(
-            self.attempt,
-            vec![(prefix, crate::table_reclaim::ReclaimValues::Chunkable)],
-        )
-        .await
+        // The hidden TTL index stores its rows outside the GSI entry family.
+        let prefix = if target.index_name.is_ttl_index() {
+            TtlIndexScope { table_id, index_id }.prefix().to_vec()
+        } else {
+            crate::gsi::index_entry_prefix(table_id, index_id)?
+        };
+        crate::table_reclaim::delete_family_pages(self.attempt, vec![prefix]).await
     }
 }
 
@@ -127,17 +125,20 @@ pub(crate) fn reclaim_key(table_id: u32) -> Vec<u8> {
     key
 }
 
-async fn load_target<A: KvAttempt>(attempt: &mut A) -> StorageResult<Option<TableReclaimTarget>> {
-    let page = attempt
-        .scan(
-            KvRange::try_for_prefix(
-                TABLE_RECLAIM_PREFIX.to_vec(),
-                NonZeroU32::MIN,
-                CATALOG_BYTES,
-            )?,
-            ReadProtection::Conflict,
-        )
-        .await?;
+async fn load_target<A: KvAttempt>(
+    attempt: &mut A,
+    after: Option<TableHistoryId>,
+) -> StorageResult<Option<TableReclaimTarget>> {
+    let mut range = KvRange::try_for_prefix(
+        TABLE_RECLAIM_PREFIX.to_vec(),
+        NonZeroU32::MIN,
+        CATALOG_BYTES,
+    )?;
+    if let Some(history) = after {
+        range.begin = reclaim_key(table_id_from_history(history)?);
+        range.begin.push(0);
+    }
+    let page = attempt.scan(range, ReadProtection::Conflict).await?;
     let Some(entry) = page.entries.into_iter().next() else {
         return Ok(None);
     };
@@ -175,18 +176,8 @@ async fn delete_page<A: KvAttempt>(
         return delete_family_pages(
             attempt,
             vec![
-                (
-                    crate::stream_write::key_layout::item_row_prefix(&stream)?,
-                    ReclaimValues::Chunkable,
-                ),
-                (
-                    crate::stream_cursor::cursor_stream_prefix(&stream)?,
-                    ReclaimValues::Chunkable,
-                ),
-                (
-                    crate::stream_write::receipt_prefix(target.history_id)?,
-                    ReclaimValues::Unchunked,
-                ),
+                crate::stream_write::key_layout::item_row_prefix(&stream)?,
+                crate::stream_cursor::cursor_stream_prefix(&stream)?,
             ],
         )
         .await;
@@ -218,55 +209,29 @@ async fn delete_page<A: KvAttempt>(
 
 pub(crate) async fn delete_family_pages<A: KvAttempt>(
     attempt: &mut A,
-    families: Vec<(Vec<u8>, ReclaimValues)>,
+    families: Vec<Vec<u8>>,
 ) -> StorageResult<TableReclaimStep> {
     let ranges = families
         .iter()
-        .map(|(prefix, _)| {
+        .map(|prefix| {
             let end = prefix_upper_bound(prefix)
                 .ok_or_else(|| StorageError::internal("KV reclaim family has no upper bound"))?;
-            Ok(KvRange {
-                entry_bounds: None,
-                begin: prefix.clone(),
-                end,
-                reverse: false,
-                limit: RECLAIM_PAGE_ROWS,
-                max_bytes: CATALOG_BYTES,
-            })
+            Ok(reclaim_range(prefix.clone(), end))
         })
         .collect::<StorageResult<Vec<_>>>()?;
-    let pages = attempt
-        .native_scan_batch_exact(ranges, ReadProtection::Conflict)
-        .await?;
-    let mut more = false;
-    let mut changes = Vec::new();
-    for ((prefix, values), page) in families.into_iter().zip(pages) {
-        if page.entries.len() > RECLAIM_PAGE_ROWS.get() as usize
-            || (page.more && page.entries.is_empty())
-        {
-            return Err(StorageError::internal("KV reclaim page cannot advance"));
-        }
-        more |= page.more;
-        for entry in page.entries {
-            if !entry.key.starts_with(&prefix) {
+    delete_reclaim_pages(attempt, ranges, |index, entries, changes| {
+        let prefix = &families[index];
+        for entry in entries {
+            if !entry.key.starts_with(prefix) {
                 return Err(StorageError::internal(
                     "KV reclaim scan crossed its table family",
                 ));
             }
-            changes.push(match values {
-                ReclaimValues::Chunkable => KvMutation::Delete { key: entry.key },
-                ReclaimValues::Unchunked => KvMutation::DeleteUnchunked { key: entry.key },
-            });
+            changes.push(KvMutation::Delete { key: entry.key });
         }
-    }
-    if !changes.is_empty() {
-        attempt.stage(changes)?;
-    }
-    Ok(if more {
-        TableReclaimStep::Advanced
-    } else {
-        TableReclaimStep::Complete
+        Ok(())
     })
+    .await
 }
 
 /// Engines whose attempt stages one native range clear.
@@ -285,34 +250,47 @@ async fn delete_table_data_page<A: KvAttempt>(
 ) -> StorageResult<TableReclaimStep> {
     let (begin, end) = table_data_range(table_id);
     let catalog = metadata_key(table_id);
-    let after_catalog = [catalog.as_slice(), &[0]].concat();
-    let ranges = [(begin, catalog), (after_catalog, end)]
-        .map(|(begin, end)| KvRange {
-            entry_bounds: None,
-            begin,
-            end,
-            reverse: false,
-            limit: RECLAIM_PAGE_ROWS,
-            max_bytes: CATALOG_BYTES,
-        })
-        .to_vec();
+    // Retain both full metadata and its compact history state until the
+    // final reclaim commit removes this table incarnation.
+    let after_catalog = prefix_upper_bound(&catalog)
+        .ok_or_else(|| StorageError::internal("KV catalog prefix has no upper bound"))?;
+    let ranges = vec![
+        reclaim_range(begin, catalog),
+        reclaim_range(after_catalog, end),
+    ];
+    delete_reclaim_pages(attempt, ranges, |_, entries, changes| {
+        changes.extend(
+            entries
+                .into_iter()
+                .map(|entry| KvMutation::Delete { key: entry.key }),
+        );
+        Ok(())
+    })
+    .await
+}
+
+fn reclaim_range(begin: Vec<u8>, end: Vec<u8>) -> KvRange {
+    KvRange::forward(begin, end, RECLAIM_PAGE_ROWS, CATALOG_BYTES)
+}
+
+async fn delete_reclaim_pages<A: KvAttempt>(
+    attempt: &mut A,
+    ranges: Vec<KvRange>,
+    mut collect_deletes: impl FnMut(usize, Vec<KvEntry>, &mut Vec<KvMutation>) -> StorageResult<()>,
+) -> StorageResult<TableReclaimStep> {
     let pages = attempt
         .native_scan_batch_exact(ranges, ReadProtection::Conflict)
         .await?;
     let mut more = false;
     let mut changes = Vec::new();
-    for page in pages {
+    for (index, page) in pages.into_iter().enumerate() {
         if page.entries.len() > RECLAIM_PAGE_ROWS.get() as usize
             || (page.more && page.entries.is_empty())
         {
             return Err(StorageError::internal("KV reclaim page cannot advance"));
         }
         more |= page.more;
-        changes.extend(
-            page.entries
-                .into_iter()
-                .map(|entry| KvMutation::Delete { key: entry.key }),
-        );
+        collect_deletes(index, page.entries, &mut changes)?;
     }
     if !changes.is_empty() {
         attempt.stage(changes)?;
@@ -338,14 +316,7 @@ async fn verify_gsi_cleanup<A: KvAttempt>(
     .map(|begin| {
         let end = prefix_upper_bound(&begin)
             .ok_or_else(|| StorageError::internal("KV GSI family has no upper bound"))?;
-        Ok(KvRange {
-            entry_bounds: None,
-            begin,
-            end,
-            reverse: false,
-            limit: NonZeroU32::MIN,
-            max_bytes: CATALOG_BYTES,
-        })
+        Ok(KvRange::forward(begin, end, NonZeroU32::MIN, CATALOG_BYTES))
     })
     .into_iter()
     .collect::<StorageResult<Vec<_>>>()?;

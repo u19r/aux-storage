@@ -46,7 +46,7 @@ async fn given_mixed_item_writers_when_targets_overlap_then_increments_and_image
                 } else {
                     ["peer", "shared"]
                 };
-                let request = TransactWriteItemsRequest::try_from(json!({
+                let request = serde_json::from_value::<TransactWriteItemsRequest>(json!({
                     "TransactItems": targets.map(|key| json!({"Update": update(key)}))
                 }))
                 .unwrap();
@@ -124,7 +124,10 @@ async fn given_missing_item_when_ordinary_and_transactional_conditions_race_then
         .operations
         .put_item(storage_types::PutItemRequest::try_from(put.clone()).unwrap());
     let transaction = store.operations.transact_write_items(
-        TransactWriteItemsRequest::try_from(json!({"TransactItems": [{"Put": put}]})).unwrap(),
+        serde_json::from_value::<TransactWriteItemsRequest>(
+            json!({"TransactItems": [{"Put": put}]}),
+        )
+        .unwrap(),
     );
     let (ordinary, transaction) = tokio::join!(ordinary, transaction);
     assert_eq!(

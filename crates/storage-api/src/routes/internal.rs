@@ -26,9 +26,8 @@ use crate::{
         parse_json_request, parse_json_value, parse_try_into_request, response_to_http,
     },
     storage_operations::{
-        append_table_stream_record, clear_all_tables, get_stream_records,
-        reconcile_table_stream_record, run_background_job, run_system_stream_trim_page,
-        split_system_stream,
+        append_table_stream_record, clear_all_tables, get_stream_records, run_background_job,
+        run_system_stream_trim_page, split_system_stream,
     },
     types::AppState,
 };
@@ -127,7 +126,7 @@ impl AdmissionConnectionQuery {
     }
 }
 
-#[utoipa::path(
+#[cfg_attr(feature = "openapi", utoipa::path(
     post,
     path = "/_internal/test/clear-all-tables",
     responses(
@@ -135,7 +134,7 @@ impl AdmissionConnectionQuery {
         (status = 403, description = "Helper unavailable in this build", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse)
     )
-)]
+))]
 pub async fn clear_all_tables_endpoint(
     State(app_state): State<Arc<AppState>>,
 ) -> Result<AxumResponse, (StatusCode, Json<ErrorResponse>)> {
@@ -145,7 +144,7 @@ pub async fn clear_all_tables_endpoint(
     Ok(response_to_http(response))
 }
 
-#[utoipa::path(
+#[cfg_attr(feature = "openapi", utoipa::path(
     post,
     path = "/_internal/test/background-jobs/{job_name}",
     params(
@@ -157,7 +156,7 @@ pub async fn clear_all_tables_endpoint(
         (status = 400, description = "Bad request", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse)
     )
-)]
+))]
 pub async fn run_background_job_endpoint(
     State(app_state): State<Arc<AppState>>,
     Path(job_name): Path<String>,
@@ -324,7 +323,7 @@ pub async fn probe_admission_endpoint(
     })))
 }
 
-#[utoipa::path(
+#[cfg_attr(feature = "openapi", utoipa::path(
     post,
     path = "/_internal/test/table-stream-records",
     request_body = serde_json::Value,
@@ -333,7 +332,7 @@ pub async fn probe_admission_endpoint(
         (status = 400, description = "Bad request", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse)
     )
-)]
+))]
 pub async fn append_table_stream_record_endpoint(
     State(app_state): State<Arc<AppState>>,
     body: Bytes,
@@ -345,27 +344,7 @@ pub async fn append_table_stream_record_endpoint(
     Ok(response_to_http(response))
 }
 
-#[utoipa::path(
-    post,
-    path = "/_internal/test/table-stream-records/reconcile",
-    request_body = serde_json::Value,
-    responses(
-        (status = 200, description = "Table append durability inspected", body = serde_json::Value),
-        (status = 400, description = "Bad request", body = ErrorResponse),
-        (status = 500, description = "Internal server error", body = ErrorResponse)
-    )
-)]
-pub async fn reconcile_table_stream_record_endpoint(
-    State(app_state): State<Arc<AppState>>,
-    body: Bytes,
-) -> Result<AxumResponse, (StatusCode, Json<ErrorResponse>)> {
-    let response = reconcile_table_stream_record(&app_state.db_manager, parse_json_value(&body)?)
-        .await
-        .map_err(<(StatusCode, Json<ErrorResponse>)>::from)?;
-    Ok(response_to_http(response))
-}
-
-#[utoipa::path(
+#[cfg_attr(feature = "openapi", utoipa::path(
     post,
     path = "/_internal/storage/streams/records",
     request_body = serde_json::Value,
@@ -374,7 +353,7 @@ pub async fn reconcile_table_stream_record_endpoint(
         (status = 400, description = "Bad request", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse)
     )
-)]
+))]
 pub async fn get_stream_records_endpoint(
     State(app_state): State<Arc<AppState>>,
     body: Bytes,

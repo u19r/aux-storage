@@ -6,13 +6,13 @@ use pubsub_provider::{TopicArn, TopicIncarnation, TopicPage, TopicRecord};
 use storage_types::{ReadProtection, StorageError, StorageResult, storage_serde};
 
 use crate::{
-    KvAttempt, KvEntry, KvMutation, KvRange,
-    constants::{CATALOG_BYTES, PUBSUB_TOPIC_PREFIX},
-    range::prefix_upper_bound,
+    KvAttempt, KvEntry, KvMutation,
+    constants::PUBSUB_TOPIC_PREFIX,
+    range::{prefix_upper_bound, scan_catalog_page},
 };
 
 pub(crate) async fn read_topics<A: KvAttempt>(
-    native: &mut A,
+    native: &A,
     protection: ReadProtection,
     arns: Vec<TopicArn>,
 ) -> StorageResult<storage_types::Exact<Option<TopicRecord>>> {
@@ -24,6 +24,35 @@ pub(crate) async fn read_topics<A: KvAttempt>(
             .map(|bytes| decode_record(&bytes, arn.as_str().as_bytes()))
             .transpose()
     })
+}
+
+pub(crate) async fn read_publish_topic<A: KvAttempt>(
+    native: &A,
+    arn: &TopicArn,
+    messages: &[pubsub_provider::PublishAcceptanceInput],
+) -> StorageResult<Option<TopicRecord>> {
+    let mut keys = Vec::with_capacity(messages.len() + 1);
+    keys.push(topic_key(arn));
+    keys.extend(
+        messages
+            .iter()
+            .map(|input| crate::pubsub_publication::intent_key(&input.message_id)),
+    );
+    let mut rows = native
+        .get_batch_exact(keys, ReadProtection::Conflict)
+        .await?
+        .into_iter();
+    let Some(bytes) = rows.next().flatten() else {
+        return Ok(None);
+    };
+    let topic = decode_record(&bytes, arn.as_str().as_bytes())?;
+    if topic.confirmed > 0 && rows.any(|row| row.is_some()) {
+        return Err(StorageError::write_miss(
+            "pubsub_publish_intent",
+            storage_types::MissExpectation::Absent,
+        ));
+    }
+    Ok(Some(topic))
 }
 
 pub(crate) async fn write_topic<A: KvAttempt>(
@@ -42,9 +71,14 @@ pub(crate) async fn delete_topic<A: KvAttempt>(
     native: &mut A,
     record: TopicRecord,
 ) -> StorageResult<()> {
-    native.stage(vec![KvMutation::Delete {
+    let mut changes = crate::pubsub_subscription::delete_topic_subscriptions(&record)?;
+    changes.push(crate::pubsub_publication::retire_incarnation(
+        record.incarnation,
+    )?);
+    changes.push(KvMutation::Delete {
         key: topic_key(&record.topic.topic_arn),
-    }])
+    });
+    native.stage(changes)
 }
 
 pub(crate) async fn read_topic_page<A: KvAttempt>(
@@ -63,19 +97,7 @@ pub(crate) async fn read_topic_page<A: KvAttempt>(
         .ok_or_else(|| StorageError::internal("KV topic prefix has no upper bound"))?;
     let scan_limit = NonZeroU32::new(limit.get() + 1)
         .ok_or_else(|| StorageError::internal("KV topic page limit overflowed"))?;
-    let page = native
-        .scan(
-            KvRange {
-                entry_bounds: None,
-                begin,
-                end,
-                reverse: false,
-                limit: scan_limit,
-                max_bytes: CATALOG_BYTES,
-            },
-            ReadProtection::Snapshot,
-        )
-        .await?;
+    let page = scan_catalog_page(native, begin, end, scan_limit).await?;
     Ok(TopicPage {
         rows: page
             .entries

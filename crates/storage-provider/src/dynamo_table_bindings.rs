@@ -1,6 +1,7 @@
 //! Invocation identity survives native aborts independently of cached metadata.
 use std::sync::{Arc, Mutex};
 
+use smallvec::SmallVec;
 use storage_types::{BoundTableInfo, StorageError, StorageResult, TableHistoryId, TableName};
 
 use crate::{CatalogStamp, TableMetadataCache};
@@ -11,7 +12,8 @@ pub(crate) struct CatalogConfirmation<'a> {
     pub(crate) observed: Option<CatalogStamp>,
 }
 
-type BoundTables = Vec<(TableName, TableHistoryId)>;
+// The common single-table binding fits inside the existing shared allocation.
+type BoundTables = SmallVec<[(TableName, TableHistoryId); 1]>;
 
 /// IDs accepted by this invocation survive known-abort retries. Revision
 /// observations can refresh, but a reusable name cannot retarget the request.
@@ -37,8 +39,8 @@ impl RequestTableBindings {
     pub(crate) fn for_write_attempt(&self, policy: storage_types::ReadVersionPolicy) -> Self {
         Self {
             tables: Arc::clone(&self.tables),
-            provisional: (policy == storage_types::ReadVersionPolicy::Cached)
-                .then(|| Arc::new(Mutex::new(Vec::new()))),
+            provisional: (policy != storage_types::ReadVersionPolicy::Fresh)
+                .then(|| Arc::new(Mutex::new(BoundTables::new()))),
         }
     }
 

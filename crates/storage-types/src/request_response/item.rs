@@ -2,72 +2,87 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
-use utoipa::ToSchema;
 
+#[cfg(feature = "openapi")]
+use crate::AttributeValue;
 use crate::{
-    AttributeMap, AttributeValue, AttributeValueUpdate, ConditionalOperator,
-    ExpectedAttributeValue, KeyAttributes, ReturnConsumedCapacity, StorageResult, TableName,
-    WireItem,
+    AttributeMap, AttributeValueUpdate, ConditionalOperator, ExpectedAttributeValue, KeyAttributes,
+    ReturnConsumedCapacity, StorageResult, TableName, WireItem,
 };
 
-#[derive(Clone, Serialize, Deserialize, ToSchema, TypedBuilder)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-#[serde(rename_all = "PascalCase")]
-pub struct PutItemRequest {
-    pub table_name: TableName,
+macro_rules! define_item_write_request {
+    (
+        $request:ident { $($fields:tt)* }
+        $(#[$return_values_doc:meta])* $return_values:ty
+    ) => {
+        #[derive(Clone, Serialize, Deserialize, TypedBuilder)]
+        #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+        #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+        #[serde(rename_all = "PascalCase")]
+        pub struct $request {
+            pub table_name: TableName,
+            $($fields)*
 
-    #[serde(with = "crate::wire_item::dynamo_json")]
-    #[schema(value_type = HashMap<String, AttributeValue>)]
-    pub item: WireItem,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[builder(default)]
+            pub condition_expression: Option<String>,
 
-    /// Names total at most 1,024 UTF-8 bytes per item, including absent
-    /// attributes. Aux-storage extension: ordered top-level string
-    /// attributes addressable by read plans.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub indexers: Option<Vec<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[builder(default)]
+            #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, String>))]
+            pub expression_attribute_names: Option<crate::VecMap<String, String>>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub condition_expression: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[builder(default)]
+            pub expression_attribute_values: Option<AttributeMap>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    #[schema(value_type = HashMap<String, String>)]
-    pub expression_attribute_names: Option<crate::VecMap<String, String>>,
+            /// Legacy parameter: rejected by request validation (DDB-PAR-2).
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[builder(default)]
+            pub expected: Option<HashMap<String, ExpectedAttributeValue>>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub expression_attribute_values: Option<AttributeMap>,
+            /// Legacy parameter: rejected by request validation (DDB-PAR-2).
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[builder(default)]
+            pub conditional_operator: Option<ConditionalOperator>,
 
-    /// Legacy parameter: rejected by request validation (DDB-PAR-2).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub expected: Option<HashMap<String, ExpectedAttributeValue>>,
+            $(#[$return_values_doc])*
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[builder(default)]
+            pub return_values: Option<$return_values>,
 
-    /// Legacy parameter: rejected by request validation (DDB-PAR-2).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub conditional_operator: Option<ConditionalOperator>,
+            /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[builder(default)]
+            pub return_consumed_capacity: Option<ReturnConsumedCapacity>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_values: Option<AllOld>,
+            /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[builder(default)]
+            pub return_item_collection_metrics: Option<String>,
 
-    /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_consumed_capacity: Option<ReturnConsumedCapacity>,
+            /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[builder(default)]
+            pub return_values_on_condition_check_failure: Option<String>,
+        }
+    };
+}
 
-    /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_item_collection_metrics: Option<String>,
+define_item_write_request! {
+    PutItemRequest {
+        #[serde(with = "crate::wire_item::dynamo_json")]
+        #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, AttributeValue>))]
+        pub item: WireItem,
 
-    /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_values_on_condition_check_failure: Option<String>,
+        /// Names total at most 1,024 UTF-8 bytes per item, including absent
+        /// attributes. Aux-storage extension: ordered top-level string
+        /// attributes addressable by read plans.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[builder(default)]
+        pub indexers: Option<Vec<String>>,
+    }
+    AllOld
 }
 
 impl PutItemRequest {
@@ -97,22 +112,32 @@ impl PutItemRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AllOld {
     None,
     AllOld,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub struct PutItemResponse {
-    #[serde(rename = "Attributes", skip_serializing_if = "Option::is_none")]
-    pub attributes: Option<AttributeMap>,
+macro_rules! define_item_write_responses {
+    ($($response:ident),+ $(,)?) => {
+        $(
+            #[derive(Clone, Serialize, Deserialize)]
+            #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+            #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+            pub struct $response {
+                #[serde(rename = "Attributes", skip_serializing_if = "Option::is_none")]
+                pub attributes: Option<AttributeMap>,
 
-    #[serde(rename = "ConsumedCapacity", skip_serializing_if = "Option::is_none")]
-    pub consumed_capacity: Option<crate::ConsumedCapacity>,
+                #[serde(rename = "ConsumedCapacity", skip_serializing_if = "Option::is_none")]
+                pub consumed_capacity: Option<crate::ConsumedCapacity>,
+            }
+        )+
+    };
 }
+
+define_item_write_responses!(PutItemResponse, DeleteItemResponse, UpdateItemResponse);
 
 impl PutItemResponse {
     /// Shape a put response from the previous image. Only
@@ -137,7 +162,8 @@ impl PutItemResponse {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 #[serde(rename_all = "PascalCase")]
 pub struct GetItemRequest {
@@ -156,7 +182,7 @@ pub struct GetItemRequest {
     pub projection_expression: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = HashMap<String, String>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, String>))]
     pub expression_attribute_names: Option<crate::VecMap<String, String>>,
 
     /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
@@ -179,7 +205,8 @@ impl GetItemRequest {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct GetItemResponse {
     #[serde(
@@ -188,63 +215,19 @@ pub struct GetItemResponse {
         default,
         with = "crate::wire_item::dynamo_json::optional"
     )]
-    #[schema(value_type = Option<AttributeMap>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<AttributeMap>))]
     pub item: Option<WireItem>,
 
     #[serde(rename = "ConsumedCapacity", skip_serializing_if = "Option::is_none")]
     pub consumed_capacity: Option<crate::ConsumedCapacity>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema, TypedBuilder)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-#[serde(rename_all = "PascalCase")]
-pub struct DeleteItemRequest {
-    pub table_name: TableName,
-
-    pub key: KeyAttributes,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub condition_expression: Option<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    #[schema(value_type = HashMap<String, String>)]
-    pub expression_attribute_names: Option<crate::VecMap<String, String>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub expression_attribute_values: Option<AttributeMap>,
-
-    /// Legacy parameter: rejected by request validation (DDB-PAR-2).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub expected: Option<HashMap<String, ExpectedAttributeValue>>,
-
-    /// Legacy parameter: rejected by request validation (DDB-PAR-2).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub conditional_operator: Option<ConditionalOperator>,
-
+define_item_write_request! {
+    DeleteItemRequest {
+        pub key: KeyAttributes,
+    }
     /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_values: Option<AllOld>,
-
-    /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_consumed_capacity: Option<ReturnConsumedCapacity>,
-
-    /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_item_collection_metrics: Option<String>,
-
-    /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_values_on_condition_check_failure: Option<String>,
+    AllOld
 }
 
 impl DeleteItemRequest {
@@ -266,82 +249,30 @@ impl DeleteItemRequest {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub struct DeleteItemResponse {
-    #[serde(rename = "Attributes", skip_serializing_if = "Option::is_none")]
-    pub attributes: Option<AttributeMap>,
+define_item_write_request! {
+    UpdateItemRequest {
+        #[builder(setter(into))]
+        pub key: KeyAttributes,
+        /// Names total at most 1,024 UTF-8 bytes per item, including absent
+        /// attributes. Aux-storage extension: omitted preserves, present
+        /// replaces, and an empty list clears.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[builder(default)]
+        pub indexers: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[builder(default, setter(strip_option, into))]
+        pub update_expression: Option<String>,
 
-    #[serde(rename = "ConsumedCapacity", skip_serializing_if = "Option::is_none")]
-    pub consumed_capacity: Option<crate::ConsumedCapacity>,
+        /// Legacy parameter: rejected by request validation (DDB-PAR-2).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[builder(default)]
+        pub attribute_updates: Option<HashMap<String, AttributeValueUpdate>>,
+    }
+    ReturnValuesOldNewUpdated
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema, TypedBuilder)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-#[serde(rename_all = "PascalCase")]
-pub struct UpdateItemRequest {
-    pub table_name: TableName,
-    #[builder(setter(into))]
-    pub key: KeyAttributes,
-    /// Names total at most 1,024 UTF-8 bytes per item, including absent
-    /// attributes. Aux-storage extension: omitted preserves, present
-    /// replaces, and an empty list clears.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub indexers: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default, setter(strip_option, into))]
-    pub update_expression: Option<String>,
-
-    /// Legacy parameter: rejected by request validation (DDB-PAR-2).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub attribute_updates: Option<HashMap<String, AttributeValueUpdate>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub condition_expression: Option<String>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    #[schema(value_type = HashMap<String, String>)]
-    pub expression_attribute_names: Option<crate::VecMap<String, String>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub expression_attribute_values: Option<AttributeMap>,
-
-    /// Legacy parameter: rejected by request validation (DDB-PAR-2).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub expected: Option<HashMap<String, ExpectedAttributeValue>>,
-
-    /// Legacy parameter: rejected by request validation (DDB-PAR-2).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub conditional_operator: Option<ConditionalOperator>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_values: Option<ReturnValuesOldNewUpdated>,
-
-    /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_consumed_capacity: Option<ReturnConsumedCapacity>,
-
-    /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_item_collection_metrics: Option<String>,
-
-    /// Unused. Accepted for `DynamoDB` compatibility but currently ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[builder(default)]
-    pub return_values_on_condition_check_failure: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ReturnValuesOldNewUpdated {
     None,
@@ -349,14 +280,4 @@ pub enum ReturnValuesOldNewUpdated {
     UpdatedOld,
     AllNew,
     UpdatedNew,
-}
-
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub struct UpdateItemResponse {
-    #[serde(rename = "Attributes", skip_serializing_if = "Option::is_none")]
-    pub attributes: Option<AttributeMap>,
-
-    #[serde(rename = "ConsumedCapacity", skip_serializing_if = "Option::is_none")]
-    pub consumed_capacity: Option<crate::ConsumedCapacity>,
 }

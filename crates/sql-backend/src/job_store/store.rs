@@ -2,21 +2,18 @@
 
 use std::{num::NonZeroUsize, sync::Arc};
 
-use async_trait::async_trait;
 use bg_job_store::{
     ScheduledJobStore, ScheduledJobStoreConfig, backend::create_scheduled_job_store,
 };
 use bytes::Bytes;
-use scheduled_bg_jobs::store::{
-    CommitOutcome, RangePage, RangeRequest, StoreCapabilities, StoreKey, StoreTransaction,
-};
+use scheduled_bg_jobs::store::{StoreCapabilities, StoreKey};
 use storage_common::point_results::PointPlacement;
-use storage_provider::{RawOrderedJobStore, RawOrderedJobStoreError};
-use storage_types::{AttemptPlan, DeadlineClass, StorageError, StorageResult};
+use storage_provider::RawOrderedJobStoreError;
+use storage_types::{StorageError, StorageResult};
 
 use super::{commit, limits, range, sql_statements};
 use crate::{
-    AttemptMode, ReadProtection, SqlAttempt, SqlBackend, SqlEngine, SqlStore, SqlValue,
+    ReadProtection, SqlAttempt, SqlBackend, SqlEngine, SqlStore, SqlValue,
     constants::SCHEDULED_JOB_POINT_READ_BYTES as POINT_READ_BYTES,
 };
 
@@ -54,63 +51,23 @@ impl<B: SqlBackend + 'static> bg_job_store::ScheduledJobStoreSource for SqlStore
     }
 }
 
+storage_provider::implement_native_job_store!(
+    SqlRawOrderedJobStore,
+    SqlBackend,
+    range::read,
+    [engine],
+    attempt => commit::SqlJobCommit { attempt, engine }
+);
+
 impl<B: SqlBackend + 'static> SqlRawOrderedJobStore<B> {
-    pub(super) async fn read<R: Send + 'static>(
-        &self,
-        operation: impl for<'a> FnOnce(
-            &'a mut B::Attempt,
-        ) -> futures::future::BoxFuture<'a, StorageResult<R>>
-        + Send
-        + 'static,
-    ) -> Result<R, RawOrderedJobStoreError> {
-        let backend = Arc::clone(&self.backend);
-        storage_provider::job_store::run_native_job_read(
-            self.capabilities.max_transaction_duration(),
-            self.admission.get().cloned(),
-            move || async move {
-                backend
-                    .with_attempt(
-                        AttemptPlan::new(AttemptMode::ReadOnly, DeadlineClass::BackgroundPage)
-                            .start(backend.attempt_deadlines()),
-                        operation,
-                    )
-                    .await
-            },
-        )
-        .await
-    }
-}
-
-#[async_trait]
-impl<B: SqlBackend + 'static> RawOrderedJobStore for SqlRawOrderedJobStore<B> {
-    fn bind_native_admission(
-        &self,
-        admission: Arc<dyn storage_common::native_admission::NativeAdmission>,
-    ) -> StorageResult<()> {
-        self.admission.set(admission).map_err(|_| {
-            storage_types::StorageError::internal("scheduled-job native admission is already bound")
-        })
+    async fn load_one(&self, key: StoreKey) -> Result<Option<Bytes>, RawOrderedJobStoreError> {
+        Ok(self.load_points(&[key]).await?.into_iter().next().flatten())
     }
 
-    fn capabilities(&self) -> StoreCapabilities {
-        self.capabilities
-    }
-
-    async fn bootstrap(&self) -> Result<(), RawOrderedJobStoreError> {
-        Ok(())
-    }
-
-    async fn get(&self, key: StoreKey) -> Result<Option<Bytes>, RawOrderedJobStoreError> {
-        Ok(self.get_many(&[key]).await?.into_iter().next().flatten())
-    }
-
-    async fn get_many(
+    async fn load_points(
         &self,
         keys: &[StoreKey],
     ) -> Result<Vec<Option<Bytes>>, RawOrderedJobStoreError> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
         let max_bytes = POINT_READ_BYTES
             .get()
             .checked_mul(keys.len())
@@ -120,7 +77,7 @@ impl<B: SqlBackend + 'static> RawOrderedJobStore for SqlRawOrderedJobStore<B> {
                     "scheduled job batch byte limit overflowed",
                 ))
             })?;
-        let statement = sql_statements::points(self.engine, keys)?;
+        let statement = sql_statements::points(self.engine, keys.iter())?;
         let page = self
             .read(move |attempt| {
                 Box::pin(async move {
@@ -130,27 +87,14 @@ impl<B: SqlBackend + 'static> RawOrderedJobStore for SqlRawOrderedJobStore<B> {
                 })
             })
             .await?;
-        decode_many(page, keys, |value: &Bytes| Ok(value.clone()))
-    }
-
-    async fn read_range(
-        &self,
-        request: &RangeRequest,
-    ) -> Result<RangePage, RawOrderedJobStoreError> {
-        range::read(self, request.clone()).await
-    }
-
-    async fn transact(
-        &self,
-        transaction: &StoreTransaction,
-    ) -> Result<CommitOutcome, RawOrderedJobStoreError> {
-        commit::commit(self, transaction.clone()).await
+        decode_many(page, keys, |key| key, |value: &Bytes| Ok(value.clone()))
     }
 }
 
-pub(crate) fn decode_many<Value: From<Vec<u8>>>(
+pub(crate) fn decode_many<Key, Value: From<Vec<u8>>>(
     page: crate::SqlQueryPage,
-    keys: &[StoreKey],
+    keys: &[Key],
+    key_of: impl Fn(&Key) -> &StoreKey,
     copy: impl Fn(&Value) -> StorageResult<Value>,
 ) -> Result<Vec<Option<Value>>, RawOrderedJobStoreError> {
     if page.more || page.rows.len() > keys.len() {
@@ -158,21 +102,17 @@ pub(crate) fn decode_many<Value: From<Vec<u8>>>(
             "scheduled job batch bounds",
         ));
     }
-    let mut values = Vec::new();
-    values.try_reserve_exact(keys.len()).map_err(|_| {
-        RawOrderedJobStoreError::Backend(storage_types::AttemptFailure::CAPACITY.into())
-    })?;
+    let mut values = storage_types::try_vec_with_capacity(keys.len())
+        .map_err(storage_types::StorageError::from)?;
     values.resize_with(keys.len(), || None);
     for row in page.rows {
-        let columns: [SqlValue; 2] = row
-            .into_values()
-            .try_into()
-            .map_err(|_| RawOrderedJobStoreError::Corrupt("scheduled job batch row"))?;
+        let columns: [SqlValue; 2] =
+            row.into_columns(|| RawOrderedJobStoreError::Corrupt("scheduled job batch row"))?;
         let [SqlValue::Blob(key), SqlValue::Blob(value)] = columns else {
             return Err(RawOrderedJobStoreError::Corrupt("scheduled job batch row"));
         };
-        PointPlacement::new(keys, &mut values, |requested: &StoreKey, _: &Value| {
-            requested.as_bytes() == key
+        PointPlacement::new(keys, &mut values, |requested: &Key, _: &Value| {
+            key_of(requested).as_bytes() == key
         })
         .place(Value::from(value), &copy)
         .map_err(|error| {

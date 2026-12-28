@@ -133,7 +133,7 @@ fn given_request_window_receipt_when_trim_is_checked_then_it_survives_until_wind
     const MINUTE: i64 = 60_000;
     assert_eq!(TRANSACT_RECEIPT_TRIM_DELAY_MILLIS, 5 * MINUTE);
     let completed = 1_000_000;
-    let request = TransactTokenRequest::try_from_request(&token_request())
+    let request = TransactTokenRequest::try_from_request(&token_request(), None)
         .unwrap()
         .unwrap();
     let receipt =
@@ -168,7 +168,7 @@ fn given_request_receipt_when_encoding_then_it_has_no_retention_field_and_fits_t
         TRANSACT_RECEIPT_WRITE_BYTES, TransactTokenRequest, encode_transact_receipt,
     };
 
-    let request = TransactTokenRequest::try_from_request(&token_request())
+    let request = TransactTokenRequest::try_from_request(&token_request(), None)
         .unwrap()
         .unwrap();
     assert!(matches!(

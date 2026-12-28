@@ -37,10 +37,7 @@ pub(crate) fn expand_mutations(
     native_limit: usize,
     layouts: &mut [(Vec<u8>, bool)],
 ) -> StorageResult<Vec<KvMutation>> {
-    let mut prepared = Vec::new();
-    prepared
-        .try_reserve_exact(changes.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut prepared = storage_types::try_vec_with_capacity(changes.len())?;
     for change in changes {
         prepared.push(PreparedMutation::prepare(change, native_limit)?);
     }
@@ -49,10 +46,7 @@ pub(crate) fn expand_mutations(
             .checked_add(change.mutation_count())
             .ok_or_else(|| StorageError::internal("KV mutation count overflowed"))
     })?;
-    let mut expanded = Vec::new();
-    expanded
-        .try_reserve_exact(count)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut expanded = storage_types::try_vec_with_capacity(count)?;
     for change in prepared {
         change.expand(&mut expanded, layouts)?;
     }
@@ -63,10 +57,7 @@ pub(crate) fn expand_versionstamped_puts(
     puts: Vec<(Vec<u8>, [u8; 2], Vec<u8>)>,
     native_limit: usize,
 ) -> StorageResult<Vec<KvVersionstampedMutation>> {
-    let mut prepared = Vec::new();
-    prepared
-        .try_reserve_exact(puts.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut prepared = storage_types::try_vec_with_capacity(puts.len())?;
     for put in puts {
         prepared.push(PreparedVersionstampedPut::prepare(put, native_limit)?);
     }
@@ -75,10 +66,7 @@ pub(crate) fn expand_versionstamped_puts(
             .checked_add(put.value.chunk_count() + 1)
             .ok_or_else(|| StorageError::internal("KV versionstamped mutation count overflowed"))
     })?;
-    let mut expanded = Vec::new();
-    expanded
-        .try_reserve_exact(count)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut expanded = storage_types::try_vec_with_capacity(count)?;
     for put in prepared {
         put.expand(&mut expanded)?;
     }
@@ -109,10 +97,7 @@ impl PreparedVersionstampedPut {
             let number = u16::try_from(number).map_err(|_| {
                 StorageError::internal("KV versionstamped chunk count exceeds layout")
             })?;
-            let mut suffix = Vec::new();
-            suffix
-                .try_reserve_exact(2)
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+            let mut suffix = storage_types::try_vec_with_capacity(2)?;
             suffix.extend_from_slice(&number.to_be_bytes());
             expanded.push(KvVersionstampedMutation {
                 prefix,
@@ -135,13 +120,15 @@ impl PreparedMutation {
     fn prepare(change: KvMutation, native_limit: usize) -> StorageResult<Self> {
         match change {
             KvMutation::Put { key, value } if native_limit != usize::MAX => {
-                let value = PreparedValue::prepare(value, native_limit)?;
+                let limit = mapped_value_limit(&key, &value, native_limit);
+                let value = PreparedValue::prepare(value, limit)?;
                 Ok(Self::ChunkablePut {
                     address: ChunkAddress::prepare(key)?,
                     value,
                 })
             }
             KvMutation::Put { key, value } | KvMutation::PutUnchunked { key, value } => {
+                let native_limit = mapped_value_limit(&key, &value, native_limit);
                 Ok(Self::InlinePut {
                     key,
                     value: PreparedValue::prepare_inline(value, native_limit)?,
@@ -153,7 +140,7 @@ impl PreparedMutation {
             KvMutation::Delete { key } | KvMutation::DeleteUnchunked { key } => {
                 Ok(Self::InlineDelete(key))
             }
-            KvMutation::ClearUnchunkedRange { begin, end } => {
+            KvMutation::ClearPhysicalRange { begin, end } => {
                 Ok(Self::InlineClearRange { begin, end })
             }
             KvMutation::DeleteRange { .. } => Err(StorageError::internal(
@@ -219,9 +206,20 @@ impl PreparedMutation {
             }
             Self::InlineDelete(key) => expanded.push(KvMutation::Delete { key }),
             Self::InlineClearRange { begin, end } => {
-                expanded.push(KvMutation::ClearUnchunkedRange { begin, end });
+                expanded.push(KvMutation::ClearPhysicalRange { begin, end });
             }
         }
         Ok(())
     }
+}
+
+fn mapped_value_limit(key: &[u8], value: &[u8], limit: usize) -> usize {
+    #[cfg(feature = "foundationdb")]
+    if limit != usize::MAX && crate::foundationdb::value_tuple::mapped_family(key) {
+        // Nil slots, byte framing and escaping of the head's inline tag.
+        let overhead = 36 + value.iter().filter(|byte| **byte == 0).count();
+        return limit.saturating_sub(overhead);
+    }
+    let _ = (key, value);
+    limit
 }

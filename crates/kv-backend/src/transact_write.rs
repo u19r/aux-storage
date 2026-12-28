@@ -8,15 +8,65 @@ use crate::{
     constants::TRANSACT_RECEIPT_PREFIX,
 };
 
+/// The receipt read of one TransactWriteItems observation.
+#[derive(Default)]
+pub(crate) enum ReceiptRead {
+    #[default]
+    None,
+    /// The next item wave reads this physical key under conflict protection.
+    Requested(Vec<u8>),
+    Observed(Option<Vec<u8>>),
+}
+
+impl ReceiptRead {
+    pub(crate) fn take_key(&mut self) -> Option<Vec<u8>> {
+        match std::mem::take(self) {
+            Self::Requested(key) => Some(key),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn install(&mut self, receipt: Option<Vec<u8>>) -> StorageResult<()> {
+        let maximum = storage_provider::TRANSACT_RECEIPT_WRITE_BYTES;
+        crate::KvValueAllowance::new(maximum, maximum)
+            .require_value_bytes(receipt.as_ref().map_or(0, Vec::len))?;
+        *self = Self::Observed(receipt);
+        Ok(())
+    }
+}
+
 impl<A: KvAttempt> DynamoTransactWriteAttempt for KvCatalogAttempt<'_, A> {
+    async fn read_write_observations(
+        &mut self,
+        mut batch: storage_provider::WriteObservationBatch<'_>,
+    ) -> StorageResult<storage_provider::WriteObservationBatchResult> {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            let Some(slot) = batch.receipt_key.take() else {
+                return storage_provider::read_write_observations_default(catalog, batch).await;
+            };
+            catalog.receipt_read = ReceiptRead::Requested(physical_receipt_key(slot)?);
+            let result = storage_provider::read_write_observations_default(catalog, batch).await;
+            let receipt = std::mem::take(&mut catalog.receipt_read);
+            let mut result = result?;
+            result.receipt = Some(match receipt {
+                ReceiptRead::Observed(receipt) => receipt,
+                // Unconfirmed tables end the observation before any item wave.
+                ReceiptRead::Requested(_) | ReceiptRead::None => {
+                    catalog.read_transact_receipt(slot).await?
+                }
+            });
+            Ok(result)
+        })
+    }
+
     async fn read_scheduled_jobs(
         &mut self,
         keys: &[scheduled_bg_jobs::store::StoreKey],
     ) -> StorageResult<Vec<Option<Vec<u8>>>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let physical = crate::job_store::data_keys(
                 keys.iter()
                     .map(scheduled_bg_jobs::store::StoreKey::as_bytes),
@@ -29,20 +79,15 @@ impl<A: KvAttempt> DynamoTransactWriteAttempt for KvCatalogAttempt<'_, A> {
                     crate::job_store::point_allowance(keys.len())?,
                 )
                 .await
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn read_transact_receipt(
         &mut self,
         slot: ReceiptSlot<'_>,
     ) -> StorageResult<Option<Vec<u8>>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let key = physical_receipt_key(slot)?;
-            let catalog = settlement.as_mut();
             let protection = catalog.protection;
             let maximum = storage_provider::TRANSACT_RECEIPT_WRITE_BYTES;
             catalog
@@ -53,9 +98,7 @@ impl<A: KvAttempt> DynamoTransactWriteAttempt for KvCatalogAttempt<'_, A> {
                     crate::KvValueAllowance::new(maximum, maximum),
                 )
                 .await
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     fn stage_transact_receipt(
@@ -63,13 +106,8 @@ impl<A: KvAttempt> DynamoTransactWriteAttempt for KvCatalogAttempt<'_, A> {
         slot: ReceiptSlot<'_>,
         receipt: Vec<u8>,
     ) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let result = (|| {
-            let mut changes = Vec::new();
-            changes
-                .try_reserve_exact(1)
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, sync {
+            let mut changes = storage_types::try_vec_with_capacity(1)?;
             changes.push(match slot {
                 ReceiptSlot::Request(token) => KvMutation::PutUnchunked {
                     key: receipt_key(token)?,
@@ -80,9 +118,8 @@ impl<A: KvAttempt> DynamoTransactWriteAttempt for KvCatalogAttempt<'_, A> {
                     value: receipt,
                 },
             });
-            settlement.as_mut().attempt.stage(changes)
-        })();
-        settlement.complete(result)
+            catalog.attempt.stage(changes)
+        })
     }
 }
 
@@ -98,9 +135,7 @@ fn receipt_key(token: &str) -> StorageResult<Vec<u8>> {
         .len()
         .checked_add(token.len())
         .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-    let mut key = Vec::new();
-    key.try_reserve_exact(count)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut key = storage_types::try_vec_with_capacity(count)?;
     key.extend_from_slice(TRANSACT_RECEIPT_PREFIX);
     key.extend_from_slice(token.as_bytes());
     Ok(key)
@@ -126,14 +161,12 @@ pub(crate) async fn scan_receipts<A: KvAttempt>(
     if let Some(last) = end.last_mut() {
         *last += 1;
     }
-    let range = KvRange {
+    let range = KvRange::forward(
         begin,
         end,
-        reverse: false,
         limit,
-        max_bytes: storage_provider::TRANSACT_RECEIPT_PAGE_BYTES,
-        entry_bounds: None,
-    };
+        storage_provider::TRANSACT_RECEIPT_PAGE_BYTES,
+    );
     // Receipts are never chunked: each is at most TRANSACT_RECEIPT_WRITE_BYTES.
     let maximum = std::num::NonZeroUsize::new(storage_provider::TRANSACT_RECEIPT_WRITE_BYTES)
         .ok_or_else(|| StorageError::internal("KV transact receipt bound is zero"))?;

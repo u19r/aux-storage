@@ -19,6 +19,10 @@ pub struct Topic {
     pub name: TopicName,
     pub display_name: Option<String>,
     #[serde(default)]
+    pub http_delivery_policy: Option<crate::TopicHttpDeliveryPolicy>,
+    #[serde(default)]
+    pub maximum_message_size: Option<usize>,
+    #[serde(default)]
     pub tags: BTreeMap<String, String>,
     pub created_at: TimestampMillis,
 }
@@ -28,8 +32,9 @@ impl Topic {
         &self,
         confirmed_subscriptions: usize,
         pending_subscriptions: usize,
+        deleted_subscriptions: u64,
     ) -> HashMap<String, String> {
-        HashMap::from([
+        let mut attributes = HashMap::from([
             ("TopicArn".to_string(), self.topic_arn.to_string()),
             ("Owner".to_string(), self.owner().to_owned()),
             (
@@ -40,12 +45,29 @@ impl Topic {
                 "SubscriptionsConfirmed".to_string(),
                 confirmed_subscriptions.to_string(),
             ),
-            ("SubscriptionsDeleted".to_string(), "0".to_string()),
+            (
+                "SubscriptionsDeleted".to_string(),
+                deleted_subscriptions.to_string(),
+            ),
             (
                 "DisplayName".to_string(),
                 self.display_name.clone().unwrap_or_default(),
             ),
-        ])
+        ]);
+        if let Some(maximum) = self.maximum_message_size {
+            attributes.insert("MaximumMessageSize".to_owned(), maximum.to_string());
+        }
+        if let Some(policy) = &self.http_delivery_policy {
+            attributes.insert("DeliveryPolicy".to_owned(), policy.configured.clone());
+        }
+        attributes.insert(
+            "EffectiveDeliveryPolicy".to_owned(),
+            crate::TopicHttpDeliveryPolicy::effective_attributes(
+                self.http_delivery_policy.as_ref(),
+            )
+            .to_string(),
+        );
+        attributes
     }
 }
 
@@ -79,7 +101,7 @@ pub enum SubscriptionProtocol {
 
 impl SubscriptionProtocol {
     pub fn parse(value: &str) -> Result<Self, ProtocolRejection> {
-        match value {
+        match value.to_ascii_lowercase().as_str() {
             "sqs" => Ok(Self::Queue),
             "http" => Ok(Self::Http),
             "https" => Ok(Self::Https),
@@ -124,15 +146,6 @@ impl SubscriptionProtocol {
             )),
         }
     }
-
-    pub fn subscription_confirmation(self) -> SubscriptionConfirmation {
-        match self {
-            Self::Queue => SubscriptionConfirmation::Confirmed,
-            Self::Http | Self::Https => SubscriptionConfirmation::Pending {
-                token: storage_types::ambient::uuid_now_v7().to_string(),
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,17 +155,19 @@ pub struct Subscription {
     pub protocol: SubscriptionProtocol,
     pub endpoint: String,
     pub raw_message_delivery: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_policy: Option<String>,
     #[serde(default)]
     pub filter_policy_scope: FilterPolicyScope,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redrive_policy: Option<SubscriptionRedrivePolicy>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_http_policy: Option<crate::HttpDeliveryPolicy>,
     #[serde(default)]
     pub confirmation: SubscriptionConfirmation,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub extra_json: serde_json::Value,
     pub created_at: TimestampMillis,
 }
@@ -165,9 +180,18 @@ impl Subscription {
             .validate_endpoint(&request.endpoint, identity)?;
         let attributes =
             SubscriptionAttributes::parse_for_subscribe(&request.attributes, identity)?;
+        let subscription_arn = SubscriptionArn::compose(&request.topic_arn);
+        let confirmation = match request.protocol {
+            SubscriptionProtocol::Queue => SubscriptionConfirmation::Confirmed,
+            SubscriptionProtocol::Http | SubscriptionProtocol::Https => {
+                SubscriptionConfirmation::Pending {
+                    token: crate::confirmation_tokens::issue_token(&subscription_arn),
+                }
+            }
+        };
         let mut subscription = Self {
-            subscription_arn: SubscriptionArn::compose(&request.topic_arn),
-            confirmation: request.protocol.subscription_confirmation(),
+            subscription_arn,
+            confirmation,
             topic_arn: request.topic_arn,
             protocol: request.protocol,
             endpoint: request.endpoint,
@@ -176,10 +200,11 @@ impl Subscription {
             filter_policy_scope: FilterPolicyScope::default(),
             redrive_policy: None,
             delivery_policy: None,
+            effective_http_policy: None,
             extra_json: request.extra_json,
             created_at: TimestampMillis::now(),
         };
-        attributes.apply(&mut subscription);
+        attributes.apply_for_subscribe(&mut subscription)?;
         Ok(subscription)
     }
 
@@ -221,6 +246,9 @@ pub enum SubscriptionConfirmation {
     Pending {
         token: String,
     },
+    ConfirmedWithToken {
+        token: String,
+    },
 }
 
 impl SubscriptionConfirmation {
@@ -230,9 +258,16 @@ impl SubscriptionConfirmation {
     }
 
     #[must_use]
+    pub fn confirmation_token(&self) -> Option<&str> {
+        match self {
+            Self::Pending { token } | Self::ConfirmedWithToken { token } => Some(token),
+            Self::Confirmed => None,
+        }
+    }
+
     pub fn token(&self) -> Option<&str> {
         match self {
-            Self::Confirmed => None,
+            Self::Confirmed | Self::ConfirmedWithToken { .. } => None,
             Self::Pending { token } => Some(token),
         }
     }
@@ -240,6 +275,13 @@ impl SubscriptionConfirmation {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DeliveryRecordId(pub String);
+
+impl DeliveryRecordId {
+    /// When the message of this record was published, by its message id.
+    pub(crate) fn published_at(&self) -> Option<TimestampMillis> {
+        self.0.rsplit(':').find_map(PubsubMessageId::created_at)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -364,7 +406,7 @@ pub struct SubscribeRequest {
     pub endpoint: String,
     #[serde(default)]
     pub attributes: HashMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub extra_json: serde_json::Value,
 }
 
@@ -415,6 +457,8 @@ pub struct ListSubscriptionsResponse {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct PublishRequest {
+    #[serde(default)]
+    pub message_group_id: Option<queue_provider::MessageGroupId>,
     pub topic_arn: TopicArn,
     pub message: String,
     pub subject: Option<String>,

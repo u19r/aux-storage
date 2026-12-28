@@ -1,4 +1,11 @@
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use foundationdb::{
     Database,
@@ -121,15 +128,14 @@ struct NativeAttemptInput {
     work_limits: Option<storage_types::NativeWorkLimits>,
     #[cfg(test)]
     trace_label: Option<String>,
-    #[cfg(test)]
-    pinned_read_version: Option<i64>,
     pub(crate) database: Arc<Database>,
     pub(crate) prefix: Arc<[u8]>,
-    request: AttemptRequest,
+    mode: AttemptMode,
+    read_version: storage_types::ReadVersionPolicy,
     deadline: NativeDeadline,
     versionstamped: bool,
     options: NativeTransactionOptions,
-    fault_probe: Option<Arc<dyn crate::KvFaultProbe>>,
+    pub(super) fault_probe: Option<Arc<dyn crate::KvFaultProbe>>,
 }
 
 #[cfg(test)]
@@ -171,36 +177,26 @@ pub struct FoundationDbBackend {
     trace_label: std::sync::Mutex<Option<String>>,
     #[cfg(test)]
     operation_trace: std::sync::Mutex<Option<OperationTrace>>,
-    #[cfg(test)]
-    pinned_read_version: std::sync::Mutex<Option<i64>>,
+    pub(super) inspection_prefix_is_explicit: bool,
     work_limits: storage_types::BoundWorkLimits,
+    additional_clients: Vec<Arc<Database>>,
+    next_client: AtomicUsize,
     pub(crate) database: Arc<Database>,
     pub(crate) prefix: Arc<[u8]>,
     transaction_options: NativeTransactionOptions,
-    queue_wake: std::sync::OnceLock<Option<queue_provider::QueueWakeTasks>>,
+    queue_wake: std::sync::OnceLock<Option<storage_common::wake::WakeTasks>>,
+    execution_wake: std::sync::OnceLock<Option<storage_common::wake::WakeTasks>>,
     deadlines: storage_types::AttemptDeadlines,
     clock: Arc<dyn storage_types::Clock>,
-    ordinary_write_read_version: storage_types::ReadVersionPolicy,
+    pub(super) ordinary_write_read_version: storage_types::ReadVersionPolicy,
     #[cfg(feature = "simulation")]
     simulator_owned: bool,
-    fault_probe: Option<Arc<dyn crate::KvFaultProbe>>,
+    pub(super) fault_probe: Option<Arc<dyn crate::KvFaultProbe>>,
     /// The lifecycle observer of every attempt; `None` in production.
     commit_observer: Option<Arc<dyn storage_common::native_observer::NativeObserver>>,
 }
 
 impl FoundationDbBackend {
-    /// Pin one real SDK snapshot for native stale-attempt characterization.
-    #[cfg(test)]
-    pub(super) fn pin_next_read_version(&self, version: i64) {
-        assert!(
-            self.pinned_read_version
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .replace(version)
-                .is_none()
-        );
-    }
-
     /// Label one native attempt in the owned network-count qualification only.
     #[cfg(all(test, feature = "test-support", feature = "fault-injection"))]
     pub(crate) fn trace_next_attempt(&self, label: &str) {
@@ -306,14 +302,7 @@ impl FoundationDbBackend {
             reply_byte_limit: options.reply_byte_limit,
         })
         .context("start FoundationDB network")?;
-        let database = match options.cluster_file {
-            Some(path) => Database::from_path(path),
-            None => Database::default(),
-        }
-        .map_err(map_operation_error)
-        .context("open FoundationDB database")?;
-        let database = Arc::new(database);
-        super::shutdown_observation::register_database(&database)?;
+        let (database, additional_clients) = super::network::open_databases(options.cluster_file)?;
         let mut backend =
             Self::from_database(database, options.subspace_prefix, options.tenant_name);
         backend.ordinary_write_read_version = if options.cache_read_version_ms > 0 {
@@ -323,7 +312,18 @@ impl FoundationDbBackend {
         };
         backend.transaction_options = transaction_options;
         backend.deadlines = options.attempt_deadlines;
-        backend.verify_connection().await?;
+        backend.additional_clients = additional_clients;
+        let mut threads = std::collections::BTreeSet::new();
+        for client in std::iter::once(&backend.database).chain(&backend.additional_clients) {
+            backend.verify_connection(client).await?;
+            if !backend.additional_clients.is_empty()
+                && !threads.insert(super::network::client_thread(client).await?)
+            {
+                return Err(StorageError::internal(
+                    "FoundationDB clients share a network thread",
+                ));
+            }
+        }
         Ok(backend)
     }
 
@@ -333,14 +333,26 @@ impl FoundationDbBackend {
         self.deadlines
     }
 
-    async fn verify_connection(&self) -> StorageResult<()> {
+    pub(super) fn attempt_database(&self) -> &Arc<Database> {
+        if self.additional_clients.is_empty() {
+            return &self.database;
+        }
+        let index =
+            self.next_client.fetch_add(1, Ordering::Relaxed) % (1 + self.additional_clients.len());
+        match index {
+            0 => &self.database,
+            n => &self.additional_clients[n - 1],
+        }
+    }
+
+    async fn verify_connection(&self, database: &Database) -> StorageResult<()> {
         tokio::time::timeout(Duration::from_secs(10), async {
             // DisableClientBypass can report cluster_version_changed (1039)
             // on the first connection. The SDK retries only this read-only
             // startup observation; no customer mutation or unknown write is
             // replayed.
             let options = self.transaction_options;
-            self.database
+            database
                 .run(|transaction, _| async move {
                     options
                         .configure_transaction(&transaction)
@@ -428,15 +440,17 @@ impl FoundationDbBackend {
         let prefix: Arc<[u8]> = pack(&(subspace, tenant)).into();
         Self {
             database,
+            additional_clients: Vec::new(),
+            next_client: AtomicUsize::new(0),
             prefix,
+            inspection_prefix_is_explicit: subspace_prefix.is_some_and(|prefix| !prefix.is_empty()),
             #[cfg(test)]
             trace_label: Default::default(),
             #[cfg(test)]
             operation_trace: Default::default(),
-            #[cfg(test)]
-            pinned_read_version: Default::default(),
             work_limits: Default::default(),
             queue_wake: Default::default(),
+            execution_wake: Default::default(),
             transaction_options: NativeTransactionOptions::default(),
             deadlines: storage_types::AttemptDeadlines::default(),
             clock: Arc::new(storage_types::SystemClock),
@@ -486,13 +500,15 @@ impl FoundationDbBackend {
         self
     }
 
-    async fn run_attempt<R, F>(
+    async fn run_attempt<R, F, Finish>(
         input: NativeAttemptInput,
         lifecycle: Arc<AttemptLifecycle>,
         operation: F,
-    ) -> StorageResult<(R, Option<[u8; 10]>)>
+        finish: impl FnOnce(FoundationDbAttempt, NativeDeadline, Arc<AttemptLifecycle>) -> Finish,
+    ) -> StorageResult<(R, storage_types::NativeCommit)>
     where
         R: Send + 'static,
+        Finish: Future<Output = StorageResult<(i64, Option<[u8; 10]>)>>,
         F: for<'a> FnOnce(&'a mut FoundationDbAttempt) -> BoxFuture<'a, StorageResult<R>>
             + Send
             + 'static,
@@ -508,6 +524,15 @@ impl FoundationDbBackend {
         // futures, including when Tokio destroys a cancelled supervisor task.
         let transaction = input.database.create_trx().map_err(map_operation_error)?;
         input.options.configure_transaction(&transaction)?;
+        // The point-read plan cannot observe pending mutations. Keep the
+        // overlay for all write attempts and other budget classes.
+        if input.mode == AttemptMode::ReadOnly
+            && deadline.deadline.class == storage_types::DeadlineClass::PointRead
+        {
+            transaction
+                .set_option(TransactionOption::ReadYourWritesDisable)
+                .map_err(map_operation_error)?;
+        }
         transaction
             .set_option(TransactionOption::Timeout(deadline.native_timeout_ms()))
             .map_err(map_operation_error)?;
@@ -517,7 +542,7 @@ impl FoundationDbBackend {
                 .set_option(TransactionOption::ReportConflictingKeys)
                 .map_err(map_operation_error)?;
         }
-        let cached = input.request.read_version == storage_types::ReadVersionPolicy::Cached;
+        let cached = input.read_version == storage_types::ReadVersionPolicy::Cached;
         #[cfg(feature = "simulation")]
         let native_cached = cached && !input.options.omit_native_grv_cache;
         #[cfg(not(feature = "simulation"))]
@@ -527,10 +552,10 @@ impl FoundationDbBackend {
                 .set_option(TransactionOption::UseGrvCache)
                 .map_err(map_operation_error)?;
         }
-        #[cfg(test)]
-        if let Some(version) = input.pinned_read_version {
-            transaction.set_read_version(version);
+        if let storage_types::ReadVersionPolicy::Pinned(version) = input.read_version {
+            transaction.set_read_version(version.get());
         }
+        let requires_fresh = input.read_version != storage_types::ReadVersionPolicy::Fresh;
         #[cfg(test)]
         if let Some(label) = input.trace_label {
             super::native_cache_tests::trace_transaction(&transaction, &label);
@@ -538,8 +563,8 @@ impl FoundationDbBackend {
         let mut attempt = FoundationDbAttempt::new(
             transaction,
             input.prefix,
-            (input.request.mode, input.work_limits),
-            input.request.read_version,
+            (input.mode, input.work_limits),
+            input.read_version,
             input.fault_probe,
         );
         // Expiry drops the callback and its native futures first; returning
@@ -561,7 +586,8 @@ impl FoundationDbBackend {
         };
         attempt.observe_failure(&value);
         let fresh_control = |error: StorageError| {
-            if cached && error.attempt_kind() == Some(storage_types::AttemptKind::Conflict) {
+            if requires_fresh && error.attempt_kind() == Some(storage_types::AttemptKind::Conflict)
+            {
                 storage_types::AttemptFailure::FRESH_VALIDATION.into()
             } else {
                 error
@@ -571,26 +597,48 @@ impl FoundationDbBackend {
             fresh_control(error.preserve_native_settlement(attempt.require_settlement()))
         })?;
         attempt.require_settlement().map_err(fresh_control)?;
-        let stamp = match (input.request.mode, input.versionstamped) {
-            (AttemptMode::ReadWrite | AttemptMode::ReadWriteItems, true) => {
-                attempt.commit_versionstamped(&deadline, &lifecycle).await?
-            }
-            (AttemptMode::ReadWrite | AttemptMode::ReadWriteItems, false) => {
-                let version = attempt
-                    .commit(&deadline, &lifecycle)
-                    .await
-                    .map_err(fresh_control)?;
-                if cached && version == -1 {
-                    return Err(storage_types::AttemptFailure::FRESH_VALIDATION.into());
-                }
-                None
-            }
-            (AttemptMode::ReadOnly, false) => None,
-            (AttemptMode::ReadOnly, true) => {
-                return Err(StorageError::internal("versionstamped read-only attempt"));
-            }
+        let read_version = if input.versionstamped {
+            let version = match input.read_version {
+                storage_types::ReadVersionPolicy::Pinned(version) => version,
+                _ => tokio::select! {
+                    result = attempt.read_version() => result.map_err(fresh_control)?,
+                    () = deadline.deadline.expired(deadline.clock.as_ref()) => {
+                        return Err(expired_in(storage_types::AttemptPhase::Statement));
+                    }
+                },
+            };
+            Some(version)
+        } else {
+            None
         };
-        Ok((value, stamp))
+        let (version, versionstamp) = finish(attempt, deadline, lifecycle)
+            .await
+            .map_err(fresh_control)?;
+        // A deliberately pinned snapshot read has no commit to validate.
+        // Mutation-free write attempts still require a fresh decision.
+        if requires_fresh
+            && version == -1
+            && !(input.mode == AttemptMode::ReadOnly
+                && matches!(
+                    input.read_version,
+                    storage_types::ReadVersionPolicy::Pinned(_)
+                ))
+        {
+            return Err(storage_types::AttemptFailure::FRESH_VALIDATION.into());
+        }
+        let version = if version < 0 {
+            None
+        } else {
+            Some(storage_types::ReadVersion::try_new(version)?)
+        };
+        Ok((
+            value,
+            storage_types::NativeCommit {
+                version,
+                versionstamp,
+                read_version,
+            },
+        ))
     }
 
     async fn supervise_attempt<R, F>(
@@ -598,7 +646,7 @@ impl FoundationDbBackend {
         request: AttemptRequest,
         versionstamped: bool,
         operation: F,
-    ) -> StorageResult<(R, Option<[u8; 10]>)>
+    ) -> StorageResult<(R, storage_types::NativeCommit)>
     where
         R: Send + 'static,
         F: for<'a> FnOnce(&'a mut FoundationDbAttempt) -> BoxFuture<'a, StorageResult<R>>
@@ -609,26 +657,60 @@ impl FoundationDbBackend {
         let input = NativeAttemptInput {
             #[cfg(test)]
             trace_label: self.take_attempt_label(request),
-            #[cfg(test)]
-            pinned_read_version: self
-                .pinned_read_version
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take(),
             work_limits: self.work_limits.get(),
-            database: Arc::clone(&self.database),
+            database: Arc::clone(self.attempt_database()),
             prefix: Arc::clone(&self.prefix),
             deadline: NativeDeadline {
                 deadline: request.deadline,
                 clock: Arc::clone(&self.clock),
             },
-            request,
+            mode: request.mode,
+            read_version: request.read_version,
             versionstamped,
             options: self.transaction_options,
             fault_probe: self.fault_probe.clone(),
         };
-        let attempt =
-            move |lifecycle: Arc<AttemptLifecycle>| Self::run_attempt(input, lifecycle, operation);
+        // Select the task before spawning. A read never submits a commit and
+        // should not reserve space for either commit future while waiting.
+        match request.mode {
+            AttemptMode::ReadOnly => {
+                self.supervise(attempt_class, move |lifecycle| {
+                    Self::run_attempt(input, lifecycle, operation, |_, _, _| {
+                        std::future::ready(Ok((-1, None)))
+                    })
+                })
+                .await
+            }
+            AttemptMode::ReadWrite | AttemptMode::ReadWriteItems => {
+                self.supervise(attempt_class, move |lifecycle| {
+                    Self::run_attempt(
+                        input,
+                        lifecycle,
+                        operation,
+                        move |attempt, deadline, lifecycle| async move {
+                            if versionstamped {
+                                attempt.commit_versionstamped(&deadline, &lifecycle).await
+                            } else {
+                                let version = attempt.commit(&deadline, &lifecycle).await?;
+                                Ok((version, None))
+                            }
+                        },
+                    )
+                })
+                .await
+            }
+        }
+    }
+
+    async fn supervise<R, A>(
+        &self,
+        attempt_class: storage_types::DeadlineClass,
+        attempt: impl FnOnce(Arc<AttemptLifecycle>) -> A,
+    ) -> StorageResult<R>
+    where
+        R: Send + 'static,
+        A: Future<Output = StorageResult<R>> + Send + 'static,
+    {
         let observer = self.commit_observer.clone();
         #[cfg(feature = "simulation")]
         if self.simulator_owned {
@@ -672,21 +754,28 @@ impl KvBackend for FoundationDbBackend {
         KvTopology::Distributed
     }
 
-    fn queue_wake_board(&self) -> Option<Arc<queue_provider::QueueWakeBoard>> {
+    fn wake_board(
+        &self,
+        family: storage_types::WakeFamily,
+    ) -> Option<Arc<storage_common::wake::WakeBoard>> {
         #[cfg(feature = "simulation")]
         if self.simulator_owned {
             return None;
         }
-        self.queue_wake
-            .get_or_init(|| {
-                super::queue_wake::start(
-                    &self.database,
-                    Arc::clone(&self.prefix),
-                    self.transaction_options,
-                )
-            })
-            .as_ref()
-            .map(queue_provider::QueueWakeTasks::board)
+        match family {
+            storage_types::WakeFamily::Queue => &self.queue_wake,
+            storage_types::WakeFamily::Execution => &self.execution_wake,
+        }
+        .get_or_init(|| {
+            super::wake_feed::start(
+                family,
+                &self.database,
+                Arc::clone(&self.prefix),
+                self.transaction_options,
+            )
+        })
+        .as_ref()
+        .map(storage_common::wake::WakeTasks::board)
     }
 
     fn native_layout(&self) -> crate::KvNativeLayout {
@@ -730,24 +819,17 @@ impl KvBackend for FoundationDbBackend {
             .map(|(value, _)| value)
     }
 
-    async fn with_versionstamped_attempt<R, F>(
+    async fn with_committed_attempt<R, F>(
         &self,
         request: AttemptRequest,
         operation: F,
-    ) -> StorageResult<(R, Option<[u8; 10]>)>
+    ) -> StorageResult<(R, storage_types::NativeCommit)>
     where
         R: Send + 'static,
         F: for<'a> FnOnce(&'a mut Self::Attempt) -> BoxFuture<'a, StorageResult<R>>
             + Send
             + 'static,
     {
-        // A cached read version needs a fresh rerun when the commit holds no
-        // mutation; this path has none, and no caller sends one.
-        if request.read_version == storage_types::ReadVersionPolicy::Cached {
-            return Err(StorageError::internal(
-                "versionstamped attempt with a cached read version",
-            ));
-        }
         self.supervise_attempt(request, true, operation).await
     }
 }

@@ -80,6 +80,7 @@ fn range_table_info_with_keys_only_gsi() -> StoredTableInfo {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: Default::default(),
         deletion_protection_enabled: false,

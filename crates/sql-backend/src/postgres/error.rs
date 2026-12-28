@@ -8,12 +8,18 @@ use storage_types::{
 };
 use tokio_postgres::{Error, error::SqlState};
 
+/// A failed call that submitted no COMMIT and no statement outside a
+/// transaction: a lost server is a known abort.
 pub(super) fn map_driver_error(error: &Error) -> StorageError {
     let sqlstate = error.code().map(|code| code.code());
     // The server ended the statement (`statement_timeout`) or the transaction
     // (`transaction_timeout`, 25P04) at the attempt deadline set in BEGIN.
     if matches!(sqlstate, Some("57014" | "25P04")) {
         return storage_types::expired_in(storage_types::AttemptPhase::Statement);
+    }
+    if is_server_lost(error) {
+        return AttemptFailure::Unavailable(storage_types::NativeUnavailable::ConnectionLost)
+            .into();
     }
     let code = sqlstate.map_or(NativeCode::None, NativeCode::sql_state);
     match classify_operation_rejection(error) {
@@ -29,6 +35,62 @@ pub(super) fn map_driver_error(error: &Error) -> StorageError {
         .into(),
         None => StorageError::internal(&format!("Postgres native operation failed ({code})")),
     }
+}
+
+/// A failed call of the DDL that follows a committed transaction. A lost
+/// server is no known abort here: the transaction stays committed, and the DDL
+/// may have taken effect.
+pub(super) fn map_deferred_ddl_error(error: &Error) -> StorageError {
+    if is_server_lost(error) {
+        return StorageError::internal("Postgres server was lost during deferred DDL");
+    }
+    map_driver_error(error)
+}
+
+/// The server stopped, restarts, refuses more connections or ended the
+/// session, or the socket to it broke. A later request can succeed.
+fn is_server_lost(error: &Error) -> bool {
+    if let Some(code) = error.code() {
+        return matches!(
+            code.code(),
+            // admin_shutdown, crash_shutdown, cannot_connect_now
+            "57P01" | "57P02" | "57P03"
+            // idle_session_timeout, idle_in_transaction_session_timeout
+            | "57P05" | "25P03"
+            // too_many_connections
+            | "53300"
+            // connection_exception, sqlclient_unable_to_establish,
+            // connection_does_not_exist, connection_failure. The other codes
+            // of class 08 name a refused login or a protocol fault.
+            | "08000" | "08001" | "08003" | "08006"
+        );
+    }
+    error.is_closed() || socket_failure(error).is_some_and(is_socket_lost)
+}
+
+fn socket_failure(error: &Error) -> Option<&std::io::Error> {
+    let mut cause = std::error::Error::source(error);
+    while let Some(source) = cause {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            return Some(io);
+        }
+        cause = source.source();
+    }
+    None
+}
+
+fn is_socket_lost(io: &std::io::Error) -> bool {
+    matches!(
+        io.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotFound
+    )
 }
 
 /// A failed COMMIT: only a serialization, deadlock or lock answer proves that
@@ -113,10 +175,10 @@ impl PostgresCallError {
             Self::Native(error) if error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
                 settlement.reject();
             }
-            // An attempt failure (deadline, conflict, capacity) merges its
-            // class. Any other native error (schema SQLSTATE, follow-on 25P02)
-            // only closes the attempt: the caller's own error or a stronger
-            // later failure is reported.
+            // An attempt failure (deadline, lost server, conflict, capacity)
+            // merges its class. Any other native error (schema SQLSTATE,
+            // follow-on 25P02) only closes the attempt: the caller's own error
+            // or a stronger later failure is reported.
             Self::Native(error) => {
                 let mapped = map_driver_error(error);
                 if mapped.attempt_kind().is_some() {
@@ -181,10 +243,7 @@ pub(super) fn collect_pipeline<T>(
     {
         return Err(error.report(operation));
     }
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(results.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut values = storage_types::try_vec_with_capacity(results.len())?;
     for result in results {
         values.push(result.map_err(|error| error.report(operation))?);
     }
@@ -210,42 +269,18 @@ pub(super) fn pipeline_failure_index<T>(results: &[Result<T, PostgresCallError>]
         .or_else(|| results.iter().position(Result::is_err))
 }
 
-// Only connection creation has not yet submitted customer work. Preserve native
-// startup/authentication/settings failures; recognized transport loss is
-// unavailable.
+/// A failed connection. Native startup, authentication and settings failures
+/// keep their code; an unrecognized socket failure names its kind.
 pub(super) fn map_connection_error(error: Error) -> StorageError {
-    use std::error::Error as _;
-    if error.as_db_error().is_some() {
-        return map_driver_error(&error);
-    }
-    let mut cause = error.source();
-    while let Some(source) = cause {
-        let Some(io) = source.downcast_ref::<std::io::Error>() else {
-            cause = source.source();
-            continue;
-        };
-        if matches!(
-            io.kind(),
-            std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::TimedOut
-                | std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::NotFound
-        ) {
-            return AttemptFailure::Unavailable(storage_types::NativeUnavailable::ConnectionLost)
-                .into();
-        }
+    match socket_failure(&error) {
         // The kind and OS code name the socket failure (a rejected socket
         // option, a refused address) without the configuration text.
-        return StorageError::internal(&match io.raw_os_error() {
+        Some(io) if !is_socket_lost(io) => StorageError::internal(&match io.raw_os_error() {
             Some(os) => format!("Postgres connection failed ({}, os error {os})", io.kind()),
             None => format!("Postgres connection failed ({})", io.kind()),
-        });
+        }),
+        _ => map_driver_error(&error),
     }
-    map_driver_error(&error)
 }
 
 pub(super) fn map_acquisition_error(

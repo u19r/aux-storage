@@ -1,6 +1,10 @@
 //! One physical SQL catalog layout and decoder for all three native drivers.
 
-use std::{num::NonZeroU64, sync::Arc};
+use std::{
+    borrow::{Borrow, Cow},
+    num::NonZeroU64,
+    sync::Arc,
+};
 
 use serde::de::DeserializeOwned;
 use storage_common::point_results::place_value;
@@ -19,8 +23,9 @@ use stream_provider::SystemStreamHistory;
 use crate::{
     ColumnIndex, ReadProtection, SqlAttempt, SqlEngine, SqlLayout, SqlQueryPage, SqlRow,
     SqlStatement, SqlValue,
-    item_schema::{render_gsi_index, render_item_table, render_ttl_index},
+    item_schema::{render_item_table, render_ttl_index},
     stream_history,
+    write_batch::{WriteGroups, WriteShape},
 };
 
 /// An operation lends its native SQL attempt to this catalog lowerer. Write
@@ -29,25 +34,26 @@ pub struct SqlCatalogAttempt<'a, A, L: SqlLayout = SqlEngine> {
     pub(crate) attempt: &'a mut A,
     pub(crate) engine: L,
     pub(crate) protection: ReadProtection,
+    /// Items carry the table stamp, which index rows must return.
+    pub(crate) has_table_stamps: bool,
     pub(crate) catalog_lock: crate::catalog_lock::CatalogLockState,
     pub(crate) dynamo_writes: PendingDynamoWrites,
     primary_upserts: crate::write_batch::UpsertGroups,
     primary_deletes: crate::write_batch::DeleteGroups,
-    pub(crate) dynamo_history: Option<SystemStreamHistory>,
-    pub(crate) dynamo_positions: DynamoStreamPositions,
+    #[cfg(feature = "test-support")]
+    pub(crate) is_index_publication_delayed: bool,
+    #[cfg(feature = "test-support")]
+    pub(crate) has_pending_index_publication: bool,
+    #[cfg(feature = "test-support")]
+    pub(crate) delayed_index_writes: Vec<crate::ordered_index::OrderedWrite>,
+    pub(crate) ordered_writes: Vec<crate::ordered_index::OrderedWrite>,
+    pub(crate) stream_writer: Option<Box<DynamoStreamWriter>>,
     pub(crate) prepared_writes: StorageResult<crate::write_preparation::SqlPreparedWrites>,
     pub(crate) deferred_ddl: Vec<crate::ddl::SqlDdl>,
     /// `ALTER TABLE` statements of this attempt, run as its last batch.
     pub(crate) layout_ddl: Vec<SqlStatement>,
-    pub(crate) queue_wakes: queue_provider::QueueWakeSlots,
-    /// The queue port's catalog hints and this attempt's start time (W7 P7);
-    /// `None` outside `with_attempt`.
-    pub(crate) queue_catalog_hints: Option<(
-        std::sync::Arc<queue_provider::QueueCatalogHints>,
-        storage_types::TimestampMillis,
-    )>,
-    /// A hinted catalog row that no read of this attempt has verified yet.
-    pub(crate) queue_catalog_check: Option<queue_provider::QueueCatalogRecord>,
+    pub(crate) queue_wakes: queue_provider::WakeSlots,
+    pub(crate) queue_catalog: queue_provider::QueueCatalogCheck,
 }
 
 pub(crate) enum PendingDynamoWrites {
@@ -63,31 +69,93 @@ impl PendingDynamoWrites {
         }
     }
 
-    pub(crate) fn stage(
+    fn stage_primary_groups<S: WriteShape>(
         &mut self,
-        ordinary: impl FnOnce() -> StorageResult<(SqlStatement, SqlDynamoCount, SqlDynamoWriteKind)>,
-        counted: impl FnOnce() -> StorageResult<crate::SqlCountedWrite>,
+        engine: impl SqlLayout,
+        groups: WriteGroups<S>,
+    ) -> StorageResult<()> {
+        groups.for_each_batch(|shape, relation, rows| {
+            self.stage(
+                rows,
+                |rows| {
+                    let count = S::expected_count(rows.len());
+                    let statement = shape.render(engine, relation, rows)?;
+                    Ok((statement, count, SqlDynamoWriteKind::Primary))
+                },
+                |rows| shape.render_counted(engine, relation, rows),
+            )
+        })
+    }
+
+    pub(crate) fn stage_statement(
+        &mut self,
+        sql: Cow<'static, str>,
+        binds: impl FnOnce() -> StorageResult<Vec<SqlValue>>,
+        count: SqlDynamoCount,
+        kind: SqlDynamoWriteKind,
+    ) -> StorageResult<()> {
+        self.stage(
+            (sql, binds),
+            |(sql, binds)| Ok((SqlStatement::new(sql, binds()?), count, kind)),
+            |(sql, binds)| {
+                crate::statement::counted_write(&sql, binds, count, kind.error_factory())
+            },
+        )
+    }
+
+    pub(crate) fn stage<Inputs>(
+        &mut self,
+        inputs: Inputs,
+        ordinary: impl FnOnce(
+            Inputs,
+        )
+            -> StorageResult<(SqlStatement, SqlDynamoCount, SqlDynamoWriteKind)>,
+        counted: impl FnOnce(Inputs) -> StorageResult<crate::SqlCountedWrite>,
     ) -> StorageResult<()> {
         match self {
             Self::KeepOpen(writes) => {
                 writes
                     .try_reserve(1)
                     .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                writes.push(ordinary()?);
+                writes.push(ordinary(inputs)?);
             }
             Self::Commit(writes) => {
                 writes
                     .try_reserve(1)
                     .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                writes.push(counted()?);
+                writes.push(counted(inputs)?);
             }
         }
         Ok(())
     }
 }
 
+/// Only a write that needs history keeps this snapshot. A single shard's
+/// sequence advance shares its allocation with the snapshot.
+pub(crate) struct DynamoStreamWriter {
+    pub(crate) history: SystemStreamHistory,
+    pub(crate) positions: DynamoStreamPositions,
+}
+
+impl DynamoStreamWriter {
+    pub(crate) fn decode(page: SqlQueryPage, engine: impl SqlLayout) -> StorageResult<Box<Self>> {
+        let positions = if engine.engine() == SqlEngine::Postgres {
+            DynamoStreamPositions::Native(
+                crate::stream_allocation::StreamEventNumbers::default(),
+                stream_history::transaction_offset(&page)?,
+            )
+        } else {
+            DynamoStreamPositions::Sequential(smallvec::SmallVec::new())
+        };
+        Ok(Box::new(Self {
+            history: stream_history::decode_history_page(page, engine)?,
+            positions,
+        }))
+    }
+}
+
 pub(crate) enum DynamoStreamPositions {
-    Sequential(Vec<(SystemStreamShardId, NonZeroU64, NonZeroU64)>),
+    Sequential(smallvec::SmallVec<[(SystemStreamShardId, NonZeroU64, NonZeroU64); 1]>),
     Native(crate::stream_allocation::StreamEventNumbers, i64),
 }
 
@@ -101,7 +169,7 @@ pub(crate) enum SqlDynamoCount {
 }
 
 impl SqlDynamoCount {
-    fn rejects(self, changed: u64) -> bool {
+    pub(crate) fn rejects(self, changed: u64) -> bool {
         match self {
             Self::ExactlyOne => changed != 1,
             Self::ExactlyRows(rows) => changed != u64::try_from(rows).unwrap_or(u64::MAX),
@@ -115,6 +183,7 @@ impl SqlDynamoCount {
 pub(crate) enum SqlDynamoWriteKind {
     SystemSequence,
     Primary,
+    Ordered,
     Stream,
     Receipt,
     Pubsub,
@@ -126,6 +195,9 @@ impl SqlDynamoWriteKind {
             Self::Receipt => crate::transact_write::receipt_count_error,
             Self::Pubsub => || StorageError::write_miss("pubsub_record", MissExpectation::Present),
             Self::SystemSequence => || StorageEnum::HistoryUnavailable.into(),
+            Self::Ordered => {
+                || StorageError::internal("SQL ordered write affected the wrong row count")
+            }
             Self::Primary => {
                 || StorageError::internal("SQL primary write affected the wrong row count")
             }
@@ -146,18 +218,24 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
             attempt,
             engine,
             protection: request.mode.read_protection(),
+            has_table_stamps: false,
             catalog_lock: crate::catalog_lock::CatalogLockState::new(engine.engine(), request),
             dynamo_writes: PendingDynamoWrites::KeepOpen(Vec::new()),
             primary_upserts: crate::write_batch::UpsertGroups::default(),
             primary_deletes: crate::write_batch::DeleteGroups::default(),
-            dynamo_history: None,
-            dynamo_positions: DynamoStreamPositions::Sequential(Vec::new()),
+            ordered_writes: Vec::new(),
+            #[cfg(feature = "test-support")]
+            is_index_publication_delayed: false,
+            #[cfg(feature = "test-support")]
+            has_pending_index_publication: false,
+            #[cfg(feature = "test-support")]
+            delayed_index_writes: Vec::new(),
+            stream_writer: None,
             prepared_writes: Ok(Default::default()),
             deferred_ddl: Vec::new(),
             layout_ddl: Vec::new(),
             queue_wakes: Default::default(),
-            queue_catalog_hints: None,
-            queue_catalog_check: None,
+            queue_catalog: queue_provider::QueueCatalogCheck::default(),
         }
     }
 
@@ -195,25 +273,9 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
         statement: SqlStatement,
         count: SqlDynamoCount,
     ) -> StorageResult<()> {
-        match &mut self.dynamo_writes {
-            PendingDynamoWrites::KeepOpen(writes) => {
-                writes
-                    .try_reserve(1)
-                    .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                writes.push((statement, count, SqlDynamoWriteKind::Pubsub));
-            }
-            PendingDynamoWrites::Commit(writes) => {
-                writes
-                    .try_reserve(1)
-                    .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                writes.push(crate::statement::counted_write(
-                    statement,
-                    count,
-                    SqlDynamoWriteKind::Pubsub.error_factory(),
-                )?);
-            }
-        }
-        Ok(())
+        let (sql, binds) = statement.into_parts();
+        self.dynamo_writes
+            .stage_statement(sql, || Ok(binds), count, SqlDynamoWriteKind::Pubsub)
     }
 
     /// `true` in Postgres `Commit` mode: writes staged now go with `COMMIT`.
@@ -222,16 +284,19 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
     }
 
     pub(crate) async fn flush_dynamo_statements(&mut self) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             if matches!(catalog.dynamo_writes, PendingDynamoWrites::Commit(_)) {
                 return Err(StorageError::internal(
                     "complete SQL write cannot flush before finalization",
                 ));
             }
             catalog.render_dynamo_writes()?;
+            crate::ordered_index::write_rows(
+                catalog.attempt,
+                catalog.engine,
+                std::mem::take(&mut catalog.ordered_writes),
+            )
+            .await?;
             let PendingDynamoWrites::KeepOpen(planned) = &mut catalog.dynamo_writes else {
                 unreachable!()
             };
@@ -258,9 +323,7 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
                 }
             }
             Ok(())
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     fn render_dynamo_writes(&mut self) -> StorageResult<()> {
@@ -269,13 +332,17 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
             PendingDynamoWrites::Commit(_) => PendingDynamoWrites::Commit(Vec::new()),
         };
         let tail = std::mem::replace(&mut self.dynamo_writes, empty);
-        let positions = match &mut self.dynamo_positions {
-            DynamoStreamPositions::Sequential(positions) => std::mem::take(positions),
-            DynamoStreamPositions::Native(..) => Vec::new(),
+        let positions = match self.stream_writer.as_deref_mut() {
+            Some(DynamoStreamWriter {
+                positions: DynamoStreamPositions::Sequential(positions),
+                ..
+            }) => Some(positions.drain(..)),
+            _ => None,
         };
-        for (shard, first, next) in positions {
+        for (shard, first, next) in positions.into_iter().flatten() {
             self.dynamo_writes.stage(
-                || {
+                (),
+                |()| {
                     Ok((
                         stream_history::sequence_advance_statement(
                             self.engine,
@@ -287,7 +354,7 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
                         SqlDynamoWriteKind::SystemSequence,
                     ))
                 },
-                || {
+                |()| {
                     stream_history::counted_sequence_advance(
                         self.engine,
                         shard.as_str(),
@@ -297,50 +364,30 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
                 },
             )?;
         }
-        std::mem::take(&mut self.primary_upserts).for_each_batch(|shape, relation, rows| {
-            match &mut self.dynamo_writes {
-                PendingDynamoWrites::KeepOpen(writes) => {
-                    writes
-                        .try_reserve(1)
-                        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                    let count = SqlDynamoCount::ExactlyRows(rows.len());
-                    writes.push((
-                        shape.render(self.engine, relation, rows)?,
-                        count,
-                        SqlDynamoWriteKind::Primary,
-                    ));
-                }
-                PendingDynamoWrites::Commit(writes) => {
-                    writes
-                        .try_reserve(1)
-                        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                    writes.push(shape.render_counted(self.engine, relation, rows)?);
-                }
-            }
-            Ok(())
-        })?;
-        std::mem::take(&mut self.primary_deletes).for_each_batch(|shape, relation, rows| {
-            match &mut self.dynamo_writes {
-                PendingDynamoWrites::KeepOpen(writes) => {
-                    writes
-                        .try_reserve(1)
-                        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                    let count = SqlDynamoCount::AtMostRows(rows.len());
-                    writes.push((
-                        shape.render(self.engine, relation, rows)?,
-                        count,
-                        SqlDynamoWriteKind::Primary,
-                    ));
-                }
-                PendingDynamoWrites::Commit(writes) => {
-                    writes
-                        .try_reserve(1)
-                        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-                    writes.push(shape.render_counted(self.engine, relation, rows)?);
+        self.dynamo_writes
+            .stage_primary_groups(self.engine, std::mem::take(&mut self.primary_upserts))?;
+        self.dynamo_writes
+            .stage_primary_groups(self.engine, std::mem::take(&mut self.primary_deletes))?;
+        if self.engine.engine() != SqlEngine::Postgres
+            || matches!(self.dynamo_writes, PendingDynamoWrites::Commit(_))
+        {
+            for write in crate::ordered_index::write_statements(
+                self.engine,
+                std::mem::take(&mut self.ordered_writes),
+            )? {
+                match &mut self.dynamo_writes {
+                    PendingDynamoWrites::KeepOpen(writes) => {
+                        writes.push((write.statement, write.count, SqlDynamoWriteKind::Ordered))
+                    }
+                    PendingDynamoWrites::Commit(writes) => {
+                        writes.push(crate::SqlCountedWrite::from_counted_query(
+                            write.statement,
+                            SqlDynamoWriteKind::Ordered.error_factory(),
+                        ))
+                    }
                 }
             }
-            Ok(())
-        })?;
+        }
         match (&mut self.dynamo_writes, tail) {
             (PendingDynamoWrites::KeepOpen(writes), PendingDynamoWrites::KeepOpen(tail)) => {
                 writes
@@ -363,31 +410,22 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
         if matches!(self.dynamo_writes, PendingDynamoWrites::KeepOpen(_)) {
             return self.flush_dynamo_statements().await;
         }
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             catalog.render_dynamo_writes()?;
+            crate::ordered_index::write_rows(
+                catalog.attempt,
+                catalog.engine,
+                std::mem::take(&mut catalog.ordered_writes),
+            )
+            .await?;
             let PendingDynamoWrites::Commit(writes) = &mut catalog.dynamo_writes else {
                 unreachable!()
             };
-            match catalog
+            catalog
                 .attempt
-                .finish_write_batch(
-                    std::mem::take(writes),
-                    std::num::NonZeroUsize::MIN.saturating_add(15),
-                )
-                .await?
-            {
-                Ok(_) => Ok(()),
-                Err(
-                    crate::SqlWriteBatchFailure::CountAssertion { error, .. }
-                    | crate::SqlWriteBatchFailure::Other { error, .. },
-                ) => Err(error),
-            }
-        }
-        .await;
-        settlement.complete(result)
+                .commit_counted_writes(std::mem::take(writes))
+                .await
+        })
     }
 
     async fn query_one(
@@ -412,22 +450,21 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
     ) -> StorageResult<Option<SqlRow>> {
         let protection = self.catalog_lock.row_protection(protection);
         let [page] = self
-            .query_with_catalog_lock(&[name], vec![(statement, protection)], CATALOG_READ_BYTES)
+            .query_with_catalog_lock([name], vec![(statement, protection)], CATALOG_READ_BYTES)
             .await?
             .into_array::<1>()?;
         single_catalog_row(page)
     }
 
-    async fn query_catalog_batch(
+    async fn query_catalog_batch<'name>(
         &mut self,
-        names: &[TableName],
+        names: impl IntoIterator<Item = &'name TableName> + Send,
         statement: SqlStatement,
         max_bytes: std::num::NonZeroUsize,
     ) -> StorageResult<SqlQueryPage> {
         let protection = self.catalog_lock.row_protection(self.protection.shared());
-        let names = names.iter().collect::<Vec<_>>();
         let [page] = self
-            .query_with_catalog_lock(&names, vec![(statement, protection)], max_bytes)
+            .query_with_catalog_lock(names, vec![(statement, protection)], max_bytes)
             .await?
             .into_array::<1>()?;
         Ok(page)
@@ -440,14 +477,11 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
         &mut self,
         table: &StoredTableInfo,
     ) -> StorageResult<CreateTableLayout<()>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let statement = SqlStatement::new(
                 format!(
-                    "SELECT id FROM {relation_tables} WHERE table_name = {} AND table_status <> \
-                     'DELETING'",
+                    "SELECT table_status FROM {relation_tables} WHERE table_name = {} AND \
+                     table_status <> 'DELETING'",
                     catalog.engine.engine().placeholder(1),
                     relation_tables = catalog.engine.relation_name("tables"),
                 ),
@@ -461,12 +495,13 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
                 )
                 .await?;
             Ok(CreateTableLayout {
-                name_in_use: row.is_some(),
+                existing_status: row
+                    .as_ref()
+                    .map(|row| text_column(row, 0).map(decode_catalog_status))
+                    .transpose()?,
                 seed: (),
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     pub async fn insert_table_layout(
@@ -475,10 +510,7 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
         history_id: TableHistoryId,
         regional: Option<std::sync::Arc<storage_types::RegionalBinding>>,
     ) -> StorageResult<bool> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let mut binding = initial_binding(table, history_id)?;
             binding.regional = regional;
             let layout = vec![
@@ -495,17 +527,17 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
                     ),
                 ),
             ];
-            // The table is empty inside its creation change, so a plain
-            // CREATE INDEX builds each GSI partial index (W6F section 4.3).
-            let dependent_layout = binding
-                .gsis
-                .iter()
-                .filter(|gsi| !gsi.name.is_ttl_index())
-                .map(|gsi| {
-                    render_gsi_index(catalog.engine, table, history_id, gsi)
-                        .map(|sql| SqlStatement::new(sql, vec![]))
-                })
-                .collect::<StorageResult<Vec<_>>>()?;
+            let mut dependent_layout = Vec::new();
+            if catalog.engine.engine() == SqlEngine::Postgres {
+                dependent_layout.push(SqlStatement::new(
+                    crate::item_schema::render_primary_partition_index(
+                        catalog.engine,
+                        table,
+                        &catalog.engine.item_table_name(history_id),
+                    ),
+                    vec![],
+                ));
+            }
             let counts = catalog
                 .execute_catalog_change(&table.table_name, layout)
                 .await?;
@@ -524,9 +556,7 @@ impl<'a, A: SqlAttempt, L: SqlLayout> SqlCatalogAttempt<'a, A, L> {
                 }
             }
             Ok(true)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }
 
@@ -549,6 +579,11 @@ fn initial_binding(
             GsiPhase::Active,
         )?;
     }
+    for index in Arc::make_mut(&mut binding.gsis) {
+        if !index.name.is_ttl_index() {
+            index.columns.clear();
+        }
+    }
     Ok(binding)
 }
 
@@ -564,7 +599,7 @@ fn insert_table_statement(
     history_id: TableHistoryId,
     binding: &TableBinding,
 ) -> StorageResult<SqlStatement> {
-    let placeholders = (1..=17)
+    let placeholders = (1..=18)
         .map(|index| engine.engine().placeholder(index))
         .collect::<Vec<_>>();
     let sql = format!(
@@ -572,7 +607,7 @@ fn insert_table_statement(
          attribute_definitions, key_schema, max_indexers, global_secondary_indexes, \
          table_size_bytes, item_count, stream_specification, stream_enabled, \
          deletion_protection_enabled, table_stream_duration_hours, gsi_blob, \
-         regional_binding_blob, stream_enabled_at) VALUES ({})",
+         regional_binding_blob, stream_enabled_at, dynamodb_identity) VALUES ({})",
         placeholders.join(", "),
         relation_tables = engine.relation_name("tables"),
     );
@@ -580,7 +615,7 @@ fn insert_table_statement(
     let values = vec![
         SqlValue::Text(uuid::Uuid::from_bytes(*history_id.as_ref()).to_string()),
         SqlValue::Text(table.table_name.to_string()),
-        SqlValue::Text(String::from(&table.table_status)),
+        SqlValue::Text(live_catalog_status(&table.table_status)),
         SqlValue::Integer(table.created_at.timestamp_millis()),
         SqlValue::Text(serde_json::to_string(&table.attribute_definitions)?),
         SqlValue::Text(serde_json::to_string(&table.key_schema)?),
@@ -607,7 +642,8 @@ fn insert_table_statement(
                 .map(serde_json::to_string)
                 .transpose()?,
         ),
-        SqlValue::Boolean(table.has_enabled_stream()),
+        // The ordered stream index column, not the specification.
+        SqlValue::Boolean(binding.lists_stream(table)),
         SqlValue::Boolean(table.deletion_protection_enabled),
         SqlValue::Integer(table.table_stream_duration.as_hours_wire_value()),
         encode_gsi_binding(binding)?,
@@ -618,6 +654,13 @@ fn insert_table_statement(
             .transpose()?
             .map_or(SqlValue::Null, SqlValue::Blob),
         encode_stream_enabled_at(table),
+        optional_json(
+            table
+                .dynamodb_identity
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        ),
     ];
     Ok(SqlStatement::new(sql, values))
 }
@@ -634,10 +677,7 @@ impl<A: SqlAttempt, L: SqlLayout> CatalogAttempt for SqlCatalogAttempt<'_, A, L>
         name: &TableName,
         expected: CatalogStamp,
     ) -> StorageResult<CatalogStamp> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let revision = expected
                 .revision
                 .get()
@@ -680,9 +720,7 @@ impl<A: SqlAttempt, L: SqlLayout> CatalogAttempt for SqlCatalogAttempt<'_, A, L>
                 revision,
                 ..expected
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn lock_catalog_for_change(&mut self, name: &TableName) -> StorageResult<()> {
@@ -696,10 +734,7 @@ impl<A: SqlAttempt, L: SqlLayout> CatalogAttempt for SqlCatalogAttempt<'_, A, L>
         &mut self,
         name: &TableName,
     ) -> StorageResult<Option<CatalogStamp>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             catalog
                 .query_one_after_catalog_lock(
                     name,
@@ -710,31 +745,23 @@ impl<A: SqlAttempt, L: SqlLayout> CatalogAttempt for SqlCatalogAttempt<'_, A, L>
                 .as_ref()
                 .map(decode_stamp)
                 .transpose()
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn read_catalog_stamps(
         &mut self,
         names: &[TableName],
     ) -> StorageResult<storage_types::Exact<Option<CatalogStamp>>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             if names.is_empty() {
                 return Ok(storage_types::Exact::empty());
             }
-            let statement =
-                catalog_batch_statement(catalog.engine, names, "id, catalog_revision, table_name");
+            let statement = terminal_catalog_statement(catalog.engine, names);
             let page = catalog
-                .query_catalog_batch(names, statement, catalog_batch_bytes(names.len())?)
+                .query_catalog_batch(names.iter(), statement, catalog_batch_bytes(names.len())?)
                 .await?;
-            collect_catalog_rows(names, page, 2, decode_stamp)
-        }
-        .await;
-        settlement.complete(result)
+            decode_terminal_catalog(names, page)
+        })
     }
 
     async fn read_table_at_stamp(
@@ -742,10 +769,7 @@ impl<A: SqlAttempt, L: SqlLayout> CatalogAttempt for SqlCatalogAttempt<'_, A, L>
         name: &TableName,
         stamp: CatalogStamp,
     ) -> StorageResult<Arc<BoundTableInfo>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let statement = table_at_stamp_statement(catalog.engine, name, stamp)?;
             let row = catalog
                 .query_one_after_catalog_lock(name, statement, catalog.protection.shared())
@@ -777,40 +801,38 @@ impl<A: SqlAttempt, L: SqlLayout> CatalogAttempt for SqlCatalogAttempt<'_, A, L>
                 );
             })?;
             Ok(Arc::new(table))
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn read_tables_at_stamps(
         &mut self,
         requests: &[(TableName, CatalogStamp)],
     ) -> StorageResult<storage_types::Exact<Arc<BoundTableInfo>>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             if requests.is_empty() {
                 return Ok(storage_types::Exact::empty());
             }
-            let names = requests
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
+            let names = || requests.iter().map(|(name, _)| name);
             let statement = catalog_batch_statement(
                 catalog.engine,
-                &names,
+                names(),
                 &format!("{TABLE_COLUMNS}, catalog_revision"),
             );
             let page = catalog
-                .query_catalog_batch(&names, statement, catalog_batch_bytes(names.len())?)
+                .query_catalog_batch(names(), statement, catalog_batch_bytes(requests.len())?)
                 .await?;
-            let tables = collect_catalog_rows(&names, page, 1, |row| {
-                Ok((
-                    Arc::new(decode_table(row)?),
-                    decode_revision(row, TABLE_COLUMN_COUNT)?,
-                ))
-            })?;
+            let tables = collect_catalog_rows(
+                requests,
+                |(name, _)| name,
+                page,
+                1,
+                |row| {
+                    Ok((
+                        Arc::new(decode_table(row)?),
+                        decode_revision(row, TABLE_COLUMN_COUNT)?,
+                    ))
+                },
+            )?;
             tables.try_zip_map(requests, |(_, stamp), table| {
                 let (table, revision) = table.ok_or_else(|| {
                     StorageError::internal("catalog changed during table binding")
@@ -822,29 +844,31 @@ impl<A: SqlAttempt, L: SqlLayout> CatalogAttempt for SqlCatalogAttempt<'_, A, L>
                 }
                 Ok(table)
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }
 
 pub(crate) fn terminal_catalog_statement(
     engine: impl SqlLayout,
-    names: &[TableName],
+    names: &[impl Borrow<TableName>],
 ) -> SqlStatement {
-    catalog_batch_statement(engine, names, "id, catalog_revision, table_name")
+    catalog_batch_statement(
+        engine,
+        names.iter().map(Borrow::borrow),
+        "id, catalog_revision, table_name",
+    )
 }
 
 pub(crate) fn decode_terminal_catalog(
-    names: &[TableName],
+    names: &[impl Borrow<TableName>],
     page: SqlQueryPage,
 ) -> StorageResult<storage_types::Exact<Option<CatalogStamp>>> {
-    collect_catalog_rows(names, page, 2, decode_stamp)
+    collect_catalog_rows(names, Borrow::borrow, page, 2, decode_stamp)
 }
 
-fn catalog_batch_statement(
+fn catalog_batch_statement<'name>(
     engine: impl SqlLayout,
-    names: &[TableName],
+    names: impl ExactSizeIterator<Item = &'name TableName>,
     columns: &str,
 ) -> SqlStatement {
     let placeholders = engine.engine().placeholders(names.len());
@@ -855,10 +879,7 @@ fn catalog_batch_statement(
     );
     SqlStatement::new(
         sql,
-        names
-            .iter()
-            .map(|name| SqlValue::Text(name.to_string()))
-            .collect(),
+        names.map(|name| SqlValue::Text(name.to_string())).collect(),
     )
 }
 
@@ -870,8 +891,9 @@ pub(crate) fn catalog_batch_bytes(count: usize) -> StorageResult<std::num::NonZe
         .ok_or_else(|| StorageError::internal("catalog metadata batch exceeds address space"))
 }
 
-fn collect_catalog_rows<T: Clone>(
-    names: &[TableName],
+fn collect_catalog_rows<Key, T: Clone>(
+    names: &[Key],
+    name_of: impl Fn(&Key) -> &TableName,
     page: SqlQueryPage,
     name_column: usize,
     decode: impl Fn(&SqlRow) -> StorageResult<T>,
@@ -888,7 +910,7 @@ fn collect_catalog_rows<T: Clone>(
         place_value(
             names,
             &mut results,
-            |candidate, _| candidate.as_ref() == name,
+            |candidate, _| name_of(candidate).as_ref() == name,
             value,
         )?;
     }
@@ -896,31 +918,24 @@ fn collect_catalog_rows<T: Clone>(
 }
 
 fn single_catalog_row(page: SqlQueryPage) -> StorageResult<Option<SqlRow>> {
-    if page.more || page.rows.len() > 1 {
-        return Err(StorageError::internal(
-            "catalog lookup returned multiple rows",
-        ));
-    }
-    Ok(page.rows.into_iter().next())
+    page.optional_row("catalog lookup returned multiple rows")
 }
 
 pub(crate) fn catalog_stamp_statement(engine: impl SqlLayout, name: &TableName) -> SqlStatement {
-    let sql = format!(
-        "SELECT id, catalog_revision FROM {relation_tables} WHERE table_name = {} AND \
-         table_status <> 'DELETING'",
-        engine.engine().placeholder(1),
-        relation_tables = engine.relation_name("tables"),
+    let sql = crate::sql_template::sql_template!(engine,
+        "SELECT id, catalog_revision FROM " ["tables"], " WHERE table_name = " {1},
+        " AND table_status <> 'DELETING'",
     );
     SqlStatement::new(sql, vec![SqlValue::Text(name.to_string())])
 }
 
 /// The catalog columns of one bound table, in `decode_table` order.
-const TABLE_COLUMNS: &str = "id, table_name, table_status, created_at, attribute_definitions, \
-                             key_schema, max_indexers, global_secondary_indexes, \
-                             table_size_bytes, item_count, stream_specification, \
-                             deletion_protection_enabled, table_stream_duration_hours, gsi_blob, \
-                             ttl_blob, regional_binding_blob, stream_enabled_at";
-const TABLE_COLUMN_COUNT: usize = 17;
+pub(crate) const TABLE_COLUMNS: &str =
+    "id, table_name, table_status, created_at, attribute_definitions, key_schema, max_indexers, \
+     global_secondary_indexes, table_size_bytes, item_count, stream_specification, \
+     deletion_protection_enabled, table_stream_duration_hours, gsi_blob, ttl_blob, \
+     regional_binding_blob, stream_enabled_at, dynamodb_identity";
+const TABLE_COLUMN_COUNT: usize = 18;
 
 fn table_at_stamp_statement(
     engine: impl SqlLayout,
@@ -953,16 +968,13 @@ impl<A: SqlAttempt, L: SqlLayout> ListingAttempt for SqlCatalogAttempt<'_, A, L>
         &mut self,
         name: &TableName,
     ) -> StorageResult<Option<storage_types::TableStreamIdentity>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let row = catalog
                 .query_one(
                     SqlStatement::new(
                         format!(
-                            "SELECT id, stream_enabled_at FROM {relation_tables} WHERE table_name \
-                             = {} AND stream_enabled = TRUE",
+                            "SELECT id, stream_enabled_at, dynamodb_identity FROM \
+                             {relation_tables} WHERE table_name = {} AND stream_enabled = TRUE",
                             catalog.engine.engine().placeholder(1),
                             relation_tables = catalog.engine.relation_name("tables"),
                         ),
@@ -972,9 +984,7 @@ impl<A: SqlAttempt, L: SqlLayout> ListingAttempt for SqlCatalogAttempt<'_, A, L>
                 )
                 .await?;
             row.map(|row| decode_stream_identity(&row, 0)).transpose()
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn list_stream_page(
@@ -982,10 +992,7 @@ impl<A: SqlAttempt, L: SqlLayout> ListingAttempt for SqlCatalogAttempt<'_, A, L>
         after: Option<&TableName>,
         limit: u32,
     ) -> StorageResult<CatalogStreamPage> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let mut binds = Vec::with_capacity(2);
             let after_clause = if let Some(after) = after {
                 binds.push(SqlValue::Text(after.to_string()));
@@ -998,8 +1005,9 @@ impl<A: SqlAttempt, L: SqlLayout> ListingAttempt for SqlCatalogAttempt<'_, A, L>
             };
             binds.push(SqlValue::Integer(i64::from(limit)));
             let sql = format!(
-                "SELECT table_name, id, stream_enabled_at FROM {relation_tables} WHERE \
-                 stream_enabled = TRUE {after_clause} ORDER BY table_name LIMIT {}",
+                "SELECT table_name, id, stream_enabled_at, dynamodb_identity FROM \
+                 {relation_tables} WHERE stream_enabled = TRUE {after_clause} ORDER BY table_name \
+                 LIMIT {}",
                 catalog.engine.engine().placeholder(binds.len()),
                 relation_tables = catalog.engine.relation_name("tables"),
             );
@@ -1030,9 +1038,7 @@ impl<A: SqlAttempt, L: SqlLayout> ListingAttempt for SqlCatalogAttempt<'_, A, L>
                 entries,
                 more: page.more,
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn list_name_page(
@@ -1040,10 +1046,7 @@ impl<A: SqlAttempt, L: SqlLayout> ListingAttempt for SqlCatalogAttempt<'_, A, L>
         after: Option<&TableName>,
         limit: u32,
     ) -> StorageResult<CatalogNamePage> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let mut binds = Vec::with_capacity(2);
             let where_clause = if let Some(after) = after {
                 binds.push(SqlValue::Text(after.to_string()));
@@ -1083,9 +1086,7 @@ impl<A: SqlAttempt, L: SqlLayout> ListingAttempt for SqlCatalogAttempt<'_, A, L>
                 names,
                 more: page.more,
             })
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 }
 
@@ -1148,9 +1149,9 @@ fn render_catalog_schema(engine: impl SqlLayout) -> String {
          {int} NOT NULL DEFAULT 0, stream_specification {text}, stream_enabled {stream_boolean}, \
          deletion_protection_enabled {boolean}, table_stream_duration_hours {int} NOT NULL \
          DEFAULT 72, gsi_blob {blob}, ttl_blob {blob}, regional_binding_blob {blob}, \
-         stream_enabled_at {int}, external_cleanup_required {int} NOT NULL DEFAULT 0 CHECK \
-         (external_cleanup_required IN (0, 1)), catalog_revision {int} NOT NULL DEFAULT 1 CHECK \
-         (catalog_revision > 0), PRIMARY KEY (id)){}",
+         stream_enabled_at {int}, dynamodb_identity {text}, external_cleanup_required {int} NOT \
+         NULL DEFAULT 0 CHECK (external_cleanup_required IN (0, 1)), catalog_revision {int} NOT \
+         NULL DEFAULT 1 CHECK (catalog_revision > 0), PRIMARY KEY (id)){}",
         engine.engine().table_suffix(),
         relation_tables = engine.relation_name("tables"),
     )
@@ -1184,7 +1185,25 @@ fn decode_revision(row: &SqlRow, column: usize) -> StorageResult<NonZeroU64> {
         .ok_or_else(|| StorageError::internal("invalid catalog revision"))
 }
 
-fn decode_table(row: &SqlRow) -> StorageResult<BoundTableInfo> {
+// Historical DELETING rows are detached and owned by physical reclamation.
+// A live, deleting table must remain in the unique name index until retirement.
+const DELETE_PENDING: &str = "DELETE_PENDING";
+
+pub(crate) fn live_catalog_status(status: &TableStatus) -> String {
+    match status {
+        TableStatus::Deleting => DELETE_PENDING.to_owned(),
+        other => String::from(other),
+    }
+}
+
+fn decode_catalog_status(status: &str) -> TableStatus {
+    match status {
+        DELETE_PENDING => TableStatus::Deleting,
+        other => TableStatus::from(other),
+    }
+}
+
+pub(crate) fn decode_table(row: &SqlRow) -> StorageResult<BoundTableInfo> {
     let id = uuid::Uuid::parse_str(text_column(row, 0)?)
         .map_err(|_| StorageError::internal("invalid catalog table incarnation"))?;
     let table_stream_duration = StreamRetentionDuration::try_from(integer_column(row, 12)?)
@@ -1193,7 +1212,7 @@ fn decode_table(row: &SqlRow) -> StorageResult<BoundTableInfo> {
         .map_err(|_| StorageError::internal("invalid catalog max_indexers"))?;
     let info = StoredTableInfo {
         table_name: TableName::new(text_column(row, 1)?),
-        table_status: TableStatus::from(text_column(row, 2)?),
+        table_status: decode_catalog_status(text_column(row, 2)?),
         created_at: TimestampMillis::from(integer_column(row, 3)?),
         attribute_definitions: required_json(row, 4)?,
         key_schema: required_json(row, 5)?,
@@ -1202,6 +1221,7 @@ fn decode_table(row: &SqlRow) -> StorageResult<BoundTableInfo> {
         table_size_bytes: u64::try_from(integer_column(row, 8)?).unwrap_or_default(),
         item_count: u64::try_from(integer_column(row, 9)?).unwrap_or_default(),
         stream_specification: optional_json(row, 10)?,
+        dynamodb_identity: optional_json(row, 17)?,
         stream_enabled_at: match row.value(ColumnIndex::new(16))? {
             SqlValue::Null => None,
             SqlValue::Integer(stamp) => Some(TimestampMillis::from_timestamp(*stamp)),
@@ -1290,6 +1310,7 @@ fn decode_stream_identity(
         .into();
     let enabled_at = TimestampMillis::from_timestamp(integer_column(row, first + 1)?);
     Ok(storage_types::TableStreamIdentity {
+        dynamodb_identity: optional_json(row, first + 2)?,
         history_id,
         enabled_at,
     })

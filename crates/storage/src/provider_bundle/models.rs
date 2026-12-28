@@ -3,17 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use storage_common::native_admission::AdmittedStore;
-use storage_provider::{
-    MaintenanceOperations, StorageStreamOperations,
-    maintenance::{PartitionReconciliationRepository, PartitionReconciliationSource},
-};
+use storage_provider::{MaintenanceOperations, StorageStreamOperations};
 
 #[derive(Clone)]
 pub(crate) struct MaintenanceRepositories {
     pub job_catalog: scheduled_bg_jobs::JobCatalog,
     /// Every scheduled maintenance step of this store value.
     pub operations: Arc<dyn MaintenanceOperations>,
-    pub partition_reconciliation_repository: Option<Arc<dyn PartitionReconciliationRepository>>,
+    pub user_streams: Arc<dyn stream_provider::StreamOperations>,
     pub queue_message_cleanup_repository:
         Option<Arc<dyn queue_provider::QueueMessageCleanupRepository>>,
     /// The pubsub facade of this store; the stale pending-subscription sweep
@@ -37,7 +34,7 @@ pub(crate) enum StoreKind {
 }
 
 impl InitializedStore {
-    pub fn native<S>(store: Arc<S>) -> Self
+    pub fn initialize_native<S>(store: Arc<S>) -> Self
     where
         S: storage_common::native_admission::NativeAttemptSource
             + AdmittedStore
@@ -49,7 +46,7 @@ impl InitializedStore {
             + pubsub_provider::PubsubProvider
             + pubsub_provider::PubsubPort
             + queue_provider::QueuePort
-            + PartitionReconciliationSource
+            + execution_provider::execution_port::ExecutionPort
             + MaintenanceOperations
             + 'static,
         for<'native> <S as storage_provider::DynamoPort>::Attempt<'native>:

@@ -3,7 +3,7 @@
 //! observation matches the candidates' version. Data waves take `&self`.
 
 use std::sync::{
-    Mutex, PoisonError,
+    OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -12,24 +12,17 @@ use storage_types::CatalogVersion;
 #[derive(Default)]
 pub(super) struct CatalogVersionPipeline {
     requested: AtomicBool,
-    state: Mutex<PipelineState>,
-}
-
-#[derive(Default)]
-struct PipelineState {
-    /// The candidates' cached version of the pending request.
     expected: Option<CatalogVersion>,
-    /// `Some(observation)` once a data wave read it.
-    observed: Option<Option<CatalogVersion>>,
+    // Only the wave that takes the request can publish a result. The attempt
+    // has exclusive access again before consuming it or starting a new wave.
+    observed: OnceLock<Option<CatalogVersion>>,
 }
 
 impl CatalogVersionPipeline {
-    pub(super) fn request(&self, expected: CatalogVersion) {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = PipelineState {
-            expected: Some(expected),
-            observed: None,
-        };
-        self.requested.store(true, Ordering::SeqCst);
+    pub(super) fn request(&mut self, expected: CatalogVersion) {
+        self.expected = Some(expected);
+        let _ = self.observed.take();
+        *self.requested.get_mut() = true;
     }
 
     /// The wave that calls this carries the read; at most one wave does.
@@ -38,32 +31,27 @@ impl CatalogVersionPipeline {
     }
 
     pub(super) fn record(&self, observation: Option<CatalogVersion>) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .observed = Some(observation);
+        let result = self.observed.set(observation);
+        debug_assert!(result.is_ok());
     }
 
     /// Ends the gate: after this the attempt decodes normally.
-    pub(super) fn take_observed(&self) -> Option<Option<CatalogVersion>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.expected = None;
-        state.observed.take()
+    pub(super) fn take_observed(&mut self) -> Option<Option<CatalogVersion>> {
+        self.expected = None;
+        self.observed.take()
     }
 
     /// A data wave observed a version other than the expected one, and
     /// shared code has not taken it yet: pipelined data must not be decoded.
     pub(super) fn moved(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         matches!(
-            (state.expected, state.observed),
-            (Some(expected), Some(observation)) if observation != Some(expected)
+            (self.expected, self.observed.get()),
+            (Some(expected), Some(observation)) if *observation != Some(expected)
         )
     }
 
     /// A catalog change in the attempt ends any pending or recorded read.
-    pub(super) fn clear(&self) {
-        self.requested.store(false, Ordering::SeqCst);
-        self.take_observed();
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
     }
 }

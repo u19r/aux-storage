@@ -1,64 +1,17 @@
-use std::{
-    env, fs,
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
-    path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
-    time::Duration,
-};
+use std::time::Duration;
 
-use aws_config::{BehaviorVersion, Region};
-
-use crate::constants_tests::{PREFIX_ENV, PROFILE_ENV, REGION_ENV, RUN_GUARD};
-
-#[derive(Debug)]
-struct AwsParityConfig {
-    profile: String,
-    region: String,
-    queue_prefix: String,
-    fixture_dir: PathBuf,
-}
-
-impl AwsParityConfig {
-    fn from_env() -> Self {
-        let run_guard = env::var(RUN_GUARD).unwrap_or_default();
-        assert_eq!(
-            run_guard, "1",
-            "set {RUN_GUARD}=1 to run ignored AWS SQS parity tests"
-        );
-
-        let profile = required_env(PROFILE_ENV);
-        let region = required_env(REGION_ENV);
-        let queue_prefix = required_env(PREFIX_ENV);
-        assert!(
-            queue_prefix.starts_with("aux-storage-parity-") && queue_prefix.len() >= 24,
-            "{PREFIX_ENV} must start with aux-storage-parity- and be long enough to avoid shared \
-             resources"
-        );
-
-        Self {
-            profile,
-            region,
-            queue_prefix,
-            fixture_dir: PathBuf::from("target/aws-sqs-fixtures"),
-        }
-    }
-
-    fn queue_name(&self, suffix: &str) -> String {
-        format!("{}{}", self.queue_prefix, suffix)
-    }
-}
+use super::support_tests::*;
 
 #[test]
 #[ignore = "requires explicit AWS credentials and disposable queue prefix"]
 fn given_guarded_aws_and_local_when_queue_lifecycle_runs_then_shapes_match() {
-    let config = AwsParityConfig::from_env();
-    let queue_name = config.queue_name("create-get-list-delete");
+    let config = AwsParityConfig::queues();
+    let queue_name = config.name("create-get-list-delete");
     let aws_client = AwsCli::aws(&config);
     let local_server = LocalQueueServer::start();
     let local_client = AwsCli::local(&config.region, &local_server.base_url);
-    let mut aws_cleanup = AwsQueueCleanup::new(&aws_client);
-    let mut local_cleanup = AwsQueueCleanup::new(&local_client);
+    let mut aws_cleanup = AwsCleanup::new(&aws_client);
+    let mut local_cleanup = AwsCleanup::new(&local_client);
 
     let aws_create = aws_client
         .sqs(["create-queue", "--queue-name", queue_name.as_str()])
@@ -69,7 +22,7 @@ fn given_guarded_aws_and_local_when_queue_lifecycle_runs_then_shapes_match() {
         "aws create-queue output should include QueueUrl: {aws_create:?}"
     );
     let aws_queue_url = extract_json_string_field(&aws_create.stdout, "QueueUrl");
-    aws_cleanup.track_queue_url(aws_queue_url);
+    aws_cleanup.track_queue_url(aws_queue_url, &queue_name);
 
     let local_create = local_client
         .sqs(["create-queue", "--queue-name", queue_name.as_str()])
@@ -80,7 +33,7 @@ fn given_guarded_aws_and_local_when_queue_lifecycle_runs_then_shapes_match() {
         "local create-queue output should include QueueUrl: {local_create:?}"
     );
     let local_queue_url = extract_json_string_field(&local_create.stdout, "QueueUrl");
-    local_cleanup.track_queue_url(local_queue_url);
+    local_cleanup.track_queue_url(local_queue_url, &queue_name);
 
     let aws_get = aws_client
         .sqs(["get-queue-url", "--queue-name", queue_name.as_str()])
@@ -100,25 +53,26 @@ fn given_guarded_aws_and_local_when_queue_lifecycle_runs_then_shapes_match() {
         "local get-queue-url output should include QueueUrl: {local_get:?}"
     );
 
-    let aws_list = aws_client
-        .sqs([
-            "list-queues",
-            "--queue-name-prefix",
-            config.queue_prefix.as_str(),
-        ])
-        .capture(&config.fixture_dir, "lifecycle-aws-list")
-        .success();
-    assert!(
-        aws_list.stdout.contains(&queue_name),
-        "aws list-queues output should include created queue: {aws_list:?}"
-    );
+    // AWS can resolve a newly created queue before its listing catches up.
+    // Only retry a successful remote listing that omitted this exact queue.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let listed = aws_client
+            .sqs(["list-queues", "--queue-name-prefix", &config.prefix])
+            .success();
+        if listed.stdout.contains(&queue_name) {
+            listed.capture(&config.fixture_dir, "lifecycle-aws-list");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing created AWS queue in ListQueues"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
 
     let local_list = local_client
-        .sqs([
-            "list-queues",
-            "--queue-name-prefix",
-            config.queue_prefix.as_str(),
-        ])
+        .sqs(["list-queues", "--queue-name-prefix", config.prefix.as_str()])
         .capture(&config.fixture_dir, "lifecycle-local-list")
         .success();
     assert!(
@@ -131,86 +85,66 @@ fn given_guarded_aws_and_local_when_queue_lifecycle_runs_then_shapes_match() {
 #[ignore = "requires explicit AWS credentials and disposable queue prefix"]
 async fn given_guarded_aws_sdk_when_queue_connectivity_check_runs_then_disposable_resource_is_cleaned_up()
  {
-    let config = AwsParityConfig::from_env();
-    let queue_name = config.queue_name("sdk-connectivity");
-    let sdk_config = aws_config::defaults(BehaviorVersion::latest())
-        .profile_name(&config.profile)
-        .region(Region::new(config.region.clone()))
-        .load()
-        .await;
-    let client = aws_sdk_sqs::Client::new(&sdk_config);
-    let mut queue_url = None;
-
-    let result: Result<(), String> = async {
-        let create = client
-            .create_queue()
-            .queue_name(&queue_name)
-            .send()
-            .await
-            .map_err(|err| format!("sdk create_queue failed: {err}"))?;
-        let created_url = create
-            .queue_url()
-            .ok_or_else(|| "sdk create_queue missing queue_url".to_string())?
-            .to_string();
-        queue_url = Some(created_url.clone());
-
-        let send = client
-            .send_message()
-            .queue_url(&created_url)
-            .message_body("sdk-connectivity-message")
-            .send()
-            .await
-            .map_err(|err| format!("sdk send_message failed: {err}"))?;
-        assert!(
-            send.message_id().is_some(),
-            "sdk send_message should return message_id"
-        );
-
-        let receive = client
-            .receive_message()
-            .queue_url(&created_url)
-            .max_number_of_messages(1)
-            .send()
-            .await
-            .map_err(|err| format!("sdk receive_message failed: {err}"))?;
-        assert!(
-            !receive.messages().is_empty(),
-            "sdk receive_message should return one message"
-        );
-        Ok(())
-    }
-    .await;
-
-    if let Some(url) = queue_url {
-        let _ = client.delete_queue().queue_url(url).send().await;
-    }
-    result.unwrap_or_else(|err| panic!("{err}"));
+    let config = AwsParityConfig::queues();
+    let queue_name = config.name("sdk-connectivity");
+    let cli = AwsCli::aws(&config);
+    let mut cleanup = AwsCleanup::new(&cli);
+    let client = aws_sdk_sqs::Client::new(&config.sdk().await);
+    let created = client
+        .create_queue()
+        .queue_name(&queue_name)
+        .send()
+        .await
+        .unwrap();
+    let url = created.queue_url().unwrap();
+    cleanup.track_queue_url(url.to_owned(), &queue_name);
+    let sent = client
+        .send_message()
+        .queue_url(url)
+        .message_body("sdk-connectivity-message")
+        .send()
+        .await
+        .unwrap();
+    let received = client
+        .receive_message()
+        .queue_url(url)
+        .wait_time_seconds(10)
+        .max_number_of_messages(1)
+        .send()
+        .await
+        .unwrap();
+    let [message] = received.messages() else {
+        panic!("expected one SDK message")
+    };
+    assert!(sent.message_id().is_some());
+    assert_eq!(message.message_id(), sent.message_id());
+    assert_eq!(message.body(), Some("sdk-connectivity-message"));
 }
 
 #[test]
 #[ignore = "requires explicit AWS credentials and disposable queue prefix"]
 fn given_guarded_aws_and_local_when_message_attributes_are_sent_then_md5_matches() {
-    let config = AwsParityConfig::from_env();
-    let queue_name = config.queue_name("attribute-md5");
+    let config = AwsParityConfig::queues();
+    let queue_name = config.name("attribute-md5");
     let aws_client = AwsCli::aws(&config);
     let local_server = LocalQueueServer::start();
     let local_client = AwsCli::local(&config.region, &local_server.base_url);
-    let mut aws_cleanup = AwsQueueCleanup::new(&aws_client);
-    let mut local_cleanup = AwsQueueCleanup::new(&local_client);
+    let mut aws_cleanup = AwsCleanup::new(&aws_client);
+    let mut local_cleanup = AwsCleanup::new(&local_client);
 
     let aws_create = aws_client
         .sqs(["create-queue", "--queue-name", queue_name.as_str()])
         .capture(&config.fixture_dir, "md5-aws-create")
         .success();
     let aws_queue_url = extract_json_string_field(&aws_create.stdout, "QueueUrl");
-    aws_cleanup.track_queue_url(aws_queue_url.clone());
+    aws_cleanup.track_queue_url(aws_queue_url.clone(), &queue_name);
 
     let local_create = local_client
         .sqs(["create-queue", "--queue-name", queue_name.as_str()])
         .capture(&config.fixture_dir, "md5-local-create")
         .success();
     let local_queue_url = extract_json_string_field(&local_create.stdout, "QueueUrl");
-    local_cleanup.track_queue_url(local_queue_url.clone());
+    local_cleanup.track_queue_url(local_queue_url.clone(), &queue_name);
 
     let message_attributes = r#"{"kind":{"DataType":"String","StringValue":"blue"},"count":{"DataType":"Number.int","StringValue":"42"}}"#;
     let aws_send = aws_client
@@ -247,13 +181,13 @@ fn given_guarded_aws_and_local_when_message_attributes_are_sent_then_md5_matches
 #[test]
 #[ignore = "requires explicit AWS credentials and disposable queue prefix"]
 fn given_guarded_aws_and_local_when_attributes_are_set_then_supported_values_match() {
-    let config = AwsParityConfig::from_env();
-    let queue_name = config.queue_name("attributes");
+    let config = AwsParityConfig::queues();
+    let queue_name = config.name("attributes");
     let aws_client = AwsCli::aws(&config);
     let local_server = LocalQueueServer::start();
     let local_client = AwsCli::local(&config.region, &local_server.base_url);
-    let mut aws_cleanup = AwsQueueCleanup::new(&aws_client);
-    let mut local_cleanup = AwsQueueCleanup::new(&local_client);
+    let mut aws_cleanup = AwsCleanup::new(&aws_client);
+    let mut local_cleanup = AwsCleanup::new(&local_client);
 
     let aws_queue_url = create_tracked_queue(
         &aws_client,
@@ -331,13 +265,13 @@ fn given_guarded_aws_and_local_when_attributes_are_set_then_supported_values_mat
 #[test]
 #[ignore = "requires explicit AWS credentials and disposable queue prefix"]
 fn given_guarded_aws_and_local_when_send_receive_delete_runs_then_message_shapes_match() {
-    let config = AwsParityConfig::from_env();
-    let queue_name = config.queue_name("send-receive-delete");
+    let config = AwsParityConfig::queues();
+    let queue_name = config.name("send-receive-delete");
     let aws_client = AwsCli::aws(&config);
     let local_server = LocalQueueServer::start();
     let local_client = AwsCli::local(&config.region, &local_server.base_url);
-    let mut aws_cleanup = AwsQueueCleanup::new(&aws_client);
-    let mut local_cleanup = AwsQueueCleanup::new(&local_client);
+    let mut aws_cleanup = AwsCleanup::new(&aws_client);
+    let mut local_cleanup = AwsCleanup::new(&local_client);
 
     let aws_queue_url = create_tracked_queue(
         &aws_client,
@@ -435,13 +369,13 @@ fn given_guarded_aws_and_local_when_send_receive_delete_runs_then_message_shapes
 #[test]
 #[ignore = "requires explicit AWS credentials and disposable queue prefix"]
 fn given_guarded_aws_and_local_when_purge_runs_then_queues_are_empty() {
-    let config = AwsParityConfig::from_env();
-    let queue_name = config.queue_name("purge");
+    let config = AwsParityConfig::queues();
+    let queue_name = config.name("purge");
     let aws_client = AwsCli::aws(&config);
     let local_server = LocalQueueServer::start();
     let local_client = AwsCli::local(&config.region, &local_server.base_url);
-    let mut aws_cleanup = AwsQueueCleanup::new(&aws_client);
-    let mut local_cleanup = AwsQueueCleanup::new(&local_client);
+    let mut aws_cleanup = AwsCleanup::new(&aws_client);
+    let mut local_cleanup = AwsCleanup::new(&local_client);
 
     let aws_queue_url = create_tracked_queue(
         &aws_client,
@@ -512,13 +446,13 @@ fn given_guarded_aws_and_local_when_purge_runs_then_queues_are_empty() {
 #[test]
 #[ignore = "requires explicit AWS credentials and disposable queue prefix"]
 fn given_guarded_aws_and_local_when_batch_send_delete_runs_then_shapes_match() {
-    let config = AwsParityConfig::from_env();
-    let queue_name = config.queue_name("batch");
+    let config = AwsParityConfig::queues();
+    let queue_name = config.name("batch");
     let aws_client = AwsCli::aws(&config);
     let local_server = LocalQueueServer::start();
     let local_client = AwsCli::local(&config.region, &local_server.base_url);
-    let mut aws_cleanup = AwsQueueCleanup::new(&aws_client);
-    let mut local_cleanup = AwsQueueCleanup::new(&local_client);
+    let mut aws_cleanup = AwsCleanup::new(&aws_client);
+    let mut local_cleanup = AwsCleanup::new(&local_client);
 
     let aws_queue_url = create_tracked_queue(
         &aws_client,
@@ -630,8 +564,8 @@ fn given_guarded_aws_and_local_when_batch_send_delete_runs_then_shapes_match() {
 #[test]
 #[ignore = "requires explicit AWS credentials and disposable queue prefix"]
 fn given_guarded_aws_account_when_missing_queue_is_requested_then_error_shape_is_captured() {
-    let config = AwsParityConfig::from_env();
-    let queue_name = config.queue_name("missing-queue");
+    let config = AwsParityConfig::queues();
+    let queue_name = config.name("missing-queue");
     let client = AwsCli::aws(&config);
 
     let output = client
@@ -650,13 +584,13 @@ fn given_guarded_aws_account_when_missing_queue_is_requested_then_error_shape_is
 #[test]
 #[ignore = "requires explicit AWS credentials and disposable queue prefix"]
 fn given_guarded_aws_and_local_when_validation_errors_are_triggered_then_error_text_matches() {
-    let config = AwsParityConfig::from_env();
-    let queue_name = config.queue_name("validation-errors");
+    let config = AwsParityConfig::queues();
+    let queue_name = config.name("validation-errors");
     let aws_client = AwsCli::aws(&config);
     let local_server = LocalQueueServer::start();
     let local_client = AwsCli::local(&config.region, &local_server.base_url);
-    let mut aws_cleanup = AwsQueueCleanup::new(&aws_client);
-    let mut local_cleanup = AwsQueueCleanup::new(&local_client);
+    let mut aws_cleanup = AwsCleanup::new(&aws_client);
+    let mut local_cleanup = AwsCleanup::new(&local_client);
 
     let aws_invalid_name = aws_client
         .sqs(["create-queue", "--queue-name", "invalid.name"])
@@ -750,266 +684,6 @@ fn given_guarded_aws_and_local_when_validation_errors_are_triggered_then_error_t
             "The input receipt handle \"invalid\" is not a valid receipt handle.",
         );
     }
-}
-
-#[derive(Debug)]
-struct AwsCli {
-    profile: Option<String>,
-    region: String,
-    endpoint_url: Option<String>,
-    local_credentials: bool,
-}
-
-impl AwsCli {
-    fn aws(config: &AwsParityConfig) -> Self {
-        Self {
-            profile: Some(config.profile.clone()),
-            region: config.region.clone(),
-            endpoint_url: None,
-            local_credentials: false,
-        }
-    }
-
-    fn local(region: &str, endpoint_url: &str) -> Self {
-        Self {
-            profile: None,
-            region: region.to_string(),
-            endpoint_url: Some(endpoint_url.to_string()),
-            local_credentials: true,
-        }
-    }
-
-    fn sqs<const N: usize>(&self, args: [&str; N]) -> AwsCliOutput {
-        let mut command = Command::new("aws");
-        if let Some(profile) = &self.profile {
-            command.arg("--profile").arg(profile);
-        }
-        if let Some(endpoint_url) = &self.endpoint_url {
-            command.arg("--endpoint-url").arg(endpoint_url);
-        }
-        if self.local_credentials {
-            command
-                .env("AWS_ACCESS_KEY_ID", "local")
-                .env("AWS_SECRET_ACCESS_KEY", "local")
-                .env("AWS_SESSION_TOKEN", "local");
-        }
-        let output = command
-            .arg("--region")
-            .arg(&self.region)
-            .arg("sqs")
-            .args(args)
-            .output()
-            .unwrap_or_else(|err| panic!("failed to run aws cli: {err}"));
-        AwsCliOutput::from_output(output)
-    }
-}
-
-struct AwsQueueCleanup<'a> {
-    client: &'a AwsCli,
-    queue_urls: Vec<String>,
-}
-
-impl<'a> AwsQueueCleanup<'a> {
-    fn new(client: &'a AwsCli) -> Self {
-        Self {
-            client,
-            queue_urls: Vec::new(),
-        }
-    }
-
-    fn track_queue_url(&mut self, queue_url: String) {
-        self.queue_urls.push(queue_url);
-    }
-}
-
-impl Drop for AwsQueueCleanup<'_> {
-    fn drop(&mut self) {
-        for queue_url in &self.queue_urls {
-            let _ = self
-                .client
-                .sqs(["delete-queue", "--queue-url", queue_url.as_str()]);
-        }
-    }
-}
-
-/// One `storage-api` process with the `/queue` route over a temporary SQLite
-/// file.
-struct LocalQueueServer {
-    child: Child,
-    base_url: String,
-    _directory: tempfile::TempDir,
-}
-
-impl LocalQueueServer {
-    fn start() -> Self {
-        let port = reserve_port();
-        let directory = tempfile::tempdir().expect("storage-api fixture directory");
-        let base_url = format!("http://127.0.0.1:{port}/queue");
-        let child = Command::new(env!("CARGO_BIN_EXE_storage-api"))
-            .arg("--storage")
-            .arg("sqlite")
-            .arg("--db-path")
-            .arg(directory.path().join("queue.db"))
-            .arg("--port")
-            .arg(port.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn storage-api");
-        let server = Self {
-            child,
-            base_url,
-            _directory: directory,
-        };
-        server.wait_until_ready(port);
-        server
-    }
-
-    /// Polls `GET /ready`; the bound stops a hung fixture and is not a latency
-    /// assertion.
-    fn wait_until_ready(&self, port: u16) {
-        for _ in 0..600 {
-            if is_ready(port) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        panic!("storage-api did not become ready");
-    }
-}
-
-impl Drop for LocalQueueServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn is_ready(port: u16) -> bool {
-    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
-    };
-    let mut response = String::new();
-    stream
-        .write_all(b"GET /ready HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-        .and_then(|()| stream.read_to_string(&mut response))
-        .is_ok_and(|_| response.starts_with("HTTP/1.0 200") || response.starts_with("HTTP/1.1 200"))
-}
-
-fn reserve_port() -> u16 {
-    TcpListener::bind(("127.0.0.1", 0))
-        .expect("bind ephemeral port")
-        .local_addr()
-        .expect("local addr")
-        .port()
-}
-
-#[derive(Debug)]
-struct AwsCliOutput {
-    stdout: String,
-    stderr: String,
-    status_success: bool,
-}
-
-impl AwsCliOutput {
-    fn from_output(output: Output) -> Self {
-        Self {
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            status_success: output.status.success(),
-        }
-    }
-
-    fn success(self) -> Self {
-        assert!(
-            self.status_success,
-            "aws cli command should succeed: stdout={} stderr={}",
-            self.stdout, self.stderr
-        );
-        self
-    }
-
-    fn failure(self) -> Self {
-        assert!(
-            !self.status_success,
-            "aws cli command should fail: stdout={} stderr={}",
-            self.stdout, self.stderr
-        );
-        self
-    }
-
-    fn capture(self, fixture_dir: &Path, label: &str) -> Self {
-        fs::create_dir_all(fixture_dir).expect("create aws fixture directory");
-        fs::write(
-            fixture_dir.join(format!("{label}.stdout.json")),
-            self.stdout.as_bytes(),
-        )
-        .expect("write aws fixture stdout");
-        fs::write(
-            fixture_dir.join(format!("{label}.stderr.txt")),
-            self.stderr.as_bytes(),
-        )
-        .expect("write aws fixture stderr");
-        fs::write(
-            fixture_dir.join(format!("{label}.status.txt")),
-            if self.status_success {
-                b"success".as_slice()
-            } else {
-                b"failure".as_slice()
-            },
-        )
-        .expect("write aws fixture status");
-        self
-    }
-
-    fn assert_stderr_contains(&self, expected: &str) {
-        assert!(
-            self.stderr.contains(expected),
-            "stderr should contain {expected:?}: {self:?}"
-        );
-    }
-}
-
-fn required_env(name: &str) -> String {
-    let value = env::var(name).unwrap_or_else(|_| panic!("{name} is required"));
-    assert!(!value.trim().is_empty(), "{name} must not be empty");
-    value
-}
-
-fn create_tracked_queue(
-    client: &AwsCli,
-    cleanup: &mut AwsQueueCleanup<'_>,
-    fixture_dir: &Path,
-    label: &str,
-    queue_name: &str,
-) -> String {
-    let create = client
-        .sqs(["create-queue", "--queue-name", queue_name])
-        .capture(fixture_dir, label)
-        .success();
-    let queue_url = extract_json_string_field(&create.stdout, "QueueUrl");
-    cleanup.track_queue_url(queue_url.clone());
-    queue_url
-}
-
-fn extract_json_string_field(json: &str, field: &str) -> String {
-    let value: serde_json::Value =
-        serde_json::from_str(json).unwrap_or_else(|err| panic!("invalid aws cli json: {err}"));
-    value
-        .get(field)
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_else(|| panic!("missing string field {field} in {json}"))
-        .to_string()
-}
-
-fn extract_json_pointer_string(json: &str, pointer: &str) -> String {
-    let value: serde_json::Value =
-        serde_json::from_str(json).unwrap_or_else(|err| panic!("invalid aws cli json: {err}"));
-    value
-        .pointer(pointer)
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_else(|| panic!("missing string pointer {pointer} in {json}"))
-        .to_string()
 }
 
 fn json_has_messages(json: &str) -> bool {

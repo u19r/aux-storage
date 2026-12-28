@@ -63,7 +63,7 @@ async fn source(root: &tempfile::TempDir) -> InitializedStore {
     let store = KvStore::initialize_format(backend, storage_types::InitialStreamLineages::ONE)
         .await
         .expect("initialized store");
-    InitializedStore::native(Arc::new(store))
+    InitializedStore::initialize_native(Arc::new(store))
 }
 
 fn prepared(
@@ -107,12 +107,27 @@ async fn given_bound_maintenance_source_when_a_receipt_trim_page_runs_then_it_ta
 }
 
 #[tokio::test]
-async fn given_kv_maintenance_source_when_prepared_then_partition_reconciliation_is_present() {
+async fn given_bound_maintenance_source_when_user_stream_cleanup_runs_then_it_takes_background_permits()
+ {
     let root = tempfile::tempdir().unwrap();
     let source = source(&root).await;
 
-    let repositories = prepared(&source, Arc::new(RecordingAdmission::default()));
+    let admission = Arc::new(RecordingAdmission::default());
+    let repositories = prepared(&source, admission.clone());
+    let result = repositories
+        .user_streams
+        .cleanup_user_streams(stream_provider::UserStreamCleanupRequest {
+            now: storage_types::TimestampMillis::from_timestamp(1_800_000_000_000),
+            after: None,
+        })
+        .await
+        .expect("cleanup page");
 
-    assert!(repositories.partition_reconciliation_repository.is_some());
-    assert!(repositories.queue_message_cleanup_repository.is_some());
+    assert!(matches!(
+        result,
+        stream_provider::UserStreamCleanupPage::Complete
+    ));
+    let recorded = admission.works.lock().unwrap();
+    assert!(!recorded.is_empty());
+    assert!(recorded.iter().all(|work| *work == "background"));
 }

@@ -4,20 +4,20 @@ use std::num::NonZeroU32;
 
 use pubsub_provider::{
     PendingSubscription, PendingSubscriptionCursor, PendingSubscriptionPage, SubscriptionArn,
-    SubscriptionIdentity, SubscriptionPage, SubscriptionPageRequest, SubscriptionRecord,
-    TopicIncarnation, digest_bytes,
+    SubscriptionIdentity, SubscriptionPage, SubscriptionPageRequest, SubscriptionRecord, TopicArn,
+    TopicIncarnation, TopicRecord, digest_bytes,
 };
 use storage_types::{
     MissExpectation, ReadProtection, StorageError, StorageResult, TimestampMillis, storage_serde,
 };
 
 use crate::{
-    KvAttempt, KvMutation, KvRange,
+    KvAttempt, KvMutation,
     constants::{
-        CATALOG_BYTES, PUBSUB_SUBSCRIPTION_IDENTITY_PREFIX, PUBSUB_SUBSCRIPTION_PREFIX,
-        PUBSUB_SUBSCRIPTION_TOKEN_PREFIX, PUBSUB_SUBSCRIPTION_TOPIC_PREFIX,
+        PUBSUB_SUBSCRIPTION_IDENTITY_PREFIX, PUBSUB_SUBSCRIPTION_PREFIX,
+        PUBSUB_SUBSCRIPTION_TOKEN_PREFIX,
     },
-    range::prefix_upper_bound,
+    range::{prefix_upper_bound, scan_catalog_page},
 };
 
 pub(crate) async fn read_subscription<A: KvAttempt>(
@@ -32,6 +32,23 @@ pub(crate) async fn read_subscription<A: KvAttempt>(
         .transpose()
 }
 
+pub(crate) async fn read_subscriptions<A: KvAttempt>(
+    native: &mut A,
+    protection: ReadProtection,
+    arns: &[SubscriptionArn],
+) -> StorageResult<storage_types::Exact<Option<SubscriptionRecord>>> {
+    let values = native
+        .get_batch_exact(arns.iter().map(subscription_key).collect(), protection)
+        .await?
+        .into_vec();
+    let rows = values
+        .into_iter()
+        .zip(arns)
+        .map(|(value, arn)| value.map(|bytes| decode_record(&bytes, arn)).transpose())
+        .collect::<StorageResult<Vec<_>>>()?;
+    storage_types::Exact::try_new(arns.len(), rows)
+}
+
 pub(crate) async fn find_subscription_by_identity<A: KvAttempt>(
     native: &mut A,
     protection: ReadProtection,
@@ -42,37 +59,9 @@ pub(crate) async fn find_subscription_by_identity<A: KvAttempt>(
     };
     let arn = decode_arn(&arn)?;
     let record = read_index_target(native, protection, &arn).await?;
-    if record.topic_incarnation != identity.topic_incarnation
-        || record.subscription.protocol != identity.protocol
-        || record.subscription.endpoint != identity.endpoint
-    {
+    if record.persisted_fields().identity != identity {
         return Err(StorageError::internal(
             "KV subscription identity index differs",
-        ));
-    }
-    Ok(Some(record))
-}
-
-pub(crate) async fn find_subscription_by_token<A: KvAttempt>(
-    native: &mut A,
-    protection: ReadProtection,
-    incarnation: TopicIncarnation,
-    token: &str,
-) -> StorageResult<Option<SubscriptionRecord>> {
-    let Some(value) = native
-        .get(&token_key(incarnation, token), protection)
-        .await?
-    else {
-        return Ok(None);
-    };
-    let (created_at, arn) = decode_token_value(&value)?;
-    let record = read_index_target(native, protection, &arn).await?;
-    if record.topic_incarnation != incarnation
-        || record.subscription.confirmation.token() != Some(token)
-        || record.subscription.created_at != created_at
-    {
-        return Err(StorageError::internal(
-            "KV subscription token index differs",
         ));
     }
     Ok(Some(record))
@@ -83,10 +72,11 @@ pub(crate) async fn write_subscription<A: KvAttempt>(
     record: SubscriptionRecord,
     expected: Option<SubscriptionRecord>,
 ) -> StorageResult<()> {
-    let arn = &record.subscription.subscription_arn;
+    let fields = record.persisted_fields();
+    let arn = fields.arn;
     if expected
         .as_ref()
-        .is_some_and(|previous| previous.topic_incarnation != record.topic_incarnation)
+        .is_some_and(|previous| previous.topic_incarnation != fields.identity.topic_incarnation)
     {
         return Err(StorageError::internal(
             "KV subscription changed its topic incarnation",
@@ -95,50 +85,42 @@ pub(crate) async fn write_subscription<A: KvAttempt>(
     let mut mutations = Vec::new();
     let previous_token = expected
         .as_ref()
-        .and_then(|row| row.subscription.confirmation.token());
+        .and_then(|row| row.persisted_fields().token);
     if let Some(previous) = &expected {
-        if let Some(token) =
-            previous_token.filter(|token| Some(*token) != record.subscription.confirmation.token())
-        {
-            mutations.push(KvMutation::Delete {
+        if let Some(token) = previous_token.filter(|token| Some(*token) != fields.token) {
+            mutations.push(KvMutation::DeleteUnchunked {
                 key: token_key(previous.topic_incarnation, token),
             });
         }
     } else {
-        mutations.push(KvMutation::Put {
-            key: identity_key(&SubscriptionIdentity {
-                topic_incarnation: record.topic_incarnation,
-                protocol: record.subscription.protocol,
-                endpoint: &record.subscription.endpoint,
-            }),
+        mutations.push(KvMutation::PutUnchunked {
+            key: identity_key(&fields.identity),
             value: arn.as_str().as_bytes().to_vec(),
         });
     }
-    if let Some(token) = record
-        .subscription
-        .confirmation
-        .token()
-        .filter(|token| Some(*token) != previous_token)
-    {
-        let key = token_key(record.topic_incarnation, token);
+    if let Some(token) = fields.token.filter(|token| Some(*token) != previous_token) {
+        let key = token_key(fields.identity.topic_incarnation, token);
         if native.get(&key, ReadProtection::Conflict).await?.is_some() {
             return Err(conflict());
         }
-        mutations.push(KvMutation::Put {
+        mutations.push(KvMutation::PutUnchunked {
             key,
-            value: token_value(record.subscription.created_at, arn),
+            value: token_value(fields.created_at, arn),
         });
     }
-    // The topic index carries the whole record, so a topic page is one
-    // scan (W8-E-f). Both copies are staged together.
-    let value = storage_serde::to_bytes(&record)?;
+    let key = subscription_key(arn);
+    let prefix = topic_prefix(fields.topic);
+    if key
+        .strip_prefix(prefix.as_slice())
+        .is_none_or(|suffix| suffix.len() != UUID_BYTES)
+    {
+        return Err(StorageError::internal(
+            "KV subscription ARN differs from topic key layout",
+        ));
+    }
     mutations.push(KvMutation::Put {
-        key: topic_key(record.topic_incarnation, arn),
-        value: value.clone(),
-    });
-    mutations.push(KvMutation::Put {
-        key: subscription_key(arn),
-        value,
+        key,
+        value: storage_serde::to_bytes(&record)?,
     });
     native.stage(mutations)
 }
@@ -147,85 +129,114 @@ pub(crate) async fn delete_subscription<A: KvAttempt>(
     native: &mut A,
     record: SubscriptionRecord,
 ) -> StorageResult<()> {
-    let arn = &record.subscription.subscription_arn;
-    let mut mutations = vec![
+    let fields = record.persisted_fields();
+    let arn = fields.arn;
+    let mut changes = vec![
         KvMutation::Delete {
             key: subscription_key(arn),
         },
-        KvMutation::Delete {
-            key: topic_key(record.topic_incarnation, arn),
-        },
-        KvMutation::Delete {
-            key: identity_key(&SubscriptionIdentity {
-                topic_incarnation: record.topic_incarnation,
-                protocol: record.subscription.protocol,
-                endpoint: &record.subscription.endpoint,
-            }),
+        KvMutation::DeleteUnchunked {
+            key: identity_key(&fields.identity),
         },
     ];
-    if let Some(token) = record.subscription.confirmation.token() {
-        mutations.push(KvMutation::Delete {
-            key: token_key(record.topic_incarnation, token),
+    if let Some(token) = fields.token {
+        changes.push(KvMutation::DeleteUnchunked {
+            key: token_key(fields.identity.topic_incarnation, token),
         });
     }
-    native.stage(mutations)
+    native.stage(changes)
+}
+
+// SubscriptionArn::compose appends a colon and a hyphenated UUID. All keys
+// below one topic therefore have the same length in the global chunk space.
+const UUID_BYTES: usize = 36;
+
+fn topic_prefix(arn: &TopicArn) -> Vec<u8> {
+    [PUBSUB_SUBSCRIPTION_PREFIX, arn.as_str().as_bytes(), b":"].concat()
+}
+
+pub(crate) fn delete_topic_subscriptions(topic: &TopicRecord) -> StorageResult<Vec<KvMutation>> {
+    let (arn, id) = topic.identity();
+    let prefix = topic_prefix(arn);
+    let chunks = crate::table_key_layout::chunk_prefix(&prefix, prefix.len() + UUID_BYTES)?;
+    [
+        prefix,
+        chunks,
+        [PUBSUB_SUBSCRIPTION_IDENTITY_PREFIX, id.as_bytes()].concat(),
+        [PUBSUB_SUBSCRIPTION_TOKEN_PREFIX, id.as_bytes()].concat(),
+    ]
+    .into_iter()
+    .map(KvMutation::clear_prefix)
+    .collect()
 }
 
 pub(crate) async fn read_subscription_page<A: KvAttempt>(
     native: &mut A,
     request: SubscriptionPageRequest<'_>,
 ) -> StorageResult<SubscriptionPage> {
-    let prefix = request
-        .topic_incarnation
+    let page = scan_members(
+        native,
+        request.topic.map(|(arn, _)| arn),
+        request.after,
+        request.limit,
+    )
+    .await?;
+    if let Some((_, incarnation)) = request.topic {
+        check_members(&page, incarnation)?;
+    }
+    Ok(page)
+}
+
+fn check_members(page: &SubscriptionPage, incarnation: TopicIncarnation) -> StorageResult<()> {
+    if page
+        .rows
+        .iter()
+        .any(|row| row.topic_incarnation != incarnation)
+    {
+        return Err(StorageError::internal(
+            "KV subscription topic incarnation differs",
+        ));
+    }
+    Ok(())
+}
+
+async fn scan_members<A: KvAttempt>(
+    native: &A,
+    topic: Option<&TopicArn>,
+    after: Option<&SubscriptionArn>,
+    limit: NonZeroU32,
+) -> StorageResult<SubscriptionPage> {
+    let mut begin = topic
         .map(topic_prefix)
         .unwrap_or_else(|| PUBSUB_SUBSCRIPTION_PREFIX.to_vec());
-    let mut begin = prefix.clone();
-    if let Some(after) = request.after {
-        begin.extend_from_slice(after.as_str().as_bytes());
-        begin.push(0);
-    }
-    let end = prefix_upper_bound(&prefix)
+    let end = prefix_upper_bound(&begin)
         .ok_or_else(|| StorageError::internal("KV subscription prefix has no upper bound"))?;
-    let limit = request
-        .limit
-        .get()
+    if let Some(after) = after {
+        let mut key = subscription_key(after);
+        key.push(0);
+        if key >= end {
+            return Ok(SubscriptionPage {
+                rows: Vec::new(),
+                more: false,
+            });
+        }
+        begin = begin.max(key);
+    }
+    let limit = limit
         .checked_add(1)
-        .and_then(std::num::NonZeroU32::new)
         .ok_or_else(|| StorageError::internal("KV subscription page limit overflowed"))?;
-    let page = native
-        .scan(
-            KvRange {
-                entry_bounds: None,
-                begin,
-                end,
-                reverse: false,
-                limit,
-                max_bytes: CATALOG_BYTES,
-            },
-            ReadProtection::Snapshot,
-        )
-        .await?;
-    let rows =
-        page.entries
-            .iter()
-            .map(|entry| {
-                let suffix = entry.key.strip_prefix(prefix.as_slice()).ok_or_else(|| {
-                    StorageError::internal("KV subscription row has another prefix")
-                })?;
-                let arn = decode_arn(suffix)?;
-                // `~p/s` rows and `~p/x` index entries hold the same record.
-                let record = decode_record(&entry.value, &arn)?;
-                if request
-                    .topic_incarnation
-                    .is_some_and(|incarnation| record.topic_incarnation != incarnation)
-                {
-                    return Err(StorageError::internal(
-                        "KV subscription topic index differs",
-                    ));
-                }
-                Ok(record)
-            })
-            .collect::<StorageResult<Vec<_>>>()?;
+    let page = scan_catalog_page(native, begin, end, limit).await?;
+    let rows = page
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let suffix = entry
+                .key
+                .strip_prefix(PUBSUB_SUBSCRIPTION_PREFIX)
+                .ok_or_else(|| StorageError::internal("KV subscription row has another prefix"))?;
+            decode_record(&entry.value, &decode_arn(suffix)?)
+        })
+        .collect::<StorageResult<_>>()?;
     Ok(SubscriptionPage {
         rows,
         more: page.more,
@@ -252,19 +263,7 @@ pub(crate) async fn read_pending_subscription_page<A: KvAttempt>(
         .checked_add(1)
         .and_then(NonZeroU32::new)
         .ok_or_else(|| StorageError::internal("KV pending subscription limit overflowed"))?;
-    let page = native
-        .scan(
-            KvRange {
-                entry_bounds: None,
-                begin,
-                end,
-                reverse: false,
-                limit: scan_limit,
-                max_bytes: CATALOG_BYTES,
-            },
-            ReadProtection::Snapshot,
-        )
-        .await?;
+    let page = scan_catalog_page(native, begin, end, scan_limit).await?;
     let more = page.more || page.entries.len() > limit.get() as usize;
     let rows =
         page.entries
@@ -295,16 +294,8 @@ async fn read_index_target<A: KvAttempt>(
         .ok_or_else(|| StorageError::internal("KV subscription index is dangling"))
 }
 
-fn subscription_key(arn: &SubscriptionArn) -> Vec<u8> {
+pub(crate) fn subscription_key(arn: &SubscriptionArn) -> Vec<u8> {
     [PUBSUB_SUBSCRIPTION_PREFIX, arn.as_str().as_bytes()].concat()
-}
-
-fn topic_prefix(incarnation: TopicIncarnation) -> Vec<u8> {
-    [PUBSUB_SUBSCRIPTION_TOPIC_PREFIX, incarnation.as_bytes()].concat()
-}
-
-fn topic_key(incarnation: TopicIncarnation, arn: &SubscriptionArn) -> Vec<u8> {
-    [topic_prefix(incarnation), arn.as_str().as_bytes().to_vec()].concat()
 }
 
 fn identity_key(identity: &SubscriptionIdentity<'_>) -> Vec<u8> {

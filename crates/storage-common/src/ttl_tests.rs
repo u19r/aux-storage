@@ -67,6 +67,7 @@ fn make_table_info() -> StoredTableInfo {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: storage_types::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,
@@ -299,6 +300,8 @@ fn given_absent_or_unparseable_ttl_when_building_keys_then_map_and_wire_skip_ind
         None,
         Some(AttributeValue::S("text".to_string())),
         Some(AttributeValue::N("invalid".to_string())),
+        Some(AttributeValue::S("1".to_string())),
+        Some(AttributeValue::B("1234".to_string())),
     ] {
         let table = make_table_info();
         let mut item = HashMap::from([
@@ -542,8 +545,18 @@ fn given_prepared_new_ttl_when_old_image_is_observed_then_keys_match_and_policy_
             })
             .collect::<Vec<_>>()
     };
-    for new in [None, Some("10"), Some("20"), Some("invalid")] {
-        let new = image(new);
+    // Only a Number is an expiry, in the replaced image too: replacing the text
+    // "10" with the number 10 adds the first index entry.
+    let text = storage_types::WireItem::dynamo_json(
+        br#"{"pk":{"S":"hash"},"sk":{"S":"range"},"ttl":{"S":"10"}}"#.to_vec(),
+    );
+    for new in [
+        image(None),
+        image(Some("10")),
+        image(Some("20")),
+        image(Some("1.5")),
+        text.clone(),
+    ] {
         let prepared =
             crate::PreparedTtlPut::try_new(&table, Some(&config.binding()), &new).unwrap();
         for old in [
@@ -551,6 +564,7 @@ fn given_prepared_new_ttl_when_old_image_is_observed_then_keys_match_and_policy_
             Some(image(None)),
             Some(image(Some("10"))),
             Some(image(Some("20"))),
+            Some(text.clone()),
         ] {
             let expected = TtlIndexWriteBatch::for_wire_items(
                 &table,

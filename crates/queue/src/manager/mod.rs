@@ -7,7 +7,7 @@ pub(crate) use queue_manager::queue_not_found;
 pub use queue_manager::{QueueEndpoint, QueueManager};
 #[cfg(test)]
 pub(crate) use queue_manager::{batch_error_entry, selected_queue_attributes};
-pub use wake_handle::QueueWakeHandle;
+pub use wake_handle::ReceiveWakeHandle;
 
 #[cfg(test)]
 mod batch_error_tests;

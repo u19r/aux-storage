@@ -15,7 +15,8 @@ use crate::{
 
 impl Connection {
     /// The one place that turns an initialized store into a connection.
-    /// `destination_namespace` is `Some` exactly when database jobs run.
+    /// Native connections always have a destination namespace for table
+    /// transitions.
     pub(crate) async fn open(
         id: &str,
         store: InitializedStore,
@@ -45,6 +46,9 @@ impl Connection {
         options: &DatabaseManagerRuntimeOptions,
         destination_namespace: Option<&str>,
     ) -> StorageResult<Self> {
+        if options.enable_single_table_mode {
+            store.bind_table_stamps();
+        }
         // Admission first, from the capacity of the driver that serves it.
         let config = options
             .admission_config
@@ -59,21 +63,53 @@ impl Connection {
         jobs.bind_native_admission(native_admission)?;
         bootstrap_jobs(&jobs, id).await?;
         let native = store.capabilities(&binding);
+        let destination_namespace = destination_namespace
+            .ok_or_else(|| StorageError::internal("storage destination namespace is missing"))?;
+        let table_lifecycle = MaintenanceRuntime::try_new_table_lifecycle(
+            destination_namespace,
+            jobs.clone(),
+            store
+                .maintenance(AttemptAdmission::Background(Arc::clone(&binding)))
+                .operations,
+            options.database_job_intervals,
+        )?;
         let regional_config = options.regional_connections.get(id).cloned();
         let (maintenance, regional) = if options.enable_database_jobs {
             let repositories =
                 store.maintenance(AttemptAdmission::Background(Arc::clone(&binding)));
             let pair = crate::regional::regional_pair(id, regional_config, &native.regional);
             let runtime = MaintenanceRuntime::try_new(
-                destination_namespace.ok_or_else(|| {
-                    StorageError::internal("storage destination namespace is missing")
-                })?,
+                destination_namespace,
                 jobs.clone(),
                 repositories,
                 options.database_job_intervals,
                 pair.as_ref().map(crate::regional::RegionalPairHandler::new),
             )?;
             let regional = crate::regional::regional_attachment(pair, &runtime)?;
+            if let Some(attachment) = regional.as_ref() {
+                let dynamo = store.dynamo();
+                let mut after = None;
+                loop {
+                    let page = dynamo
+                        .list_tables(storage_types::ListTablesRequest {
+                            exclusive_start_table_name: after,
+                            limit: Some(100),
+                        })
+                        .await?;
+                    for table in page.table_names {
+                        if let Some(binding) =
+                            attachment.service.pair.ops.current_binding(&table).await?
+                        {
+                            attachment.service.jobs.ensure(&table, binding.pair).await?;
+                        }
+                    }
+                    after = page.last_evaluated_table_name;
+                    if after.is_none() {
+                        break;
+                    }
+                }
+            }
+
             (Some(runtime), regional)
         } else if regional_config.is_some() {
             return Err(StorageError::validation(
@@ -90,6 +126,7 @@ impl Connection {
             native: Some(native),
             durability: store.durability_health(),
             maintenance,
+            table_lifecycle: Some(table_lifecycle),
             regional,
         })
     }
@@ -115,6 +152,7 @@ impl Connection {
             native: None,
             durability: None,
             maintenance: None,
+            table_lifecycle: None,
             regional: None,
         })
     }

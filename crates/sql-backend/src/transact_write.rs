@@ -27,31 +27,20 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoTransactWriteAttempt for SqlCatalogAttem
         &mut self,
         batch: storage_provider::WriteObservationBatch<'_>,
     ) -> StorageResult<storage_provider::WriteObservationBatchResult> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             if catalog.engine.engine() != SqlEngine::Postgres {
                 return storage_provider::read_write_observations_default(catalog, batch).await;
             }
             catalog.read_combined_write_observations(batch).await
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn read_scheduled_jobs(
         &mut self,
         keys: &[scheduled_bg_jobs::store::StoreKey],
     ) -> StorageResult<Vec<Option<Vec<u8>>>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(keys.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            let mut values = storage_types::try_vec_with_capacity(keys.len())?;
             for key in keys {
                 let key = std::slice::from_ref(key);
                 // Postgres locks the row with a no-op UPDATE. A SERIALIZABLE
@@ -68,7 +57,7 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoTransactWriteAttempt for SqlCatalogAttem
                     )
                 } else {
                     (
-                        crate::job_store::points(catalog.engine.engine(), key)?,
+                        crate::job_store::points(catalog.engine.engine(), key.iter())?,
                         crate::ReadProtection::Conflict,
                     )
                 };
@@ -81,9 +70,12 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoTransactWriteAttempt for SqlCatalogAttem
                     )
                     .await?;
                 values.extend(
-                    crate::job_store::decode_many(page, key, |value: &Vec<u8>| {
-                        crate::job_store::copy_blob(value)
-                    })
+                    crate::job_store::decode_many(
+                        page,
+                        key,
+                        |key| key,
+                        |value: &Vec<u8>| crate::job_store::copy_blob(value),
+                    )
                     .map_err(|error| match error {
                         storage_provider::RawOrderedJobStoreError::Backend(error) => error,
                         _ => StorageError::internal("scheduled-job authority row is corrupt"),
@@ -91,19 +83,14 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoTransactWriteAttempt for SqlCatalogAttem
                 );
             }
             Ok(values)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     async fn read_transact_receipt(
         &mut self,
         slot: ReceiptSlot<'_>,
     ) -> StorageResult<Option<Vec<u8>>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let mut statements = Vec::with_capacity(2);
             let prefix = catalog
                 .catalog_lock
@@ -126,9 +113,7 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoTransactWriteAttempt for SqlCatalogAttem
                 .next()
                 .ok_or_else(|| StorageError::internal("SQL transact receipt page is missing"))?;
             decode_receipt_page(slot, page)
-        }
-        .await;
-        settlement.complete(result)
+        })
     }
 
     fn stage_transact_receipt(
@@ -136,10 +121,7 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoTransactWriteAttempt for SqlCatalogAttem
         slot: ReceiptSlot<'_>,
         receipt: Vec<u8>,
     ) -> StorageResult<()> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = (|| {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, sync {
             use crate::catalog::{PendingDynamoWrites, SqlDynamoCount, SqlDynamoWriteKind};
             let engine = catalog.engine;
             match &mut catalog.dynamo_writes {
@@ -176,8 +158,7 @@ impl<A: SqlAttempt, L: SqlLayout> DynamoTransactWriteAttempt for SqlCatalogAttem
                 }
             }
             Ok(())
-        })();
-        settlement.complete(result)
+        })
     }
 }
 
@@ -201,7 +182,7 @@ pub(crate) fn receipt_statement(
     match slot {
         ReceiptSlot::Request(token) => Ok(sql_statements::read_receipt(engine, token)),
         ReceiptSlot::JobEffect(key) => {
-            crate::job_store::points(engine.engine(), std::slice::from_ref(key))
+            crate::job_store::points(engine.engine(), std::iter::once(key))
         }
     }
 }
@@ -210,12 +191,7 @@ pub(crate) fn decode_receipt_page(
     slot: ReceiptSlot<'_>,
     page: crate::SqlQueryPage,
 ) -> StorageResult<Option<Vec<u8>>> {
-    if page.more || page.rows.len() > 1 {
-        return Err(StorageError::internal(
-            "SQL transact receipt page is invalid",
-        ));
-    }
-    let Some(row) = page.rows.into_iter().next() else {
+    let Some(row) = page.optional_row("SQL transact receipt page is invalid")? else {
         return Ok(None);
     };
     match slot {

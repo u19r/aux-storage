@@ -125,7 +125,10 @@ impl QueueVisibilityWorkload {
     }
 
     fn message_body(&self, sequence: u64) -> String {
-        format!("queue-visibility-{}-{sequence}", self.client_id)
+        crate::queue_payload::message_body(
+            &format!("queue-visibility-{}", self.client_id),
+            sequence,
+        )
     }
 
     fn messages_per_round(&self) -> u64 {

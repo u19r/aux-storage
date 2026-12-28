@@ -73,6 +73,12 @@ pub fn storage_error_diagnostic(error: &StorageError) -> (&'static str, &str) {
         StorageEnum::ResourceNotFound { .. }
         | StorageEnum::TableNotFound { .. }
         | StorageEnum::IndexNotFound { .. } => ("ResourceNotFoundException", "resource not found"),
+        StorageEnum::TableIndexInProgress => {
+            ("ResourceInUseException", "table index change in progress")
+        }
+        StorageEnum::TableBeingCreated { .. } | StorageEnum::TableBeingDeleted { .. } => {
+            ("ResourceInUseException", "table status change in progress")
+        }
         StorageEnum::ResourceExists { .. } | StorageEnum::TableAlreadyExists { .. } => {
             ("ResourceInUseException", "resource already exists")
         }
@@ -86,6 +92,9 @@ pub fn storage_error_diagnostic(error: &StorageError) -> (&'static str, &str) {
             ("HistoryUnavailable", "required history is unavailable")
         }
         StorageEnum::HistoryExpired => ("HistoryExpired", "the public history cursor has expired"),
+        StorageEnum::ExpiredIterator => {
+            ("ExpiredIteratorException", "the shard iterator has expired")
+        }
         StorageEnum::TrimmedDataAccess => (
             "TrimmedDataAccessException",
             "the stream cursor has expired",

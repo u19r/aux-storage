@@ -5,15 +5,20 @@ use storage_provider::{
     DynamoOperations as _, MaintenanceOperations as _, TableAppendOperations as _, TableReclaimStep,
 };
 use storage_types::{AttemptPlan, DeadlineClass};
-use stream_provider::{
-    StreamAppendAllocation, StreamAppendOperationId, StreamAppendReceipt, StreamAttempt as _,
-    StreamOperations as _, SystemStreamPageRequest, TableAppendRequest,
-};
+use stream_provider::{StreamOperations as _, SystemStreamPageRequest};
 
 use crate::{
     AttemptMode, KvAttempt as _, KvBackend, KvMutation, KvRange, KvStore, ReadProtection,
     table_key_layout::*,
 };
+
+struct FixedClock(storage_types::TimestampMillis);
+
+impl storage_types::Clock for FixedClock {
+    fn now(&self) -> storage_types::TimestampMillis {
+        self.0
+    }
+}
 
 /// `[T id, upper(T id))`: every key one table incarnation owns.
 /// Pseudo-random (splitmix64) symbols: LZ4 finds almost no matches, so the
@@ -293,45 +298,13 @@ async fn create(store: &KvStore<impl KvBackend + 'static>, name: &str) -> u32 {
         .await
         .unwrap();
     store
-        .append_table_item(
-            StreamAppendOperationId::fresh(),
-            target.clone(),
-            large.as_bytes(),
-        )
+        .append_table_item(target.clone(), large.into_bytes())
         .await
         .unwrap();
     store
-        .append_table_item(StreamAppendOperationId::fresh(), target.clone(), b"small")
+        .append_table_item(target.clone(), b"small".to_vec())
         .await
         .unwrap();
-    // No production path writes a receipt; store one as the reclaim tests do.
-    let receipt_target = target.clone();
-    storage_provider::DynamoPort::with_attempt(
-        store,
-        AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write).start(
-            storage_types::AttemptDeadlineSource::attempt_deadlines(store),
-        ),
-        move |attempt| {
-            Box::pin(async move {
-                let request = TableAppendRequest::new(
-                    StreamAppendOperationId::fresh(),
-                    receipt_target,
-                    b"payload",
-                );
-                let receipt = StreamAppendReceipt::new(
-                    &request,
-                    stream_provider::StreamAppendProof::try_new(vec![1]).unwrap(),
-                    StreamAppendAllocation::AttemptAllocated(storage_types::StreamItemId::from(
-                        [1; 12],
-                    )),
-                );
-                attempt.store_append_receipt(&receipt).await?;
-                Ok(())
-            })
-        },
-    )
-    .await
-    .unwrap();
     crate::catalog::table_id_from_history(target.history_id).unwrap()
 }
 
@@ -425,13 +398,7 @@ async fn check_table_ranges<B: KvBackend + 'static>(backend: B, chunks: bool) ->
             "other table range"
         );
     }
-    for moved in [
-        &b"\0chunk/"[..],
-        b"\0stream-append-receipt/",
-        b"\x7fs/e/",
-        b"\x7fs/h/",
-        b"r",
-    ] {
+    for moved in [&b"\0chunk/"[..], b"\x7fs/e/", b"\x7fs/h/", b"r"] {
         assert!(
             !keys.iter().any(|key| key.starts_with(moved)),
             "key of a moved family remains: {moved:?}"
@@ -472,7 +439,6 @@ async fn check_table_ranges<B: KvBackend + 'static>(backend: B, chunks: bool) ->
         for family in [
             TableStreamFamily::Entry,
             TableStreamFamily::AppendRow,
-            TableStreamFamily::AppendReceipt,
             TableStreamFamily::AppendSequence,
             TableStreamFamily::TrimState,
         ] {
@@ -483,10 +449,15 @@ async fn check_table_ranges<B: KvBackend + 'static>(backend: B, chunks: bool) ->
         }
         assert_eq!(streams.contains(&TableStreamFamily::Chunk), chunks);
     }
+    let history_a = target_of(&store, "layout_a").await.history_id;
     store
         .delete_table(serde_json::from_value(json!({"TableName": "layout_a"})).unwrap())
         .await
         .unwrap();
+    // Deleted public streams keep their table history for 24 hours.
+    let store = store.with_clock(std::sync::Arc::new(FixedClock(
+        storage_types::TimestampMillis::now() + 25 * 60 * 60 * 1000,
+    )));
     for _ in 0..100 {
         if store.reclaim_table_page().await.unwrap() == TableReclaimStep::Complete {
             break;
@@ -498,7 +469,6 @@ async fn check_table_ranges<B: KvBackend + 'static>(backend: B, chunks: bool) ->
         !keys.iter().any(|key| begin <= key && key < end),
         "reclaimed table root keeps keys"
     );
-    let history_a = storage_types::TableHistoryId::from(a);
     assert!(
         !feed_histories(store.backend.as_ref())
             .await
@@ -559,7 +529,7 @@ async fn restore_by_hand<B: KvBackend + 'static>(backend: B, clears_ranges: bool
         .unwrap();
     let a = create(&store, "layout_a").await;
     create(&store, "layout_b").await;
-    let history_a = storage_types::TableHistoryId::from(a);
+    let history_a = target_of(&store, "layout_a").await.history_id;
     let target_a = target_of(&store, "layout_a").await;
     let (root_begin, root_end) = root_range(a);
     let view_before = read_view(&store, "layout_a").await;
@@ -607,7 +577,7 @@ async fn restore_by_hand<B: KvBackend + 'static>(backend: B, clears_ranges: bool
         .await
         .unwrap();
     store
-        .append_table_item(StreamAppendOperationId::fresh(), target_a.clone(), b"later")
+        .append_table_item(target_a.clone(), b"later".to_vec())
         .await
         .unwrap();
     store
@@ -827,7 +797,7 @@ async fn restore_by_hand<B: KvBackend + 'static>(backend: B, clears_ranges: bool
         .await
         .unwrap();
     store
-        .append_table_item(StreamAppendOperationId::fresh(), target_a, b"after")
+        .append_table_item(target_a, b"after".to_vec())
         .await
         .unwrap();
     let records = read_records(&store).await;
@@ -935,7 +905,7 @@ async fn given_two_scheduled_tables_when_one_due_entry_is_rederived_then_both_ar
     assert_eq!(b_before.len(), 1, "table B has one due entry");
     let a_key = a_entries[0].0.clone();
 
-    let history_a = storage_types::TableHistoryId::from(a);
+    let history_a = target_of(&store, "layout_a").await.history_id;
     let scope = storage_provider::StreamTrimScope::table(
         storage_provider::table_retention_scope_id(history_a),
         storage_types::TableName::try_from("layout_a").unwrap(),

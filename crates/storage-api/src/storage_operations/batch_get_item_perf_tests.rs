@@ -145,6 +145,7 @@ fn table_info() -> StoredTableInfo {
         table_size_bytes: 0,
         item_count: 0,
         stream_specification: None,
+        dynamodb_identity: None,
         stream_enabled_at: None,
         table_stream_duration: storage_types::StreamRetentionDuration::default(),
         deletion_protection_enabled: false,

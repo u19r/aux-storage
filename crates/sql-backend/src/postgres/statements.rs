@@ -7,7 +7,10 @@ use storage_types::{NativeAttemptSettlement, StorageResult};
 use tokio_postgres::types::ToSql;
 
 use super::{error::PostgresCallError, pool::Client, value::decode_row};
-use crate::{ReadProtection, SqlQueryPage, SqlStatement, SqlValue};
+use crate::{
+    ReadProtection, SqlQueryPage, SqlStatement, SqlValue,
+    fault_injection::{check_statement, observe_query},
+};
 
 pub(super) struct NativeStatements<'native> {
     client: &'native Client,
@@ -25,6 +28,7 @@ pub(super) struct PreparedQuery {
 pub(super) struct PreparedCountedWrite {
     statement: tokio_postgres::Statement,
     binds: Vec<super::value::CheckedBind>,
+    assertion_error: fn() -> storage_types::StorageError,
     /// The SQL a probe sees, without the lock suffix; `None` without a probe.
     sql: Option<Cow<'static, str>>,
 }
@@ -151,25 +155,17 @@ impl<'native> NativeStatements<'native> {
         if let Some(error) = rejected {
             return Err(error.into());
         }
-        if let Some(probe) = self.fault_probe {
-            probe.observe(crate::SqlNativeEvent::Statement {
-                operation: crate::SqlFaultOperation::Query,
-                rows: u64::try_from(page.rows.len()).unwrap_or(u64::MAX),
-            });
-            return Ok(probe.alter_query_page(
-                crate::SqlFaultCall {
-                    operation: crate::SqlFaultOperation::Query,
-                    sql: prepared.sql.as_deref().unwrap_or_default(),
-                },
-                page,
-            ));
-        }
-        Ok(page)
+        Ok(observe_query(
+            self.fault_probe,
+            prepared.sql.as_deref().unwrap_or_default(),
+            page,
+        ))
     }
 
     pub(super) fn check_counted(
         &self,
         prepared: PreparedQuery,
+        assertion_error: fn() -> storage_types::StorageError,
     ) -> StorageResult<PreparedCountedWrite> {
         self.check_fault(crate::SqlFaultOperation::Query, prepared.sql.as_deref())?;
         if prepared.statement.params().len() != prepared.binds.len() {
@@ -188,16 +184,14 @@ impl<'native> NativeStatements<'native> {
                 "Postgres counted write returned invalid count types",
             ));
         }
-        let mut binds = Vec::new();
-        binds
-            .try_reserve_exact(prepared.binds.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let mut binds = storage_types::try_vec_with_capacity(prepared.binds.len())?;
         for (value, ty) in prepared.binds.into_iter().zip(prepared.statement.params()) {
             binds.push(super::value::CheckedBind::try_new(value, ty)?);
         }
         Ok(PreparedCountedWrite {
             statement: prepared.statement,
             binds,
+            assertion_error,
             sql: prepared.sql,
         })
     }
@@ -208,12 +202,11 @@ impl<'native> NativeStatements<'native> {
     pub(super) async fn query_counted(
         &self,
         prepared: &PreparedCountedWrite,
-        assertion_error: fn() -> storage_types::StorageError,
     ) -> Result<[i64; 2], PostgresCallError> {
         let select_error = |error: tokio_postgres::Error| {
             let selected =
                 if error.code() == Some(&tokio_postgres::error::SqlState::DIVISION_BY_ZERO) {
-                    PostgresCallError::CountAssertion(assertion_error())
+                    PostgresCallError::CountAssertion((prepared.assertion_error)())
                 } else {
                     PostgresCallError::Native(error)
                 };
@@ -277,44 +270,24 @@ impl<'native> NativeStatements<'native> {
         operation: crate::SqlFaultOperation,
         sql: Option<&str>,
     ) -> StorageResult<()> {
-        if let Some(probe) = self.fault_probe
-            && let Some(error) = probe.fail(crate::SqlFaultCall {
-                operation,
-                sql: sql.unwrap_or_default(),
-            })
-        {
-            self.settlement.reject_error(&error);
-            return Err(error);
-        }
-        Ok(())
+        check_statement(self.fault_probe, operation, sql.unwrap_or_default())
+            .inspect_err(|error| self.settlement.reject_error(error))
     }
 }
 
 fn bind_refs(binds: &[SqlValue]) -> StorageResult<Vec<&(dyn ToSql + Sync)>> {
-    let mut params = Vec::new();
-    params
-        .try_reserve_exact(binds.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut params = storage_types::try_vec_with_capacity(binds.len())?;
     for value in binds {
         params.push(value as &(dyn ToSql + Sync));
     }
     Ok(params)
 }
 
-pub(super) fn query_protection_suffix(protection: ReadProtection) -> &'static str {
-    match protection {
-        ReadProtection::Snapshot => "",
-        ReadProtection::Shared => " FOR SHARE",
-        ReadProtection::Conflict => " FOR UPDATE",
-        ReadProtection::Claim => " FOR UPDATE SKIP LOCKED",
-    }
-}
-
 pub(super) fn append_query_protection(
     sql: Cow<'static, str>,
     protection: ReadProtection,
 ) -> StorageResult<Cow<'static, str>> {
-    let suffix = query_protection_suffix(protection);
+    let suffix = crate::SqlEngine::Postgres.query_protection_suffix(protection);
     if suffix.is_empty() {
         return Ok(sql);
     }

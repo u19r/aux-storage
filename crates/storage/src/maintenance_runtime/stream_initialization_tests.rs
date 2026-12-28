@@ -62,9 +62,10 @@ async fn given_immediate_enable_when_gsi_job_runs_then_no_synthetic_images_are_p
             .unwrap()
             .stream_enabled
     );
+    let enabled_arn = updated.table_description.latest_stream_arn.unwrap();
     let now = Timestamp::from_millis(TimestampMillis::now().timestamp_millis());
     let clock = Arc::new(TestClock::new(now, MonotonicDeadline::ZERO));
-    let bundle = crate::InitializedStore::native(store.clone()).caller_maintenance();
+    let bundle = crate::InitializedStore::initialize_native(store.clone()).caller_maintenance();
     let catalog = MaintenanceJobCatalog::try_new(
         bundle.maintenance.unwrap(),
         DatabaseJobIntervals::default(),
@@ -171,14 +172,12 @@ async fn given_immediate_enable_when_gsi_job_runs_then_no_synthetic_images_are_p
         )
         .await
         .unwrap();
-    assert!(
-        store
-            .list_streams(serde_json::from_value(serde_json::json!({"TableName": table})).unwrap())
-            .await
-            .unwrap()
-            .streams
-            .is_empty()
-    );
+    let retained = store
+        .list_streams(serde_json::from_value(serde_json::json!({"TableName": table})).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(retained.streams.len(), 1);
+    assert_eq!(retained.streams[0].stream_arn, enabled_arn);
     let query = store
         .query(
             serde_json::from_value(serde_json::json!({

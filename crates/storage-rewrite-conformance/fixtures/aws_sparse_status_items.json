@@ -1,0 +1,122 @@
+[
+  {
+    "id": {
+      "S": "user-001"
+    },
+    "timestamp": {
+      "N": "1700000000"
+    },
+    "status": {
+      "S": "active"
+    },
+    "category": {
+      "S": "premium"
+    },
+    "score": {
+      "N": "95"
+    },
+    "name": {
+      "S": "John Doe"
+    },
+    "email": {
+      "S": "john@example.com"
+    }
+  },
+  {
+    "id": {
+      "S": "user-002"
+    },
+    "timestamp": {
+      "N": "1700000001"
+    },
+    "status": {
+      "S": "inactive"
+    },
+    "category": {
+      "S": "basic"
+    },
+    "score": {
+      "N": "67"
+    },
+    "name": {
+      "S": "Jane Smith"
+    },
+    "email": {
+      "S": "jane@example.com"
+    }
+  },
+  {
+    "id": {
+      "S": "user-003"
+    },
+    "timestamp": {
+      "N": "1700000002"
+    },
+    "status": {
+      "S": "active"
+    },
+    "category": {
+      "S": "premium"
+    },
+    "score": {
+      "N": "88"
+    },
+    "name": {
+      "S": "Bob Wilson"
+    },
+    "email": {
+      "S": "bob@example.com"
+    }
+  },
+  {
+    "id": {
+      "S": "website-001"
+    },
+    "timestamp": {
+      "N": "1700000003"
+    },
+    "category": {
+      "S": "websites"
+    },
+    "score": {
+      "N": "70"
+    },
+    "name": {
+      "S": "website1.com"
+    }
+  },
+  {
+    "id": {
+      "S": "website-002"
+    },
+    "timestamp": {
+      "N": "1700000004"
+    },
+    "category": {
+      "S": "websites"
+    },
+    "score": {
+      "N": "50"
+    },
+    "name": {
+      "S": "website2.com"
+    }
+  },
+  {
+    "id": {
+      "S": "website-003"
+    },
+    "timestamp": {
+      "N": "1700000005"
+    },
+    "category": {
+      "S": "websites"
+    },
+    "score": {
+      "N": "72"
+    },
+    "name": {
+      "S": "website3.com"
+    }
+  }
+]

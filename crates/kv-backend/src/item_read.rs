@@ -4,8 +4,8 @@ use storage_provider::{
     BoundRangeReadPage, BoundRangeReadPlan, ItemReadAttempt, RangeReadItem, RangeReadPage,
 };
 use storage_types::{
-    BoundTableInfo, ItemKey, ItemProvenance, KeyAttributes, StorageError, StorageResult,
-    StoredWireItem, WireItem,
+    BoundTableInfo, ItemProvenance, KeyAttributes, StorageError, StorageResult, StoredWireItem,
+    TableKey, WireItem,
 };
 
 use crate::{
@@ -13,10 +13,20 @@ use crate::{
     catalog::{KvCatalogAttempt, table_id_from_history},
     item_codec::PrimaryItemEnvelope,
     range_read::{PublicImage, RangeReadInput},
-    table_key_layout::{TableSubFamily, table_key},
 };
 
 impl<A: KvAttempt> ItemReadAttempt for KvCatalogAttempt<'_, A> {
+    fn has_immediate_gsi_consistency(&self) -> bool {
+        true
+    }
+
+    fn map_query_get(
+        &mut self,
+        plan: Option<storage_provider::MappedQueryGet>,
+    ) -> StorageResult<()> {
+        self.attempt.native_map_query_get(plan)
+    }
+
     async fn read_primary_item(
         &mut self,
         table: &BoundTableInfo,
@@ -32,22 +42,8 @@ impl<A: KvAttempt> ItemReadAttempt for KvCatalogAttempt<'_, A> {
         &mut self,
         reads: &[(&BoundTableInfo, &KeyAttributes)],
     ) -> StorageResult<storage_types::Exact<Option<WireItem>>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
-            let mut physical = Vec::new();
-            let mut requests = Vec::new();
-            let mut results = Vec::new();
-            physical
-                .try_reserve_exact(reads.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            requests
-                .try_reserve_exact(reads.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-            results
-                .try_reserve_exact(reads.len())
-                .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let result = infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            let mut physical = storage_types::try_vec_with_capacity(reads.len())?;
             for (table, key) in reads {
                 physical.push(primary_item_key(
                     table_id_from_history(table.history_id)?,
@@ -66,34 +62,60 @@ impl<A: KvAttempt> ItemReadAttempt for KvCatalogAttempt<'_, A> {
             {
                 return Ok(None);
             }
-            requests.extend(
-                reads
-                    .iter()
-                    .zip(&values)
-                    .map(|((table, _), value)| (*table, value.as_deref())),
-            );
+            let requests = reads.iter().map(|(table, _)| *table).zip(values);
             let bound = reads
                 .len()
                 .checked_mul(storage_types::MaterializedItemRecord::encoded_length_bound())
                 .ok_or_else(|| StorageError::internal("Primary batch bound overflow"))?;
-            let hydrated = decode_primary_items(requests, bound)?;
-            for (item, (_, key)) in hydrated.into_iter().zip(reads) {
-                if let Some(item) = &item
-                    && !item.stored.item.has_verified_keys(key)?
-                {
-                    return Err(StorageError::internal(
+            let results = storage_types::MaterializedItemRecord::decode_batch(
+                requests,
+                bound,
+                |table, value, budget| {
+                    let envelope = PrimaryItemEnvelope::decode(&value)?;
+                    let start = value.len() - envelope.image.len();
+                    let provenance = envelope.decode_provenance();
+                    let item = storage_types::MaterializedItemRecord::decode_owned_within(
+                        value,
+                        start,
+                        table.history_id,
+                        budget,
+                        table.info.max_indexers,
+                    )?;
+                    // Malformed content precedes a provenance error in this
+                    // row.
+                    provenance?;
+                    Ok(item)
+                },
+            )?;
+            for (item, (_, key)) in results.iter().zip(reads) {
+                if let Some(item) = item {
+                    item.require_physical_keys(
+                        key,
                         "KV primary content differs from physical key",
-                    ));
+                    )?;
                 }
-                results.push(item.map(|item| item.stored.item));
             }
             storage_types::Exact::try_new(reads.len(), results).map(Some)
-        }
-        .await;
-        match settlement.complete(result)? {
+        });
+        match result? {
             Some(items) => Ok(items),
             None => Err(crate::catalog::pipelined_version_moved()),
         }
+    }
+
+    async fn find_index_partitions(
+        &mut self,
+        table: &BoundTableInfo,
+        index: &storage_types::GlobalSecondaryIndex,
+        partitions: &[String],
+        upper: Option<&str>,
+    ) -> StorageResult<Option<u64>> {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            catalog
+                .read_index_partition_mask(table, index, partitions, upper)
+                .await
+                .map(Some)
+        })
     }
 
     async fn read_range_page(
@@ -102,16 +124,12 @@ impl<A: KvAttempt> ItemReadAttempt for KvCatalogAttempt<'_, A> {
         bound: &BoundRangeReadPlan<'_>,
         page: &BoundRangeReadPage<'_>,
     ) -> StorageResult<RangeReadPage<RangeReadItem>> {
-        let mut settlement =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = settlement.as_mut();
-        let result = async {
+        let result = infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             catalog
                 .read_projected_range::<PublicImage>(RangeReadInput { table, bound, page })
                 .await
-        }
-        .await;
-        match settlement.complete(result)? {
+        });
+        match result? {
             Some(page) => Ok(page),
             None => Err(crate::catalog::pipelined_version_moved()),
         }
@@ -123,13 +141,14 @@ pub(crate) fn primary_item_key(
     table: &BoundTableInfo,
     key: &KeyAttributes,
 ) -> StorageResult<Vec<u8>> {
-    let item_key =
-        ItemKey::from_key_schema(table.info.table_name.clone(), &table.info.key_schema, key)?;
-    item_key_from_suffix(table_id, &item_key.sorted_storage_suffix()?)
+    TableKey::encode_ordered_parts(&table.info.key_schema, key, |length, partition, sort| {
+        crate::primary_key_layout::encode_item(table_id, &[&length, partition], sort)
+    })
 }
 
 pub(crate) fn item_key_from_suffix(table_id: u32, suffix: &[u8]) -> StorageResult<Vec<u8>> {
-    table_key(table_id, TableSubFamily::Item, &[suffix])
+    let (partition, sort) = crate::primary_key_layout::split_suffix(suffix)?;
+    crate::primary_key_layout::encode_item(table_id, &[partition], sort)
 }
 
 /// Verified primary content and live row metadata.
@@ -139,62 +158,59 @@ pub(crate) struct HydratedPrimaryItem {
     pub ttl_epoch: Option<i64>,
 }
 
-pub(crate) fn decode_primary_items(
-    reads: Vec<(&storage_types::BoundTableInfo, Option<&[u8]>)>,
+pub(crate) fn decode_primary_items<'a>(
+    reads: impl ExactSizeIterator<Item = (&'a BoundTableInfo, Option<&'a [u8]>)>,
     maximum: usize,
 ) -> StorageResult<Vec<Option<HydratedPrimaryItem>>> {
-    if reads.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut budget = storage_types::PageByteBudget::try_new(maximum)?;
-    reads
-        .into_iter()
-        .map(|(table, value)| {
-            value
-                .map(|value| {
-                    let envelope = PrimaryItemEnvelope::decode(value)?;
-                    let record = storage_types::MaterializedItemRecord::decode(
-                        envelope.image,
-                        table.history_id,
-                        storage_types::MaterializedItemRecord::encoded_length_bound(),
-                    )?;
-                    if !budget.admit(record.decoded_bytes()) {
-                        return Err(storage_types::AttemptFailure::CAPACITY.into());
-                    }
-                    Ok(HydratedPrimaryItem {
-                        stored: record.into_stored(table.info.max_indexers)?,
-                        provenance: envelope.decode_provenance()?,
-                        ttl_epoch: envelope.ttl_epoch,
-                    })
-                })
-                .transpose()
-        })
-        .collect()
+    storage_types::MaterializedItemRecord::decode_batch(reads, maximum, decode_primary_item)
+}
+
+pub(crate) fn decode_primary_page(
+    table: &BoundTableInfo,
+    page: &crate::KvRangePage,
+) -> StorageResult<Vec<HydratedPrimaryItem>> {
+    storage_types::MaterializedItemRecord::decode_ordered_batch(
+        page.entries.iter().map(|entry| entry.value.as_slice()),
+        crate::constants::PAGE_READ_BYTES.get(),
+        |value, budget| decode_primary_item(table, value, budget),
+    )
+}
+
+fn decode_primary_item(
+    table: &BoundTableInfo,
+    value: &[u8],
+    budget: &mut storage_types::PageByteBudget,
+) -> StorageResult<HydratedPrimaryItem> {
+    let envelope = PrimaryItemEnvelope::decode(value)?;
+    let record = decode_primary_image(table, &envelope)?;
+    Ok(HydratedPrimaryItem {
+        stored: record.into_stored_within(budget, table.info.max_indexers)?,
+        provenance: envelope.decode_provenance()?,
+        ttl_epoch: envelope.ttl_epoch,
+    })
 }
 
 pub(crate) fn select_primary_prefix(
     table: &storage_types::BoundTableInfo,
     page: &mut crate::KvRangePage,
 ) -> StorageResult<()> {
-    let maximum = crate::constants::PAGE_READ_BYTES.get();
-    let mut budget = storage_types::PageByteBudget::try_new(maximum)?;
-    let mut count = 0;
-    for entry in &page.entries {
-        let envelope = PrimaryItemEnvelope::decode(&entry.value)?;
-        let record = storage_types::MaterializedItemRecord::decode(
-            envelope.image,
-            table.history_id,
-            storage_types::MaterializedItemRecord::encoded_length_bound(),
-        )?;
-        let work = record.decoded_bytes();
-        if !budget.admit(work) {
-            break;
-        }
-        count += 1;
-    }
-    if count < page.entries.len() {
-        page.entries.truncate(count);
-        page.more = true;
-    }
-    Ok(())
+    storage_types::PageByteBudget::try_new(crate::constants::PAGE_READ_BYTES.get())?.limit_records(
+        &mut page.entries,
+        &mut page.more,
+        |entry| {
+            let envelope = PrimaryItemEnvelope::decode(&entry.value)?;
+            Ok(decode_primary_image(table, &envelope)?.decoded_bytes())
+        },
+    )
+}
+
+fn decode_primary_image<'a>(
+    table: &BoundTableInfo,
+    envelope: &PrimaryItemEnvelope<'a>,
+) -> StorageResult<storage_types::MaterializedItemRecord<'a>> {
+    storage_types::MaterializedItemRecord::decode(
+        envelope.image,
+        table.history_id,
+        storage_types::MaterializedItemRecord::encoded_length_bound(),
+    )
 }

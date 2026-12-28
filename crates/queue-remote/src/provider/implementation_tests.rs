@@ -5,10 +5,7 @@ use queue_provider::{
     MessageId, Queue, QueueError, QueueMessage, QueueOperations, QueueValidationKind, ReceiptHandle,
 };
 
-use super::{
-    RemoteQueueProvider,
-    implementation::{classify_remote_error, queue_attribute_updates},
-};
+use super::{RemoteQueueProvider, implementation::classify_remote_error};
 use crate::{RemoteCredentialStrategy, RemoteQueueSettings, RemoteSigv4Settings};
 
 fn settings(endpoint: String) -> RemoteQueueSettings {
@@ -55,12 +52,10 @@ async fn remote_send_batch_maps_ten_results_in_request_order_with_one_call() {
         .expect("provider");
     let messages = (0..10)
         .map(|index| QueueMessage {
-            receive_count: 0,
             message_id: MessageId::default(),
             queue_url: queue_url.clone(),
             body: format!("message-{index}"),
             message_attributes: None,
-            receipt_handle: None,
             created_at: storage_types::TimestampMillis::now(),
             visibility_timestamp: None,
             ..Default::default()
@@ -185,11 +180,9 @@ async fn empty_remote_batches_do_not_issue_requests() {
 }
 
 #[tokio::test]
-async fn create_queue_updates_existing_queue_attributes() {
+async fn create_queue_conflict_does_not_fetch_or_modify_the_existing_queue() {
     let server = MockServer::start();
-    let queue_url = format!("{}/123456789012/notifications-delivery", server.base_url());
-
-    let create_queue = server.mock(|when, then| {
+    let create = server.mock(|when, then| {
         when.method(POST)
             .header("x-amz-target", "AmazonSQS.CreateQueue");
         then.status(400).json_body_obj(&serde_json::json!({
@@ -197,215 +190,65 @@ async fn create_queue_updates_existing_queue_attributes() {
             "message": "queue already exists"
         }));
     });
-    let get_queue_url = server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.GetQueueUrl");
-        then.status(200).json_body_obj(&serde_json::json!({
-            "QueueUrl": queue_url
-        }));
+    let followups = ["GetQueueUrl", "GetQueueAttributes", "SetQueueAttributes"].map(|action| {
+        server.mock(|when, then| {
+            when.method(POST)
+                .header("x-amz-target", format!("AmazonSQS.{action}"));
+            then.status(500);
+        })
     });
-    let get_queue_attributes = server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.GetQueueAttributes");
-        then.status(200).json_body_obj(&serde_json::json!({
-            "Attributes": {
-                "VisibilityTimeout": "30",
-                "DelaySeconds": "0"
-            }
-        }));
-    });
-    let set_queue_attributes = server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.SetQueueAttributes")
-            .json_body_obj(&serde_json::json!({
-                "QueueUrl": queue_url,
-                "Attributes": {
-                    "VisibilityTimeout": "45"
-                }
-            }));
-        then.status(200).json_body_obj(&serde_json::json!({}));
-    });
-
     let provider = RemoteQueueProvider::new(settings(server.base_url()))
         .await
-        .expect("provider");
-    provider
+        .unwrap();
+    let result = provider
         .create_queue(Queue {
-            queue_name: "notifications-delivery".to_string(),
-            queue_url: queue_url.clone(),
-            attributes: HashMap::from([
-                ("VisibilityTimeout".to_string(), "45".to_string()),
-                ("DelaySeconds".to_string(), "0".to_string()),
-            ]),
-            created_at: storage_types::TimestampMillis::now(),
+            queue_name: "notifications-delivery".to_owned(),
+            attributes: HashMap::from([("VisibilityTimeout".to_owned(), "45".to_owned())]),
             ..Default::default()
         })
-        .await
-        .expect("ensure queue exists");
-
-    create_queue.assert();
-    get_queue_url.assert();
-    get_queue_attributes.assert();
-    set_queue_attributes.assert();
-}
-
-#[tokio::test]
-async fn create_queue_skips_attribute_update_when_queue_matches() {
-    let server = MockServer::start();
-    let queue_url = format!("{}/123456789012/notifications-delivery", server.base_url());
-
-    let create_queue = server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.CreateQueue");
-        then.status(400).json_body_obj(&serde_json::json!({
-            "__type": "AWS.SimpleQueueService.QueueNameExists",
-            "message": "queue already exists"
-        }));
-    });
-    let get_queue_url = server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.GetQueueUrl");
-        then.status(200).json_body_obj(&serde_json::json!({
-            "QueueUrl": queue_url
-        }));
-    });
-    let get_queue_attributes = server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.GetQueueAttributes");
-        then.status(200).json_body_obj(&serde_json::json!({
-            "Attributes": {
-                "VisibilityTimeout": "45"
-            }
-        }));
-    });
-    let set_queue_attributes = server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.SetQueueAttributes");
-        then.status(200).json_body_obj(&serde_json::json!({}));
-    });
-
-    let provider = RemoteQueueProvider::new(settings(server.base_url()))
-        .await
-        .expect("provider");
-    provider
-        .create_queue(Queue {
-            queue_name: "notifications-delivery".to_string(),
-            queue_url: queue_url.clone(),
-            attributes: HashMap::from([("VisibilityTimeout".to_string(), "45".to_string())]),
-            created_at: storage_types::TimestampMillis::now(),
-            ..Default::default()
-        })
-        .await
-        .expect("ensure queue exists");
-
-    create_queue.assert();
-    get_queue_url.assert();
-    get_queue_attributes.assert();
-    assert_eq!(set_queue_attributes.calls(), 0);
+        .await;
+    assert!(matches!(result, Err(QueueError::ResourceExists { .. })));
+    create.assert();
+    for request in followups {
+        assert_eq!(request.calls(), 0);
+    }
 }
 
 #[tokio::test]
 async fn remote_queue_url_lookup_does_not_fetch_attributes() {
     let server = MockServer::start();
-    let queue_url = format!("{}/123456789012/url-only", server.base_url());
-    let get_queue_url = server.mock(|when, then| {
+    let url = format!("{}/123456789012/jobs", server.base_url());
+    let lookup = server.mock(|when, then| {
         when.method(POST)
             .header("x-amz-target", "AmazonSQS.GetQueueUrl");
-        then.status(200).json_body_obj(&serde_json::json!({
-            "QueueUrl": queue_url
-        }));
+        then.status(200)
+            .json_body_obj(&serde_json::json!({"QueueUrl": url}));
     });
-    let get_queue_attributes = server.mock(|when, then| {
+    let attributes = server.mock(|when, then| {
         when.method(POST)
             .header("x-amz-target", "AmazonSQS.GetQueueAttributes");
-        then.status(500);
+        then.status(200).json_body_obj(&serde_json::json!({
+            "Attributes": {"VisibilityTimeout": "30", "DelaySeconds": "0",
+                "MaximumMessageSize": "262144", "MessageRetentionPeriod": "345600",
+                "ReceiveMessageWaitTimeSeconds": "0"}
+        }));
     });
-
     let provider = RemoteQueueProvider::new(settings(server.base_url()))
         .await
-        .expect("provider");
-    let resolved = provider
-        .get_queue_url_by_name("url-only")
-        .await
-        .expect("queue URL");
-
-    assert_eq!(resolved.as_deref(), Some(queue_url.as_str()));
-    assert_eq!(get_queue_url.calls(), 1);
-    assert_eq!(get_queue_attributes.calls(), 0);
-}
-
-#[tokio::test]
-async fn remote_queue_url_projection_removes_the_attribute_round_trip() {
-    let baseline_server = MockServer::start();
-    let baseline_queue_url = format!("{}/123456789012/baseline", baseline_server.base_url());
-    let baseline_get_queue_url = baseline_server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.GetQueueUrl");
-        then.status(200).json_body_obj(&serde_json::json!({
-            "QueueUrl": baseline_queue_url
-        }));
-    });
-    let baseline_get_queue_attributes = baseline_server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.GetQueueAttributes");
-        then.status(200).json_body_obj(&serde_json::json!({
-            "Attributes": {
-                "VisibilityTimeout": "30",
-                "DelaySeconds": "0",
-                "MaximumMessageSize": "262144",
-                "MessageRetentionPeriod": "345600",
-                "ReceiveMessageWaitTimeSeconds": "0"
-            }
-        }));
-    });
-    let baseline_provider = RemoteQueueProvider::new(settings(baseline_server.base_url()))
-        .await
-        .expect("baseline provider");
-    let baseline = baseline_provider
-        .get_queue_by_name("baseline")
-        .await
-        .expect("baseline queue lookup")
-        .expect("baseline queue");
-
-    let candidate_server = MockServer::start();
-    let candidate_queue_url = format!("{}/123456789012/candidate", candidate_server.base_url());
-    let candidate_get_queue_url = candidate_server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.GetQueueUrl");
-        then.status(200).json_body_obj(&serde_json::json!({
-            "QueueUrl": candidate_queue_url
-        }));
-    });
-    let candidate_get_queue_attributes = candidate_server.mock(|when, then| {
-        when.method(POST)
-            .header("x-amz-target", "AmazonSQS.GetQueueAttributes");
-        then.status(500);
-    });
-    let candidate_provider = RemoteQueueProvider::new(settings(candidate_server.base_url()))
-        .await
-        .expect("candidate provider");
-    let candidate = candidate_provider
-        .get_queue_url_by_name("candidate")
-        .await
-        .expect("candidate queue URL")
-        .expect("candidate URL");
-
-    assert_eq!(baseline.queue_url, baseline_queue_url);
-    assert_eq!(baseline_get_queue_url.calls(), 1);
-    assert_eq!(baseline_get_queue_attributes.calls(), 1);
-    assert_eq!(candidate, candidate_queue_url);
-    assert_eq!(candidate_get_queue_url.calls(), 1);
-    assert_eq!(candidate_get_queue_attributes.calls(), 0);
-}
-
-#[test]
-fn classify_queue_name_exists_as_resource_exists() {
-    let error = classify_remote_error(
-        400,
-        br#"{"__type":"AWS.SimpleQueueService.QueueNameExists","message":"exists"}"#,
+        .unwrap();
+    assert_eq!(
+        provider
+            .get_queue_url_by_name("jobs")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(url.as_str())
     );
-
-    assert!(matches!(error, QueueError::ResourceExists { .. }));
+    assert_eq!((lookup.calls(), attributes.calls()), (1, 0));
+    let queue = provider.get_queue_by_name("jobs").await.unwrap().unwrap();
+    assert_eq!(queue.queue_url, url);
+    assert_eq!(queue.attributes["VisibilityTimeout"], "30");
+    assert_eq!((lookup.calls(), attributes.calls()), (2, 1));
 }
 
 #[test]
@@ -440,25 +283,6 @@ fn classify_query_queue_does_not_exist_as_resource_not_found() {
     ));
 }
 
-#[test]
-fn queue_attribute_updates_only_returns_changed_keys() {
-    let updates = queue_attribute_updates(
-        &HashMap::from([
-            ("VisibilityTimeout".to_string(), "30".to_string()),
-            ("DelaySeconds".to_string(), "0".to_string()),
-        ]),
-        &HashMap::from([
-            ("VisibilityTimeout".to_string(), "45".to_string()),
-            ("DelaySeconds".to_string(), "0".to_string()),
-        ]),
-    );
-
-    assert_eq!(
-        updates,
-        HashMap::from([("VisibilityTimeout".to_string(), "45".to_string())])
-    );
-}
-
 #[tokio::test]
 async fn remote_send_message_clamps_expired_visibility_to_zero_delay() {
     let server = MockServer::start();
@@ -482,12 +306,10 @@ async fn remote_send_message_clamps_expired_visibility_to_zero_delay() {
         .expect("provider");
     let message_id = provider
         .send_message(QueueMessage {
-            receive_count: 0,
             message_id: MessageId::default(),
             queue_url,
             body: "body".to_string(),
             message_attributes: None,
-            receipt_handle: None,
             created_at: storage_types::TimestampMillis::now(),
             visibility_timestamp: Some(storage_types::TimestampMillis::now() - 1),
             ..Default::default()
@@ -507,10 +329,10 @@ async fn given_sqs_delivery_when_receiving_then_durable_attempt_and_original_age
     let server = MockServer::start();
     let receive = server.mock(|when, then| {
         when.method(POST).header("x-amz-target", "AmazonSQS.ReceiveMessage")
-            .json_body_includes(serde_json::json!({"MessageSystemAttributeNames": ["SentTimestamp", "ApproximateReceiveCount"], "MessageAttributeNames": ["All"]}).to_string());
+            .json_body_includes(serde_json::json!({"MessageSystemAttributeNames": ["All"], "MessageAttributeNames": ["All"]}).to_string());
         then.status(200).json_body_obj(&serde_json::json!({"Messages": [{
             "MessageId": "message", "ReceiptHandle": "receipt", "MD5OfBody": "digest", "Body": "work",
-            "Attributes": {"SentTimestamp": "1000", "ApproximateReceiveCount": "180"}
+            "Attributes": {"SentTimestamp": "1000", "ApproximateReceiveCount": "180", "DeadLetterQueueSourceArn": "arn:aws:sqs:eu-north-1:123456789012:source"}
         }]}));
     });
     let provider = RemoteQueueProvider::new(settings(server.base_url()))
@@ -526,13 +348,12 @@ async fn given_sqs_delivery_when_receiving_then_durable_attempt_and_original_age
     .await
     .unwrap()
     .messages;
+    let attributes = messages[0].attributes.as_ref().unwrap();
+    assert_eq!(attributes["ApproximateReceiveCount"], "180");
+    assert_eq!(attributes["SentTimestamp"], "1000");
     assert_eq!(
-        messages[0].attributes.as_ref().unwrap()["ApproximateReceiveCount"],
-        "180"
-    );
-    assert_eq!(
-        messages[0].attributes.as_ref().unwrap()["SentTimestamp"],
-        "1000"
+        attributes["DeadLetterQueueSourceArn"],
+        "arn:aws:sqs:eu-north-1:123456789012:source"
     );
     receive.assert_calls(1);
 }
@@ -578,12 +399,10 @@ async fn given_two_queue_urls_when_sending_a_batch_then_rejected_before_any_requ
         .await
         .expect("provider");
     let message = |url: &str| QueueMessage {
-        receive_count: 0,
         message_id: MessageId::default(),
         queue_url: url.into(),
         body: "body".to_string(),
         message_attributes: None,
-        receipt_handle: None,
         created_at: storage_types::TimestampMillis::now(),
         visibility_timestamp: None,
         ..Default::default()
@@ -631,4 +450,172 @@ async fn given_receive_when_remote_answers_then_reply_is_drained_without_wake_or
     assert!(received.next_due_in.is_none());
     assert!(received.moved_to.is_none());
     assert_eq!(receive.calls(), 1);
+}
+
+#[tokio::test]
+async fn given_successful_delete_when_body_is_empty_or_not_json_then_response_is_accepted() {
+    for body in ["", "not JSON"] {
+        let server = MockServer::start();
+        let queue_url = format!("{}/123456789012/delete", server.base_url());
+        let delete = server.mock(|when, then| {
+            when.method(POST)
+                .header("x-amz-target", "AmazonSQS.DeleteQueue")
+                .json_body_obj(&serde_json::json!({"QueueUrl": queue_url}));
+            then.status(200).body(body);
+        });
+        let provider = RemoteQueueProvider::new(settings(server.base_url()))
+            .await
+            .expect("provider");
+
+        provider
+            .delete_queue(&queue_url)
+            .await
+            .expect("delete succeeds");
+
+        assert_eq!(delete.calls(), 1);
+    }
+}
+
+fn sent_message(queue_url: &str) -> QueueMessage {
+    QueueMessage {
+        queue_url: queue_url.to_owned(),
+        body: "body".to_owned(),
+        created_at: storage_types::TimestampMillis::now(),
+        ..Default::default()
+    }
+}
+
+/// Specular MC-10: the server may have applied a write that it answers with a
+/// server error or with an answer that does not decode.
+#[tokio::test]
+async fn given_write_answer_that_proves_nothing_when_received_then_commit_is_unknown() {
+    for (status, body, is_unknown) in [
+        (500, r#"{"__type":"InternalError","message":"m"}"#, true),
+        (502, "<html>bad gateway</html>", true),
+        (200, r#"{"MessageId": "#, true),
+        (
+            503,
+            r#"{"__type":"ServiceUnavailable","message":"m"}"#,
+            false,
+        ),
+        (
+            400,
+            r#"{"__type":"InvalidParameterValue","message":"m"}"#,
+            false,
+        ),
+    ] {
+        let server = MockServer::start();
+        let queue_url = format!("{}/123456789012/unknown", server.base_url());
+        server.mock(|when, then| {
+            when.method(POST);
+            then.status(status).body(body);
+        });
+        let provider = RemoteQueueProvider::new(settings(server.base_url()))
+            .await
+            .expect("provider");
+        let error = provider
+            .send_message(sent_message(&queue_url))
+            .await
+            .expect_err("the send has no usable answer");
+        assert_eq!(
+            error.into_storage_error().is_commit_unknown(),
+            is_unknown,
+            "{status} {body}"
+        );
+        let read = provider
+            .get_queue_url_by_name("unknown")
+            .await
+            .expect_err("the lookup has no usable answer");
+        assert!(
+            !read.into_storage_error().is_commit_unknown(),
+            "a read changes nothing: {status} {body}"
+        );
+    }
+}
+
+/// Specular MC-10: a batch answer without every entry leaves the missing one
+/// unknown.
+#[tokio::test]
+async fn given_batch_answer_without_an_entry_when_received_then_commit_is_unknown() {
+    let server = MockServer::start();
+    let queue_url = format!("{}/123456789012/partial", server.base_url());
+    server.mock(|when, then| {
+        when.method(POST);
+        then.status(200)
+            .json_body_obj(&serde_json::json!({"Successful": [{"Id": "0"}], "Failed": []}));
+    });
+    let provider = RemoteQueueProvider::new(settings(server.base_url()))
+        .await
+        .expect("provider");
+    let error = provider
+        .delete_messages(
+            &queue_url,
+            vec![ReceiptHandle::from("a"), ReceiptHandle::from("b")],
+        )
+        .await
+        .expect_err("one entry has no result");
+    assert!(error.into_storage_error().is_commit_unknown());
+}
+
+/// Specular CR-D-32: a delay in whole seconds is rounded up, so the message is
+/// never visible before the requested time.
+#[tokio::test]
+async fn given_part_of_a_second_when_delay_is_sent_then_it_is_rounded_up() {
+    let server = MockServer::start();
+    let queue_url = format!("{}/123456789012/delay", server.base_url());
+    let send = server.mock(|when, then| {
+        when.method(POST)
+            .json_body_includes(r#"{"DelaySeconds": 10}"#);
+        then.status(200).json_body_obj(&serde_json::json!({
+            "MessageId": MessageId::default().to_string(),
+            "MD5OfMessageBody": "body"
+        }));
+    });
+    let provider = RemoteQueueProvider::new(settings(server.base_url()))
+        .await
+        .expect("provider");
+    let mut message = sent_message(&queue_url);
+    // Under 10 s remain when the request is built.
+    message.visibility_timestamp = Some(message.created_at + 10_000);
+    provider.send_message(message).await.expect("send");
+    assert_eq!(send.calls(), 1);
+}
+
+/// Specular CR-D-33: a checkpoint reaches the server, and its refusal reaches
+/// the caller.
+#[tokio::test]
+async fn given_checkpoint_when_updated_then_the_server_stores_or_refuses_it() {
+    let server = MockServer::start();
+    let queue_url = format!("{}/123456789012/checkpoint", server.base_url());
+    let update = |receipt: &str, status: u16, body: &'static str| {
+        let request = serde_json::json!({
+            "QueueUrl": queue_url,
+            "ReceiptHandle": receipt,
+            "CheckpointData": "half"
+        });
+        server.mock(move |when, then| {
+            when.method(POST)
+                .header("x-amz-target", "AmazonSQS.UpdateMessageSnapshot")
+                .json_body(request);
+            then.status(status).body(body);
+        })
+    };
+    let stored = update("good", 200, "");
+    let refused = update(
+        "bad",
+        400,
+        r#"{"__type":"ReceiptHandleIsInvalid","message":"m"}"#,
+    );
+    let provider = RemoteQueueProvider::new(settings(server.base_url()))
+        .await
+        .expect("provider");
+    provider
+        .update_message_snapshot_checkpoint(&queue_url, "good".into(), "half".to_owned())
+        .await
+        .expect("stored");
+    provider
+        .update_message_snapshot_checkpoint(&queue_url, "bad".into(), "half".to_owned())
+        .await
+        .expect_err("refused");
+    assert_eq!((stored.calls(), refused.calls()), (1, 1));
 }

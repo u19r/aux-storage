@@ -733,8 +733,33 @@ async fn given_warm_table_cache_when_pages_received_then_census_has_no_catalog_t
             // Read version, metadata version, progress, commit.
             assert_eq!((none.waves, none.keys), (4, 2), "{none}");
         }
-        // Today 7: the table statement is gone.
-        "postgres" => assert_eq!(write.waves, 6, "{write}"),
+        "postgres" => {
+            for counts in [&write, &none] {
+                assert!(!counts.touched_read.contains("cat"), "{counts}");
+            }
+            // The independent primary ordered entry adds one write wave to
+            // received pages; the cached table still avoids a catalog read.
+            assert_eq!(
+                (
+                    write.waves,
+                    write.statements,
+                    write.rows_read,
+                    write.rows_written
+                ),
+                (7, 12, 9, 4),
+                "{write}"
+            );
+            assert_eq!(
+                (
+                    none.waves,
+                    none.statements,
+                    none.rows_read,
+                    none.rows_written
+                ),
+                (4, 5, 3, 1),
+                "{none}"
+            );
+        }
         _ => {}
     }
     store.finish().await;

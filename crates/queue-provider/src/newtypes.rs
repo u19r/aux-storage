@@ -22,7 +22,7 @@ impl MessageId {
 
     #[must_use]
     pub fn random() -> Self {
-        Self::from_uuid(storage_types::ambient::uuid_now_v7())
+        Self::from_uuid(storage_types::ambient::uuid_v4())
     }
 
     #[must_use]
@@ -124,6 +124,8 @@ pub struct ReceiptHandle(pub String);
 pub(crate) enum DecodedReceipt {
     /// A handle this service minted: it names the queue it was issued for.
     Minted {
+        lease_id: Uuid,
+        message_id: MessageId,
         queue_id: crate::QueueId,
         queue_name: String,
     },
@@ -133,19 +135,47 @@ pub(crate) enum DecodedReceipt {
     NotBase64,
 }
 
-impl ReceiptHandle {
-    /// A handle for a lease: `<next-visible>:<entropy>:<queue id>:<queue name>`
-    /// where the scope is `<queue id>:<queue name>` of the issuing queue.
+const RECEIPT_HEADER: usize = 2 + 16 + MESSAGE_ID_LEN + 16;
+
+impl crate::QueueLease {
+    /// The message ID locates the row. Only a full match, including the
+    /// independent nonce, authorizes a change to the current lease.
     #[must_use]
-    pub fn new(timestamp: i64, message_id: Uuid, scope: &str) -> Self {
-        let key = format!("{timestamp:010}:{message_id}:{scope}");
-        ReceiptHandle(URL_SAFE.encode(key))
+    pub fn receipt(
+        self,
+        message_id: MessageId,
+        queue_id: crate::QueueId,
+        name: &str,
+    ) -> ReceiptHandle {
+        let bytes = [
+            &[b'Q', name.len() as u8][..],
+            queue_id.0.as_bytes(),
+            message_id.as_bytes(),
+            self.id.as_bytes(),
+            name.as_bytes(),
+        ]
+        .concat();
+        ReceiptHandle(URL_SAFE.encode(bytes))
+    }
+}
+
+impl ReceiptHandle {
+    pub(crate) fn decode_for(&self, queue_name: &str) -> DecodedReceipt {
+        // AWS accepts a complete handle followed by an extraneous suffix.
+        // The length byte distinguishes names sharing a prefix.
+        let length = (RECEIPT_HEADER + queue_name.len()).div_ceil(3) * 4;
+        if self.0.len() > length
+            && let Some(prefix) = self.0.get(..length)
+            && let decoded @ DecodedReceipt::Minted { .. } = Self::decode(prefix)
+        {
+            return decoded;
+        }
+        Self::decode(&self.0)
     }
 
-    pub(crate) fn decode(&self) -> DecodedReceipt {
+    pub(crate) fn decode(text: &str) -> DecodedReceipt {
         let unrecognised = || {
-            if self
-                .0
+            if text
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '='))
             {
@@ -154,28 +184,28 @@ impl ReceiptHandle {
                 DecodedReceipt::NotBase64
             }
         };
-        let Ok(bytes) = URL_SAFE.decode(&self.0) else {
+        let Ok(bytes) = URL_SAFE.decode(text) else {
             return unrecognised();
         };
-        let Ok(decoded) = std::str::from_utf8(&bytes) else {
+        let Some((header, name)) = bytes.split_at_checked(RECEIPT_HEADER) else {
             return unrecognised();
         };
-        let mut parts = decoded.splitn(4, ':');
-        let (Some(timestamp), Some(message_id), Some(queue_id), Some(queue_name)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let (Ok(queue_id), Ok(id), Ok(lease_id), Ok(name)) = (
+            header[2..18].try_into(),
+            header[18..34].try_into(),
+            header[34..].try_into(),
+            std::str::from_utf8(name),
+        ) else {
             return unrecognised();
         };
-        match (
-            timestamp.parse::<i64>(),
-            Uuid::parse_str(message_id),
-            crate::QueueId::parse(queue_id),
-        ) {
-            (Ok(_), Ok(_), Some(queue_id)) if !queue_name.is_empty() => DecodedReceipt::Minted {
-                queue_id,
-                queue_name: queue_name.to_owned(),
-            },
-            _ => unrecognised(),
+        if header[0] != b'Q' || usize::from(header[1]) != name.len() || name.is_empty() {
+            return unrecognised();
+        }
+        DecodedReceipt::Minted {
+            lease_id: Uuid::from_bytes(lease_id),
+            message_id: MessageId::from_bytes(id),
+            queue_id: crate::QueueId(Uuid::from_bytes(queue_id)),
+            queue_name: name.to_owned(),
         }
     }
 }

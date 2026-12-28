@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use syn::{Data, DeriveInput, Fields, LitInt};
+use syn::{Data, DeriveInput, Fields, LitInt, spanned::Spanned};
 
 use crate::wire_item_helpers::{
     parse_wire_item_field_attributes, parse_wire_item_struct_serde_rename_all,
@@ -48,6 +48,34 @@ pub(crate) fn parse_entity_indexers(
             attribute_name: attributes.wire_name,
             ordinal,
         });
+    }
+    for attribute in &input.attrs {
+        if !attribute.path().is_ident("single_table") {
+            continue;
+        }
+        attribute.parse_nested_meta(|meta| {
+            let key = if meta.path.is_ident("pk_indexer") {
+                Some("pk")
+            } else if meta.path.is_ident("sk_indexer") {
+                Some("sk")
+            } else {
+                None
+            };
+            if let Some(key) = key {
+                if indexers.iter().any(|entry| entry.attribute_name == key) {
+                    return Err(meta.error("key indexer is declared more than once"));
+                }
+                let value: LitInt = meta.value()?.parse()?;
+                indexers.push(EntityIndexerField {
+                    field: syn::Ident::new(key, meta.path.span()),
+                    attribute_name: key.to_owned(),
+                    ordinal: value.base10_parse::<u8>()?,
+                });
+            } else {
+                let _: syn::Expr = meta.value()?.parse()?;
+            }
+            Ok(())
+        })?;
     }
     validate_indexers(&mut indexers)?;
     Ok(indexers)

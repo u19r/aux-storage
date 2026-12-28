@@ -2,17 +2,18 @@ use std::{borrow::Cow, fmt};
 
 use serde::{
     Deserialize,
-    de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor},
+    de::{Error, IgnoredAny, MapAccess, Visitor},
 };
 
 use super::{
     WireItem,
+    projection::{ReadWireMap, json_error_position, parse_wire_map},
     text::{AttributeNames, BorrowedText},
 };
 use crate::{
     AttributeMap, AttributeValue, LogicalItemSize, StorageError, StorageResult,
     attribute_value::{ATTRIBUTE_VALUE_EMPTY_MESSAGE, ATTRIBUTE_VALUE_MULTIPLE_MESSAGE},
-    dynamodb_limits,
+    dynamodb_binary, dynamodb_limits,
 };
 
 impl WireItem {
@@ -98,58 +99,28 @@ pub(crate) fn inspect_write_attributes<const NORMALIZE: bool>(
     excluded_names: &[&str],
 ) -> Result<(u64, AttributeMap), String> {
     let mut error = None;
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let result = WriteVisitor::<NORMALIZE> {
-        field,
-        excluded_names,
-        error: &mut error,
-    }
-    .deserialize(&mut deserializer);
-    let result = result.map_err(|parse| {
-        error.unwrap_or_else(|| {
-            format!(
-                "{:?} at {}:{}",
-                parse.classify(),
-                parse.line(),
-                parse.column()
-            )
-        })
-    })?;
-    deserializer.end().map_err(|error| {
-        format!(
-            "{:?} at {}:{}",
-            error.classify(),
-            error.line(),
-            error.column()
-        )
-    })?;
-    Ok(result)
+    parse_wire_map::<true, _>(
+        bytes,
+        WriteAttributes::<NORMALIZE> {
+            field,
+            excluded_names,
+            error: &mut error,
+        },
+    )
+    .map_err(|parse| error.unwrap_or_else(|| json_error_position(&parse)))
 }
 
-struct WriteVisitor<'a, const NORMALIZE: bool> {
+struct WriteAttributes<'a, const NORMALIZE: bool> {
     field: &'a str,
     excluded_names: &'a [&'a str],
     error: &'a mut Option<String>,
 }
 
-impl<'de, const NORMALIZE: bool> DeserializeSeed<'de> for WriteVisitor<'_, NORMALIZE> {
-    type Value = (u64, AttributeMap);
+impl<'de, const NORMALIZE: bool> ReadWireMap<'de> for WriteAttributes<'_, NORMALIZE> {
+    const EXPECTED: &'static str = "a DynamoDB item";
+    type Output = (u64, AttributeMap);
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where D: serde::Deserializer<'de> {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de, const NORMALIZE: bool> Visitor<'de> for WriteVisitor<'_, NORMALIZE> {
-    type Value = (u64, AttributeMap);
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a DynamoDB item")
-    }
-
-    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-    where M: MapAccess<'de> {
+    fn read_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Output, M::Error> {
         let mut names = AttributeNames::default();
         let mut size = 0u64;
         let mut replacements = AttributeMap::new();
@@ -197,6 +168,7 @@ fn inspect_attribute<const NORMALIZE: bool>(
     match value {
         WriteAttribute::String(text) => Ok(((name.len() + text.len()) as u64, None)),
         WriteAttribute::Number(number) => inspect_number::<NORMALIZE>(&number, name),
+        WriteAttribute::Binary(text) => inspect_binary::<NORMALIZE>(text, name),
         WriteAttribute::Other(mut value) => {
             let size = LogicalItemSize::try_from_entries_with_field(
                 std::iter::once((name, &value)),
@@ -204,13 +176,12 @@ fn inspect_attribute<const NORMALIZE: bool>(
             )
             .map(u64::from)
             .map_err(|error| error.to_string())?;
-            let replacement = if NORMALIZE
-                && dynamodb_limits::normalize_attribute_value_numbers_for_write(&mut value)
-            {
-                Some(value)
-            } else {
-                None
-            };
+            let replacement =
+                if NORMALIZE && dynamodb_limits::normalize_attribute_value_for_write(&mut value) {
+                    Some(value)
+                } else {
+                    None
+                };
             Ok((size, replacement))
         }
     }
@@ -233,8 +204,24 @@ fn inspect_number<const NORMALIZE: bool>(
     Ok((size, replacement))
 }
 
+fn inspect_binary<const NORMALIZE: bool>(
+    text: Cow<'_, str>,
+    name: &str,
+) -> Result<(u64, Option<AttributeValue>), String> {
+    dynamodb_limits::validate_binary(&text)?;
+    let size = (name.len() + dynamodb_binary::decoded_binary_len(&text)) as u64;
+    // Validated text is a whole number of groups exactly when it is padded.
+    let replacement = (NORMALIZE && !text.len().is_multiple_of(4)).then(|| {
+        let mut text = text.into_owned();
+        dynamodb_binary::pad_binary_text(&mut text);
+        AttributeValue::B(text)
+    });
+    Ok((size, replacement))
+}
+
 enum WriteAttribute<'a> {
     String(Cow<'a, str>),
+    Binary(Cow<'a, str>),
     Number(Cow<'a, str>),
     Other(AttributeValue),
 }
@@ -264,6 +251,8 @@ impl<'de> Visitor<'de> for AttributeVisitor {
             WriteAttribute::String(map.next_value::<BorrowedText<'de>>()?.0)
         } else if tag.0 == "N" {
             WriteAttribute::Number(map.next_value::<BorrowedText<'de>>()?.0)
+        } else if tag.0 == "B" {
+            WriteAttribute::Binary(map.next_value::<BorrowedText<'de>>()?.0)
         } else {
             WriteAttribute::Other(crate::attribute_value::deserialize_tagged_attribute(
                 &tag.0, &mut map,

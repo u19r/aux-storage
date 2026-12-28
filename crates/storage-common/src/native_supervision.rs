@@ -2,7 +2,7 @@
 
 use std::{future::Future, sync::Arc};
 
-use futures::future::{Either, select};
+use futures::FutureExt as _;
 use storage_types::{AttemptPhase, DeadlineClass, StorageResult};
 #[cfg(feature = "fault-injection")]
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
@@ -74,11 +74,9 @@ where
     let attempt = attempt(Arc::clone(&lifecycle));
     // Counting inside the detached task keeps the count when the waiter is
     // dropped.
-    let attempt = metrics_facade::inherit_request_cost(async move {
-        let result = attempt.await;
-        record_attempt_deadline(label, &result);
-        result
-    });
+    let attempt = metrics_facade::inherit_request_cost(
+        attempt.inspect(move |result| record_attempt_deadline(label, result)),
+    );
     #[cfg(feature = "fault-injection")]
     let attempt = attempt
         .instrument(tracing::Span::current())
@@ -89,21 +87,5 @@ where
         // A stopped task: known until the commit was submitted, unknown after.
         // The lifecycle is abandoned first, so a worker cannot commit later.
         Err(_) => Err(lifecycle.stopped_error(stopped_message)),
-    }
-}
-
-/// Waits for `work` until `expired` completes. Past it, `work` runs on
-/// detached so that it keeps what it owns until it ends, and the caller gets
-/// `None`.
-pub async fn finish_or_detach<R: Send + 'static>(
-    expired: impl Future<Output = ()>,
-    work: impl Future<Output = R> + Send + 'static,
-) -> Option<R> {
-    match select(Box::pin(work), std::pin::pin!(expired)).await {
-        Either::Left((value, _)) => Some(value),
-        Either::Right(((), work)) => {
-            tokio::spawn(work);
-            None
-        }
     }
 }

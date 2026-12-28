@@ -122,3 +122,91 @@ pub fn record_provider_count(operation: &'static str, stage: &'static str, value
     )
     .increment(value as u64);
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionOperation {
+    Start,
+    Claim,
+    Flush,
+    Suspend,
+    End,
+    Notify,
+    TimerFire,
+    Absorb,
+    Control,
+    Register,
+    Lease,
+    LeaseRenew,
+    LeaseExpire,
+    Yield,
+}
+
+impl ExecutionOperation {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Claim => "claim",
+            Self::Flush => "flush",
+            Self::Suspend => "suspend",
+            Self::End => "end",
+            Self::Notify => "notify",
+            Self::TimerFire => "timer_fire",
+            Self::Absorb => "absorb",
+            Self::Control => "control",
+            Self::Register => "register",
+            Self::Lease => "lease",
+            Self::LeaseRenew => "lease_renew",
+            Self::LeaseExpire => "lease_expire",
+            Self::Yield => "yield",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionOutcome {
+    Ok,
+    ConflictRetry,
+    Fenced,
+    UnknownCommit,
+    EndpointError,
+    ProtocolError,
+    Backoff,
+    Paused,
+}
+
+impl ExecutionOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::ConflictRetry => "conflict_retry",
+            Self::Fenced => "fenced",
+            Self::UnknownCommit => "unknown_commit",
+            Self::EndpointError => "endpoint_error",
+            Self::ProtocolError => "protocol_error",
+            Self::Backoff => "backoff",
+            Self::Paused => "paused",
+        }
+    }
+}
+
+/// Only protocol-independent operation and outcome labels cross this boundary.
+pub fn record_execution_operation(
+    operation: ExecutionOperation,
+    outcome: ExecutionOutcome,
+    elapsed: Duration,
+) {
+    metrics::counter!(
+        "storage.execution.operation.total",
+        "operation" => operation.as_str(),
+        "outcome" => outcome.as_str(),
+    )
+    .increment(1);
+    metrics::histogram!(
+        "storage.execution.operation.latency.ms",
+        "operation" => operation.as_str(),
+        "outcome" => outcome.as_str(),
+    )
+    .record(elapsed.as_secs_f64() * 1000.0);
+}

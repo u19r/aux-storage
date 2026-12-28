@@ -10,10 +10,7 @@ impl<A: KvAttempt> TableHistoryIndexAttempt for KvCatalogAttempt<'_, A> {
         &mut self,
         reads: &[stream_provider::TableHistoryBoundaryRead],
     ) -> StorageResult<storage_types::Exact<Option<storage_types::SystemStreamPosition>>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let stamped = matches!(
                 catalog.attempt.backend_engine(),
                 storage_common::diagnostics::NativeEngine::FoundationDb
@@ -68,19 +65,14 @@ impl<A: KvAttempt> TableHistoryIndexAttempt for KvCatalogAttempt<'_, A> {
                 })
                 .collect::<StorageResult<Vec<_>>>()
                 .and_then(|positions| storage_types::Exact::try_new(reads.len(), positions))
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 
     async fn load_table_history_observations(
         &mut self,
         reads: &[TableHistoryIndexRead],
     ) -> StorageResult<storage_types::Exact<stream_provider::TableHistoryObservationPage>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let stamped = matches!(
                 catalog.attempt.backend_engine(),
                 storage_common::diagnostics::NativeEngine::FoundationDb
@@ -164,19 +156,14 @@ impl<A: KvAttempt> TableHistoryIndexAttempt for KvCatalogAttempt<'_, A> {
                 })
                 .collect::<StorageResult<Vec<_>>>()
                 .and_then(|pages| storage_types::Exact::try_new(reads.len(), pages))
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 
     async fn load_table_history_rows(
         &mut self,
         reads: &[TableHistoryIndexRead],
     ) -> StorageResult<storage_types::Exact<TableHistoryIndexPage>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let ranges = reads
                 .iter()
                 .map(|read| {
@@ -219,9 +206,7 @@ impl<A: KvAttempt> TableHistoryIndexAttempt for KvCatalogAttempt<'_, A> {
                 })
                 .collect::<StorageResult<Vec<_>>>()
                 .and_then(|pages| storage_types::Exact::try_new(reads.len(), pages))
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 }
 

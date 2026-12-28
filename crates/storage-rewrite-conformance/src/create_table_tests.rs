@@ -307,3 +307,143 @@ async fn given_native_create_with_invalid_index_schema_when_executed_then_catalo
     store.finish().await;
     result
 }
+
+#[tokio::test]
+async fn given_partial_statistics_walk_when_reopened_then_only_complete_estimates_are_published() {
+    use storage_provider::table_statistics::StatisticsCursor;
+
+    let store = TestStore::new_durable().await;
+    let table = unique_table_name();
+    let request = CreateTableRequest::try_from(json!({
+        "TableName":table.as_ref(),"BillingMode":"PAY_PER_REQUEST",
+        "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],
+        "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"gpk","AttributeType":"S"}],
+        "GlobalSecondaryIndexes":[{"IndexName":"ByGroup","KeySchema":[{"AttributeName":"gpk","KeyType":"HASH"}],"Projection":{"ProjectionType":"KEYS_ONLY"}}]
+    })).unwrap();
+    store.operations.create_table(request).await.unwrap();
+    let describe = || DescribeTableRequest {
+        table_name: table.clone(),
+    };
+    for n in 0..70 {
+        let mut item = json!({"pk":{"S":format!("{n:02}")},"data":{"S":"payload"}});
+        if n % 2 == 0 {
+            item["gpk"] = json!({"S":"k"});
+        }
+        store
+            .operations
+            .put_item(
+                PutItemRequest::try_from(json!({"TableName":table.as_ref(),"Item":item})).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut cursor = store
+        .maintenance
+        .advance_table_statistics(StatisticsCursor::NextTable(None))
+        .await
+        .unwrap()
+        .unwrap();
+    let before = store
+        .operations
+        .describe_table(describe())
+        .await
+        .unwrap()
+        .table;
+    assert_eq!(before.item_count, 0);
+    let persisted = serde_json::to_vec(&cursor).unwrap();
+    let store = store.reopen().await;
+    cursor = serde_json::from_slice(&persisted).unwrap();
+    for _ in 0..12 {
+        match store
+            .maintenance
+            .advance_table_statistics(cursor)
+            .await
+            .unwrap()
+        {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    let after = store
+        .operations
+        .describe_table(describe())
+        .await
+        .unwrap()
+        .table;
+    assert_eq!(after.item_count, 70);
+    // 100 bytes of index/storage overhead per entry, plus UTF-8 names and
+    // values.
+    assert_eq!(
+        after.table_size_bytes,
+        70 * (100 + 2 + 2 + 4 + 7) + 35 * (3 + 1)
+    );
+    let indexes = after.global_secondary_indexes.unwrap();
+    assert_eq!(indexes[0].item_count, Some(35));
+    assert_eq!(
+        indexes[0].index_size_bytes,
+        Some(35 * (100 + 2 + 2 + 3 + 1))
+    );
+    store.finish().await;
+}
+
+#[tokio::test]
+async fn given_table_recreated_during_statistics_refresh_when_old_cursor_resumes_then_only_replacement_is_counted()
+ {
+    use storage_provider::table_statistics::StatisticsCursor;
+    let store = TestStore::new().await;
+    let table = unique_table_name();
+    let create = || {
+        CreateTableRequest::try_from(json!({
+            "TableName":table.as_ref(), "BillingMode":"PAY_PER_REQUEST",
+            "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],
+            "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}]
+        }))
+        .unwrap()
+    };
+    let put = |key: &str| {
+        PutItemRequest::try_from(json!({"TableName":table.as_ref(),"Item":{"pk":{"S":key}}}))
+            .unwrap()
+    };
+    store.operations.create_table(create()).await.unwrap();
+    for n in 0..66 {
+        store
+            .operations
+            .put_item(put(&format!("old-{n}")))
+            .await
+            .unwrap();
+    }
+    let old_cursor = store
+        .maintenance
+        .advance_table_statistics(StatisticsCursor::NextTable(None))
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .operations
+        .delete_table(storage_types::DeleteTableRequest {
+            table_name: table.clone(),
+        })
+        .await
+        .unwrap();
+    store.operations.create_table(create()).await.unwrap();
+    store.operations.put_item(put("new")).await.unwrap();
+    let mut cursor = Some(old_cursor);
+    for _ in 0..6 {
+        let Some(previous) = cursor else { break };
+        cursor = store
+            .maintenance
+            .advance_table_statistics(previous)
+            .await
+            .unwrap();
+    }
+    assert!(cursor.is_none());
+    let replacement = store
+        .operations
+        .describe_table(DescribeTableRequest { table_name: table })
+        .await
+        .unwrap()
+        .table;
+    assert_eq!(replacement.item_count, 1);
+    assert_eq!(replacement.table_size_bytes, 105);
+    store.finish().await;
+}

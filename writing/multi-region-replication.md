@@ -1,97 +1,118 @@
-# Operating multi-region replication
+# Using a table in two regions
 
-Last updated: 2026-11-12
+You can pair a DynamoDB table with a copy in a second region. Once the pair is active,
+applications can read and write in either region. Each region saves a write and the change
+it needs to send together, then delivers that change in the background.
 
-Aux-storage pairs one DynamoDB-compatible table between exactly two regions. Both tables accept
-item writes and exchange them asynchronously. Conflicts converge to one whole-item winner. This
-resembles DynamoDB Global Tables with multi-Region eventual consistency (MREC). Aux-storage has no
-multi-Region strong consistency (MRSC) mode.
+**A successful write can take time to appear in the other region.** If a customer places an
+order in one region and immediately opens the confirmation page in the other, the order may
+be missing. For an immediate confirmation, read from the region that accepted the order.
 
-Replication is opt-in per table. Unpaired tables behave as before. SQS, SNS, queues, pubsub and
-unrelated streams remain regional.
+Pairing is optional for each table. Other tables, SQS queues and SNS topics stay regional.
 
-## What a successful write means
+## What can the application rely on?
 
-A successful item write means the originating region durably committed the item effects and the
-original replication event together. Delivery to the other region is asynchronous.
+| Question | What happens |
+| --- | --- |
+| Will a strongly consistent read show the latest change from either region? | It shows what has committed in the region you read. A change from the other region may still be on its way. |
+| Can the same conditional update succeed twice? | Yes. Each region checks its own copy. |
+| Will all the items in a transaction appear together? | They commit together in the region that accepts the transaction. The other region can see the items separately. |
+| What if a change arrives twice? | The receiving region recognises a repeat and avoids applying the same change twice. |
+| What if the client times out? | The write may have committed. Check the outcome in the original region. Transaction tokens only protect retries in that region. |
 
-| Question                                                         | Operational answer                                                                         |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| Does a successful write mean the other region already has it?    | No. Delivery is asynchronous.                                                              |
-| Does a strongly consistent read include the peer's latest write? | No. It observes the local committed state; an undelivered remote write can be missing.     |
-| Can two regions both pass the same condition?                    | Yes. Each condition checks its regional state.                                             |
-| Is a transaction atomic?                                         | Within its originating native database. The peer can observe its items separately.         |
-| Is delivery exactly once?                                        | No. Delivery can repeat; durable cursors and markers make repeated application idempotent. |
-| Does a timeout prove the write failed?                           | No. A lost response can leave a committed operation whose outcome must be reconciled.      |
+## When both regions change the same order
 
-There is no fixed convergence deadline. Network delay, native contention, background work, the
-bootstrap scan and outage backlog all affect visibility. An application that writes in one region
-and immediately reads in the other must tolerate an older result.
+Suppose two warehouses see order 1001 as open. One marks it as packed while the other
+cancels it. Both updates can pass a condition that checks for an open order.
 
-Client transaction-token idempotency is regional. Moving an uncertain request to the other region
-does not transfer its original response or deduplication scope.
+The regions eventually agree on **one complete version** of the order. They keep the
+version with the later timestamp, using the higher configured region rank to break a tie.
+Even if the warehouses changed different fields, the winning version replaces the whole
+item. Two independent increments of a counter from 4 to 5 can therefore leave you with 5.
 
-## Pairing
+If packing and cancellation must be mutually exclusive, send both decisions for a given
+order to the same region and make them conditional on the order still being open.
 
-- Configure each region with a regional file (see [Multi-region replication](../CONFIGURATION.md#multi-region-replication)
-  in CONFIGURATION.md): its own name, the two regions with ranks and addresses, and the listen address.
-- `UpdateTable` with `ReplicaUpdates [{Create: {RegionName: <peer>}}]` at the source region starts the
-  pair. The table needs an enabled stream.
-- The peer creates the table with the same schema. It is `CREATING` until the source has scanned its
-  existing items into it; reads of the new table are not found until the pair is active. Items written
-  during the scan are replicated through the table history.
-- `DescribeTable` of a paired table shows `Replicas` with the peer's region name and its status
-  (`CREATING`, `ACTIVE`, `DELETING`) and `MultiRegionConsistency: EVENTUAL`.
-- Pairing fails with a validation error when the table already has a replica or the peer already
-  has a table of that name.
+### Why clocks matter
 
-## Conflicts
+Say the clock in region A is 100 milliseconds ahead of region B and delivery takes
+30 milliseconds. Region A updates an order. Ten milliseconds later, before that change
+arrives, region B updates the same order. A's timestamp is still 90 milliseconds ahead,
+so A's version wins even though B wrote later in real time.
 
-The whole item is last-writer-wins. Each accepted write carries an order of (time, region rank).
-The higher order wins the complete item, including deletion. The result is one of the two images,
-never a merge of attributes, and concurrent increments do not add. A delete wins against an older
-write and loses against a newer one. A removal marker is kept until the peer echoes it, so a late
-older write cannot resurrect a deleted item.
+Once B has received A's version, a new update in B to that version gets a later timestamp
+even if B's clock is still behind. Keeping the clocks close reduces the risk of surprising
+outcomes when the regions write independently.
 
-Conditions and update expressions run at the originating region; replication carries the resulting
-item.
+A delete also competes with writes. An older change arriving late cannot bring a deleted
+item back. A newer write can recreate it. When an item expires, the deletion applies to
+the expired version and leaves a newer version intact.
 
-## Table changes are regional
+## Pair a table
 
-Global secondary indexes, TTL settings and stream view type are per region and are not replicated.
-A change in one region does not change the other. TTL deletes replicate like other deletes.
+1. Configure both regions with the same two region names, addresses and distinct positive
+   ranks. In each region, select its own name and listening address. Restrict access to the
+   replication connection to the trusted peer.
+2. Enable a stream on the source table and wait for it to become active. The table must
+   have no existing replica, and the destination must have no table with the same name.
+3. Send `UpdateTable` to the source region. In this example the destination is named `west`.
 
-## Removal
+```json
+{
+  "TableName": "Orders",
+  "ReplicaUpdates": [
+    { "Create": { "RegionName": "west" } }
+  ]
+}
+```
 
-- `ReplicaUpdates [{Delete: {RegionName: <peer>}}]` removes the peer gracefully. The peer stops
-  accepting customer writes ("Table replica is being removed"), sends everything it accepted, and
-  both sides then end the pair. Writes of this region that the peer had not yet received are not
-  applied there. The peer must be reachable.
-- `ReplicaUpdates [{Delete: {RegionName: <local region>}}]` forces the end: this region unpairs at
-  once, in any state, and tells the peer on a best-effort basis. Undelivered changes in either
-  direction are dropped. Use it when the peer is unreachable.
-- After either, both tables are independent and keep their items. Pair-end cleanup removes all
-  markers and progress of the pair in the same commit that unbinds it, so the table can be
-  deleted afterwards without leftovers.
-- A region whose peer was forced while it was unreachable stays paired and keeps holding history
-  (the peer answers every page as an unknown pair). No automatic detach exists; force the end in
-  this region too.
+Use `DescribeTable` to check the destination under `Replicas`. During `CREATING`, the source
+copies existing orders and records changes made while the copy runs. Reads in the
+destination can report that the table does not exist until the replica is `ACTIVE`.
+The table reports `EVENTUAL` for `MultiRegionConsistency`.
 
-## Outage and lag
+Later changes to global secondary indexes, time to live (TTL) settings and stream views
+apply only in the region where you make them. Configure each region separately. A TTL
+deletion travels to the other region like any other deletion.
 
-When the peer is unreachable the pair stays attached and each region keeps retrying. History
-needed by the peer is held and is not trimmed until it is delivered, so stream storage grows
-during a long outage. No age limit detaches the peer.
+## If replication falls behind
 
-Each send turn records the age of the oldest unsent history entry (0 when idle) in
-`storage.regional.lag_ms{connection}`, the largest over the connection's pairs that this process ran recently;
-the alert log line names the table. The log event `regional.lag.alert` (warn) is written once when the lag
-crosses the configured `lag_alert_ms`, and `regional.lag.recovered` (info) once when it falls
-back. See [OBSERVABILITY.md](../OBSERVABILITY.md).
+There is no fixed delivery deadline. During an outage each region keeps retrying and holds
+the history its peer still needs. Watch available storage as the backlog grows. A long
+outage does not automatically separate the tables.
 
-## Restore
+The `storage.regional.lag_ms` metric shows the age in milliseconds of the oldest unsent
+change across the pairs recently handled on that connection. The `regional.lag.alert`
+message names the table when the delay exceeds `lag_alert_ms`. Look for
+`regional.lag.recovered` when the delay falls back below the threshold.
 
-A table restored from a backup must end any imported pair before it serves traffic:
-call `force_unpair(table, None)`. This is the last step of the
-[single-table restore runbook](../docs/runbooks/single-table-restore.md). Then pair again with
-`ReplicaUpdates Create`.
+## Separate the tables
+
+Both tables keep their data and become independent. The region you name in the
+`Delete` request determines which changes can still arrive.
+
+**For a planned separation**, send `UpdateTable` with the other region's name.
+For example, send this request from `east` to remove `west`.
+
+```json
+{
+  "TableName": "Orders",
+  "ReplicaUpdates": [
+    { "Delete": { "RegionName": "west" } }
+  ]
+}
+```
+
+The other region must be reachable. It stops accepting writes and finishes sending its
+changes to the requesting region. Changes still waiting to travel in the opposite
+direction can be lost from the other copy. If you need matching copies, pause writes and
+check both tables before separating them. `DescribeTable` shows `DELETING` during removal.
+
+**To force separation**, name the region receiving your request. For example, send the
+request to `east` with `RegionName` set to `east`. This immediately ends replication there.
+**Pending changes in either direction can be lost.** If the other region was unreachable,
+it stays paired and keeps retaining history. Force separation there too when it returns.
+
+After restoring a paired table from a backup, end the restored pairing before reopening
+traffic. To start a new pair, choose which copy to keep as the source and make sure the
+destination name is available.

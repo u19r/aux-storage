@@ -1,11 +1,12 @@
 //! GSI build records, binding readiness, and the TTL index build. User GSIs
-//! are key columns and partial indexes on the item relation (W6F N3).
+//! use ordered projected rows; TTL retains its native metadata index.
 
 mod catalog;
 mod discovery;
-mod fill;
 mod read;
 mod scan;
+#[cfg(test)]
+mod scan_tests;
 mod sql_statements;
 mod transaction;
 mod transition;

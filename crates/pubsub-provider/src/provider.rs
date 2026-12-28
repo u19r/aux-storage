@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use storage_types::TimestampMillis;
@@ -8,34 +8,42 @@ use crate::{
     GetSubscriptionAttributesRequest, GetSubscriptionAttributesResponse, GetTopicAttributesRequest,
     GetTopicAttributesResponse, ListSubscriptionsRequest, ListSubscriptionsResponse,
     ListTopicsRequest, ListTopicsResponse, PublishChunkClaimLimit, PublishChunkClaimRequest,
-    PublishChunkCommit, PublishRequest, PubsubMessageId, PubsubPort, PubsubResult,
-    SetTopicAttributesRequest, SettleReport, Subscription, SubscriptionAcceptanceInput,
-    SubscriptionArn, SubscriptionAttributes, Topic, TopicArn, attribute_operations,
-    publication_operations, subscription_operations, topic_operations,
+    PublishRequest, PubsubMessageId, PubsubPort, PubsubResult, SetTopicAttributesRequest,
+    SettleReport, Subscription, SubscriptionAcceptanceInput, SubscriptionArn,
+    SubscriptionAttributes, Topic, TopicArn, attribute_operations, publication_operations,
+    subscription_operations, topic_operations,
 };
 
-/// The object-safe facade of the pubsub domain over one store. Requests are
-/// validated by the caller (`Topic::try_new`, `Subscription::try_new`,
-/// `SubscriptionAttributes::parse`), which owns the messaging identity.
-/// What one materialization pass committed. The runner continues while
-/// chunks commit, also when a chunk wrote no record (review D3).
+/// Render an unsigned local SQS notification using only the accepted data.
+/// Never call a signer or contact a destination inside a storage attempt.
+pub trait LocalQueueRenderer: Send + Sync {
+    fn render(
+        &self,
+        payload: &crate::DeliveryPayload,
+    ) -> Option<(queue_provider::QueueArn, crate::RenderedQueueMessage)>;
+}
+
+/// Delivery records committed with the corresponding publication progress.
 #[derive(Debug, Default)]
 pub struct MaterializeReport {
     pub chunks: usize,
     pub records: usize,
+    /// Another due chunk or an unprocessed part of this page remains.
+    pub more: bool,
+    /// URL of the queue written directly in the publication attempt.
+    pub sent_to_queue: Option<String>,
     /// The destination and due time of each delivery written: the runner
     /// adds them to its candidate set (W3S plan 5.7).
     pub written: Vec<(crate::DestinationKey, TimestampMillis)>,
-    pub failed_chunks: usize,
-    pub first_error: Option<crate::PubsubError>,
 }
 
+/// The object-safe facade of the pubsub domain over one store. Requests are
+/// validated by the caller (`Topic::try_new`, `Subscription::try_new`,
+/// `SubscriptionAttributes::parse`), which owns the messaging identity.
 #[async_trait]
 pub trait PubsubProvider: Send + Sync {
     /// The store clock; delivery times use it, so tests can move it.
     fn now(&self) -> TimestampMillis;
-
-    async fn initialize(&self) -> PubsubResult<()>;
 
     async fn create_topic(&self, topic: Topic) -> PubsubResult<Topic>;
 
@@ -61,7 +69,10 @@ pub trait PubsubProvider: Send + Sync {
         removed: Vec<String>,
     ) -> PubsubResult<Topic>;
 
-    async fn create_subscription(&self, subscription: Subscription) -> PubsubResult<Subscription>;
+    async fn create_subscription(
+        &self,
+        input: SubscriptionAcceptanceInput,
+    ) -> PubsubResult<Subscription>;
 
     async fn confirm_subscription(
         &self,
@@ -102,6 +113,15 @@ pub trait PubsubProvider: Send + Sync {
         custom_sender_enabled: bool,
     ) -> PubsubResult<()>;
 
+    /// True when the commit wrote an intent for the delivery worker.
+    async fn accept_publish_with_structure(
+        &self,
+        request: PublishRequest,
+        message_id: PubsubMessageId,
+        custom_sender_enabled: bool,
+        structure: crate::MessageStructure,
+    ) -> PubsubResult<bool>;
+
     /// One Durable attempt for every valid entry (W3 design 8).
     async fn accept_publish_batch(
         &self,
@@ -110,11 +130,19 @@ pub trait PubsubProvider: Send + Sync {
         custom_sender_enabled: bool,
     ) -> PubsubResult<Vec<crate::PublishBatchResult>>;
 
+    async fn accept_publish_batch_with_outcome(
+        &self,
+        topic_arn: TopicArn,
+        entries: Vec<crate::PublishBatchEntry>,
+        custom_sender_enabled: bool,
+    ) -> PubsubResult<crate::PublishBatchAcceptance>;
+
     async fn materialize_publish_intents(&self, limit: usize) -> PubsubResult<MaterializeReport>;
 
     async fn materialize_publish_chunks(
         &self,
         request: PublishChunkClaimRequest,
+        local: Option<Arc<dyn LocalQueueRenderer>>,
     ) -> PubsubResult<MaterializeReport>;
 
     /// The read-only probe of the publish-intent due index (design 4.2).
@@ -142,6 +170,20 @@ pub trait PubsubProvider: Send + Sync {
         limit: std::num::NonZeroU32,
     ) -> PubsubResult<crate::StaleSubscriptionSweep>;
 
+    /// Remove expired HTTP rate windows in one bounded maintenance page.
+    async fn sweep_http_delivery_windows(
+        &self,
+        cursor: Option<crate::SubscriptionArn>,
+        limit: std::num::NonZeroU32,
+    ) -> PubsubResult<crate::HttpDeliveryWindowSweep>;
+
+    /// Remove settings no pending publication can still reference.
+    async fn sweep_retired_audiences(
+        &self,
+        cursor: Option<crate::Audience>,
+        limit: std::num::NonZeroU32,
+    ) -> PubsubResult<Option<crate::Audience>>;
+
     /// The state and payload of one delivery (audit reads only).
     async fn get_delivery(
         &self,
@@ -163,12 +205,6 @@ pub trait PubsubProvider: Send + Sync {
 impl<T: PubsubPort> PubsubProvider for T {
     fn now(&self) -> TimestampMillis {
         storage_types::Clock::now(self)
-    }
-
-    async fn initialize(&self) -> PubsubResult<()> {
-        // Initialized family stores already hold the pubsub schema or key
-        // format.
-        Ok(())
     }
 
     async fn create_topic(&self, topic: Topic) -> PubsubResult<Topic> {
@@ -214,10 +250,9 @@ impl<T: PubsubPort> PubsubProvider for T {
     /// of the confirmation delivery.
     async fn create_subscription(
         &self,
-        mut subscription: Subscription,
+        mut input: SubscriptionAcceptanceInput,
     ) -> PubsubResult<Subscription> {
-        subscription.created_at = storage_types::Clock::now(self);
-        let input = SubscriptionAcceptanceInput::capture(subscription)?;
+        input.set_accepted_at(storage_types::Clock::now(self));
         subscription_operations::create_subscription(self, input).await
     }
 
@@ -269,12 +304,37 @@ impl<T: PubsubPort> PubsubProvider for T {
     /// The request is canonicalized and checked before the attempt.
     async fn accept_publish(
         &self,
-        mut request: PublishRequest,
+        request: PublishRequest,
         message_id: PubsubMessageId,
         custom_sender_enabled: bool,
     ) -> PubsubResult<()> {
-        request.validate()?;
-        crate::accept_publish_on_port(self, request, message_id, custom_sender_enabled).await
+        self.accept_publish_with_structure(
+            request,
+            message_id,
+            custom_sender_enabled,
+            crate::MessageStructure::String,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn accept_publish_with_structure(
+        &self,
+        mut request: PublishRequest,
+        message_id: PubsubMessageId,
+        custom_sender_enabled: bool,
+        structure: crate::MessageStructure,
+    ) -> PubsubResult<bool> {
+        request.validate_message()?;
+        request.validate_message_attributes()?;
+        crate::publication_acceptance::accept_with_structure(
+            self,
+            request,
+            message_id,
+            custom_sender_enabled,
+            structure,
+        )
+        .await
     }
 
     async fn accept_publish_batch(
@@ -283,6 +343,17 @@ impl<T: PubsubPort> PubsubProvider for T {
         entries: Vec<crate::PublishBatchEntry>,
         custom_sender_enabled: bool,
     ) -> PubsubResult<Vec<crate::PublishBatchResult>> {
+        crate::accept_publish_batch_on_port(self, topic_arn, entries, custom_sender_enabled)
+            .await
+            .map(|accepted| accepted.results)
+    }
+
+    async fn accept_publish_batch_with_outcome(
+        &self,
+        topic_arn: TopicArn,
+        entries: Vec<crate::PublishBatchEntry>,
+        custom_sender_enabled: bool,
+    ) -> PubsubResult<crate::PublishBatchAcceptance> {
         crate::accept_publish_batch_on_port(self, topic_arn, entries, custom_sender_enabled).await
     }
 
@@ -293,6 +364,7 @@ impl<T: PubsubPort> PubsubProvider for T {
                 limit: PublishChunkClaimLimit::try_from(limit)?,
                 now: storage_types::Clock::now(self),
             },
+            None,
         )
         .await
     }
@@ -300,37 +372,9 @@ impl<T: PubsubPort> PubsubProvider for T {
     async fn materialize_publish_chunks(
         &self,
         request: PublishChunkClaimRequest,
+        local: Option<Arc<dyn LocalQueueRenderer>>,
     ) -> PubsubResult<MaterializeReport> {
-        let mut report = MaterializeReport::default();
-        for chunk in publication_operations::claim_publish_chunks(self, request).await? {
-            let commit = PublishChunkCommit::try_from(chunk)?;
-            let records = commit.records.len();
-            let written: Vec<_> = commit
-                .records
-                .iter()
-                .map(|(_, state)| (state.destination.clone(), state.due_at))
-                .collect();
-            let filtered_out = commit.filtered_out as usize;
-            // One failed chunk does not keep the others leased (review D8):
-            // its lease returns it; the rest are committed.
-            match publication_operations::commit_publish_chunk(self, commit).await {
-                Ok(()) => {
-                    report.chunks += 1;
-                    report.records += records;
-                    report.written.extend(written);
-                    storage_common::telemetry::record_provider_count(
-                        "pubsub",
-                        "delivery_filtered_out",
-                        filtered_out,
-                    );
-                }
-                Err(error) => {
-                    report.failed_chunks += 1;
-                    report.first_error.get_or_insert(error);
-                }
-            }
-        }
-        Ok(report)
+        publication_operations::materialize(self, request, local).await
     }
 
     async fn next_publish_due(&self) -> PubsubResult<Option<TimestampMillis>> {
@@ -358,6 +402,26 @@ impl<T: PubsubPort> PubsubProvider for T {
         limit: std::num::NonZeroU32,
     ) -> PubsubResult<crate::StaleSubscriptionSweep> {
         crate::stale_subscription_sweep::sweep_stale_subscriptions(self, cursor, limit)
+            .await
+            .map_err(crate::PubsubError::from)
+    }
+
+    async fn sweep_http_delivery_windows(
+        &self,
+        cursor: Option<crate::SubscriptionArn>,
+        limit: std::num::NonZeroU32,
+    ) -> PubsubResult<crate::HttpDeliveryWindowSweep> {
+        crate::stale_subscription_sweep::sweep_http_delivery_windows(self, cursor, limit)
+            .await
+            .map_err(crate::PubsubError::from)
+    }
+
+    async fn sweep_retired_audiences(
+        &self,
+        cursor: Option<crate::Audience>,
+        limit: std::num::NonZeroU32,
+    ) -> PubsubResult<Option<crate::Audience>> {
+        crate::stale_subscription_sweep::sweep_retired_audiences(self, cursor, limit)
             .await
             .map_err(crate::PubsubError::from)
     }

@@ -20,7 +20,8 @@ use crate::{
 
 impl DatabaseManager {
     pub async fn create_table(&self, request: &CreateTableRequest) -> StorageResult<()> {
-        self.create_table_request(request.clone()).await.map(|_| ())
+        self.create_table_on_connection(ROUTED_DEFAULT_CONNECTION_ID, request)
+            .await
     }
 
     pub async fn create_table_on_connection(
@@ -252,9 +253,18 @@ impl DatabaseManager {
     }
 
     pub async fn delete_table(&self, table_name: &TableName) -> StorageResult<()> {
-        self.delete_table_request(DeleteTableRequest {
+        let request = DeleteTableRequest {
             table_name: table_name.clone(),
-        })
+        };
+        self.run_dynamo_admitted(
+            ROUTED_DEFAULT_CONNECTION_ID,
+            AdmissionClass::Write,
+            |dynamo| {
+                record_storage_operation("delete_table", async move {
+                    dynamo.delete_table(request).await
+                })
+            },
+        )
         .await
         .map(|_| ())
     }

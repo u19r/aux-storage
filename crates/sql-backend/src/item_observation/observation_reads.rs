@@ -16,18 +16,12 @@ pub(crate) fn prepare_observation_reads(
 ) -> StorageResult<WriteObservationReads> {
     let tables = group_observation_tables(reads)?;
     let count = tables.len();
-    let mut statements = Vec::new();
-    statements
-        .try_reserve_exact(count)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-    let paired = tables.iter().any(|table| table.binding.regional.is_some());
-    let live_groups = prepare_live_observations(engine, reads, tables, &mut statements)?;
+    let mut statements = storage_types::try_vec_with_capacity(count)?;
+    let live_groups = prepare_live_observations(engine, reads, &tables, &mut statements)?;
     let mut marker_groups = Vec::new();
-    for table in if paired {
-        group_observation_tables(reads)?
-    } else {
-        Vec::new()
-    } {
+    let paired = tables.iter().any(|table| table.binding.regional.is_some());
+    let marker_tables = if paired { tables.as_slice() } else { &[] };
+    for &table in marker_tables {
         let indices = reads
             .iter()
             .enumerate()
@@ -78,14 +72,11 @@ fn group_observation_tables<'a>(
 fn prepare_live_observations(
     engine: impl SqlLayout,
     reads: &[ItemWriteObservationRead<'_>],
-    tables: Vec<&BoundTableInfo>,
+    tables: &[&BoundTableInfo],
     statements: &mut Vec<(SqlStatement, ReadProtection)>,
 ) -> StorageResult<Vec<Vec<usize>>> {
-    let mut groups = Vec::new();
-    groups
-        .try_reserve_exact(tables.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-    for table in tables {
+    let mut groups = storage_types::try_vec_with_capacity(tables.len())?;
+    for &table in tables {
         let indices = reads
             .iter()
             .enumerate()

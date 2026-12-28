@@ -6,19 +6,48 @@ use crate::{KvRange, constants::KV_VERSIONSTAMP_PLACEHOLDER};
 
 pub(super) struct PreparedRange(pub(super) KvRange);
 
+/// Each address in the batch is the common namespace followed by one
+/// logical key. Their lengths already delimit the packed native addresses.
+pub(super) struct PreparedPoints<'a> {
+    keys: &'a [Vec<u8>],
+    prefix_bytes: usize,
+    bytes: Vec<u8>,
+}
+
+impl PreparedPoints<'_> {
+    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        let mut remaining = self.bytes.as_slice();
+        self.keys.iter().map(move |key| {
+            let (address, rest) = remaining.split_at(self.prefix_bytes + key.len());
+            remaining = rest;
+            address
+        })
+    }
+}
+
 impl NativeInputLimits {
-    pub(super) fn prepare_points(&self, keys: &[Vec<u8>]) -> StorageResult<Vec<Vec<u8>>> {
+    pub(super) fn prepare_points<'a>(
+        &self,
+        keys: &'a [Vec<u8>],
+    ) -> StorageResult<PreparedPoints<'a>> {
+        let prefix_bytes = self.prefix.len();
+        let mut total = 0usize;
         for key in keys {
             self.point(key)?;
+            total = total
+                .checked_add(prefix_bytes + key.len())
+                .ok_or(storage_types::AttemptFailure::CAPACITY)?;
         }
-        let mut physical = Vec::new();
-        physical
-            .try_reserve_exact(keys.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let mut bytes = storage_types::try_vec_with_capacity(total)?;
         for key in keys {
-            physical.push(self.copy_key(key)?);
+            bytes.extend_from_slice(&self.prefix);
+            bytes.extend_from_slice(key);
         }
-        Ok(physical)
+        Ok(PreparedPoints {
+            keys,
+            prefix_bytes,
+            bytes,
+        })
     }
 
     pub(super) fn prepare_bounds(
@@ -38,17 +67,10 @@ impl NativeInputLimits {
     }
 
     pub(super) fn prepare_ranges(&self, ranges: Vec<KvRange>) -> StorageResult<Vec<PreparedRange>> {
-        for range in &ranges {
-            self.range(&range.begin, &range.end)?;
-        }
-        let mut physical = Vec::new();
-        physical
-            .try_reserve_exact(ranges.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        for range in ranges {
-            physical.push(self.prepare_range(range)?);
-        }
-        Ok(physical)
+        ranges
+            .into_iter()
+            .map(|range| self.prepare_range(range))
+            .collect()
     }
 
     pub(super) fn prefix_key(&self, mut key: Vec<u8>) -> StorageResult<Vec<u8>> {
@@ -78,10 +100,7 @@ impl NativeInputLimits {
             .len()
             .checked_add(key.len())
             .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-        let mut physical = Vec::new();
-        physical
-            .try_reserve_exact(bytes)
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let mut physical = storage_types::try_vec_with_capacity(bytes)?;
         physical.extend_from_slice(&self.prefix);
         physical.extend_from_slice(key);
         Ok(physical)

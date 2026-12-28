@@ -74,3 +74,64 @@ fn given_reversed_schema_when_ordered_then_hash_precedes_range_without_mutation(
     assert_eq!(schema[0].attribute_name, "sk");
     assert_eq!(KeySchemaElement::ordered(&[]).count(), 0);
 }
+
+#[test]
+fn given_multi_attribute_index_when_schema_is_resolved_then_component_order_and_types_are_retained()
+{
+    let schema = vec![
+        key("tenant", KeyType::Hash),
+        key("account", KeyType::Hash),
+        key("sort_number", KeyType::Range),
+        key("sort_binary", KeyType::Range),
+    ];
+    let definitions = vec![
+        definition("tenant", KeyAttributeType::S),
+        definition("account", KeyAttributeType::N),
+        definition("sort_number", KeyAttributeType::N),
+        definition("sort_binary", KeyAttributeType::B),
+    ];
+    let resolved = crate::GsiKeySchema::try_new(&schema, &definitions).expect("valid schema");
+    assert_eq!(
+        resolved.partition(),
+        &[definitions[0].clone(), definitions[1].clone()]
+    );
+    assert_eq!(
+        resolved.sort(),
+        &[definitions[2].clone(), definitions[3].clone()]
+    );
+}
+
+#[test]
+fn given_invalid_index_shapes_when_schema_is_resolved_then_each_is_rejected() {
+    let definitions = (0..9)
+        .map(|n| definition(&format!("key{n}"), KeyAttributeType::S))
+        .collect::<Vec<_>>();
+    let fields = |partition: usize, sort: usize| {
+        (0..partition + sort)
+            .map(|n| {
+                key(
+                    &format!("key{n}"),
+                    if n < partition {
+                        KeyType::Hash
+                    } else {
+                        KeyType::Range
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for (partition, sort) in [(0, 0), (0, 1), (5, 0), (1, 5), (5, 4)] {
+        assert!(crate::GsiKeySchema::try_new(&fields(partition, sort), &definitions).is_err());
+    }
+    for (partition, sort) in [(1, 0), (4, 0), (1, 4), (4, 4)] {
+        assert!(crate::GsiKeySchema::try_new(&fields(partition, sort), &definitions).is_ok());
+    }
+    assert!(
+        crate::GsiKeySchema::try_new(
+            &[key("key0", KeyType::Hash), key("key0", KeyType::Range)],
+            &definitions
+        )
+        .is_err()
+    );
+    assert!(crate::GsiKeySchema::try_new(&[key("missing", KeyType::Hash)], &definitions).is_err());
+}

@@ -339,26 +339,13 @@ async fn given_pending_message_with_checkpoint_when_published_again_then_native_
     let before = read_publication_record(&store, queue_url.clone(), id).await;
     manager.publish_message(request()).await.unwrap();
     let after = read_publication_record(&store, queue_url, id).await;
+    let (before, after) = (before.state.delivery, after.state.delivery);
     assert_eq!(before.checkpoint_data.as_deref(), Some("durable progress"));
     assert_eq!(after.checkpoint_data, before.checkpoint_data);
-    assert_eq!(after.expires_at, before.expires_at);
-    assert_eq!(
-        after
-            .message
-            .receipt_handle
-            .as_ref()
-            .map(|handle| &handle.0),
-        before
-            .message
-            .receipt_handle
-            .as_ref()
-            .map(|handle| &handle.0)
-    );
-    assert_eq!(
-        after.message.visibility_timestamp,
-        before.message.visibility_timestamp
-    );
-    assert_eq!(after.message.created_at, before.message.created_at);
+    assert_eq!(after.retention_version, before.retention_version);
+    assert!(after.lease == before.lease);
+    assert_eq!(after.visible_at, before.visible_at);
+    assert_eq!(after.created_at, before.created_at);
 }
 
 #[tokio::test]

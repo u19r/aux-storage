@@ -26,6 +26,15 @@ pub fn render_item_table(
     binding: &TableBinding,
     history_id: TableHistoryId,
 ) -> String {
+    render_item_table_as(engine, table, binding, &engine.item_table_name(history_id))
+}
+
+pub(crate) fn render_item_table_as(
+    engine: impl SqlLayout,
+    table: &StoredTableInfo,
+    binding: &TableBinding,
+    physical: &str,
+) -> String {
     let mut columns = planned_key_columns(
         &table.key_schema,
         std::iter::empty(),
@@ -43,13 +52,23 @@ pub fn render_item_table(
     }));
     columns.extend(item_metadata_columns(engine));
     columns.extend(indexer_columns(table.max_indexers));
-    let primary = primary_key_columns(&table.key_schema);
-    create_table(
-        engine,
-        &engine.item_table_name(history_id),
-        columns,
-        primary,
-    )
+    let primary = if engine.engine() == crate::SqlEngine::Postgres {
+        columns.push(format!(
+            "\"{}\" BYTEA NOT NULL",
+            crate::primary_key_layout::PRIMARY_KEY_COLUMN
+        ));
+        columns.push(format!(
+            "\"{}\" BYTEA NOT NULL",
+            crate::primary_key_layout::PARTITION_KEY_COLUMN
+        ));
+        vec![format!(
+            "\"{}\"",
+            crate::primary_key_layout::PRIMARY_KEY_COLUMN
+        )]
+    } else {
+        primary_key_columns(&table.key_schema)
+    };
+    create_table(engine, physical, columns, primary)
 }
 
 /// The distinct key columns of the user GSIs that writers maintain. The
@@ -132,14 +151,18 @@ pub fn render_gsi_index(
 
 #[must_use]
 pub fn render_ttl_index(engine: impl SqlLayout, history_id: TableHistoryId) -> String {
-    let ttl_key = ttl_key_identifier();
     let index_name = format!(
         "t_{}_ttl",
         uuid::Uuid::from_bytes(*history_id.as_ref()).simple()
     );
+    render_ttl_index_as(&engine.item_table_name(history_id), &index_name)
+}
+
+pub(crate) fn render_ttl_index_as(table_name: &str, index_name: &str) -> String {
+    let ttl_key = ttl_key_identifier();
     format!(
-        "CREATE INDEX \"{index_name}\" ON \"{}\" ({ttl_key}) WHERE {ttl_key} IS NOT NULL",
-        engine.item_table_name(history_id),
+        "CREATE INDEX IF NOT EXISTS \"{index_name}\" ON \"{table_name}\" ({ttl_key}) WHERE \
+         {ttl_key} IS NOT NULL",
     )
 }
 
@@ -212,5 +235,32 @@ fn create_table(
         "CREATE TABLE IF NOT EXISTS \"{physical}\" ({}){}",
         columns.join(", "),
         engine.engine().table_suffix()
+    )
+}
+
+pub(crate) fn render_primary_partition_index(
+    _engine: impl SqlLayout,
+    table: &StoredTableInfo,
+    physical: &str,
+) -> String {
+    let mut columns = vec![format!(
+        "\"{}\"",
+        crate::primary_key_layout::PARTITION_KEY_COLUMN
+    )];
+    columns.extend(
+        table
+            .key_schema
+            .iter()
+            .filter(|field| field.key_type == storage_types::KeyType::Range)
+            .map(|field| {
+                format!(
+                    "\"{}\"",
+                    AttributeName::new(&field.attribute_name).sanitized()
+                )
+            }),
+    );
+    format!(
+        "CREATE INDEX IF NOT EXISTS \"{physical}_partition\" ON \"{physical}\" ({})",
+        columns.join(",")
     )
 }

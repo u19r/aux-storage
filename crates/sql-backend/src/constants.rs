@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 
-pub(crate) const INFRASTRUCTURE_LAYOUT_VERSION: i64 = 45;
+pub(crate) const INFRASTRUCTURE_LAYOUT_VERSION: i64 = 1;
 
 /// First key of the Postgres catalog advisory locks (`'AUXC'` as `int4`).
 pub(crate) const POSTGRES_CATALOG_LOCK_CLASS: i32 = 0x4155_5843;
@@ -72,7 +72,7 @@ pub(crate) const POSTGRES_RECORD_ROW_FRAME_BYTES: usize = 4 + 2 + 6 * 4;
 #[cfg(feature = "postgres")]
 pub(crate) const POSTGRES_FORMAT_ROW_FRAME_BYTES: usize = 4 + 2 + INFRASTRUCTURE_FORMAT_COLUMNS * 4;
 
-pub(crate) const SCHEDULED_JOB_DATA_TABLE: &str = "sys_scheduled_jobs_v2";
+pub(crate) const SCHEDULED_JOB_DATA_TABLE: &str = "sys_scheduled_jobs_v1";
 pub(crate) const SCHEDULED_JOB_POINT_READ_BYTES: NonZeroUsize =
     NonZeroUsize::MIN.saturating_add(2 * 1024 * 1024 - 1);
 pub(crate) const QUEUE_CATALOG_READ_BYTES: NonZeroUsize =

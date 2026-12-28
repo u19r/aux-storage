@@ -111,6 +111,18 @@ impl DatabaseManager {
         service.pair.ops.current_binding(table).await
     }
 
+    pub async fn has_regional_markers_for_test(
+        &self,
+        table: &storage_types::TableName,
+    ) -> StorageResult<bool> {
+        let service = self
+            .regional_service(ROUTED_DEFAULT_CONNECTION_ID)
+            .ok_or_else(|| {
+                StorageError::unsupported("multi-region replication is not available")
+            })?;
+        service.pair.ops.has_markers_for_test(table).await
+    }
+
     /// DescribeTable `Replicas` of the table.
     pub async fn replicas_for_test(
         &self,

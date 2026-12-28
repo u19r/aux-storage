@@ -24,6 +24,17 @@ use crate::{
 
 #[async_trait]
 pub trait MaintenanceOperations: Send + Sync {
+    async fn advance_table_lifecycle(&self) -> StorageResult<bool> {
+        Err(storage_types::StorageError::unsupported(
+            "table lifecycle maintenance unavailable",
+        ))
+    }
+
+    async fn advance_table_statistics(
+        &self,
+        cursor: crate::table_statistics::StatisticsCursor,
+    ) -> StorageResult<Option<crate::table_statistics::StatisticsCursor>>;
+
     async fn advance_expiration(&self, request: ExpirationRequest)
     -> StorageResult<StepResult<()>>;
 
@@ -111,6 +122,32 @@ where for<'native> P::Attempt<'native>: ExpirationPort
         + stream_provider::StreamAttempt
         + ReclaimAttempt
 {
+    async fn advance_table_lifecycle(&self) -> StorageResult<bool> {
+        let now = self.now();
+        DynamoPort::run(self, SCHEMA_CHANGE, Arc::new(now), |attempt, now, _| {
+            Box::pin(async move { crate::table_lifecycle::advance(attempt, *now).await })
+        })
+        .await
+    }
+
+    async fn advance_table_statistics(
+        &self,
+        cursor: crate::table_statistics::StatisticsCursor,
+    ) -> StorageResult<Option<crate::table_statistics::StatisticsCursor>> {
+        let now = self.now();
+        DynamoPort::run(
+            self,
+            BACKGROUND_PAGE,
+            Arc::new(cursor),
+            move |attempt, cursor, _| {
+                Box::pin(
+                    async move { crate::table_statistics::advance(attempt, cursor, now).await },
+                )
+            },
+        )
+        .await
+    }
+
     async fn advance_expiration(
         &self,
         request: ExpirationRequest,
@@ -229,6 +266,7 @@ where for<'native> P::Attempt<'native>: ExpirationPort
     }
 
     async fn reclaim_table_page(&self) -> StorageResult<TableReclaimStep> {
+        let now = self.now();
         storage_common::retry::retry_tries(
             self,
             self.attempt_deadlines(),
@@ -236,7 +274,7 @@ where for<'native> P::Attempt<'native>: ExpirationPort
             |attempt_request, _| {
                 self.with_attempt(
                     attempt_request.scoped(storage_types::AttemptScope::Schema),
-                    move |attempt| Box::pin(crate::reclaim_table_page(attempt)),
+                    move |attempt| Box::pin(crate::reclaim_table_page(attempt, now)),
                 )
             },
         )

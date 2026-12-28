@@ -48,7 +48,7 @@ impl NativeCatalogState {
                 | crate::KvMutation::Delete { key }
                 | crate::KvMutation::DeleteUnchunked { key } => self.observe_write_key(key),
                 crate::KvMutation::DeleteRange { begin, .. }
-                | crate::KvMutation::ClearUnchunkedRange { begin, .. } => {
+                | crate::KvMutation::ClearPhysicalRange { begin, .. } => {
                     self.observe_write_key(begin);
                 }
             }

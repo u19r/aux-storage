@@ -15,7 +15,7 @@ use queue_provider::{
 };
 use storage_types::DurationSeconds;
 
-use super::{queue_claim_tests::probed_store, test_support::TestStore};
+use super::{test_support::TestStore, transaction_test_support::probed_store};
 
 const ACCOUNT_URL: &str = "http://localhost/123456789012";
 
@@ -59,6 +59,17 @@ async fn create(
         })
         .await
         .map(|queue| queue.queue_url)
+}
+
+/// Create a fresh source queue whose failed deliveries move to `target`.
+async fn create_source(store: &TestStore, label: &str, target: &str, max_receives: u32) -> String {
+    create(
+        store,
+        &unique(label),
+        &[("RedrivePolicy", policy(target, &max_receives.to_string()))],
+    )
+    .await
+    .expect("create redrive source")
 }
 
 fn unique(label: &str) -> String {
@@ -147,13 +158,7 @@ async fn stored_policy(store: &TestStore, url: &str) -> Option<String> {
 async fn given_max_receive_count_two_when_received_three_times_then_the_message_moves() {
     let store = TestStore::new().await;
     let dlq = create(&store, &unique("dlq"), &[]).await.unwrap();
-    let source = create(
-        &store,
-        &unique("src"),
-        &[("RedrivePolicy", policy(&dlq, "2"))],
-    )
-    .await
-    .unwrap();
+    let source = create_source(&store, "src", &dlq, 2).await;
     let mut message = queue_message_for_send(
         SendMessageRequest {
             queue_url: source.clone(),
@@ -170,6 +175,7 @@ async fn given_max_receive_count_two_when_received_three_times_then_the_message_
         .await
         .expect("send message")
         .to_string();
+    let first_received_at = store.now().timestamp_millis().to_string();
     for count in ["1", "2"] {
         let received = receive(&store, &source, 1).await;
         assert_eq!(received.len(), 1);
@@ -177,6 +183,7 @@ async fn given_max_receive_count_two_when_received_three_times_then_the_message_
             attribute(&received[0], "ApproximateReceiveCount"),
             Some(count)
         );
+        store.advance_time(Duration::from_secs(1));
     }
     let third = store
         .queue_operations
@@ -206,6 +213,10 @@ async fn given_max_receive_count_two_when_received_three_times_then_the_message_
         "SQS keeps the receive count on a move"
     );
     assert_eq!(attribute(&moved[0], "AWSTraceHeader"), Some("Root=1-moved"));
+    assert_eq!(
+        attribute(&moved[0], "ApproximateFirstReceiveTimestamp"),
+        Some(first_received_at.as_str())
+    );
     store.finish().await;
 }
 
@@ -216,13 +227,7 @@ async fn given_missing_then_recreated_target_when_received_then_delivery_continu
     let store = TestStore::new().await;
     let dlq_name = unique("dlq");
     let dlq = create(&store, &dlq_name, &[]).await.unwrap();
-    let source = create(
-        &store,
-        &unique("src"),
-        &[("RedrivePolicy", policy(&dlq, "1"))],
-    )
-    .await
-    .unwrap();
+    let source = create_source(&store, "src", &dlq, 1).await;
     send(&store, &source, "kept").await;
     store.queue_operations.delete_queue(&dlq).await.unwrap();
     for count in ["1", "2", "3"] {
@@ -234,6 +239,7 @@ async fn given_missing_then_recreated_target_when_received_then_delivery_continu
         );
     }
 
+    store.advance_time(Duration::from_secs(60));
     let recreated = create(&store, &dlq_name, &[]).await.unwrap();
     assert!(receive(&store, &source, 1).await.is_empty());
     let moved = receive(&store, &recreated, 1).await;
@@ -250,33 +256,41 @@ async fn given_own_arn_and_a_chain_when_received_then_self_delivers_and_each_hop
     let store = TestStore::new().await;
     let own_name = unique("own");
     let own_url = format!("{ACCOUNT_URL}/{own_name}");
-    let own = create(
+    let policy_for_self = policy(&own_url, "1");
+    let error = create(
         &store,
         &own_name,
-        &[("RedrivePolicy", policy(&own_url, "1"))],
+        &[("RedrivePolicy", policy_for_self.clone())],
     )
     .await
-    .unwrap();
+    .expect_err("the target does not exist yet");
+    assert!(
+        matches!(
+            error,
+            QueueError::Validation {
+                kind: QueueValidationKind::InvalidParameterValue,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let own = create(&store, &own_name, &[]).await.unwrap();
+    store
+        .queue_operations
+        .set_queue_attributes(
+            &own,
+            HashMap::from([("RedrivePolicy".to_owned(), policy_for_self)]),
+        )
+        .await
+        .unwrap();
     send(&store, &own, "loop").await;
     for _ in 0..3 {
         assert_eq!(receive(&store, &own, 1).await.len(), 1);
     }
 
     let last = create(&store, &unique("c"), &[]).await.unwrap();
-    let middle = create(
-        &store,
-        &unique("b"),
-        &[("RedrivePolicy", policy(&last, "2"))],
-    )
-    .await
-    .unwrap();
-    let first = create(
-        &store,
-        &unique("a"),
-        &[("RedrivePolicy", policy(&middle, "1"))],
-    )
-    .await
-    .unwrap();
+    let middle = create_source(&store, "b", &last, 2).await;
+    let first = create_source(&store, "a", &middle, 1).await;
     send(&store, &first, "hop").await;
     assert_eq!(receive(&store, &first, 1).await.len(), 1);
     assert!(
@@ -326,20 +340,8 @@ async fn given_sources_of_a_target_when_listed_then_exactly_those_queues_are_ret
             .unwrap(),
         );
     }
-    let removed = create(
-        &store,
-        &unique("s3"),
-        &[("RedrivePolicy", policy(&dlq, "3"))],
-    )
-    .await
-    .unwrap();
-    create(
-        &store,
-        &unique("s4"),
-        &[("RedrivePolicy", policy(&other, "3"))],
-    )
-    .await
-    .unwrap();
+    let removed = create_source(&store, "s3", &dlq, 3).await;
+    create_source(&store, "s4", &other, 3).await;
     store
         .queue_operations
         .set_queue_attributes(
@@ -393,8 +395,11 @@ async fn given_sources_of_a_target_when_listed_then_exactly_those_queues_are_ret
     store.finish().await;
 }
 
-/// Validation on create and set: shape, count bounds, a missing target; a
-/// numeric string is stored as a number. The partition, account, and region
+/// Validation on create and set: shape and a missing create target; a
+/// numeric string is stored as a number. Set-time count bounds and missing
+/// targets are covered through the public wire path in
+/// `aws_behavioral_queue_api_tests::given_invalid_redrive_policy_when_set_then_refused_and_nothing_stored`.
+/// The partition, account, and region
 /// rule is the queue manager's (it owns the messaging identity); W14-I1
 /// below proves it.
 #[tokio::test]
@@ -420,11 +425,8 @@ async fn given_redrive_policies_when_created_or_set_then_invalid_ones_fail_and_v
     let invalid = [
         "not json".to_owned(),
         "{}".to_owned(),
-        policy(&dlq, "0"),
-        policy(&dlq, "1001"),
         policy(&dlq, "\"abc\""),
         format!("{{\"deadLetterTargetArn\":\"{dlq_arn}\",\"maxReceiveCount\":1,\"x\":1}}"),
-        policy(&format!("{ACCOUNT_URL}/{}", unique("absent")), "1"),
     ];
     for value in invalid {
         let error = set(value.clone()).await.expect_err(&value);
@@ -442,13 +444,11 @@ async fn given_redrive_policies_when_created_or_set_then_invalid_ones_fail_and_v
             "{value}: {error:?}"
         );
     }
+    let absent = format!("{ACCOUNT_URL}/{}", unique("absent"));
     let missing_on_create = create(
         &store,
         &unique("src"),
-        &[(
-            "RedrivePolicy",
-            policy(&format!("{ACCOUNT_URL}/{}", unique("absent")), "1"),
-        )],
+        &[("RedrivePolicy", policy(&absent, "1"))],
     )
     .await;
     assert!(missing_on_create.is_err(), "create checks the target too");
@@ -482,13 +482,7 @@ async fn given_redrive_policies_when_created_or_set_then_invalid_ones_fail_and_v
 async fn given_16_receivers_when_messages_redrive_then_each_id_moves_exactly_once() {
     let store = Arc::new(TestStore::new().await);
     let dlq = create(&store, &unique("dlq"), &[]).await.unwrap();
-    let source = create(
-        &store,
-        &unique("src"),
-        &[("RedrivePolicy", policy(&dlq, "1"))],
-    )
-    .await
-    .unwrap();
+    let source = create_source(&store, "src", &dlq, 1).await;
     let mut sent = HashSet::new();
     for index in 0..100 {
         sent.insert(send(&store, &source, &format!("m{index}")).await);
@@ -567,13 +561,7 @@ async fn given_policy_and_move_when_received_then_native_calls_grow_only_with_th
     let (store, probe) = probed_store().await;
     let dlq = create(&store, &unique("dlq"), &[]).await.unwrap();
     let plain = create(&store, &unique("plain"), &[]).await.unwrap();
-    let source = create(
-        &store,
-        &unique("src"),
-        &[("RedrivePolicy", policy(&dlq, "1"))],
-    )
-    .await
-    .unwrap();
+    let source = create_source(&store, "src", &dlq, 1).await;
     send(&store, &plain, "plain").await;
     send(&store, &source, "redrive").await;
     let mut calls = Vec::new();
@@ -581,7 +569,7 @@ async fn given_policy_and_move_when_received_then_native_calls_grow_only_with_th
     for (url, expect_delivered) in [(&plain, true), (&source, true), (&source, false)] {
         probe.reset();
         assert_eq!(!receive(&store, url, 1).await.is_empty(), expect_delivered);
-        assert_eq!(probe.claims(), 1, "one claim attempt");
+        assert_eq!(probe.attempts(), 1, "one claim attempt");
         calls.push(probe.calls());
         point_reads.push(probe.point_reads());
     }
@@ -598,18 +586,17 @@ async fn given_policy_and_move_when_received_then_native_calls_grow_only_with_th
         point_reads[1], point_reads[0],
         "a policy with no move reads no target IDs: {point_reads:?}"
     );
-    // A move adds one batched read of the target IDs (`load_held`). On KV
-    // the source delete also reads its keys with one more batched get; SQL
-    // guards the delete in its statement.
-    let delete_read = usize::from(matches!(
+    if matches!(
         TestStore::selected_backend().as_str(),
         "rocksdb" | "foundationdb"
-    ));
-    assert_eq!(
-        point_reads[2],
-        point_reads[1] + 1 + delete_read,
-        "a move reads the target IDs in one batch: {point_reads:?}"
-    );
+    ) {
+        // Both first claims read complete ready rows. A move still needs
+        // three batches: the previous lease, target states, and protected
+        // absence after any expired target rows have been removed.
+        assert_eq!(point_reads, [0, 0, 3]);
+    } else {
+        assert_eq!(point_reads[2], point_reads[1] + 1, "one target read");
+    }
     store.finish().await;
 }
 
@@ -621,13 +608,7 @@ async fn given_policy_and_move_when_received_then_native_calls_grow_only_with_th
 async fn given_a_redrive_cycle_when_received_alternately_then_each_hop_delivers_once() {
     let store = TestStore::new().await;
     let first = create(&store, &unique("cycle_a"), &[]).await.unwrap();
-    let second = create(
-        &store,
-        &unique("cycle_b"),
-        &[("RedrivePolicy", policy(&first, "1"))],
-    )
-    .await
-    .unwrap();
+    let second = create_source(&store, "cycle_b", &first, 1).await;
     store
         .queue_operations
         .set_queue_attributes(
@@ -671,20 +652,8 @@ async fn given_a_redrive_cycle_when_received_alternately_then_each_hop_delivers_
 async fn given_a_chain_below_the_kept_count_when_received_then_each_hop_delivers() {
     let store = TestStore::new().await;
     let last = create(&store, &unique("chain_c"), &[]).await.unwrap();
-    let middle = create(
-        &store,
-        &unique("chain_b"),
-        &[("RedrivePolicy", policy(&last, "1"))],
-    )
-    .await
-    .unwrap();
-    let first = create(
-        &store,
-        &unique("chain_a"),
-        &[("RedrivePolicy", policy(&middle, "3"))],
-    )
-    .await
-    .unwrap();
+    let middle = create_source(&store, "chain_b", &last, 1).await;
+    let first = create_source(&store, "chain_a", &middle, 3).await;
     send(&store, &first, "chain").await;
     for _ in 0..3 {
         assert_eq!(receive(&store, &first, 1).await.len(), 1);
@@ -710,13 +679,7 @@ async fn given_a_chain_below_the_kept_count_when_received_then_each_hop_delivers
 async fn given_target_holds_the_id_when_exhausted_then_the_source_delivers_it() {
     let store = TestStore::new().await;
     let dlq = create(&store, &unique("dlq"), &[]).await.unwrap();
-    let source = create(
-        &store,
-        &unique("src"),
-        &[("RedrivePolicy", policy(&dlq, "1"))],
-    )
-    .await
-    .unwrap();
+    let source = create_source(&store, "src", &dlq, 1).await;
     let id = MessageId::random();
     publish(&store, &dlq, id, "same").await;
     publish(&store, &source, id, "same").await;
@@ -764,13 +727,7 @@ async fn given_expired_target_copy_when_exhausted_then_the_move_replaces_it() {
     )
     .await
     .unwrap();
-    let source = create(
-        &store,
-        &unique("src"),
-        &[("RedrivePolicy", policy(&dlq, "1"))],
-    )
-    .await
-    .unwrap();
+    let source = create_source(&store, "src", &dlq, 1).await;
     let id = MessageId::random();
     publish(&store, &dlq, id, "same").await;
     store.advance_time(Duration::from_secs(61));
@@ -805,13 +762,7 @@ async fn given_message_past_target_retention_when_exhausted_then_only_the_source
     )
     .await
     .unwrap();
-    let source = create(
-        &store,
-        &unique("src"),
-        &[("RedrivePolicy", policy(&dlq, "1"))],
-    )
-    .await
-    .unwrap();
+    let source = create_source(&store, "src", &dlq, 1).await;
     send(&store, &source, "old").await;
     store.advance_time(Duration::from_secs(61));
     assert_eq!(receive(&store, &source, 1).await.len(), 1);

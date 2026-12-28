@@ -46,19 +46,31 @@ impl AttributePath {
         &self,
         item: &'a impl crate::AttributeValueLookup,
     ) -> Option<&'a crate::AttributeValue> {
-        let (first, rest) = self.0.split_first()?;
-        let PathElement::Name(name) = first else {
-            return None;
-        };
-        let mut current = item.get_attribute_value(name)?;
-        for element in rest {
-            current = match (element, current) {
-                (PathElement::Name(name), crate::AttributeValue::M(map)) => map.get(name)?,
-                (PathElement::Index(index), crate::AttributeValue::L(list)) => list.get(*index)?,
-                _ => return None,
-            };
-        }
-        Some(current)
+        Self::lookup_elements(item, &self.0)
+    }
+
+    /// Find the container that owns the final element of this path.
+    pub fn lookup_parent<'a>(
+        &self,
+        item: &'a impl crate::AttributeValueLookup,
+    ) -> Option<&'a crate::AttributeValue> {
+        let (_, parents) = self.0.split_last()?;
+        Self::lookup_elements(item, parents)
+    }
+
+    fn lookup_elements<'a>(
+        item: &'a impl crate::AttributeValueLookup,
+        elements: &[PathElement],
+    ) -> Option<&'a crate::AttributeValue> {
+        use crate::projection_expression::{ProjectionSegment, lookup_document_path};
+
+        lookup_document_path(
+            item,
+            elements.iter().map(|element| match element {
+                PathElement::Name(name) => ProjectionSegment::Key(name),
+                PathElement::Index(index) => ProjectionSegment::Index(*index),
+            }),
+        )
     }
 }
 
@@ -88,6 +100,15 @@ impl PartialEq<AttributePath> for String {
     }
 }
 
+/// One side of a comparison, or one bound or list member.
+#[derive(Clone, PartialEq)]
+#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
+pub enum Operand {
+    Path(AttributePath),
+    Value(crate::AttributeValue),
+    Size(AttributePath),
+}
+
 #[derive(Clone, PartialEq)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub enum Condition {
@@ -99,19 +120,19 @@ pub enum Condition {
     },
     LessThan {
         field: AttributePath,
-        value: String,
+        value: crate::AttributeValue,
     },
     LessThanEqual {
         field: AttributePath,
-        value: String,
+        value: crate::AttributeValue,
     },
     GreaterThan {
         field: AttributePath,
-        value: String,
+        value: crate::AttributeValue,
     },
     GreaterThanEqual {
         field: AttributePath,
-        value: String,
+        value: crate::AttributeValue,
     },
     Equal {
         field: AttributePath,
@@ -123,20 +144,20 @@ pub enum Condition {
     },
     Between {
         field: AttributePath,
-        min: String,
-        max: String,
+        min: crate::AttributeValue,
+        max: crate::AttributeValue,
     },
     In {
         field: AttributePath,
         values: Vec<crate::AttributeValue>,
     },
-    ValueEqual {
-        left: crate::AttributeValue,
-        right: crate::AttributeValue,
-    },
-    ValueNotEqual {
-        left: crate::AttributeValue,
-        right: crate::AttributeValue,
+    /// A comparison that is not between one path (or its size) and one literal:
+    /// two paths, two literals, or two sizes. A missing operand makes it false,
+    /// except `<>`, which is true.
+    Compare {
+        left: Operand,
+        operator: ComparisonOperator,
+        right: Operand,
     },
     Contains {
         field: AttributePath,
@@ -145,6 +166,17 @@ pub enum Condition {
     BeginsWith {
         field: AttributePath,
         prefix: crate::AttributeValue,
+    },
+    /// `contains` in any other form: a path second operand or a literal
+    /// first operand.
+    ContainsOperands {
+        container: Operand,
+        member: Operand,
+    },
+    /// `begins_with` in any other form than path and literal.
+    BeginsWithOperands {
+        value: Operand,
+        prefix: Operand,
     },
     AttributeType {
         field: AttributePath,
@@ -191,19 +223,33 @@ impl Condition {
             | Self::AttributeType { field, .. }
             | Self::Size { field, .. }
             | Self::SizeCompare { field, .. } => visit(field),
+            Self::Compare { left, right, .. }
+            | Self::ContainsOperands {
+                container: left,
+                member: right,
+            }
+            | Self::BeginsWithOperands {
+                value: left,
+                prefix: right,
+            } => {
+                for operand in [left, right] {
+                    if let Operand::Path(path) | Operand::Size(path) = operand {
+                        visit(path);
+                    }
+                }
+            }
             Self::And { conditions } | Self::Or { conditions } => {
                 for condition in conditions {
                     condition.visit_attribute_paths(visit);
                 }
             }
             Self::Not { condition } => condition.visit_attribute_paths(visit),
-            Self::ValueEqual { .. } | Self::ValueNotEqual { .. } => {}
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SizeComparison {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComparisonOperator {
     Equal,
     NotEqual,
     LessThan,
@@ -211,3 +257,6 @@ pub enum SizeComparison {
     GreaterThan,
     GreaterThanEqual,
 }
+
+/// Retains the public size-comparison name for existing expression callers.
+pub type SizeComparison = ComparisonOperator;

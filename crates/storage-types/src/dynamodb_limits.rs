@@ -1,7 +1,6 @@
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-};
+use std::{borrow::Cow, collections::HashSet};
+
+use base64::Engine as _;
 
 use crate::{
     AttributeValue, AttributeValueLookup, CreateGlobalSecondaryIndex, IndexName, KeyAttributes,
@@ -76,22 +75,6 @@ pub(crate) fn validate_attribute_name(
     Ok(())
 }
 
-#[derive(Default)]
-struct ByteCounter {
-    size: usize,
-}
-
-impl std::io::Write for ByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.size += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 pub fn validate_attribute_value_for_write(
     value: &AttributeValue,
     field: &str,
@@ -137,46 +120,13 @@ fn is_canonical_plain_number(value: &str) -> bool {
     integer_ok && fraction_ok && value != "-0"
 }
 
-pub fn normalize_attribute_map_numbers_for_write(
-    item: &mut HashMap<String, AttributeValue>,
-) -> bool {
-    let mut changed = false;
-    for value in item.values_mut() {
-        changed |= normalize_attribute_value_numbers_for_write(value);
-    }
-    changed
-}
-
-pub fn attribute_map_numbers_need_write_normalization(
-    item: &HashMap<String, AttributeValue>,
-) -> bool {
-    item.values()
-        .any(attribute_value_numbers_need_write_normalization)
-}
-
-/// Borrow an attribute map whose numbers already use the write form, and
-/// normalize only when an owned copy is needed.
-pub fn normalized_attribute_map_for_write(
-    item: &HashMap<String, AttributeValue>,
-) -> Cow<'_, HashMap<String, AttributeValue>> {
-    if !attribute_map_numbers_need_write_normalization(item) {
-        return Cow::Borrowed(item);
-    }
-
-    let mut normalized = item.clone();
-    normalize_attribute_map_numbers_for_write(&mut normalized);
-    Cow::Owned(normalized)
-}
-
 pub fn validate_transaction_request_size(
     value: &serde_json::Value,
     field: &str,
 ) -> Result<(), String> {
-    let mut writer = ByteCounter::default();
-    serde_json::to_writer(&mut writer, value)
+    let size = crate::storage_serde::json_encoded_len(value)
         .map_err(|err| format!("Invalid request format: {err}"))?;
-    let size = writer.size;
-    if size > MAX_TRANSACTION_REQUEST_BYTES {
+    if size > MAX_TRANSACTION_REQUEST_BYTES as u64 {
         return Err(format!(
             "{field} cannot exceed {MAX_TRANSACTION_REQUEST_BYTES} bytes"
         ));
@@ -203,8 +153,8 @@ pub fn read_key_validation_error(error: StorageError) -> StorageError {
     numeric_key_validation_error(error, ": ")
 }
 
-/// BatchWriteItem returns malformed numeric delete keys without the ordinary
-/// validation prefix or the point-read empty-number suffix.
+/// Batch and transaction writes return malformed numeric keys without the
+/// ordinary validation prefix or the point-read empty-number suffix.
 pub fn batch_write_key_validation_error(error: StorageError) -> StorageError {
     numeric_key_validation_error(error, "")
 }
@@ -214,8 +164,14 @@ fn numeric_key_validation_error(error: StorageError, empty_number_suffix: &str) 
         return error;
     };
     match message.as_str() {
-        "The parameter cannot be converted to a numeric value" => {
-            StorageError::raw_validation(format!("{message}{empty_number_suffix}"))
+        "The parameter cannot be converted to a numeric value"
+        | "The parameter cannot be converted to a numeric value: " => StorageError::raw_validation(
+            format!("The parameter cannot be converted to a numeric value{empty_number_suffix}"),
+        ),
+        message
+            if message.starts_with("The parameter cannot be converted to a numeric value: ") =>
+        {
+            StorageError::raw_validation(message.to_owned())
         }
         "Attempting to store more than 38 significant digits in a Number"
         | "Number underflow. Attempting to store a number with magnitude smaller than supported \
@@ -243,13 +199,27 @@ pub fn validate_key_attribute_value_for_schema(
     element: &KeySchemaElement,
     value: &AttributeValue,
 ) -> Result<(), StorageError> {
-    validate_key_value_size(&element.key_type, &element.attribute_name, value)
+    validate_key_value_size(&element.key_type, &element.attribute_name, value, None)
+}
+
+pub fn validate_index_key_attribute_value_for_schema(
+    index_name: &IndexName,
+    element: &KeySchemaElement,
+    value: &AttributeValue,
+) -> Result<(), StorageError> {
+    validate_key_value_size(
+        &element.key_type,
+        &element.attribute_name,
+        value,
+        Some(index_name),
+    )
+    .map_err(|error| error.for_index_key_put(index_name.as_ref(), &element.attribute_name))
 }
 
 pub(crate) fn validate_table_key(key: &TableKey) -> Result<(), StorageError> {
-    validate_key_value_size(&KeyType::Hash, "partition key", &key.hash_key)?;
+    validate_key_value_size(&KeyType::Hash, "partition key", &key.hash_key, None)?;
     if let Some(range_key) = key.range_key.as_ref() {
-        validate_key_value_size(&KeyType::Range, "sort key", range_key)?;
+        validate_key_value_size(&KeyType::Range, "sort key", range_key, None)?;
     }
     Ok(())
 }
@@ -283,10 +253,17 @@ pub(crate) fn validate_key_value_size(
     key_type: &KeyType,
     attribute_name: &str,
     value: &AttributeValue,
+    index_name: Option<&IndexName>,
 ) -> Result<(), StorageError> {
     if let AttributeValue::N(value) = value {
-        crate::dynamodb_number::validate_dynamodb_number(value)
-            .map_err(|error| StorageError::validation(error.validation_kind()))?;
+        crate::dynamodb_number::validate_dynamodb_number(value).map_err(|error| {
+            let kind = error.validation_kind();
+            let mut message = number_validation_error(error, value);
+            if kind == StorageValidationKind::InvalidNumber && value.is_empty() {
+                message.push_str(": ");
+            }
+            StorageError::validation_detail(kind, message)
+        })?;
     }
     let size = key_value_size(value).map_err(StorageError::validation)?;
     if size == 0 {
@@ -313,6 +290,13 @@ pub(crate) fn validate_key_value_size(
         KeyType::Range => MAX_SORT_KEY_BYTES,
     };
     if size > max {
+        if let Some(index_name) = index_name {
+            return Err(StorageError::validation(format!(
+                "One or more parameter values were invalid: Size limit exceeded for Index Key \
+                 {attribute_name} Actual Size: {size} bytes Max Size: {max} bytes IndexName: \
+                 {index_name}"
+            )));
+        }
         let message = match key_type {
             KeyType::Hash => {
                 format!(
@@ -335,9 +319,10 @@ pub(crate) fn validate_key_value_size(
 fn key_value_size(value: &AttributeValue) -> Result<usize, String> {
     match value {
         AttributeValue::S(value) | AttributeValue::N(value) => Ok(value.len()),
-        AttributeValue::B(value) => dynamodb_binary::decode_base64_string(value)
-            .map(|bytes| bytes.len())
-            .map_err(|err| format!("invalid base64 for DynamoDB binary field: {err}")),
+        AttributeValue::B(value) => {
+            validate_binary(value)?;
+            Ok(dynamodb_binary::decoded_binary_len(value))
+        }
         _ => Err("Key attributes must be scalar string, number, or binary values".to_string()),
     }
 }
@@ -436,8 +421,14 @@ fn number_validation_error(
     }
 }
 
-pub(crate) fn normalize_attribute_value_numbers_for_write(value: &mut AttributeValue) -> bool {
+/// Rewrite numbers and Base64 text to the form that is stored and returned.
+/// Reports whether anything changed.
+pub(crate) fn normalize_attribute_value_for_write(value: &mut AttributeValue) -> bool {
     match value {
+        AttributeValue::B(text) => dynamodb_binary::pad_binary_text(text),
+        AttributeValue::BS(values) => values.iter_mut().fold(false, |changed, text| {
+            dynamodb_binary::pad_binary_text(text) | changed
+        }),
         AttributeValue::N(number) => match normalize_dynamodb_number_for_write(number) {
             Cow::Borrowed(_) => false,
             Cow::Owned(normalized) => {
@@ -456,25 +447,9 @@ pub(crate) fn normalize_attribute_value_numbers_for_write(value: &mut AttributeV
             changed
         }
         AttributeValue::L(values) => values.iter_mut().fold(false, |changed, value| {
-            normalize_attribute_value_numbers_for_write(value) | changed
+            normalize_attribute_value_for_write(value) | changed
         }),
-        AttributeValue::M(values) => values.normalize_numbers_for_write(),
-        _ => false,
-    }
-}
-
-fn attribute_value_numbers_need_write_normalization(value: &AttributeValue) -> bool {
-    match value {
-        AttributeValue::N(number) => number_needs_write_normalization(number),
-        AttributeValue::NS(values) => values
-            .iter()
-            .any(|number| number_needs_write_normalization(number)),
-        AttributeValue::L(values) => values
-            .iter()
-            .any(attribute_value_numbers_need_write_normalization),
-        AttributeValue::M(values) => values
-            .values()
-            .any(attribute_value_numbers_need_write_normalization),
+        AttributeValue::M(values) => values.normalize_for_write(),
         _ => false,
     }
 }
@@ -553,7 +528,7 @@ fn validate_binary_set(values: &[String]) -> Result<(), String> {
                 .to_string(),
         );
     }
-    if has_duplicate_members(values) {
+    if has_duplicate_members_by(values, dynamodb_binary::canonical_binary_text) {
         return Err(format!(
             "One or more parameter values were invalid: Input collection {}of type BS contains \
              duplicates.",
@@ -566,30 +541,48 @@ fn validate_binary_set(values: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_binary(value: &str) -> Result<(), String> {
+pub(crate) fn validate_binary(value: &str) -> Result<(), String> {
+    if dynamodb_binary::is_base64_text(value) {
+        return Ok(());
+    }
+    // Only refused text pays for a decode, which names the bad byte.
     dynamodb_binary::decode_base64_string(value)
         .map(|_| ())
         .map_err(|err| format!("invalid base64 for DynamoDB binary field: {err}"))
 }
 
 fn has_duplicate_members(values: &[String]) -> bool {
+    has_duplicate_members_by(values, |value| value)
+}
+
+/// `identity` is the text that two equal members share.
+fn has_duplicate_members_by(values: &[String], identity: fn(&str) -> &str) -> bool {
     let prefix = &values[..values.len().min(SMALL_SET_DUPLICATE_SCAN_LIMIT)];
-    let has_duplicate = prefix
-        .iter()
-        .enumerate()
-        .any(|(index, value)| prefix[..index].contains(value));
+    let has_duplicate = prefix.iter().enumerate().any(|(index, value)| {
+        prefix[..index]
+            .iter()
+            .any(|previous| identity(previous) == identity(value))
+    });
     if has_duplicate || values.len() == prefix.len() {
         return has_duplicate;
     }
     let mut seen = HashSet::with_capacity(values.len());
-    values.iter().any(|value| !seen.insert(value.as_str()))
+    values.iter().any(|value| !seen.insert(identity(value)))
 }
 
 /// AWS names the distinct members seen before the first repeat in ascending
 /// byte order, then the repeated member.
-fn binary_duplicate_members(values: &[String]) -> Vec<&String> {
-    let mut seen = Vec::with_capacity(values.len());
+fn binary_duplicate_members(values: &[String]) -> Vec<String> {
+    // AWS prints every member in its padded spelling.
+    let padded = |value: &str| {
+        dynamodb_binary::decode_base64_string(value).map_or_else(
+            |_| value.to_owned(),
+            |bytes| base64::engine::general_purpose::STANDARD.encode(bytes),
+        )
+    };
+    let mut seen: Vec<String> = Vec::with_capacity(values.len());
     for value in values {
+        let value = padded(value);
         if seen.contains(&value) {
             seen.sort_by_cached_key(|member| {
                 dynamodb_binary::decode_base64_string(member).unwrap_or_default()

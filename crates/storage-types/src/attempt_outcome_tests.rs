@@ -154,6 +154,8 @@ fn given_each_storage_variant_when_classified_then_class_table_holds() {
         StorageEnum::TransactionCanceled { reasons: vec![] }.into(),
         StorageEnum::MissingAuthenticationToken.into(),
         StorageEnum::HistoryExpired.into(),
+        StorageEnum::ExpiredIterator.into(),
+        StorageEnum::TableIndexInProgress.into(),
         StorageEnum::TrimmedDataAccess.into(),
     ];
     let internal: Vec<StorageError> = vec![

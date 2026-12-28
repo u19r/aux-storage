@@ -20,14 +20,15 @@ impl NativeInputLimits {
         self.mutations(&changes)?;
         for change in &mut changes {
             match change {
-                KvMutation::Put { key, .. }
-                | KvMutation::PutUnchunked { key, .. }
-                | KvMutation::Delete { key }
-                | KvMutation::DeleteUnchunked { key } => {
+                KvMutation::Put { key, value } | KvMutation::PutUnchunked { key, value } => {
+                    *value = super::value_tuple::encode_head(key, std::mem::take(value))?;
+                    *key = self.prefix_key(std::mem::take(key))?;
+                }
+                KvMutation::Delete { key } | KvMutation::DeleteUnchunked { key } => {
                     *key = self.prefix_key(std::mem::take(key))?;
                 }
                 KvMutation::DeleteRange { begin, end }
-                | KvMutation::ClearUnchunkedRange { begin, end } => {
+                | KvMutation::ClearPhysicalRange { begin, end } => {
                     *begin = self.prefix_key(std::mem::take(begin))?;
                     *end = self.prefix_key(std::mem::take(end))?;
                 }
@@ -43,10 +44,7 @@ impl NativeInputLimits {
         for change in &changes {
             self.versionstamped_key(change)?;
         }
-        let mut physical = Vec::new();
-        physical
-            .try_reserve_exact(changes.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+        let mut physical = storage_types::try_vec_with_capacity(changes.len())?;
         for change in changes {
             physical.push(self.prepare_stamped_key(change)?);
         }
@@ -75,10 +73,20 @@ impl NativeInputLimits {
 pub(super) type StageObserver<'a> = (Option<&'a dyn crate::KvFaultProbe>, usize);
 
 impl PreparedMutations {
-    pub(super) fn stage(self, transaction: &Transaction, (probe, prefix_bytes): StageObserver<'_>) {
+    pub(super) fn stage(
+        self,
+        transaction: &Transaction,
+        (probe, prefix_bytes): StageObserver<'_>,
+        automatic: bool,
+    ) -> StorageResult<()> {
         for change in self.0 {
             if let Some(probe) = probe {
-                observe_mutation(probe, prefix_bytes, &change);
+                observe_mutation(probe, prefix_bytes, &change, automatic);
+            }
+            if !automatic {
+                transaction
+                    .set_option(TransactionOption::NextWriteNoWriteConflictRange)
+                    .map_err(map_operation_error)?;
             }
             match change {
                 KvMutation::Put { key, value } | KvMutation::PutUnchunked { key, value } => {
@@ -88,17 +96,21 @@ impl PreparedMutations {
                     transaction.clear(&key)
                 }
                 KvMutation::DeleteRange { begin, end }
-                | KvMutation::ClearUnchunkedRange { begin, end } => {
+                | KvMutation::ClearPhysicalRange { begin, end } => {
                     transaction.clear_range(&begin, &end)
                 }
             }
         }
+        Ok(())
     }
 }
 
-/// Each set and clear adds a write conflict key, a clear range a write
-/// conflict range.
-fn observe_mutation(probe: &dyn crate::KvFaultProbe, prefix_bytes: usize, change: &KvMutation) {
+fn observe_mutation(
+    probe: &dyn crate::KvFaultProbe,
+    prefix_bytes: usize,
+    change: &KvMutation,
+    conflict: bool,
+) {
     let (kind, key, native_bytes) = match change {
         KvMutation::Put { key, value } | KvMutation::PutUnchunked { key, value } => {
             (crate::KvAccessKind::Write, key, key.len() + value.len())
@@ -106,19 +118,17 @@ fn observe_mutation(probe: &dyn crate::KvFaultProbe, prefix_bytes: usize, change
         KvMutation::Delete { key } | KvMutation::DeleteUnchunked { key } => {
             (crate::KvAccessKind::Clear, key, key.len())
         }
-        KvMutation::DeleteRange { begin, end } | KvMutation::ClearUnchunkedRange { begin, end } => {
-            (
-                crate::KvAccessKind::ClearRange,
-                begin,
-                begin.len() + end.len(),
-            )
-        }
+        KvMutation::DeleteRange { begin, end } | KvMutation::ClearPhysicalRange { begin, end } => (
+            crate::KvAccessKind::ClearRange,
+            begin,
+            begin.len() + end.len(),
+        ),
     };
     probe.observe_access(crate::KvAccess {
         kind,
         key: key.get(prefix_bytes..).unwrap_or_default(),
         native_bytes,
-        conflict: true,
+        conflict,
     });
 }
 

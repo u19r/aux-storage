@@ -272,6 +272,22 @@ impl Drop for NativeAttemptCall<'_> {
     }
 }
 
+/// Admit one native call, keeping its rejection guard through the operation.
+/// The body returns the result delivered to the guard, including early errors.
+#[macro_export]
+macro_rules! with_native_call {
+    ($settlement:expr, async $operation:block) => {
+        $crate::with_native_call!(@complete $settlement, (async $operation).await)
+    };
+    ($settlement:expr, sync $operation:block) => {
+        $crate::with_native_call!(@complete $settlement, (|| $operation)())
+    };
+    (@complete $settlement:expr, $result:expr) => {{
+        let call = ($settlement).begin_call()?;
+        call.complete($result)
+    }};
+}
+
 /// Native transaction capability shared by SQL and KV backends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttemptMode {

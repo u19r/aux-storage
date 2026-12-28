@@ -16,14 +16,23 @@ doctest = false
 default = ["sqlite"]
 sqlite = ["dep:sql-backend", "sql-backend/sqlite", "storage-types/sqlite"]
 turso = ["dep:sql-backend", "sql-backend/turso", "storage-types/turso"]
-postgres = ["dep:sql-backend", "sql-backend/postgres", "storage-types/postgres"]
+postgres = [
+    "dep:tokio-postgres",
+    "dep:sql-backend",
+    "sql-backend/postgres",
+    "storage-types/postgres",
+]
 rocksdb = ["dep:kv-backend", "kv-backend/rocksdb", "storage-types/rocksdb"]
 foundationdb = ["dep:kv-backend", "kv-backend/foundationdb"]
+foundationdb-counters = ["foundationdb", "test-support", "kv-backend/fault-injection"]
 remote = ["dep:storage-remote"]
+# Durable execution (`storage::execution`).
+execution = ["dep:execution", "dep:execution-remote", "dep:execution-sdk"]
 opt-loop-profiling = ["dep:opt-loop-probe"]
+# Test-only storage fault plans (`DatabaseManager::install_fault_plan`).
+fault-injection = []
 test-support = [
     "dep:tempfile",
-    "dep:tokio-postgres",
     "dep:tracing-subscriber",
     "scheduled-bg-jobs/test-support",
     "kv-backend?/test-support",
@@ -44,6 +53,10 @@ bg-job-store = { path = "../bg-job-store" }
 bg-jobs-tokio = { workspace = true }
 bytes = { workspace = true }
 config = { path = "../config" }
+execution = { path = "../execution", optional = true }
+execution-provider = { path = "../execution-provider" }
+execution-remote = { path = "../execution-remote", optional = true }
+execution-sdk = { path = "../execution-sdk", optional = true }
 futures = { workspace = true }
 hex = { workspace = true }
 infrastructure-provider = { workspace = true }
@@ -84,6 +97,7 @@ alloc-counter = { workspace = true }
 anyhow = { workspace = true }
 bg-jobs-tokio = { workspace = true, features = ["test-support"] }
 bytes = { workspace = true }
+execution-sdk = { path = "../execution-sdk", features = ["test-support"] }
 pubsub = { path = "../pubsub", default-features = false, features = ["test-support"] }
 pubsub-provider = { path = "../pubsub-provider", features = ["test-support"] }
 queue-provider = { path = "../queue-provider", features = ["test-support"] }
@@ -96,7 +110,6 @@ storage-provider = { path = "../storage-provider", features = ["test-support"] }
 storage-types = { path = "../storage-types", features = ["test-support"] }
 stream-provider = { path = "../stream-provider", features = ["test-support"] }
 tempfile = { workspace = true }
-tokio-postgres = { workspace = true }
 tracing-subscriber = { workspace = true }
 turso = { workspace = true }
 uuid = { workspace = true }

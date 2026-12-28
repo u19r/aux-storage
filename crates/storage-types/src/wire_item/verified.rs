@@ -35,6 +35,18 @@ impl VerifiedWireItem<Arc<WireItem>> {
         Ok(Self { item })
     }
 
+    /// An image whose addressed key was read from this same image, so there is
+    /// nothing to compare.
+    #[must_use]
+    pub fn addressed_by_own_key(item: Arc<WireItem>) -> Self {
+        Self { item }
+    }
+
+    #[must_use]
+    pub fn shared(&self) -> &Arc<WireItem> {
+        &self.item
+    }
+
     /// Encode an image whose keys `AttributeMap::with_verified_keys` already
     /// verified and completed; skips the per-key scans of `try_from_shared`.
     pub fn encode_key_complete(attributes: &crate::AttributeMap) -> StorageResult<Self> {

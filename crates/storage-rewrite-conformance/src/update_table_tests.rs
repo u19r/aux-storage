@@ -112,6 +112,18 @@ async fn given_existing_table_when_protection_is_enabled_then_delete_fails_until
     let outcome = AssertUnwindSafe(async {
         let table = store.create_standard_table().await;
 
+        let initial = store.operations.describe_table(DescribeTableRequest { table_name: table.clone() })
+            .await.expect("describe initially unprotected table");
+        assert!(!initial.table.deletion_protection_enabled);
+        let items = [
+            json!({"pk": {"S": "one"}, "v": {"N": "1"}}),
+            json!({"pk": {"S": "two"}, "v": {"N": "2"}}),
+        ];
+        for item in &items {
+            store.operations.put_item(PutItemRequest::try_from(json!({
+                "TableName": table.as_ref(), "Item": item
+            })).unwrap()).await.expect("seed protected-table controls");
+        }
         let enable = UpdateTableRequest::try_from(json!({
             "TableName": table.as_ref(),
             "DeletionProtectionEnabled": true
@@ -126,6 +138,7 @@ async fn given_existing_table_when_protection_is_enabled_then_delete_fails_until
             .await.expect("describe protected table");
         assert!(described.table.deletion_protection_enabled);
 
+        for _ in 0..2 {
         let delete = DeleteTableRequest::try_from(json!({"TableName": table.as_ref()}))
             .expect("valid delete request");
         let rejected = observe(store.operations.delete_table(delete)).await;
@@ -138,6 +151,18 @@ async fn given_existing_table_when_protection_is_enabled_then_delete_fails_until
             "__type": "com.amazon.coral.validate#ValidationException",
             "message": "Resource cannot be deleted as it is currently protected against deletion. Disable deletion protection first."
         }));
+        let after = store.operations.describe_table(DescribeTableRequest { table_name: table.clone() })
+            .await.expect("protected table survives refusal");
+        let after = serde_json::to_value(after).unwrap();
+        assert_eq!(after["Table"]["TableStatus"], "ACTIVE");
+        assert_eq!(after["Table"]["DeletionProtectionEnabled"], true);
+        for item in &items {
+            let after = store.operations.get_item(GetItemRequest::try_from(json!({
+                "TableName": table.as_ref(), "Key": {"pk": item["pk"]}, "ConsistentRead": true
+            })).unwrap()).await.expect("protected items survive refusal");
+            assert_eq!(serde_json::to_value(after).unwrap()["Item"], *item);
+        }
+        }
 
         let disable = UpdateTableRequest::try_from(json!({
             "TableName": table.as_ref(),
@@ -152,7 +177,13 @@ async fn given_existing_table_when_protection_is_enabled_then_delete_fails_until
         store.operations.delete_table(delete).await.expect("unprotected table deletes");
         let describe = DescribeTableRequest::try_from(json!({"TableName": table.as_ref()}))
             .expect("valid describe request");
-        assert!(store.operations.describe_table(describe).await.is_err());
+        let error = store.operations.describe_table(describe).await.expect_err("deleted table is absent");
+        assert_dynamo_error_response_exact(error, axum::http::StatusCode::BAD_REQUEST,
+            &json!({"__type": "com.amazonaws.dynamodb.v20120810#ResourceNotFoundException", "message": format!("Requested resource not found: Table: {table} not found")}).to_string());
+        let error = store.operations.delete_table(DeleteTableRequest::try_from(json!({"TableName": table.as_ref()})).unwrap())
+            .await.expect_err("repeated table delete is refused");
+        assert_dynamo_error_response_exact(error, axum::http::StatusCode::BAD_REQUEST,
+            &json!({"__type": "com.amazonaws.dynamodb.v20120810#ResourceNotFoundException", "message": format!("Requested resource not found: Table: {table} not found")}).to_string());
     }).catch_unwind().await;
     store.finish().await;
     if let Err(panic) = outcome {
@@ -259,7 +290,7 @@ async fn given_existing_table_when_gsi_is_added_then_describe_preserves_creating
         assert_eq!(serde_json::to_value(&described.table.table_status).unwrap(), "UPDATING");
         let index = &described.table.global_secondary_indexes.as_ref().expect("GSI in describe")[0];
         assert_eq!(serde_json::to_value(index).unwrap()["IndexStatus"], "CREATING");
-        assert_eq!(index.backfilling, Some(true));
+        assert_eq!(index.backfilling, Some(false));
 
         let query = QueryRequest::try_from(json!({
             "TableName": table.as_ref(),
@@ -350,14 +381,11 @@ async fn given_building_gsi_when_index_is_deleted_then_rejected_until_active_and
         })).expect("valid GSI Query request");
         let rejected = observe(store.operations.query(query)).await;
         rejected.assert_no_warning_or_error();
-        let expected = format!(
-            r#"{{"__type":"com.amazon.coral.validate#ValidationException","message":"The table '{}' does not have the specified index: ByGroup"}}"#,
-            table,
-        );
+        let expected = r#"{"__type":"com.amazon.coral.validate#ValidationException","message":"The table does not have the specified index: ByGroup"}"#;
         assert_dynamo_error_response_exact(
             rejected.result.expect_err("deleted GSI must reject queries"),
             axum::http::StatusCode::BAD_REQUEST,
-            &expected,
+            expected,
         );
     }).catch_unwind().await;
     store.finish().await;

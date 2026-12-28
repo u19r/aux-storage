@@ -593,3 +593,36 @@ async fn given_unknown_outcome_when_retry_started_tries_runs_then_one_try() {
     assert!(result.unwrap_err().is_commit_unknown());
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn only_the_initial_attempt_can_use_a_cached_or_pinned_version() {
+    use storage_types::{AttemptFailure, ReadVersion, ReadVersionPolicy, WriteRetryPolicy};
+
+    for initial in [
+        ReadVersionPolicy::Cached,
+        ReadVersionPolicy::Pinned(ReadVersion::try_new(42).unwrap()),
+    ] {
+        let plan = tries_request()
+            .with_first_read_version(initial)
+            .retrying(WriteRetryPolicy::new(3, std::time::Duration::ZERO));
+        let mut seen = Vec::new();
+        super::retry::retry_tries(
+            &storage_types::SystemClock,
+            storage_types::AttemptDeadlines::default(),
+            plan,
+            |request, attempt_try| {
+                seen.push(request.read_version);
+                async move {
+                    if attempt_try.is_first() {
+                        Err(AttemptFailure::FRESH_VALIDATION.into())
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen, [initial, ReadVersionPolicy::Fresh]);
+    }
+}

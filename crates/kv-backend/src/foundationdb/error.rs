@@ -35,7 +35,9 @@ pub(super) fn map_operation_error(error: FdbError) -> StorageError {
         .into()
     } else if is_deadline_code(code) {
         storage_types::expired_in(storage_types::AttemptPhase::Statement)
-    } else if error.is_retryable_not_committed() {
+    } else if error.is_retryable() {
+        // No commit was submitted, so the codes that leave a commit unknown (a
+        // changed cluster version) are known aborts here.
         StorageError::native_conflict(cause(code, NativeCallPhase::Statement))
     } else {
         StorageError::internal(&format!(

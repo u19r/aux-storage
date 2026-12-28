@@ -36,3 +36,20 @@ fn given_queue_message_cleanup_when_scheduled_then_its_own_cadence_is_used() {
         Duration::from_secs(7)
     );
 }
+
+#[test]
+fn given_user_stream_cleanup_when_scheduled_then_existing_interval_and_unique_identity_are_used() {
+    let intervals = DatabaseJobIntervals {
+        partition_reconciliation_interval_ms: JobIntervalMillis(2_000),
+        ..DatabaseJobIntervals::default()
+    };
+    let job = StorageJob::UserStreamCleanup;
+
+    assert_eq!(job.interval(intervals), Duration::from_secs(2));
+    assert_eq!("user-stream-cleanup".parse::<StorageJob>().unwrap(), job);
+    assert_eq!(job.queue().as_str(), "storage-user-stream-cleanup");
+    assert_eq!(job.job_id(), scheduled_bg_jobs::JobId::from([2; 16]));
+    for other in StorageJob::ALL.into_iter().filter(|other| *other != job) {
+        assert!(other.job_id() != job.job_id());
+    }
+}

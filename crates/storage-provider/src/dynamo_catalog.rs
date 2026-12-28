@@ -40,11 +40,15 @@ impl RequestTableBindings {
         cache: &TableMetadataCache,
         name: &TableName,
     ) -> StorageResult<(Arc<BoundTableInfo>, Option<CachePublication>)> {
-        let lookup = cache.lookup(name);
+        let physical = name.catalog_name();
+        let lookup = cache.lookup(&physical);
         let version = attempt.read_catalog_version().await?;
         let observed = lookup.observe_stamp(attempt, version).await?;
-        let stamp = self.pin_stamp(name, observed)?;
+        let stamp = self.pin_stamp(&physical, observed)?;
         let (prepared, publication) = lookup.resolve(attempt, stamp, version).await?;
+        if !prepared.table.info.matches_table_name(name) {
+            return Err(StorageError::table_not_found(name));
+        }
         Ok((prepared.table, publication))
     }
 }
@@ -143,7 +147,12 @@ impl TableMetadataCache {
         // the generation, so a reader that sees a new generation sees no
         // entry removed by that invalidation.
         let generation = self.generation();
-        (self.entries.get(name), generation)
+        (
+            self.entries
+                .get(&name.catalog_name())
+                .filter(|table| table.table.info.matches_table_name(name)),
+            generation,
+        )
     }
 
     fn lookup<'a>(&self, name: &'a TableName) -> CatalogLookup<'a> {
@@ -156,7 +165,12 @@ impl TableMetadataCache {
     }
 
     pub(crate) fn prepared_candidate(&self, name: &TableName) -> Option<PreparedTable> {
-        self.candidate(name).0
+        // Binding a write to a state that refuses it (CREATING, a JOINING or
+        // departing replica) would reject it before the writer could confirm
+        // the stamp. Resolve such a state in a native read first.
+        self.candidate(name)
+            .0
+            .filter(|entry| entry.table.require_local_writes().is_ok())
     }
 
     /// Call only after the native attempt that loaded this table succeeded.
@@ -202,7 +216,7 @@ impl TableMetadataCache {
             .routes
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        self.entries.remove(name);
+        self.entries.remove(&name.catalog_name());
         self.generation.fetch_add(1, Ordering::AcqRel);
         state.routes = None;
     }
@@ -400,10 +414,21 @@ pub trait CatalogAttempt: Send {
 /// attempt.
 pub(crate) async fn observe_catalog_stamps<'a, A: CatalogAttempt + ?Sized>(
     attempt: &mut A,
-    candidates: impl ExactSizeIterator<Item = (&'a TableName, Option<crate::TableReadCandidate<'a>>)>
-    + Send,
+    mut candidates: impl ExactSizeIterator<
+        Item = (&'a TableName, Option<crate::TableReadCandidate<'a>>),
+    > + Send,
     version: Option<CatalogVersion>,
 ) -> StorageResult<Exact<Option<CatalogStamp>>> {
+    // Without a version, one table always needs a stamp. Borrow its
+    // name and use the exact result directly instead of building a batch map.
+    if version.is_none() && candidates.len() == 1 {
+        let (name, _) = candidates
+            .next()
+            .ok_or_else(|| StorageError::internal("catalog candidate is missing"))?;
+        return attempt
+            .read_catalog_stamps(std::slice::from_ref(name))
+            .await;
+    }
     let mut stamps = vec![None; candidates.len()];
     let mut missing = Vec::new();
     let mut slots = Vec::new();
@@ -448,9 +473,10 @@ pub(crate) async fn resolve_prepared_tables_in_attempt<A: CatalogAttempt>(
     let mut unique_names = Vec::new();
     let mut request_slots = Vec::with_capacity(names.len());
     for name in names {
-        let slot = *unique_slots.entry(name).or_insert_with(|| {
+        let physical = name.catalog_name();
+        let slot = *unique_slots.entry(physical.clone()).or_insert_with(|| {
             let slot = unique_names.len();
-            unique_names.push(name.clone());
+            unique_names.push(physical.into_owned());
             slot
         });
         request_slots.push(slot);
@@ -539,8 +565,10 @@ pub(crate) async fn resolve_prepared_tables_in_attempt<A: CatalogAttempt>(
                 .as_mut()
                 .ok_or_else(|| StorageError::internal("catalog batch left a table unresolved"))?;
             Ok(match result {
-                Ok((table, publication)) => Ok((table.clone(), publication.take())),
-                Err(_) => Err(StorageError::table_not_found(name)),
+                Ok((table, publication)) if table.table.info.matches_table_name(name) => {
+                    Ok((table.clone(), publication.take()))
+                }
+                _ => Err(StorageError::table_not_found(name)),
             })
         })
         .collect::<StorageResult<Vec<_>>>()?;
@@ -568,16 +596,21 @@ pub(crate) async fn resolve_prepared_table_in_attempt<A: CatalogAttempt>(
     name: &TableName,
     bindings: &RequestTableBindings,
 ) -> StorageResult<SemanticDecision<(PreparedTable, Option<CachePublication>)>> {
-    let lookup = cache.lookup(name);
+    let physical = name.catalog_name();
+    let lookup = cache.lookup(&physical);
     let version = attempt.read_catalog_version().await?;
     let stamp = lookup.observe_stamp(attempt, version).await?;
-    let stamp = match bindings.pin_stamp(name, stamp) {
+    let stamp = match bindings.pin_stamp(&physical, stamp) {
         Ok(stamp) => stamp,
         Err(error) => return Ok(SemanticDecision::Rejected(error)),
     };
-    Ok(SemanticDecision::Accepted(
-        lookup.resolve(attempt, stamp, version).await?,
-    ))
+    let resolved = lookup.resolve(attempt, stamp, version).await?;
+    if !resolved.0.table.info.matches_table_name(name) {
+        return Ok(SemanticDecision::Rejected(StorageError::table_not_found(
+            name,
+        )));
+    }
+    Ok(SemanticDecision::Accepted(resolved))
 }
 
 /// Cache generation is captured before the stamp read. The ID binding owner

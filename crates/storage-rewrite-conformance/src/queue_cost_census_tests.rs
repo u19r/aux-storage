@@ -1,7 +1,5 @@
-//! Queue cost census (W7-G 5.4): prints per-operation native counts for 1 KiB
-//! and 256 KiB bodies, cold and with a fresh catalog hint. It asserts that
-//! each step succeeds; on Postgres it also pins waves and the lazy BEGIN
-//! (PG-BEGIN). It runs before and after W7 and the lines compare.
+//! Native operations for inline, separate and chunked messages, with and
+//! without a catalog hint.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -14,20 +12,6 @@ use super::{
     native_census_test_support::{CensusCounts, NativeCensus},
     test_support::TestStore,
 };
-
-/// Deterministic alphanumeric body of `len` characters that does not compress.
-fn incompressible_body(len: usize, seed: u64) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut state = seed | 1;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            char::from(ALPHABET[(state % 62) as usize])
-        })
-        .collect()
-}
 
 async fn queue(store: &TestStore, label: &str) -> String {
     let name = format!("{label}_{}", uuid::Uuid::new_v4().simple());
@@ -113,9 +97,12 @@ fn assert_hinted_rows(rows: &[(usize, &'static str, &'static str, CensusCounts)]
         match backend.as_str() {
             "foundationdb" => {
                 let cold_waves = match (*op, *size) {
-                    ("send_1", _) => 4,
+                    // Only a chunked body needs another read after the selected
+                    // keys.
+                    ("receive_1" | "receive_10", 64) => 4,
                     ("receive_1" | "receive_10", 262_144) => 6,
-                    _ => 5,
+                    ("receive_1" | "receive_10", _) => 5,
+                    _ => 4,
                 };
                 assert_eq!(cold.waves, cold_waves, "{label}");
                 assert_eq!(hinted.waves + 1, cold.waves, "{label}");
@@ -132,12 +119,13 @@ fn assert_hinted_rows(rows: &[(usize, &'static str, &'static str, CensusCounts)]
                 assert_eq!(hinted.rows_read, cold.rows_read, "{label}");
             }
             "postgres" => {
-                if *op == "send_1" {
-                    // pin from the next run
-                    println!("postgres send_1 {label}");
-                } else {
-                    assert_eq!(hinted.waves + 1, cold.waves, "{label}");
-                }
+                // A single insert already has only the catalog read and its
+                // write. Other operations merge the hint with a data read.
+                assert_eq!(
+                    hinted.waves + u64::from(*op != "send_1"),
+                    cold.waves,
+                    "{label}"
+                );
             }
             _ => {}
         }
@@ -145,24 +133,22 @@ fn assert_hinted_rows(rows: &[(usize, &'static str, &'static str, CensusCounts)]
 }
 
 #[tokio::test]
-async fn queue_cost_census_counts_operations_for_1_kib_and_256_kib_bodies() {
+async fn queue_cost_census_counts_inline_separate_and_chunked_bodies() {
     let census = NativeCensus::new();
     let store = TestStore::new_with_census(census.clone()).await;
     let mut rows: Vec<(usize, &'static str, &'static str, CensusCounts)> = Vec::new();
-    for size in [1_024_usize, 262_144] {
+    for size in [64_usize, 1_024, 262_144] {
         for mode in ["cold", "hinted"] {
             let queue_url = queue(&store, "census").await;
-            let messages = (0..11_u64)
-                .map(|n| message(&store, &queue_url, incompressible_body(size, n + 1)))
-                .collect::<Vec<_>>();
-            for result in store
-                .queue_operations
-                .send_messages(messages)
-                .await
-                .expect("send batch")
-            {
-                result.expect("send entry");
-            }
+            // Exactly enough due rows for each claim. A larger backlog
+            // samples random buckets and the two scans can see different
+            // counts.
+            send(
+                &store,
+                &queue_url,
+                storage_types::storage_serde::incompressible_body(size, 1),
+            )
+            .await;
 
             let prepare = |census: &NativeCensus| {
                 if mode == "cold" {
@@ -182,6 +168,23 @@ async fn queue_cost_census_counts_operations_for_1_kib_and_256_kib_bodies() {
             ));
             let r1 = first.into_iter().next().expect("one receipt");
 
+            let messages = (2..=11)
+                .map(|n| {
+                    message(
+                        &store,
+                        &queue_url,
+                        storage_types::storage_serde::incompressible_body(size, n),
+                    )
+                })
+                .collect();
+            for result in store
+                .queue_operations
+                .send_messages(messages)
+                .await
+                .expect("send batch")
+            {
+                result.expect("send entry");
+            }
             prepare(&census);
             let ten = receive(&store, &queue_url, 10).await;
             assert_eq!(ten.len(), 10);
@@ -240,7 +243,12 @@ async fn queue_cost_census_counts_operations_for_1_kib_and_256_kib_bodies() {
             ));
 
             prepare(&census);
-            send(&store, &queue_url, incompressible_body(size, 99)).await;
+            send(
+                &store,
+                &queue_url,
+                storage_types::storage_serde::incompressible_body(size, 99),
+            )
+            .await;
             rows.push((size, mode, "send_1", report(&census, size, mode, "send_1")));
         }
     }
@@ -248,15 +256,8 @@ async fn queue_cost_census_counts_operations_for_1_kib_and_256_kib_bodies() {
     store.finish().await;
 }
 
-/// W7-H: the receive probe (`read_due_head`) and a publication
-/// (`read_messages_by_id`) read the catalog row inside their first read.
-/// FoundationDB: one wave fewer than cold; the probe reads the row as a range
-/// entry (keys -1, ranges +1); a publication keeps conflict read keys and rows
-/// read. RocksDB: only the probe scan merges (a mixed get is one call per
-/// protection). Postgres: the hinted catalog check rides in the first message
-/// read (`CheckedSqlAttempt`), so hinted is one wave fewer, as in
-/// `assert_hinted_rows`. The spec (W7-H-a section 7) gives deltas, not absolute
-/// counts, so only deltas are pinned; the absolute counts are printed.
+/// The hint joins the probe scan or the immutable body read. On both
+/// KV providers, publication already reads a snapshot and protected states.
 #[tokio::test]
 async fn queue_cost_census_pins_the_merged_probe_and_publication_waves() {
     let census = NativeCensus::new();
@@ -265,7 +266,12 @@ async fn queue_cost_census_pins_the_merged_probe_and_publication_waves() {
     for mode in ["cold", "hinted"] {
         let queue_url = queue(&store, "merged").await;
         // The send reads the catalog row, which leaves a fresh hint.
-        send(&store, &queue_url, incompressible_body(1_024, 7)).await;
+        send(
+            &store,
+            &queue_url,
+            storage_types::storage_serde::incompressible_body(1_024, 7),
+        )
+        .await;
         let prepare = |census: &NativeCensus| {
             if mode == "cold" {
                 store.advance_time(Duration::from_secs(6));
@@ -286,7 +292,11 @@ async fn queue_cost_census_pins_the_merged_probe_and_publication_waves() {
         // expires it again.
         prepare(&census);
         // A publication carries its stable identity; a default id is invalid.
-        let mut publication = message(&store, &queue_url, incompressible_body(1_024, 9));
+        let mut publication = message(
+            &store,
+            &queue_url,
+            storage_types::storage_serde::incompressible_body(1_024, 9),
+        );
         publication.message_id = MessageId::from_bytes([9; MESSAGE_ID_LEN]);
         store
             .queue_operations
@@ -313,7 +323,7 @@ async fn queue_cost_census_pins_the_merged_probe_and_publication_waves() {
         let scan = u64::from(op == "probe");
         let label = format!("op={op}: cold {cold} / hinted {hinted}");
         match backend.as_str() {
-            "foundationdb" => {
+            "foundationdb" | "rocksdb" => {
                 assert_eq!(hinted.waves + 1, cold.waves, "{label}");
                 assert_eq!(hinted.keys + scan, cold.keys, "{label}");
                 assert_eq!(hinted.ranges, cold.ranges + scan, "{label}");
@@ -323,14 +333,6 @@ async fn queue_cost_census_pins_the_merged_probe_and_publication_waves() {
                 );
                 assert_eq!(hinted.rows_read, cold.rows_read, "{label}");
             }
-            "rocksdb" => {
-                assert_eq!(hinted.waves + scan, cold.waves, "{label}");
-                assert_eq!(hinted.keys + scan, cold.keys, "{label}");
-                assert_eq!(hinted.ranges, cold.ranges + scan, "{label}");
-                assert_eq!(hinted.rows_read, cold.rows_read, "{label}");
-            }
-            // The hinted catalog check joins the first message read (b27: probe
-            // 3 -> 2, publication 4 -> 3 waves).
             "postgres" => {
                 assert_eq!(hinted.waves + 1, cold.waves, "{label}");
                 assert_eq!(hinted.begins, 1, "{label}");
@@ -338,6 +340,79 @@ async fn queue_cost_census_pins_the_merged_probe_and_publication_waves() {
             }
             _ => {}
         }
+    }
+    store.finish().await;
+}
+
+#[cfg(feature = "foundationdb")]
+#[tokio::test]
+#[ignore = "requires an owned FoundationDB provider"]
+async fn given_overlapping_batch_and_single_insert_when_commits_race_then_first_commit_wins() {
+    use super::native_census_test_support::CensusWave;
+
+    let census = NativeCensus::new();
+    let store = TestStore::new_with_census(census.clone()).await;
+    let peer = store.open_same_database().await;
+    // Protect both physical addresses, including the final ID of a batch.
+    for (batch_wins, delayed, grouped, id) in [
+        (true, false, false, 6),
+        (false, false, false, 10),
+        (true, true, false, 10),
+        (false, true, false, 6),
+        (true, false, true, 1),
+        (false, false, true, 10),
+    ] {
+        let url = queue(&store, "overlap").await;
+        let group = grouped.then(|| "tenant".to_owned().try_into().unwrap());
+        if grouped {
+            // Activate groups first. A catalog write must not hide a missing
+            // conflict on the scheduled message range.
+            let mut seed = message(&store, &url, "seed".into());
+            seed.message_group_id = group.clone();
+            store.queue_operations.send_message(seed).await.unwrap();
+            let receipt = receive(&store, &url, 1).await.pop().unwrap();
+            store
+                .queue_operations
+                .delete_message(&url, ReceiptHandle(receipt))
+                .await
+                .unwrap();
+        }
+        let messages = |batch: bool, body: &str| {
+            let ids = if batch { 1u128..=10 } else { id..=id };
+            ids.map(|id| {
+                let mut row = message(&store, &url, body.to_owned());
+                row.message_id = MessageId::from_bytes(id.to_be_bytes());
+                if batch {
+                    row.message_group_id = group.clone();
+                }
+                if delayed && body == "winner" {
+                    row.visibility_timestamp = Some(row.created_at + DurationSeconds::from(1));
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+        };
+        let waiting = messages(!batch_wins, "waiting");
+        let winner = messages(batch_wins, "winner");
+        let hold = census.hold(|wave| {
+            matches!(wave, CensusWave::Kv(wave) if wave.kind == kv_backend::KvWaveKind::Commit)
+        });
+        let (late, first) = tokio::join!(store.queue_operations.send_messages(waiting), async {
+            hold.reached().await;
+            let committed = peer.queue_operations.send_messages(winner).await;
+            hold.release();
+            committed
+        });
+        assert!(first.unwrap().into_iter().all(|entry| entry.is_ok()));
+        assert!(late.is_err(), "the overlapping insert must be rejected");
+        store.advance_time(Duration::from_secs(2));
+        let received = store
+            .queue_operations
+            .receive_messages(&url, 10, None, None)
+            .await
+            .unwrap();
+        assert_eq!(received.messages.len(), if batch_wins { 10 } else { 1 });
+        assert!(received.messages.iter().all(|m| m.body == "winner"));
     }
     store.finish().await;
 }

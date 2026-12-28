@@ -145,6 +145,20 @@ fn error_response_uses_aws_compatible_type_and_message_fields() {
 }
 
 #[test]
+fn both_error_responses_parse_only_the_first_retry_after_header() {
+    for (first, expected) in [("4", Some(4)), ("invalid", None)] {
+        let error = HttpApiError::validation_error("bad input")
+            .with_response_header("rEtRy-AfTeR", first)
+            .with_response_header("Retry-After", "8");
+
+        assert_eq!(error.error_response().retry_after_seconds, expected);
+        let (_, axum::Json(response)): (StatusCode, axum::Json<super::ErrorResponse>) =
+            error.into();
+        assert_eq!(response.retry_after_seconds, expected);
+    }
+}
+
+#[test]
 fn storage_throttle_and_auth_errors_map_to_aws_error_types() {
     let request_limit: HttpApiError =
         Into::<StorageError>::into(StorageEnum::RequestLimitExceeded).into();
@@ -312,6 +326,8 @@ fn every_storage_error() -> Vec<StorageError> {
         },
         StorageEnum::HistoryUnavailable,
         StorageEnum::HistoryExpired,
+        StorageEnum::ExpiredIterator,
+        StorageEnum::TableIndexInProgress,
         StorageEnum::TrimmedDataAccess,
         StorageEnum::ConditionalCheckFailed,
         StorageEnum::ConditionalCheckFailedWithItem {
@@ -392,7 +408,7 @@ fn given_every_storage_variant_when_mapped_to_dynamodb_then_status_follows_class
     let errors = every_storage_error();
     assert_eq!(
         errors.len(),
-        35 + 6,
+        37 + 6,
         "one value per variant and attempt kind"
     );
     for error in errors {
@@ -508,5 +524,21 @@ fn given_no_reasons_when_mapped_then_constant_message() {
         body.cancellation_reasons
             .as_deref()
             .is_some_and(<[_]>::is_empty)
+    );
+}
+
+#[test]
+fn given_expired_iterator_when_mapped_to_http_then_dynamodb_error_and_bad_request_are_returned() {
+    let error: StorageError = StorageEnum::ExpiredIterator.into();
+    let handler: HttpApiError = error.into();
+    let (status, axum::response::Json(body)): (StatusCode, _) = handler.into();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body.error_type,
+        "com.amazonaws.dynamodb.v20120810#ExpiredIteratorException"
+    );
+    assert_eq!(
+        body.message,
+        "The provided iterator exceeds the maximum age allowed."
     );
 }

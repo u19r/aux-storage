@@ -237,7 +237,7 @@ async fn bootstrap_job_table_once(
     let table = job_table();
     ensure_job_table(provider, &table).await?;
     provider
-        .wait_for_table_active(&table)
+        .wait_for_table_active(&table, None)
         .await
         .map_err(RawOrderedJobStoreError::Backend)?;
     let response = provider
@@ -275,7 +275,14 @@ pub(crate) async fn ensure_job_table(
             .await
         {
             Ok(_) => return Ok(()),
-            Err(error) if matches!(error.to_enum(), StorageEnum::TableAlreadyExists { .. }) => {
+            // A peer that claimed the name can still be creating the table.
+            // Bootstrap waits for ACTIVE and validates the winner's schema.
+            Err(error)
+                if matches!(
+                    error.to_enum(),
+                    StorageEnum::TableAlreadyExists { .. } | StorageEnum::TableBeingCreated { .. }
+                ) =>
+            {
                 return Ok(());
             }
             // The create may or may not have applied: observe again, then

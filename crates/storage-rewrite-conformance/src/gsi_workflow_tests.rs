@@ -63,6 +63,8 @@ async fn given_writes_during_build_then_index_equals_projection_of_table() -> an
             else { fixture.operations.put_item(PutItemRequest::try_from(json!({"TableName":"gsi_live_fill", "Item":{"pk":{"S":format!("k{key:03}")}}})).map_err(anyhow::Error::msg)?).await?; }
         }
         super::gsi_lifecycle_tests::create_index(&fixture, "gsi_live_fill").await?;
+        let allocation = fixture.maintenance.advance_gsi_build(build_request(1)).await?;
+        anyhow::ensure!(matches!(allocation, StepResult::Advanced(())), "index allocation must start backfill");
         let first = fixture.maintenance.advance_gsi_build(build_request(1)).await?;
         anyhow::ensure!(matches!(first, StepResult::Advanced(())), "early page must leave the build unfinished");
         // k000 is the first source key. Commit its move after that page and
@@ -160,17 +162,29 @@ async fn given_gsi_filling_when_second_create_or_delete_requested_then_change_is
                 "TableName": "gsi_change_guard", "GlobalSecondaryIndexUpdates": [{"Create": index}]
             })).unwrap()
         };
+        for key in ["one","two","three"] {
+            put_group(&fixture, "gsi_change_guard", key, "group").await?;
+        }
         fixture.operations.update_table(create("by_group")).await?;
-        let delete = serde_json::from_value(json!({
+        let delete: UpdateTableRequest = serde_json::from_value(json!({
             "TableName": "gsi_change_guard", "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "by_group"}}]
         }))?;
-        for request in [create("second"), delete] {
+        for request in [create("second"), delete.clone()] {
             let error = fixture.operations.update_table(request).await.unwrap_err();
             anyhow::ensure!(matches!(error.as_ref(), storage_types::StorageEnum::LimitExceeded { .. }));
         }
+        let table = TableName::new("gsi_change_guard");
+        let remove_table = || storage_types::DeleteTableRequest { table_name: table.clone() };
+        let first = fixture.operations.delete_table(remove_table()).await.unwrap_err();
+        anyhow::ensure!(matches!(first.as_ref(), storage_types::StorageEnum::TableIndexInProgress));
+        fixture.maintenance.advance_gsi_build(build_request(1)).await?;
+        let second = fixture.operations.delete_table(remove_table()).await.unwrap_err();
+        anyhow::ensure!(matches!(second.as_ref(), storage_types::StorageEnum::TableIndexInProgress));
+        fixture.operations.update_table(delete).await?;
         super::gsi_lifecycle_tests::finish_backfill(&fixture, 8).await?;
-        let info = fixture.operations.get_table_info(TableName::new("gsi_change_guard")).await?;
-        anyhow::ensure!(info.global_secondary_indexes.as_ref().unwrap().len() == 1);
+        let info = fixture.operations.get_table_info(table.clone()).await?;
+        anyhow::ensure!(info.global_secondary_indexes.as_deref().unwrap_or_default().is_empty());
+        fixture.operations.delete_table(remove_table()).await?;
         Ok(())
     }.await;
     fixture.finish().await;

@@ -17,6 +17,9 @@ use storage_types::{
 use crate::{
     AcceptedDeleteItem, DynamoStreamWriteAttempt, LiveItemMetadata, SemanticDecision,
     TtlPolicyAttempt,
+    dynamo_pipelined_authority::{
+        CatalogData, begin_pipelined_authority, observe_catalog_authority,
+    },
 };
 
 /// The native write attempt returns protected physical presence.
@@ -34,16 +37,22 @@ pub enum ItemWriteObservation {
 }
 
 impl ItemWriteObservation {
-    /// Attach the key's marker, read by the backend in the same native call as
-    /// the item.
-    pub fn with_marker(self, marker: Option<RegionalMarker>) -> StorageResult<Self> {
-        match (self, marker) {
-            (observation, None) => Ok(observation),
-            (Self::Absent | Self::Deleted { .. }, Some(marker)) => Ok(Self::Deleted { marker }),
-            (Self::Live { .. }, Some(_)) => Err(StorageError::internal(
-                "a live item has a regional delete marker",
-            )),
+    /// Attach the key's marker from the same native read as the item.
+    pub fn attach_marker(&mut self, marker: Option<RegionalMarker>) -> StorageResult<()> {
+        if let Some(marker) = marker {
+            if matches!(self, Self::Live { .. }) {
+                return Err(StorageError::internal(
+                    "a live item has a regional delete marker",
+                ));
+            }
+            *self = Self::Deleted { marker };
         }
+        Ok(())
+    }
+
+    pub fn with_marker(mut self, marker: Option<RegionalMarker>) -> StorageResult<Self> {
+        self.attach_marker(marker)?;
+        Ok(self)
     }
 }
 
@@ -78,10 +87,7 @@ impl<'a> ItemWriteObservationRead<'a> {
 pub fn lifecycle_tables_for_writes<'a>(
     reads: &[ItemWriteObservationRead<'a>],
 ) -> StorageResult<Vec<&'a BoundTableInfo>> {
-    let mut tables = Vec::new();
-    tables
-        .try_reserve_exact(reads.len())
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut tables = storage_types::try_vec_with_capacity(reads.len())?;
     for read in reads {
         let table = read.target().0;
         if read.needs_gsi_lifecycle()
@@ -198,119 +204,64 @@ where
         Some(slot) => Some(attempt.read_transact_receipt(slot).await?),
         None => None,
     };
-    if crate::dynamo_pipelined_authority::begin_pipelined_authority(
+    let pipelined = begin_pipelined_authority(
         attempt,
         batch
             .tables
             .iter()
             .map(|(_, candidate)| candidate.and_then(|candidate| candidate.catalog_version)),
-    )? {
-        let values = attempt.observe_for_writes(batch.reads).await;
-        let authority = crate::dynamo_pipelined_authority::finish_pipelined_authority(
-            attempt,
-            batch.tables.iter().copied(),
-            values.is_ok(),
-        )
-        .await?;
-        let (version, stamps, values) = match authority {
-            crate::dynamo_pipelined_authority::PipelinedAuthority::Observed {
-                version,
-                stamps,
-                confirmed: true,
-            } => (version, stamps, Some(values?)),
-            crate::dynamo_pipelined_authority::PipelinedAuthority::Observed {
-                version,
-                stamps,
-                confirmed: false,
-            } => (version, stamps, None),
-            crate::dynamo_pipelined_authority::PipelinedAuthority::ReadAgain {
-                version,
-                stamps,
-            } => (
-                version,
-                stamps,
-                Some(attempt.observe_for_writes(batch.reads).await?),
-            ),
-            crate::dynamo_pipelined_authority::PipelinedAuthority::Failed => {
-                return Err(match values {
-                    Err(error) => error,
-                    Ok(_) => StorageError::internal("failed write observation succeeded"),
-                });
-            }
-        };
-        let mut publications = Vec::new();
-        let observations = match values {
-            // A failure under a confirmed binding was returned above
-            // (`values?`).
-            Some(values) => {
-                if batch.prerequisites.needs_history {
-                    publications.extend(
-                        crate::dynamo_catalog::prepare_writer_routes_for_version(
-                            attempt,
-                            batch.cache,
-                            version,
-                        )
-                        .await?,
-                    );
-                    if let Some(read) = batch.reads.first() {
-                        attempt
-                            .read_item_write_prerequisites(read.target().0, batch.prerequisites)
-                            .await?;
-                    }
-                }
-                Some(values)
-            }
-            None => None,
-        };
-        return Ok(WriteObservationBatchResult {
-            receipt,
-            catalog_version: version,
-            stamps: Some(stamps),
-            observations: Ok(observations),
-            publications,
-        });
-    }
-    let version = attempt.read_catalog_version().await?;
-    let stamps = crate::dynamo_catalog::observe_catalog_stamps(
-        attempt,
-        batch.tables.iter().copied(),
-        version,
-    )
-    .await?;
-    let matches = batch
-        .tables
-        .iter()
-        .zip(&stamps)
-        .all(|((_, candidate), actual)| candidate.map(|candidate| candidate.stamp) == *actual);
-    let mut publications = Vec::new();
-    let observations = if matches {
-        if batch.prerequisites.needs_history {
-            publications.extend(
-                crate::dynamo_catalog::prepare_writer_routes_for_version(
-                    attempt,
-                    batch.cache,
-                    version,
-                )
-                .await?,
-            );
-            if let Some(read) = batch.reads.first() {
-                attempt
-                    .read_item_write_prerequisites(read.target().0, batch.prerequisites)
-                    .await?;
-            }
-        }
-        let values = attempt.observe_for_writes(batch.reads).await?;
-        Some(values)
+    )?;
+    let initial = if pipelined {
+        Some(attempt.observe_for_writes(batch.reads).await)
     } else {
         None
     };
+    let authority =
+        observe_catalog_authority(attempt, batch.tables.iter().copied(), initial).await?;
+    let mut publications = Vec::new();
+    if !pipelined && matches!(authority.data, CatalogData::Read) {
+        publications = batch
+            .prepare_writer_routes(attempt, authority.version)
+            .await?;
+    }
+    let observations = match authority.data {
+        CatalogData::Ready(values) => Some(values?),
+        CatalogData::Read => Some(attempt.observe_for_writes(batch.reads).await?),
+        CatalogData::Unconfirmed => None,
+    };
+    if pipelined && observations.is_some() {
+        publications = batch
+            .prepare_writer_routes(attempt, authority.version)
+            .await?;
+    }
     Ok(WriteObservationBatchResult {
         receipt,
-        catalog_version: version,
-        stamps: Some(stamps),
+        catalog_version: authority.version,
+        stamps: authority.stamps,
         observations: Ok(observations),
         publications,
     })
+}
+
+impl WriteObservationBatch<'_> {
+    async fn prepare_writer_routes(
+        &self,
+        attempt: &mut (impl ItemWriteAttempt + crate::CatalogAttempt),
+        version: Option<storage_types::CatalogVersion>,
+    ) -> StorageResult<Vec<crate::CachePublication>> {
+        if !self.prerequisites.needs_history {
+            return Ok(Vec::new());
+        }
+        let publications =
+            crate::dynamo_catalog::prepare_writer_routes_for_version(attempt, self.cache, version)
+                .await?;
+        if let Some(read) = self.reads.first() {
+            attempt
+                .read_item_write_prerequisites(read.target().0, self.prerequisites)
+                .await?;
+        }
+        Ok(publications.into_iter().collect())
+    }
 }
 
 /// Physical upsert effects shared by PutItem and UpdateItem.
@@ -473,6 +424,7 @@ impl PutItemShape {
     /// Schema-dependent validation follows the authoritative catalog read
     /// within this operation's native attempt.
     pub fn bind_table(self: Arc<Self>, table: Arc<BoundTableInfo>) -> StorageResult<BoundPutItem> {
+        table.require_table_created()?;
         let fields = table
             .info
             .key_schema
@@ -496,14 +448,12 @@ impl PutItemShape {
             &self.item,
         )?;
         Ok(BoundPutItem {
+            preparation_slot: None,
             history_route,
             ttl,
             prepared_gsi,
             table,
-            new_item: storage_types::VerifiedWireItem::try_from_shared(
-                Arc::clone(&self.item),
-                &key,
-            )?,
+            new_item: storage_types::VerifiedWireItem::addressed_by_own_key(Arc::clone(&self.item)),
             key,
             item_size: self.item_size,
             declaration,
@@ -515,6 +465,7 @@ impl PutItemShape {
 /// Validated logical PutItem. A family lowerer protects and reads its current
 /// item before this value evaluates the condition.
 pub struct BoundPutItem {
+    pub(crate) preparation_slot: Option<usize>,
     history_route: Option<stream_provider::DynamoMutationRoute>,
     ttl: storage_common::PreparedTtlPut,
     prepared_gsi: storage_backfill::PreparedGsiPut,
@@ -548,6 +499,7 @@ impl BoundPutItem {
         }
         Ok(SemanticDecision::Accepted((
             AcceptedUpsert {
+                preparation_slot: self.preparation_slot,
                 history_route: self.history_route,
                 ttl: UpsertTtlPreparation::NewItem(self.ttl),
                 table: self.table,
@@ -576,6 +528,7 @@ pub(crate) enum UpsertTtlPreparation {
 }
 
 pub struct AcceptedUpsert {
+    pub(crate) preparation_slot: Option<usize>,
     pub(crate) history_route: Option<stream_provider::DynamoMutationRoute>,
     pub(crate) ttl: UpsertTtlPreparation,
     pub table: Arc<BoundTableInfo>,

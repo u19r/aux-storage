@@ -35,7 +35,7 @@ async fn given_local_bundles_when_constructed_then_initialized_capabilities_are_
         let bundle = open_store(config, &Default::default(), "default")
             .await
             .expect("construct bundle");
-        assert_initialized_capabilities(bundle);
+        bundle.assert_initialized_capabilities();
     }
     std::fs::remove_dir_all(directory).expect("remove owned local fixture");
 }
@@ -59,13 +59,11 @@ async fn given_postgres_bundle_when_constructed_then_initialized_capabilities_ar
     let bundle = open_store(config, &Default::default(), "default")
         .await
         .expect("construct PostgreSQL bundle");
-    assert_initialized_capabilities(bundle);
+    bundle.assert_initialized_capabilities();
 }
 
 #[cfg(feature = "foundationdb")]
-#[tokio::test]
-#[ignore = "requires a configured FoundationDB service"]
-async fn given_foundationdb_bundle_when_constructed_then_initialized_capabilities_are_present() {
+fn foundationdb_config() -> StorageConfig {
     let mut config = config(StorageBackend::FoundationDb);
     config.foundationdb = Some(storage_provider::FoundationDbSettings {
         cluster_file: Some(
@@ -74,10 +72,37 @@ async fn given_foundationdb_bundle_when_constructed_then_initialized_capabilitie
         subspace_prefix: Some(fixture_scope()),
         ..Default::default()
     });
-    let bundle = open_store(config, &Default::default(), "default")
+    config
+}
+
+#[cfg(feature = "foundationdb")]
+#[tokio::test]
+#[ignore = "requires TEST_FDB_CLUSTER_FILE for an owned FoundationDB fixture"]
+async fn foundationdb_database_manager_bootstraps_system_tables() {
+    let manager = crate::DatabaseManager::new_with_config_and_runtime_options(
+        foundationdb_config(),
+        crate::DatabaseManagerRuntimeOptions::builder()
+            .enable_database_jobs(false)
+            .build(),
+    )
+    .await
+    .expect("bootstrap system tables");
+    assert!(
+        manager
+            .table_exists(&crate::Tables::sys_namespaces())
+            .await
+            .unwrap()
+    );
+}
+
+#[cfg(feature = "foundationdb")]
+#[tokio::test]
+#[ignore = "requires a configured FoundationDB service"]
+async fn given_foundationdb_bundle_when_constructed_then_initialized_capabilities_are_present() {
+    let bundle = open_store(foundationdb_config(), &Default::default(), "default")
         .await
         .expect("construct FDB bundle");
-    assert_initialized_capabilities(bundle);
+    bundle.assert_initialized_capabilities();
 }
 
 #[cfg(any(
@@ -94,8 +119,28 @@ fn fixture_scope() -> String {
     format!("partition-capability-{}-{time}", std::process::id())
 }
 
-fn assert_initialized_capabilities(store: super::InitializedStore) {
-    let native = store.native_store().expect("a native store");
-    assert!(native.attempt_capacity().is_ok());
-    assert!(native.scheduled_job_store(Default::default()).is_ok());
+#[tokio::test]
+async fn given_missing_embedded_settings_when_opened_then_existing_validation_is_preserved() {
+    for (backend, expected) in [
+        (
+            StorageBackend::Postgres,
+            if cfg!(feature = "postgres") {
+                "postgres backend requires postgres settings with dsn and pool size"
+            } else {
+                "Postgres storage backend is not enabled in this build"
+            },
+        ),
+        (
+            StorageBackend::Remote,
+            if cfg!(feature = "remote") {
+                "remote backend requires remote configuration settings"
+            } else {
+                "remote storage backend is not enabled in this build"
+            },
+        ),
+    ] {
+        let result = open_store(config(backend), &Default::default(), "default").await;
+        let error = result.err().expect("reject before connecting");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
 }

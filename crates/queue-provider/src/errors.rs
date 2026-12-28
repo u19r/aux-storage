@@ -1,5 +1,4 @@
 use http_error::{AwsQueryAnswer, AwsQueryInternal, HttpApiError};
-use serde::{Deserialize, Serialize};
 use storage_types::{StorageEnum, StorageError};
 use thiserror::Error;
 
@@ -16,68 +15,40 @@ const SQS_STORAGE_INTERNAL: AwsQueryInternal = AwsQueryInternal {
     message: SQS_INTERNAL_ERROR_MESSAGE,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QueueValidationKind {
-    InvalidParameterValue,
-    InvalidQueueUrlFormat,
-    MessageNotFoundOrAlreadyProcessed,
-    MessageNotFound,
-    CannotOperateVisibleMessage,
-    InvalidAttributeName,
-    InvalidAttributeValue,
+http_error::query_validation_catalog! {
+    pub enum QueueValidationKind;
+    default_error_type SQS_INVALID_PARAMETER_VALUE_ERROR_TYPE;
+    fn default_aws_query_message;
+
+    InvalidParameterValue, "invalid_parameter_value" =>
+        "One or more parameters are invalid.".to_owned();
+    InvalidQueueUrlFormat, "invalid_queue_url_format" =>
+        "The queue URL is not valid for this endpoint.".to_owned();
+    InvalidAddress, "invalid_address", "InvalidAddress" =>
+        "The address is not valid for this endpoint.".to_owned();
+    PurgeQueueInProgress, "purge_queue_in_progress", "AWS.SimpleQueueService.PurgeQueueInProgress" =>
+        "Only one PurgeQueue operation on a queue is allowed every 60 seconds.".to_owned();
+    QueueDeletedRecently, "queue_deleted_recently", "AWS.SimpleQueueService.QueueDeletedRecently" =>
+        "You must wait 60 seconds after deleting a queue before you can create another with the same name.".to_owned();
+    MessageNotFoundOrAlreadyProcessed, "message_not_found_or_already_processed",
+        SQS_RECEIPT_HANDLE_INVALID_ERROR_TYPE => SQS_RECEIPT_HANDLE_INVALID_MESSAGE.to_string();
+    MessageNotFound, "message_not_found", SQS_RECEIPT_HANDLE_INVALID_ERROR_TYPE =>
+        SQS_RECEIPT_HANDLE_INVALID_MESSAGE.to_string();
+    CannotOperateVisibleMessage, "cannot_operate_visible_message" =>
+        "The message is not in flight.".to_owned();
+    InvalidAttributeName, "invalid_attribute_name", SQS_INVALID_ATTRIBUTE_NAME_ERROR_TYPE =>
+        "An attribute name is not valid.".to_owned();
+    InvalidAttributeValue, "invalid_attribute_value", SQS_INVALID_ATTRIBUTE_VALUE_ERROR_TYPE =>
+        "An attribute value is not valid.".to_owned();
     /// A `CreateQueue` of an existing name with other settings.
-    QueueAlreadyExists,
+    QueueAlreadyExists, "queue_already_exists", SQS_QUEUE_ALREADY_EXISTS_ERROR_TYPE =>
+        "A queue already exists with the same name and different settings.".to_owned();
 }
 
 impl QueueValidationKind {
     #[must_use]
-    pub const fn as_code(self) -> &'static str {
-        match self {
-            Self::InvalidParameterValue => "invalid_parameter_value",
-            Self::InvalidQueueUrlFormat => "invalid_queue_url_format",
-            Self::MessageNotFoundOrAlreadyProcessed => "message_not_found_or_already_processed",
-            Self::MessageNotFound => "message_not_found",
-            Self::CannotOperateVisibleMessage => "cannot_operate_visible_message",
-            Self::InvalidAttributeName => "invalid_attribute_name",
-            Self::InvalidAttributeValue => "invalid_attribute_value",
-            Self::QueueAlreadyExists => "queue_already_exists",
-        }
-    }
-
-    #[must_use]
-    pub const fn aws_query_error_type(self) -> &'static str {
-        match self {
-            Self::MessageNotFound | Self::MessageNotFoundOrAlreadyProcessed => {
-                SQS_RECEIPT_HANDLE_INVALID_ERROR_TYPE
-            }
-            Self::InvalidParameterValue
-            | Self::InvalidQueueUrlFormat
-            | Self::CannotOperateVisibleMessage => SQS_INVALID_PARAMETER_VALUE_ERROR_TYPE,
-            Self::InvalidAttributeName => SQS_INVALID_ATTRIBUTE_NAME_ERROR_TYPE,
-            Self::InvalidAttributeValue => SQS_INVALID_ATTRIBUTE_VALUE_ERROR_TYPE,
-            Self::QueueAlreadyExists => SQS_QUEUE_ALREADY_EXISTS_ERROR_TYPE,
-        }
-    }
-
-    #[must_use]
     pub fn aws_query_message(self, detail: Option<String>) -> String {
-        detail.unwrap_or_else(|| match self {
-            Self::MessageNotFound | Self::MessageNotFoundOrAlreadyProcessed => {
-                SQS_RECEIPT_HANDLE_INVALID_MESSAGE.to_string()
-            }
-            // Client texts, never internal codes (review L5).
-            Self::InvalidParameterValue => "One or more parameters are invalid.".to_owned(),
-            Self::InvalidQueueUrlFormat => {
-                "The queue URL is not valid for this endpoint.".to_owned()
-            }
-            Self::CannotOperateVisibleMessage => "The message is not in flight.".to_owned(),
-            Self::InvalidAttributeName => "An attribute name is not valid.".to_owned(),
-            Self::InvalidAttributeValue => "An attribute value is not valid.".to_owned(),
-            Self::QueueAlreadyExists => {
-                "A queue already exists with the same name and different settings.".to_owned()
-            }
-        })
+        detail.unwrap_or_else(|| self.default_aws_query_message())
     }
 }
 
@@ -130,7 +101,7 @@ impl QueueInternalKind {
 /// of the handle decides.
 #[must_use]
 pub fn receipt_handle_invalid_message(handle: &str) -> String {
-    match crate::ReceiptHandle::from(handle).decode() {
+    match crate::ReceiptHandle::decode(handle) {
         crate::newtypes::DecodedReceipt::NotBase64 => {
             "The input receipt handle is invalid.".to_owned()
         }

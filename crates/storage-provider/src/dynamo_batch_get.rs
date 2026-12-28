@@ -40,6 +40,11 @@ pub(crate) async fn finish_batch_get_item_in_attempt<A: ItemReadAttempt>(
     bindings: &crate::RequestTableBindings,
 ) -> StorageResult<(BatchGetItemResponse, Vec<crate::CachePublication>)> {
     use crate::dynamo_read_execution::{collect_read_candidates, confirm_read_observation};
+    if plan.has_table_aliases() {
+        let (response, publications) =
+            batch_get_item_in_attempt(attempt, cache, plan, bindings).await?;
+        return Ok((response, publications));
+    }
     let Some(candidates) =
         collect_read_candidates(cache, plan.tables.iter().map(|table| &table.table_name))
     else {
@@ -113,6 +118,11 @@ impl<'a> BoundBatchGet<'a> {
                 }
             }
         }
+        if plan.has_table_aliases() {
+            return Err(storage_types::StorageError::raw_validation(
+                "Each table can be specified only once in a BatchGetItem request",
+            ));
+        }
         Ok(Self {
             plan,
             tables: bound,
@@ -151,13 +161,18 @@ impl<'a> BoundBatchGet<'a> {
     ) -> StorageResult<BatchGetItemResponse> {
         let mut items = items.into_iter();
         let mut results = Vec::with_capacity(self.plan.tables.len());
-        for (plan, table) in self.plan.tables.iter().zip(self.tables) {
+        for (plan, table) in self.plan.tables.iter().zip(&self.tables) {
             if table.is_none() {
                 results.push(BatchGetTableResult::Unprocessed);
                 continue;
             }
             results.push(plan.finish_read(&mut items));
         }
-        self.plan.finish_api_response(results)
+        self.plan.finish_with_schemas(
+            results,
+            self.tables
+                .iter()
+                .map(|table| table.as_ref().map(|table| table.info.key_schema.as_slice())),
+        )
     }
 }

@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    ops::Deref,
-};
+use std::ops::Deref;
 
 use smallvec::SmallVec;
 
@@ -163,11 +160,14 @@ fn gsi_projects_attribute(
     index: &crate::GlobalSecondaryIndex,
     attribute_name: &str,
 ) -> bool {
-    table_info
-        .key_schema
-        .iter()
-        .chain(index.key_schema.iter())
-        .any(|key| key.attribute_name == attribute_name)
+    // Every index row carries the storage table stamp its item has, so
+    // single-table reads can project and check it.
+    attribute_name == crate::single_table_entity::TABLE_STAMP_ATTR
+        || table_info
+            .key_schema
+            .iter()
+            .chain(index.key_schema.iter())
+            .any(|key| key.attribute_name == attribute_name)
         || (index.projection.projection_type == Some(ProjectionType::Include)
             && index
                 .projection
@@ -177,8 +177,11 @@ fn gsi_projects_attribute(
 }
 
 pub struct AttributeProjection<'a> {
-    paths: Option<Vec<ProjectionPath<'a>>>,
-    attributes: Option<&'a [String]>,
+    /// Distinct top-level names in request order.
+    roots: SmallVec<[&'a str; 8]>,
+    /// Parsed paths when any path is not one top-level name; `None` projects
+    /// `roots` directly.
+    nested: Option<Vec<ProjectionPath<'a>>>,
 }
 
 impl<'a> AttributeProjection<'a> {
@@ -192,18 +195,31 @@ impl<'a> AttributeProjection<'a> {
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .filter_map(|path| parse_projection_path(path, expression_attribute_names))
-            .collect();
+            .collect::<Vec<_>>();
+        let mut roots = SmallVec::new();
+        for path in &paths {
+            if let Some(ProjectionSegment::Key(root)) = path.first() {
+                push_distinct(&mut roots, root);
+            }
+        }
+        let top_level = paths
+            .iter()
+            .all(|path| matches!(path.as_ref(), [ProjectionSegment::Key(_)]));
         Self {
-            paths: Some(paths),
-            attributes: None,
+            roots,
+            nested: (!top_level).then_some(paths),
         }
     }
 
     #[must_use]
-    pub const fn from_attributes(attributes: &'a [String]) -> Self {
+    pub fn from_attributes(attributes: &'a [String]) -> Self {
+        let mut roots = SmallVec::new();
+        for name in attributes {
+            push_distinct(&mut roots, name);
+        }
         Self {
-            paths: None,
-            attributes: Some(attributes),
+            roots,
+            nested: None,
         }
     }
 
@@ -225,72 +241,70 @@ impl<'a> AttributeProjection<'a> {
     #[must_use]
     pub fn project<Item>(&self, item: &Item) -> AttributeMap
     where Item: AttributeValueLookup + ?Sized {
-        if let Some(paths) = self.paths.as_deref() {
-            return Self::project_paths(item, paths);
+        if let Some(paths) = self.nested.as_deref() {
+            return project_paths(item, paths);
         }
-        let attributes = self.attributes.unwrap_or_default();
-        let mut projected = AttributeMap::with_capacity(attributes.len());
-        for name in attributes {
-            if let Some(value) = item.get_attribute_value(name) {
-                projected.insert(name.clone(), value.clone());
-            }
-        }
-        projected
+        AttributeMap::from_distinct(self.roots.iter().filter_map(|root| {
+            item.get_attribute_value(root)
+                .map(|value| ((*root).to_owned(), value.clone()))
+        }))
     }
 
-    /// Top-level attribute names the projection reads; a name can repeat.
+    /// Distinct top-level attribute names the projection reads.
     pub fn visit_root_names(&self, visit: &mut impl FnMut(&'a str)) {
-        if let Some(paths) = self.paths.as_deref() {
-            for path in paths {
-                if let Some(ProjectionSegment::Key(root)) = path.first() {
-                    visit(root);
-                }
-            }
-            return;
-        }
-        for name in self.attributes.unwrap_or_default() {
-            visit(name.as_str());
+        for root in &self.roots {
+            visit(root);
         }
     }
 
     /// Decode only the projected top-level names, then project.
     fn project_selected_roots(&self, item: &WireItem) -> StorageResult<AttributeMap> {
-        let mut roots = SmallVec::<[&str; 8]>::new();
-        self.visit_root_names(&mut |root| {
-            if !roots.contains(&root) {
-                roots.push(root);
-            }
-        });
-        let selected = item.project_attributes(&roots)?;
-        Ok(self.project(&selected))
+        let selected = item.project_attributes(&self.roots)?;
+        Ok(match self.nested.as_deref() {
+            Some(paths) => project_paths(&selected, paths),
+            None => selected,
+        })
     }
 
     /// Decode only the projected top-level names, then project and encode.
     pub fn project_wire(&self, item: &WireItem) -> StorageResult<WireItem> {
+        if self.nested.is_none() {
+            return item.project_wire_attributes(&self.roots);
+        }
         WireItem::try_from(&self.project_selected_roots(item)?)
     }
 
     /// As `project_wire`, but `None` when the projection selects no attribute.
     pub fn project_wire_nonempty(&self, item: &WireItem) -> StorageResult<Option<WireItem>> {
+        if self.nested.is_none() {
+            let projected = item.project_wire_attributes(&self.roots)?;
+            return Ok((projected.payload_len() > "{}".len()).then_some(projected));
+        }
         let projected = self.project_selected_roots(item)?;
         if projected.is_empty() {
             return Ok(None);
         }
         WireItem::try_from(&projected).map(Some)
     }
+}
 
-    fn project_paths(
-        item: &(impl AttributeValueLookup + ?Sized),
-        paths: &[ProjectionPath<'_>],
-    ) -> AttributeMap {
-        let mut root = ProjectedValue::Map(HashMap::new());
-        for path in paths {
-            if let Some(value) = get_path_value(item, path) {
-                insert_projected_value(&mut root, path, value.clone());
-            }
-        }
-        root.into_attribute_map().unwrap_or_default()
+fn push_distinct<'a>(roots: &mut SmallVec<[&'a str; 8]>, root: &'a str) {
+    if !roots.contains(&root) {
+        roots.push(root);
     }
+}
+
+fn project_paths(
+    item: &(impl AttributeValueLookup + ?Sized),
+    paths: &[ProjectionPath<'_>],
+) -> AttributeMap {
+    let mut root = ProjectedValue::Map(Vec::new());
+    for path in paths {
+        if let Some(value) = lookup_document_path(item, path.iter().cloned()) {
+            insert_projected_value(&mut root, path, value.clone());
+        }
+    }
+    root.into_attribute_map().unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,47 +359,49 @@ pub fn parse_projection_path<'a>(
     Some(ProjectionPath(segments))
 }
 
-fn get_path_value<'a>(
+pub(crate) fn lookup_document_path<'a, 'path>(
     item: &'a (impl AttributeValueLookup + ?Sized),
-    path: &[ProjectionSegment<'_>],
+    mut path: impl Iterator<Item = ProjectionSegment<'path>>,
 ) -> Option<&'a AttributeValue> {
-    let (first, rest) = path.split_first()?;
-    let ProjectionSegment::Key(key) = first else {
+    let ProjectionSegment::Key(key) = path.next()? else {
         return None;
     };
-    let mut current = item.get_attribute_value(key)?;
-    for segment in rest {
-        match (segment, current) {
-            (ProjectionSegment::Key(key), AttributeValue::M(map)) => current = map.get(key)?,
-            (ProjectionSegment::Index(index), AttributeValue::L(list)) => {
-                current = list.get(*index)?;
-            }
+    let mut value = item.get_attribute_value(key)?;
+    for segment in path {
+        value = match (segment, value) {
+            (ProjectionSegment::Key(key), AttributeValue::M(map)) => map.get(key)?,
+            (ProjectionSegment::Index(index), AttributeValue::L(list)) => list.get(index)?,
             _ => return None,
-        }
+        };
     }
-    Some(current)
+    Some(value)
 }
 
-enum ProjectedValue {
+/// A partial document built from projected paths. Projections name few
+/// paths, so children are kept in small vectors searched linearly.
+enum ProjectedValue<'a> {
     Leaf(AttributeValue),
-    Map(HashMap<String, ProjectedValue>),
-    List(BTreeMap<usize, ProjectedValue>),
+    Map(Vec<(&'a str, ProjectedValue<'a>)>),
+    List(Vec<(usize, ProjectedValue<'a>)>),
 }
 
-impl ProjectedValue {
+impl ProjectedValue<'_> {
     fn into_attribute_value(self) -> AttributeValue {
         match self {
             Self::Leaf(value) => value,
             Self::Map(map) => AttributeValue::M(AttributeMap::from_distinct(
                 map.into_iter()
-                    .map(|(key, value)| (key, value.into_attribute_value())),
+                    .map(|(key, value)| (key.to_owned(), value.into_attribute_value())),
             )),
-            Self::List(values) => AttributeValue::L(
-                values
-                    .into_values()
-                    .map(ProjectedValue::into_attribute_value)
-                    .collect(),
-            ),
+            Self::List(mut values) => {
+                values.sort_unstable_by_key(|(index, _)| *index);
+                AttributeValue::L(
+                    values
+                        .into_iter()
+                        .map(|(_, value)| value.into_attribute_value())
+                        .collect(),
+                )
+            }
         }
     }
 
@@ -393,17 +409,15 @@ impl ProjectedValue {
         let Self::Map(map) = self else {
             return None;
         };
-        Some(
-            map.into_iter()
-                .map(|(key, value)| (key, value.into_attribute_value()))
-                .collect(),
-        )
+        Some(AttributeMap::from_distinct(map.into_iter().map(
+            |(key, value)| (key.to_owned(), value.into_attribute_value()),
+        )))
     }
 }
 
-fn insert_projected_value(
-    target: &mut ProjectedValue,
-    path: &[ProjectionSegment<'_>],
+fn insert_projected_value<'a>(
+    target: &mut ProjectedValue<'a>,
+    path: &[ProjectionSegment<'a>],
     value: AttributeValue,
 ) {
     let Some((segment, rest)) = path.split_first() else {
@@ -411,37 +425,47 @@ fn insert_projected_value(
         return;
     };
 
-    match segment {
+    let child = match segment {
         ProjectionSegment::Key(key) => {
             if !matches!(target, ProjectedValue::Map(_)) {
-                *target = ProjectedValue::Map(HashMap::new());
+                *target = ProjectedValue::Map(Vec::new());
             }
             let ProjectedValue::Map(map) = target else {
                 return;
             };
-            let child = map
-                .entry((*key).to_owned())
-                .or_insert_with(|| next_projected_value(rest));
-            insert_projected_value(child, rest, value);
+            child_entry(map, *key, rest)
         }
         ProjectionSegment::Index(index) => {
             if !matches!(target, ProjectedValue::List(_)) {
-                *target = ProjectedValue::List(BTreeMap::new());
+                *target = ProjectedValue::List(Vec::new());
             }
             let ProjectedValue::List(list) = target else {
                 return;
             };
-            let child = list
-                .entry(*index)
-                .or_insert_with(|| next_projected_value(rest));
-            insert_projected_value(child, rest, value);
+            child_entry(list, *index, rest)
         }
-    }
+    };
+    insert_projected_value(child, rest, value);
 }
 
-fn next_projected_value(rest: &[ProjectionSegment<'_>]) -> ProjectedValue {
+fn child_entry<'v, 'a, K: PartialEq>(
+    children: &'v mut Vec<(K, ProjectedValue<'a>)>,
+    key: K,
+    rest: &[ProjectionSegment<'_>],
+) -> &'v mut ProjectedValue<'a> {
+    let position = match children.iter().position(|(existing, _)| *existing == key) {
+        Some(position) => position,
+        None => {
+            children.push((key, next_projected_value(rest)));
+            children.len() - 1
+        }
+    };
+    &mut children[position].1
+}
+
+fn next_projected_value<'a>(rest: &[ProjectionSegment<'_>]) -> ProjectedValue<'a> {
     match rest.first() {
-        Some(ProjectionSegment::Index(_)) => ProjectedValue::List(BTreeMap::new()),
-        _ => ProjectedValue::Map(HashMap::new()),
+        Some(ProjectionSegment::Index(_)) => ProjectedValue::List(Vec::new()),
+        _ => ProjectedValue::Map(Vec::new()),
     }
 }

@@ -1,0 +1,9 @@
+[[test]]
+testTitle = "AuxStorageExecutionFlow"
+
+  [[test.workload]]
+  testName = "External"
+  workloadName = "execution_flow"
+  libraryPath = "target/release"
+  libraryName = "aux_storage_fdb_chaos"
+  useCAPI = true

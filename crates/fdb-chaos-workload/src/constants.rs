@@ -1,3 +1,4 @@
+pub(crate) const WORKLOAD_USER_STREAM: &str = "user_stream";
 pub(crate) const WORKLOAD_KV_SMOKE: &str = "kv_smoke";
 pub(crate) const WORKLOAD_NOOP: &str = "noop";
 pub(crate) const WORKLOAD_PUBSUB_DELIVERY: &str = "pubsub_delivery";

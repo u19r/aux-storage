@@ -10,14 +10,19 @@ impl InitializedStore {
         }
     }
 
-    /// The old bundle fields that maintenance tests read, over one store value
-    /// in the caller lane.
+    pub(crate) fn assert_initialized_capabilities(&self) {
+        let native = self.native_store().expect("a native store");
+        assert!(native.attempt_capacity().is_ok());
+        assert!(native.scheduled_job_store(Default::default()).is_ok());
+    }
+
     pub(crate) fn caller_maintenance(&self) -> CallerMaintenance {
         let store = self.native_store().expect("native fixture store");
         CallerMaintenance {
             maintenance: Some(
                 store.maintenance(storage_common::native_admission::AttemptAdmission::Caller),
             ),
+            #[cfg(feature = "sqlite")]
             scheduled_job_store: store
                 .scheduled_job_store(Default::default())
                 .expect("fixture job store"),
@@ -27,5 +32,6 @@ impl InitializedStore {
 
 pub(crate) struct CallerMaintenance {
     pub maintenance: Option<MaintenanceRepositories>,
+    #[cfg(feature = "sqlite")]
     pub scheduled_job_store: bg_job_store::ScheduledJobStore,
 }

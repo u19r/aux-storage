@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use bg_job_store::ScheduledJobStore;
+use futures::{TryFutureExt as _, future};
 use storage_provider::{DynamoOperations, StorageStreamOperations};
 use storage_types::{
     KeyAttributes, StorageError, StorageResult, StoredTableInfo, TableName, VecMap,
@@ -43,6 +44,8 @@ pub struct DatabaseManager {
     pub(super) background_services:
         tokio::sync::Mutex<super::service_shutdown::BackgroundServiceState>,
     pub(super) single_table_mode: bool,
+    #[cfg(feature = "fault-injection")]
+    pub(super) fault_plan: std::sync::OnceLock<Arc<super::fault_plan::FaultPlan>>,
 }
 
 impl DatabaseManager {
@@ -61,6 +64,11 @@ impl DatabaseManager {
         Err(StorageError::validation(format!(
             "storage connection '{connection_id}' is not configured"
         )))
+    }
+
+    /// Whether the connection forwards operations to another storage service.
+    pub fn is_remote_connection(&self, connection_id: &str) -> StorageResult<bool> {
+        Ok(self.connection(connection_id)?.native.is_none())
     }
 
     pub(super) fn connections(&self) -> impl Iterator<Item = &Connection> {
@@ -113,23 +121,22 @@ impl DatabaseManager {
             .map_err(|rejection| StorageError::service_unavailable(rejection.retry_after_seconds))
     }
 
-    pub async fn run_dynamo_admitted<F, Fut, T>(
+    pub fn run_dynamo_admitted<F, Fut, T>(
         &self,
         connection_id: &str,
         class: AdmissionClass,
         operation: F,
-    ) -> StorageResult<T>
+    ) -> impl Future<Output = StorageResult<T>>
     where
         F: FnOnce(Arc<dyn DynamoOperations>) -> Fut,
         Fut: std::future::Future<Output = StorageResult<T>> + Send + 'static,
         T: Send + 'static,
     {
-        let connection = self.connection(connection_id)?;
-        let dynamo = Arc::clone(&connection.dynamo);
-        connection
-            .admission
-            .settle_foreground(class, || operation(dynamo))
-            .await
+        future::lazy(move |_| self.connection(connection_id)).and_then(move |connection| {
+            connection
+                .admission
+                .settle_foreground(class, move || operation(Arc::clone(&connection.dynamo)))
+        })
     }
 
     pub(crate) async fn run_dynamo_control<F, Fut, T>(
@@ -205,20 +212,6 @@ impl DatabaseManager {
         target: &storage_types::TableHistoryTarget,
         item_data: &[u8],
     ) -> StorageResult<storage_types::StreamItemId> {
-        self.append_table_stream_record_for_operation(
-            stream_provider::StreamAppendOperationId::fresh(),
-            target,
-            item_data,
-        )
-        .await
-    }
-
-    pub async fn append_table_stream_record_for_operation(
-        &self,
-        operation: stream_provider::StreamAppendOperationId,
-        target: &storage_types::TableHistoryTarget,
-        item_data: &[u8],
-    ) -> StorageResult<storage_types::StreamItemId> {
         let target = target.clone();
         let item_data = item_data.to_vec();
         self.run_stream_admitted(
@@ -226,29 +219,9 @@ impl DatabaseManager {
             AdmissionClass::Write,
             move |stream| async move {
                 let database_call = metrics_facade::begin_database_call("append_table_stream");
-                let result = stream
-                    .append_table_item(operation, target, &item_data)
-                    .await;
+                let result = stream.append_table_item(target, item_data).await;
                 drop(database_call);
                 result
-            },
-        )
-        .await
-    }
-
-    pub async fn reconcile_table_stream_record(
-        &self,
-        operation: stream_provider::StreamAppendOperationId,
-        target: storage_types::TableHistoryTarget,
-        data: Vec<u8>,
-    ) -> StorageResult<stream_provider::TableAppendReconciliation> {
-        self.run_stream_admitted(
-            ROUTED_DEFAULT_CONNECTION_ID,
-            AdmissionClass::PointRead,
-            move |stream| async move {
-                stream
-                    .reconcile_table_append(operation, target, &data)
-                    .await
             },
         )
         .await
@@ -293,6 +266,18 @@ impl DatabaseManager {
     ) -> Option<crate::messaging::MessagingStore> {
         self.default_messaging_stores()
             .map(|stores| stores.lane(lane))
+    }
+
+    /// Execution operations on the default native connection. Each attempt uses
+    /// the connection's foreground admission controller.
+    #[must_use]
+    pub fn execution_store(
+        &self,
+    ) -> Option<Arc<dyn execution_provider::execution_store::ExecutionOperations>> {
+        self.default_connection
+            .native
+            .as_ref()
+            .map(|native| Arc::clone(&native.execution))
     }
 
     /// Every messaging lane of the default connection, the delivery lane

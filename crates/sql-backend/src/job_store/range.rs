@@ -1,25 +1,20 @@
 use std::num::NonZeroUsize;
 
-use bytes::Bytes;
-use scheduled_bg_jobs::store::{RangeEntry, RangePage, RangeRequest, StoreKey};
-use storage_provider::{RawOrderedJobStoreError, job_store::finish_range_page};
+use scheduled_bg_jobs::store::{RangeEntry, RangePage, RangeRequest};
+use storage_provider::{
+    RawOrderedJobStoreError,
+    job_store::{decode_job_range_entry, finish_range_page, job_range_byte_budget},
+};
 
 use super::{SqlRawOrderedJobStore, sql_statements};
 use crate::{ReadProtection, SqlAttempt, SqlBackend, SqlValue};
 
 pub(super) async fn read<B: SqlBackend + 'static>(
     store: &SqlRawOrderedJobStore<B>,
-    request: RangeRequest,
+    request: &RangeRequest,
 ) -> Result<RangePage, RawOrderedJobStoreError> {
-    let statement = sql_statements::range(store.engine, &request)?;
-    let budget = request
-        .byte_limit()
-        .get()
-        .checked_add(store.capabilities.max_value_bytes().get())
-        .and_then(|bytes| bytes.checked_add(store.capabilities.max_key_bytes().get()))
-        .ok_or_else(|| {
-            RawOrderedJobStoreError::Backend(storage_types::AttemptFailure::CAPACITY.into())
-        })?;
+    let statement = sql_statements::range(store.engine, request)?;
+    let budget = job_range_byte_budget(request, store.capabilities)?;
     let max_bytes = NonZeroUsize::new(budget).ok_or_else(|| {
         RawOrderedJobStoreError::Backend(storage_types::StorageError::internal(
             "SQL scheduled job range budget is zero",
@@ -38,7 +33,7 @@ pub(super) async fn read<B: SqlBackend + 'static>(
         .rows
         .into_iter()
         .map(|row| decode_entry(row, store.capabilities.max_value_bytes().get()));
-    finish_range_page(&request, rows, page.more)
+    finish_range_page(request, rows, page.more)
 }
 
 fn decode_entry(
@@ -51,15 +46,5 @@ fn decode_entry(
     else {
         return Err(RawOrderedJobStoreError::Corrupt("scheduled job range row"));
     };
-    let key = StoreKey::try_from(key.as_slice())
-        .map_err(|_| RawOrderedJobStoreError::Corrupt("scheduled job range key"))?;
-    if value.len() > max_value_bytes {
-        return Err(RawOrderedJobStoreError::Corrupt(
-            "scheduled job range value bytes",
-        ));
-    }
-    Ok(RangeEntry {
-        key,
-        value: Bytes::from(value),
-    })
+    decode_job_range_entry(key, value, max_value_bytes)
 }

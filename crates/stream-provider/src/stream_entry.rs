@@ -30,6 +30,8 @@ pub struct StreamEntry(StreamEntryValue);
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 struct StreamEntryValue {
     change: StreamChange,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unchanged_item: bool,
     keys: KeyAttributes,
     new_image: Option<StoredWireItem>,
     old_image: Option<StoredWireItem>,
@@ -46,6 +48,8 @@ struct StreamEntryValue {
 #[derive(Serialize)]
 pub struct StreamEntryInput<'a> {
     change: StreamChange,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unchanged_item: bool,
     keys: &'a KeyAttributes,
     new_image: Option<StreamImageRef<'a>>,
     old_image: Option<StreamImageRef<'a>>,
@@ -87,6 +91,12 @@ impl<'a> StreamEntryInput<'a> {
             (false, true) => StreamChange::Remove,
             (false, false) => return Err(invalid_entry()),
         };
+        let unchanged_item = match (new_image, old_image) {
+            (Some((new, _)), Some((old, _))) if table.info.has_enabled_stream() => {
+                new.has_same_dynamodb_values(old)?
+            }
+            _ => false,
+        };
         let new_image = new_image.map(|(item, declaration)| StreamImageRef {
             item: storage_types::dynamo_json::ItemRef(item),
             indexers: declaration.names(),
@@ -102,6 +112,7 @@ impl<'a> StreamEntryInput<'a> {
         };
         Ok(Self {
             change,
+            unchanged_item,
             keys: &route.key,
             new_image,
             old_image,
@@ -135,6 +146,7 @@ impl<'a> StreamEntryInput<'a> {
         mark.hidden = true;
         Ok(Self {
             change: StreamChange::Remove,
+            unchanged_item: false,
             keys: &route.key,
             new_image: None,
             old_image: None,
@@ -166,6 +178,7 @@ impl StreamEntry {
 
     fn validate_value(mut value: StreamEntryValue) -> StorageResult<Self> {
         if value.keys.is_empty()
+            || (value.unchanged_item && value.change != StreamChange::Modify)
             || matches!(value.change, StreamChange::Insert | StreamChange::Modify)
                 != value.new_image.is_some()
             || value.change == StreamChange::Insert && value.old_image.is_some()
@@ -220,6 +233,10 @@ impl StreamEntry {
     }
 
     /// Public stream readers return this entry.
+    pub fn has_unchanged_item(&self) -> bool {
+        self.0.unchanged_item
+    }
+
     pub fn is_public(&self) -> bool {
         !self.0.regional.is_some_and(|mark| mark.hidden)
     }

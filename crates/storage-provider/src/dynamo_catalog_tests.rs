@@ -766,6 +766,10 @@ async fn given_warm_routes_when_token_matches_then_arc_is_reused_and_changes_rel
 }
 
 impl crate::ItemReadAttempt for Catalog {
+    fn has_immediate_gsi_consistency(&self) -> bool {
+        true
+    }
+
     async fn read_primary_item(
         &mut self,
         _: &BoundTableInfo,
@@ -1780,4 +1784,66 @@ async fn given_candidates_with_different_versions_when_points_run_then_version_f
     finish_points_for(&mut catalog, &candidates, &reads).await;
     assert!(!catalog.pending);
     assert_eq!(catalog.version_reads, 1);
+}
+
+#[tokio::test]
+async fn given_success_without_a_pipelined_wave_when_authority_is_checked_then_data_is_reused() {
+    let (mut catalog, v1, v2) = pipelined_fixture();
+    catalog.version = Some(v2);
+    let (_, name, prepared, _) = published_candidate(&catalog, v1);
+    let candidate = crate::TableReadCandidate {
+        table: &prepared.table,
+        stamp: prepared.stamp,
+        catalog_version: Some(v1),
+    };
+    let observation = crate::dynamo_pipelined_authority::observe_catalog_authority(
+        &mut catalog,
+        std::iter::once((&name, Some(candidate))),
+        Some(Ok(17)),
+    )
+    .await
+    .unwrap();
+    let result = observation
+        .read(
+            || async { panic!("the original result is still valid") },
+            || panic!("the stamp has not changed"),
+        )
+        .await;
+    assert_eq!(result.result.unwrap(), 17);
+    assert_eq!(result.catalog_version, Some(v2));
+    assert!(result.stamps.unwrap() == [Some(prepared.stamp)]);
+    assert_eq!(catalog.version_reads, 1);
+    assert_eq!(catalog.stamp_batches, 1);
+}
+
+#[tokio::test]
+async fn given_cached_replica_that_refuses_writes_when_a_writer_prepares_then_it_reads_natively() {
+    for (state, admitted) in [
+        (storage_types::PairState::Joining, false),
+        (storage_types::PairState::Leaving, false),
+        (storage_types::PairState::Seeding, true),
+        (storage_types::PairState::Active, true),
+    ] {
+        let mut catalog = Catalog::new();
+        let mut table = (*catalog.table).clone();
+        table.binding.regional = Some(Arc::new(storage_types::RegionalBinding {
+            pair: storage_types::PairId::generate(),
+            local: storage_types::RegionId(std::num::NonZeroU16::new(1).unwrap()),
+            peer: storage_types::RegionId(std::num::NonZeroU16::new(2).unwrap()),
+            peer_name: "peer".to_owned(),
+            state,
+        }));
+        catalog.table = Arc::new(table);
+        let name = catalog.table.info.table_name.clone();
+        let session =
+            crate::dynamo_table_bindings::CatalogSession::new(Arc::new(TableMetadataCache::new()));
+        let (_, publication) = session.resolve_table(&mut catalog, &name).await.unwrap();
+        session.settle(Ok(((), publication)), [&name]).unwrap();
+
+        assert_eq!(
+            session.cache().prepared_candidate(&name).is_some(),
+            admitted,
+            "{state:?}"
+        );
+    }
 }

@@ -2,9 +2,11 @@ use storage_common::{
     diagnostics::NativeOperation,
     native_outcome::{NativeCommitError, classify_commit},
 };
-use storage_types::{StorageEnum, StorageError, context::WrappedError};
+use storage_types::{AttemptKind, StorageEnum, StorageError, context::WrappedError};
 
-use super::error::{PostgresCallError, collect_pipeline, commit_error, map_driver_error};
+use super::error::{
+    PostgresCallError, collect_pipeline, commit_error, map_connection_error, map_driver_error,
+};
 
 #[test]
 fn given_successful_pipeline_when_collected_then_preserve_statement_order() {
@@ -213,4 +215,24 @@ async fn given_serialization_failure_at_commit_when_classified_then_known_confli
     );
     drop(sessions);
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn given_no_listener_when_connecting_then_the_server_is_unavailable() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let refused = tokio_postgres::Config::new()
+        .host("127.0.0.1")
+        .port(port)
+        .user("nobody")
+        .connect(tokio_postgres::NoTls)
+        .await
+        .err()
+        .expect("nothing listens");
+
+    assert_eq!(
+        map_connection_error(refused).attempt_kind(),
+        Some(AttemptKind::Unavailable)
+    );
 }

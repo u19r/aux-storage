@@ -1,37 +1,34 @@
-use std::{borrow::Cow, collections::HashMap, fmt};
+use std::{borrow::Cow, collections::HashMap};
 
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    de::{MapAccess, Visitor},
-    ser::SerializeMap,
-};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use smallvec::SmallVec;
-use utoipa::ToSchema;
 
-use crate::{AttributeValue, StorageError, StorageResult};
+use crate::{AttributeValue, StorageError, StorageResult, dynamodb_binary::canonical_binary_text};
 
-#[derive(Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct KeyAttribute {
     pub name: String,
     pub value: AttributeValue,
 }
 
-#[derive(Clone, Default, ToSchema)]
+#[derive(Clone, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-#[schema(value_type = HashMap<String, AttributeValue>)]
+#[cfg_attr(feature = "openapi", schema(value_type = HashMap<String, AttributeValue>))]
 /// Equality treats key attributes as a map; iteration and serialization retain
 /// insertion order.
 pub struct KeyAttributes(SmallVec<[KeyAttribute; 2]>);
 
-impl PartialEq for KeyAttributes {
-    fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len()
-            && self
-                .iter()
-                .all(|(name, value)| other.get(name) == Some(value))
-    }
-}
+crate::attribute_map::impl_attribute_map_storage!(
+    KeyAttributes,
+    KeyAttribute,
+    SmallVec,
+    2,
+    "a DynamoDB key attribute map",
+    "duplicate DynamoDB key attribute name"
+);
 
 /// The first key schema element that an item lacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,68 +88,11 @@ impl KeyAttributes {
         Ok(keys)
     }
 
-    #[must_use]
-    pub fn new() -> Self {
-        Self(SmallVec::new())
-    }
-
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self(SmallVec::with_capacity(capacity))
-    }
-
-    pub fn insert(&mut self, name: impl Into<String>, value: AttributeValue) {
-        let name = name.into();
-        if let Some(attribute) = self.0.iter_mut().find(|attribute| attribute.name == name) {
-            attribute.value = value;
-            return;
-        }
-        self.0.push(KeyAttribute { name, value });
-    }
-
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<&AttributeValue> {
-        self.0
-            .iter()
-            .find(|attribute| attribute.name == name)
-            .map(|attribute| &attribute.value)
-    }
-
-    pub fn get_mut(&mut self, name: &str) -> Option<&mut AttributeValue> {
-        self.0
-            .iter_mut()
-            .find(|attribute| attribute.name == name)
-            .map(|attribute| &mut attribute.value)
-    }
-
-    #[must_use]
-    pub fn contains_key(&self, name: &str) -> bool {
-        self.get(name).is_some()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &AttributeValue)> {
-        self.0
-            .iter()
-            .map(|attribute| (attribute.name.as_str(), &attribute.value))
-    }
-
     /// Normalize owned write keys after validation, before native or original
     /// preparation.
-    pub fn normalize_numbers_for_write(&mut self) {
+    pub fn normalize_for_write(&mut self) {
         for attribute in &mut self.0 {
-            crate::dynamodb_limits::normalize_attribute_value_numbers_for_write(
-                &mut attribute.value,
-            );
+            crate::dynamodb_limits::normalize_attribute_value_for_write(&mut attribute.value);
         }
     }
 
@@ -168,7 +108,12 @@ impl KeyAttributes {
                 "Key attribute name".to_owned()
             })
             .map_err(StorageError::validation)?;
-            crate::dynamodb_limits::validate_key_value_size(&crate::KeyType::Hash, name, value)?;
+            crate::dynamodb_limits::validate_key_value_size(
+                &crate::KeyType::Hash,
+                name,
+                value,
+                None,
+            )?;
         }
         Ok(())
     }
@@ -196,6 +141,9 @@ pub fn key_attribute_values_match(
             })?;
             Ok(left == right)
         }
+        (AttributeValue::B(left), AttributeValue::B(right)) => {
+            Ok(canonical_binary_text(left) == canonical_binary_text(right))
+        }
         _ => Ok(left == right),
     }
 }
@@ -221,15 +169,12 @@ pub fn verify_key_attributes(
     Ok(complete)
 }
 
-/// Expand scientific notation in a key value before storing a completed item.
+/// The stored form of a key value.
 #[must_use]
 pub fn normalize_key_attribute_value_for_write(value: &AttributeValue) -> AttributeValue {
-    match value {
-        AttributeValue::N(number) => {
-            AttributeValue::N(crate::normalize_dynamodb_number_for_write(number).into_owned())
-        }
-        _ => value.clone(),
-    }
+    let mut value = value.clone();
+    crate::dynamodb_limits::normalize_attribute_value_for_write(&mut value);
+    value
 }
 
 /// Canonicalize top-level `N` and `NS` values while preserving invalid
@@ -285,60 +230,6 @@ impl Serialize for CanonicalKeyAttributes<'_> {
             map.serialize_entry(name, value)?;
         }
         map.end()
-    }
-}
-
-impl Serialize for KeyAttributes {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        let mut map = serializer.serialize_map(Some(self.len()))?;
-        for attribute in &self.0 {
-            map.serialize_entry(&attribute.name, &attribute.value)?;
-        }
-        map.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for KeyAttributes {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        deserializer.deserialize_map(KeyAttributesVisitor)
-    }
-}
-
-struct KeyAttributesVisitor;
-
-impl<'de> Visitor<'de> for KeyAttributesVisitor {
-    type Value = KeyAttributes;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a DynamoDB key attribute map")
-    }
-
-    fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
-    where M: MapAccess<'de> {
-        let mut attributes = KeyAttributes::with_capacity(access.size_hint().unwrap_or(2));
-        while let Some(name) = access.next_key::<String>()? {
-            if attributes.contains_key(&name) {
-                return Err(serde::de::Error::custom(
-                    "duplicate DynamoDB key attribute name",
-                ));
-            }
-            let value = access.next_value::<AttributeValue>()?;
-            attributes.0.push(KeyAttribute { name, value });
-        }
-        Ok(attributes)
-    }
-}
-
-impl FromIterator<(String, AttributeValue)> for KeyAttributes {
-    fn from_iter<T: IntoIterator<Item = (String, AttributeValue)>>(iter: T) -> Self {
-        let iterator = iter.into_iter();
-        let mut attributes = Self::with_capacity(iterator.size_hint().0);
-        for (name, value) in iterator {
-            attributes.insert(name, value);
-        }
-        attributes
     }
 }
 

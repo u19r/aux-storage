@@ -2,10 +2,10 @@
 //! the audit read (W3S plan 5.6). The runner asks each destination only for
 //! the records it can attempt at once, so a claim never defers.
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
 
 use storage_common::telemetry::record_provider_count;
-use storage_types::{AttemptKind, AttemptTry, StorageError, StorageResult, TimestampMillis};
+use storage_types::{AttemptKind, StorageError, StorageResult, TimestampMillis};
 
 use crate::{
     ClaimRows, ClaimScan, ClaimTerms, ClaimedDelivery, DeliveryClaimRequest, DeliveryFence,
@@ -25,13 +25,9 @@ pub async fn claim_deliveries<P: PubsubPort>(
 ) -> PubsubResult<Vec<DestinationClaim>> {
     request.validate()?;
     let claimed = port
-        .run(
-            DELIVERY_CLAIM,
-            Arc::new(request),
-            |attempt, input, attempt_try| {
-                Box::pin(claim_deliveries_in_attempt(attempt, input, attempt_try))
-            },
-        )
+        .run(DELIVERY_CLAIM, Arc::new(request), |attempt, input, _| {
+            Box::pin(claim_deliveries_in_attempt(attempt, input))
+        })
         .await;
     match claimed {
         Ok(claims) => Ok(claims),
@@ -46,12 +42,10 @@ pub async fn claim_deliveries<P: PubsubPort>(
 async fn claim_deliveries_in_attempt<A: PubsubAttempt>(
     attempt: &mut A,
     request: &DeliveryClaimRequest,
-    attempt_try: AttemptTry,
 ) -> StorageResult<Vec<DestinationClaim>> {
     let scan = ClaimScan {
         now: request.terms.now,
         asks: request.asks.clone(),
-        first_attempt: attempt_try.is_first(),
         rotation: storage_types::ambient::random_u64() as u32,
     };
     claim_in_attempt(attempt, &scan, &request.terms).await
@@ -63,10 +57,13 @@ async fn claim_in_attempt<A: PubsubAttempt>(
     terms: &ClaimTerms,
 ) -> StorageResult<Vec<DestinationClaim>> {
     let pages = attempt.scan_claimable(scan).await?;
+    let mut http_windows = load_http_delivery_reservations(attempt, &pages).await?;
     let mut writes = Vec::new();
     let mut claims = Vec::with_capacity(pages.len());
     for (ask, page) in scan.asks.iter().zip(pages) {
-        let ClaimRows { rows, next_due, .. } = page;
+        let ClaimRows {
+            rows, mut next_due, ..
+        } = page;
         if rows.len() > ask.take.get() as usize {
             return Err(StorageError::internal("delivery claim exceeded its ask"));
         }
@@ -75,6 +72,22 @@ async fn claim_in_attempt<A: PubsubAttempt>(
             let Some((state, payload)) = claimable(attempt, row, scan.now).await? else {
                 continue;
             };
+            if let Some(deferred_until) =
+                reserve_http_delivery(&mut http_windows, &state, &payload, scan.now)
+            {
+                next_due = Some(next_due.map_or(deferred_until, |next| next.min(deferred_until)));
+                // The due time of a claimed record is its lease end, so this
+                // lease has ended. Clear it: a late settle of that claim then
+                // loses its fence on every backend, also on one whose fence
+                // does not cover the due time.
+                let next = DeliveryState {
+                    due_at: deferred_until,
+                    lease: None,
+                    ..state.clone()
+                };
+                writes.push((state, next));
+                continue;
+            }
             let next = state.claim(terms, storage_types::ambient::uuid_v4())?;
             let fence = DeliveryFence::of(&next).map_err(|_| StorageError::internal("no fence"))?;
             writes.push((state, next.clone()));
@@ -90,8 +103,81 @@ async fn claim_in_attempt<A: PubsubAttempt>(
             next_due,
         });
     }
-    attempt.store_claimed_states(writes).await?;
+    let http_windows = http_windows
+        .into_values()
+        .filter(|change| {
+            change.current.deliveries > 0 && change.previous.as_ref() != Some(&change.current)
+        })
+        .collect();
+    attempt.store_claimed_states(writes, http_windows).await?;
     Ok(claims)
+}
+
+/// Reserve an explicitly configured per-subscription rate in the same attempt
+/// as the delivery claim. Deferred work does not consume a delivery attempt.
+async fn load_http_delivery_reservations<A: PubsubAttempt>(
+    attempt: &mut A,
+    pages: &storage_types::Exact<ClaimRows>,
+) -> StorageResult<HashMap<crate::SubscriptionArn, crate::HttpDeliveryWindowChange>> {
+    let mut arns = pages
+        .iter()
+        .flat_map(|page| &page.rows)
+        .filter_map(|(state, payload)| {
+            let (StateRow::Decoded(state), PayloadRow::Decoded(payload)) = (state, payload) else {
+                return None;
+            };
+            payload
+                .subscription
+                .as_ref()
+                .and_then(|subscription| subscription.effective_http_policy.as_ref())
+                .and_then(|policy| policy.max_receives_per_second)
+                .map(|_| state.subscription_arn.clone())
+        })
+        .collect::<Vec<_>>();
+    arns.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+    arns.dedup();
+    if arns.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = attempt.load_http_delivery_rows(&arns).await?;
+    Ok(rows
+        .zip(arns)
+        .map(|(subscription_arn, window)| {
+            (
+                subscription_arn.clone(),
+                crate::HttpDeliveryWindowChange {
+                    subscription_arn,
+                    current: window.clone().unwrap_or_default(),
+                    previous: window,
+                },
+            )
+        })
+        .collect())
+}
+
+fn reserve_http_delivery(
+    windows: &mut HashMap<crate::SubscriptionArn, crate::HttpDeliveryWindowChange>,
+    state: &DeliveryState,
+    payload: &DeliveryPayload,
+    now: TimestampMillis,
+) -> Option<TimestampMillis> {
+    let rate = payload
+        .subscription
+        .as_ref()
+        .and_then(|subscription| subscription.effective_http_policy.as_ref())
+        .and_then(|policy| policy.max_receives_per_second)?;
+    let window = &mut windows.get_mut(&state.subscription_arn)?.current;
+    if window.is_expired(now) {
+        window.started_at = Some(now);
+        window.deliveries = 0;
+    }
+    if window.deliveries >= rate {
+        return window
+            .started_at
+            .map(|start| after(start, std::time::Duration::from_secs(1)));
+    }
+    window.deliveries = window.deliveries.saturating_add(1);
+    None
 }
 
 /// A decoded, due state with its payload; a row that does not decode, or
@@ -105,6 +191,8 @@ async fn claimable<A: PubsubAttempt>(
     // counted as a drop once its retry deadline has passed, not moved one
     // hour ahead forever. A state that does not decode takes the deadline
     // of its payload's creation; with no payload it can never be delivered.
+    // With neither, the record id gives the time of publication, and the
+    // longest lifetime applies because the kind of destination is unknown.
     let (locator, deadline, reason) = match row {
         (StateRow::Decoded(state), PayloadRow::Decoded(payload)) if state.due_at <= now => {
             return Ok(Some((state, *payload)));
@@ -134,7 +222,15 @@ async fn claimable<A: PubsubAttempt>(
             "delivery state does not decode and its payload is missing",
         ),
         (StateRow::Undecodable(locator), PayloadRow::Undecodable) => {
-            (locator, None, "delivery state and payload do not decode")
+            let deadline = locator
+                .id
+                .published_at()
+                .map(|published| DeliveryRetryPolicy::SQS.deadline(published));
+            (
+                locator,
+                deadline,
+                "delivery state and payload do not decode",
+            )
         }
     };
     if deadline.is_some_and(|deadline| deadline <= now) {
@@ -177,15 +273,17 @@ struct SweepInput {
     limit: NonZeroU32,
 }
 
-/// One page of destination heads after `after`, read-only. A hint: a wrong
-/// answer costs one claim or one sweep period (rule DUR-F6).
+/// One page of destination heads after `after`. A hint: a wrong answer costs
+/// one claim or one sweep period (rule DUR-F6). A due head that does not name
+/// its destination can never be asked for, so this sets it aside as a claim
+/// would; the next pass then sees the record after it.
 pub async fn sweep_destination_heads<P: PubsubPort>(
     port: &P,
     after: SweepCursor,
     limit: NonZeroU32,
 ) -> PubsubResult<SweepPage> {
     let input = Arc::new(SweepInput { after, limit });
-    Ok(port
+    let mut page = port
         .run(DESTINATION_HEADS_READ, input, |attempt, input, _| {
             Box::pin(async move {
                 attempt
@@ -193,7 +291,48 @@ pub async fn sweep_destination_heads<P: PubsubPort>(
                     .await
             })
         })
-        .await?)
+        .await?;
+    let now = port.now();
+    page.unnamed.retain(|locator| locator.due_at <= now);
+    if !page.unnamed.is_empty() {
+        let unnamed = Arc::new((page.unnamed.clone(), now));
+        let result = port
+            .run(DELIVERY_CLAIM, unnamed, |attempt, input, _| {
+                Box::pin(settle_unnamed_heads(attempt, &input.0, input.1))
+            })
+            .await;
+        // Another node's sweep may handle the same rows.
+        if let Err(error) = result
+            && error.attempt_kind() != Some(AttemptKind::Conflict)
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(page)
+}
+
+async fn settle_unnamed_heads<A: PubsubAttempt>(
+    attempt: &mut A,
+    unnamed: &[DeliveryLocator],
+    now: TimestampMillis,
+) -> StorageResult<()> {
+    for locator in unnamed {
+        let Some(row) = attempt
+            .load_delivery(&locator.id, Some(locator.destination))
+            .await?
+        else {
+            continue;
+        };
+        let due_at = match &row.0 {
+            StateRow::Decoded(state) => state.due_at,
+            StateRow::Undecodable(locator) => locator.due_at,
+        };
+        // A claimable row was repaired after the sweep read it.
+        if due_at <= now {
+            claimable(attempt, row, now).await?;
+        }
+    }
+    Ok(())
 }
 
 /// The state and payload of one delivery (tests and workloads only).
@@ -203,7 +342,7 @@ pub async fn get_delivery<P: PubsubPort>(
 ) -> PubsubResult<Option<(DeliveryState, DeliveryPayload)>> {
     let row = port
         .run(DELIVERY_READ, Arc::new(id.clone()), |attempt, input, _| {
-            Box::pin(async move { attempt.load_delivery(input).await })
+            Box::pin(async move { attempt.load_delivery(input, None).await })
         })
         .await?;
     match row {

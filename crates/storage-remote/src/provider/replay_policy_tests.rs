@@ -102,6 +102,22 @@ fn put_request(table: &str) -> storage_types::PutItemRequest {
     )
 }
 
+fn get_request() -> storage_types::GetItemRequest {
+    let key: storage_types::KeyAttributes = [
+        (
+            "pk".to_string(),
+            storage_types::AttributeValue::S("T#1".to_string()),
+        ),
+        (
+            "sk".to_string(),
+            storage_types::AttributeValue::S("U#1".to_string()),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    storage_types::GetItemRequest::new(storage_types::TableName::new("replay-table"), key)
+}
+
 fn assert_commit_unknown(error: &StorageError) {
     assert_eq!(error.class(), ErrorClass::CommitUnknown);
     assert_eq!(error.attempt_kind(), Some(AttemptKind::CommitUnknown));
@@ -224,6 +240,7 @@ fn given_unanswered_or_internal_failures_when_dispatched_then_ambiguous_only_if_
  {
     let failures = [
         || StorageError::internal("remote transport error"),
+        || AttemptFailure::Unavailable(storage_types::NativeUnavailable::ConnectionLost).into(),
         || storage_types::expired_in(AttemptPhase::Statement),
         || {
             StorageError::from(StorageEnum::AwsService {
@@ -423,6 +440,25 @@ async fn given_put_item_when_server_answers_typed_503_then_it_is_retried() {
 }
 
 #[tokio::test]
+async fn given_get_item_when_the_server_closes_each_connection_then_storage_is_unavailable() {
+    let (url, connections) = closing_endpoint(b"U#1").await;
+    let provider = provider_with(vec![url], None).await;
+
+    let result = tokio::time::timeout(TEST_CALL_BOUND, provider.get_item(get_request()))
+        .await
+        .expect("get_item finishes within the bound");
+
+    let Err(error) = result else {
+        panic!("a read without an answer must not succeed")
+    };
+    assert_eq!(error.attempt_kind(), Some(AttemptKind::Unavailable));
+    assert!(
+        connections.load(Ordering::SeqCst) > 1,
+        "the read is replayed before it fails"
+    );
+}
+
+#[tokio::test]
 async fn given_get_item_when_server_answers_500_then_the_read_is_replayed() {
     let server = MockServer::start_async().await;
     let found = serde_json::json!({"Item": {"pk": {"S": "T#1"}, "sk": {"S": "U#1"}}}).to_string();
@@ -434,24 +470,9 @@ async fn given_get_item_when_server_answers_500_then_the_read_is_replayed() {
         })
         .await;
     let provider = provider_with(vec![server.url("/")], None).await;
-    let key: storage_types::KeyAttributes = [
-        (
-            "pk".to_string(),
-            storage_types::AttributeValue::S("T#1".to_string()),
-        ),
-        (
-            "sk".to_string(),
-            storage_types::AttributeValue::S("U#1".to_string()),
-        ),
-    ]
-    .into_iter()
-    .collect();
 
     let response = provider
-        .get_item(storage_types::GetItemRequest::new(
-            storage_types::TableName::new("replay-table"),
-            key,
-        ))
+        .get_item(get_request())
         .await
         .expect("the replayed read succeeds");
 

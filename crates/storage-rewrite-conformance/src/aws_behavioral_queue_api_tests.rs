@@ -9,16 +9,14 @@
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use http_error::HttpApiError;
 use queue::{QueueEndpoint, QueueManager};
-use queue_provider::wire::{
-    QueueProtocol, WireRequestParts, decode_wire_request, encode_error, encode_success,
-};
 use serde_json::{Value, json};
 
-use super::test_support::TestStore;
+use super::{
+    queue_wire_test_support::{BASE_URL, Reply, call, create_named as create, manager, unique},
+    test_support::TestStore,
+};
 
-const BASE_URL: &str = "http://aux.test/queue";
 const POLL_BOUND: Duration = Duration::from_secs(10);
 const NO_QUEUE: &str = "AWS.SimpleQueueService.NonExistentQueue";
 const NO_QUEUE_MESSAGE: &str = "The specified queue does not exist.";
@@ -26,73 +24,20 @@ const INVALID: &str = "InvalidParameterValue";
 const BODY_CHARACTERS: &str = "the set of allowed characters is #x9 | #xA | #xD | [#x20-#xD7FF] | \
                                [#xE000-#xFFFD] | [#x10000-#x10FFFF].";
 
-/// The manager stamps sends with the system clock, so the store uses it too.
-fn manager(store: &TestStore) -> QueueManager {
-    store.use_system_time();
-    QueueManager::new(store.queue_operations.clone()).with_endpoint(QueueEndpoint {
-        public_base_url: BASE_URL.to_owned(),
-    })
-}
-
-struct Reply {
-    status: u16,
-    /// The AWS error code (the `x-amzn-query-error` header), empty on success.
-    code: String,
-    message: String,
-    body: Value,
-}
-
-impl Reply {
-    fn succeeded(self) -> Value {
-        assert_eq!(self.status, 200, "{}", self.body);
-        self.body
-    }
-
-    fn assert_refused(&self, code: &str, message: &str) {
-        assert_eq!(
-            (self.status, self.code.as_str(), self.message.as_str()),
-            (400, code, message),
-            "{}",
-            self.body
-        );
-    }
-}
-
-/// One SQS JSON request through decode, dispatch, and encode.
-async fn call(manager: &QueueManager, action: &str, body: Value) -> Reply {
-    let target = format!("AmazonSQS.{action}");
-    let body = body.to_string();
-    let response = match decode_wire_request(WireRequestParts {
-        content_type: Some("application/x-amz-json-1.0"),
-        target: Some(&target),
-        body: body.as_bytes(),
-        queue_url: None,
-    }) {
-        Ok(wire) => match manager.dispatch(wire.request, || {}).await {
-            Ok(response) => encode_success(QueueProtocol::Json, "test", &response),
-            Err(error) => encode_error(QueueProtocol::Json, "test", &HttpApiError::from(error)),
-        },
-        Err(rejection) => encode_error(rejection.protocol, "test", &rejection.error),
-    };
-    let value: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-    let code = response
-        .headers
-        .iter()
-        .find(|(name, _)| *name == "x-amzn-query-error")
-        .and_then(|(_, value)| value.split(';').next())
-        .unwrap_or_default()
-        .to_owned();
-    let message = value
-        .get("message")
-        .or_else(|| value.get("Message"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    Reply {
-        status: response.status,
-        code,
-        message,
-        body: value,
+/// The queue URL is supplied by the test so each rejection still exercises its
+/// live, absent or deleted queue. State and positive controls remain in the
+/// test.
+async fn assert_rejected_requests(manager: &QueueManager, url: &str, examples: &str) {
+    let cases: Value =
+        serde_json::from_str(include_str!("../fixtures/sqs_request_rejections.json")).unwrap();
+    for case in cases[examples].as_array().unwrap() {
+        let request = merge(json!({"QueueUrl": url}), case["request"].clone());
+        call(manager, case["action"].as_str().unwrap(), request)
+            .await
+            .assert_refused(
+                case["code"].as_str().unwrap(),
+                case["message"].as_str().unwrap(),
+            );
     }
 }
 
@@ -102,16 +47,6 @@ fn merge(base: Value, extra: Value) -> Value {
         base.extend(extra.clone());
     }
     base
-}
-
-fn unique(label: &str) -> String {
-    format!("{label}{}", uuid::Uuid::new_v4().simple())
-}
-
-async fn create(manager: &QueueManager, name: &str, extra: Value) -> String {
-    let body = merge(json!({ "QueueName": name }), extra);
-    let created = call(manager, "CreateQueue", body).await.succeeded();
-    created["QueueUrl"].as_str().unwrap().to_owned()
 }
 
 async fn send(manager: &QueueManager, url: &str, body: &str, extra: Value) -> Reply {
@@ -365,9 +300,11 @@ async fn given_empty_or_oversized_batches_when_sent_then_aws_codes_apply_and_not
 }
 
 /// AWS behavioural:
-/// check_batch_total_size_counts_message_attributes_not_only_bodies.py
+/// check_batch_total_size_counts_message_attributes_not_only_bodies.py,
+/// check_send_message_batch_total_at_one_mebibyte_accepted_one_byte_over_rejected.py
 #[tokio::test]
-async fn given_batch_whose_attributes_exceed_the_limit_when_sent_then_batch_request_too_long() {
+async fn given_batch_size_boundaries_when_sent_then_exact_limit_round_trips_and_oversize_has_no_effect()
+ {
     let store = TestStore::new().await;
     let manager = manager(&store);
     let url = create(
@@ -391,6 +328,36 @@ async fn given_batch_whose_attributes_exceed_the_limit_when_sent_then_batch_requ
         );
     assert!(receive(&manager, &url, json!({})).await.is_empty());
 
+    let body = "a".repeat(524_288);
+    call(
+        &manager,
+        "SendMessageBatch",
+        json!({"QueueUrl": url, "Entries": [
+            {"Id": "a", "MessageBody": body},
+            {"Id": "b", "MessageBody": format!("{body}a")}
+        ]}),
+    )
+    .await
+    .assert_refused(
+        "AWS.SimpleQueueService.BatchRequestTooLong",
+        "Batch requests cannot be longer than 1048576 bytes. You have sent 1048577 bytes.",
+    );
+    assert!(receive(&manager, &url, json!({})).await.is_empty());
+    let other_body = "b".repeat(524_288);
+    let sent = call(
+        &manager,
+        "SendMessageBatch",
+        json!({"QueueUrl": url, "Entries": [
+            {"Id": "a", "MessageBody": body}, {"Id": "b", "MessageBody": other_body}
+        ]}),
+    )
+    .await
+    .succeeded();
+    assert_eq!(sent["Successful"].as_array().unwrap().len(), 2);
+    let received = receive(&manager, &url, json!({})).await;
+    assert_eq!(received.len(), 2);
+    assert_eq!(sorted_bodies(&received), [body, other_body]);
+
     for seed in [3, 4] {
         let alone = json!({"MessageAttributes": {
             "blob": string_attribute(&random_text(524_280, seed))}});
@@ -398,13 +365,22 @@ async fn given_batch_whose_attributes_exceed_the_limit_when_sent_then_batch_requ
     }
     let delivered = receive(&manager, &url, json!({"MessageAttributeNames": ["All"]})).await;
     assert_eq!(delivered.len(), 2);
+    for seed in [3, 4] {
+        let expected = json!({"blob": string_attribute(&random_text(524_280, seed))});
+        assert!(
+            delivered
+                .iter()
+                .any(|message| message["Body"] == "a" && message["MessageAttributes"] == expected)
+        );
+    }
     store.finish().await;
 }
 
 /// AWS behavioural: check_cli_sqs_nonexistent_queue_error.py,
 /// check_nonexistent_queue.py, check_tag_nonexistent_queue.py,
 /// check_operations_fail_after_delete.py,
-/// check_tag_operations_on_a_deleted_queue_rejected.py
+/// check_tag_operations_on_a_deleted_queue_rejected.py,
+/// check_queue_moves_an_exact_message_and_the_deleted_queue_is_gone.py
 #[tokio::test]
 async fn given_missing_or_deleted_queue_when_called_then_non_existent_queue_for_each_action() {
     let store = TestStore::new().await;
@@ -412,30 +388,21 @@ async fn given_missing_or_deleted_queue_when_called_then_non_existent_queue_for_
     let real = create(&manager, &unique("real"), json!({})).await;
 
     let ghost = ghost_url();
-    for (action, body) in [
-        (
-            "SendMessage",
-            json!({"QueueUrl": ghost, "MessageBody": "x"}),
-        ),
-        ("ReceiveMessage", json!({"QueueUrl": ghost})),
-        ("TagQueue", json!({"QueueUrl": ghost, "Tags": {"a": "b"}})),
-        ("UntagQueue", json!({"QueueUrl": ghost, "TagKeys": ["a"]})),
-        ("ListQueueTags", json!({"QueueUrl": ghost})),
-    ] {
-        let reply = call(&manager, action, body).await;
-        assert_eq!(reply.status, 400, "{action}: {}", reply.body);
-        assert_eq!(
-            (reply.code.as_str(), reply.message.as_str()),
-            (NO_QUEUE, NO_QUEUE_MESSAGE),
-            "{action}"
-        );
-    }
+    assert_rejected_requests(&manager, &ghost, "missing_queue").await;
     // Positive controls on a real queue.
-    send_ok(&manager, &real, "control").await;
-    assert_eq!(
-        sorted_bodies(&receive(&manager, &real, json!({})).await),
-        ["control"]
-    );
+    let sent = send_ok(&manager, &real, "digest-subject-abcd1234").await;
+    let received = receive_within_bound(&manager, &real, json!({}), "the sent message").await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0]["Body"], "digest-subject-abcd1234");
+    assert_eq!(received[0]["MD5OfBody"], "d4689d63f86eb9a12670cf4e4463a6c5");
+    assert_eq!(received[0]["MessageId"], sent["MessageId"]);
+    call(
+        &manager,
+        "DeleteMessage",
+        json!({"QueueUrl": real, "ReceiptHandle": received[0]["ReceiptHandle"]}),
+    )
+    .await
+    .succeeded();
     assert!(receive(&manager, &real, json!({})).await.is_empty());
     let tag = json!({"QueueUrl": real, "Tags": {"a": "b"}});
     call(&manager, "TagQueue", tag).await.succeeded();
@@ -458,35 +425,7 @@ async fn given_missing_or_deleted_queue_when_called_then_non_existent_queue_for_
     call(&manager, "DeleteQueue", json!({"QueueUrl": deleted}))
         .await
         .succeeded();
-    for (action, body) in [
-        (
-            "SendMessage",
-            json!({"QueueUrl": deleted, "MessageBody": "x"}),
-        ),
-        ("ReceiveMessage", json!({"QueueUrl": deleted})),
-        (
-            "GetQueueAttributes",
-            json!({"QueueUrl": deleted, "AttributeNames": ["All"]}),
-        ),
-        ("ListQueueTags", json!({"QueueUrl": deleted})),
-        (
-            "TagQueue",
-            json!({"QueueUrl": deleted, "Tags": {"late": "x"}}),
-        ),
-        (
-            "UntagQueue",
-            json!({"QueueUrl": deleted, "TagKeys": ["late"]}),
-        ),
-        ("DeleteQueue", json!({"QueueUrl": deleted})),
-    ] {
-        let reply = call(&manager, action, body).await;
-        assert_eq!(reply.status, 400, "{action}: {}", reply.body);
-        assert_eq!(
-            (reply.code.as_str(), reply.message.as_str()),
-            (NO_QUEUE, NO_QUEUE_MESSAGE),
-            "{action}"
-        );
-    }
+    assert_rejected_requests(&manager, &deleted, "deleted_queue").await;
     let listed = call(&manager, "ListQueues", json!({"QueueNamePrefix": name}))
         .await
         .succeeded();
@@ -518,52 +457,6 @@ async fn given_missing_or_deleted_queue_when_called_then_non_existent_queue_for_
     store.finish().await;
 }
 
-/// AWS behavioural:
-/// check_queue_moves_an_exact_message_and_the_deleted_queue_is_gone.py
-#[tokio::test]
-async fn given_sent_message_when_received_and_queue_deleted_then_message_was_exact_and_queue_is_gone()
- {
-    let store = TestStore::new().await;
-    let manager = manager(&store);
-    let name = unique("exact");
-    let url = create(&manager, &name, json!({})).await;
-    let sent = send_ok(&manager, &url, "digest-subject-abcd1234").await;
-
-    let received = receive_within_bound(&manager, &url, json!({}), "the sent message").await;
-    assert_eq!(received.len(), 1);
-    assert_eq!(received[0]["Body"], "digest-subject-abcd1234");
-    // md5 of the body, computed outside aux.
-    assert_eq!(received[0]["MD5OfBody"], "d4689d63f86eb9a12670cf4e4463a6c5");
-    assert_eq!(received[0]["MessageId"], sent["MessageId"]);
-    let delete = json!({"QueueUrl": url, "ReceiptHandle": received[0]["ReceiptHandle"]});
-    call(&manager, "DeleteMessage", delete).await.succeeded();
-    assert!(drain(&manager, &url, json!({})).await.is_empty());
-
-    call(&manager, "DeleteQueue", json!({"QueueUrl": url}))
-        .await
-        .succeeded();
-    call(
-        &manager,
-        "GetQueueAttributes",
-        json!({"QueueUrl": url, "AttributeNames": ["All"]}),
-    )
-    .await
-    .assert_refused(NO_QUEUE, NO_QUEUE_MESSAGE);
-    send(&manager, &url, "late", json!({}))
-        .await
-        .assert_refused(NO_QUEUE, NO_QUEUE_MESSAGE);
-    let listed = call(&manager, "ListQueues", json!({"QueueNamePrefix": name}))
-        .await
-        .succeeded();
-    assert!(
-        listed
-            .get("QueueUrls")
-            .is_none_or(|urls| urls == &json!([])),
-        "{listed}"
-    );
-    store.finish().await;
-}
-
 fn policy(sid: &str, action: &str, resource: &str, principal: &str) -> String {
     json!({"Version": "2012-10-17", "Statement": [{"Sid": sid, "Effect": "Allow",
         "Principal": {"AWS": principal}, "Action": action, "Resource": resource}]})
@@ -571,7 +464,9 @@ fn policy(sid: &str, action: &str, resource: &str, principal: &str) -> String {
 }
 
 /// AWS behavioural:
-/// check_create_queue_existing_name_different_policy_not_conflicting.py
+/// check_create_queue_existing_name_different_policy_not_conflicting.py,
+/// check_queue_name_exists.py,
+/// check_create_queue_name_conflict_different_attributes_rejected.py
 #[tokio::test]
 async fn given_existing_queue_when_created_again_with_policy_or_timeout_changes_then_only_real_differences_conflict()
  {
@@ -631,6 +526,23 @@ async fn given_existing_queue_when_created_again_with_policy_or_timeout_changes_
         "A queue already exists with the same name and a different value for attribute \
          VisibilityTimeout",
     );
+    assert_eq!(
+        attributes(&manager, &url, &["VisibilityTimeout"]).await["VisibilityTimeout"],
+        "30"
+    );
+    assert_eq!(
+        create(
+            &manager,
+            &name,
+            json!({"Attributes": {"VisibilityTimeout": "30"}})
+        )
+        .await,
+        url
+    );
+    let resolved = call(&manager, "GetQueueUrl", json!({"QueueName": name}))
+        .await
+        .succeeded();
+    assert_eq!(resolved["QueueUrl"], url);
     let stored = attributes(&manager, &url, &["Policy"]).await;
     let stored: Value = serde_json::from_str(stored["Policy"].as_str().unwrap()).unwrap();
     assert_eq!(stored["Statement"][0]["Sid"], "sim2real-original");
@@ -799,32 +711,7 @@ async fn given_empty_collections_when_sent_then_missing_parameter_and_nothing_ch
         "30"
     );
 
-    call(
-        &manager,
-        "SetQueueAttributes",
-        json!({"QueueUrl": url, "Attributes": {}}),
-    )
-    .await
-    .assert_refused(
-        "MissingParameter",
-        "The request must contain the parameter Attribute.Name.",
-    );
-    call(&manager, "TagQueue", json!({"QueueUrl": url, "Tags": {}}))
-        .await
-        .assert_refused(
-            "MissingParameter",
-            "The request must contain the parameter Tags.",
-        );
-    call(
-        &manager,
-        "UntagQueue",
-        json!({"QueueUrl": url, "TagKeys": []}),
-    )
-    .await
-    .assert_refused(
-        "MissingParameter",
-        "The request must contain the parameter TagKeys.",
-    );
+    assert_rejected_requests(&manager, &url, "empty_collections").await;
     assert_eq!(tags(&manager, &url).await, Value::Null);
     store.finish().await;
 }
@@ -845,6 +732,16 @@ async fn given_malformed_name_when_looked_up_then_not_found_while_create_is_inva
             INVALID,
             "Can only include alphanumeric characters, hyphens, or underscores. 1 to 80 in length",
         );
+    call(
+        &manager,
+        "CreateQueue",
+        json!({"QueueName": "invalid.name"}),
+    )
+    .await
+    .assert_refused(
+        INVALID,
+        "Can only include alphanumeric characters, hyphens, or underscores. 1 to 80 in length",
+    );
     call(
         &manager,
         "GetQueueUrl",
@@ -1031,15 +928,28 @@ async fn given_batch_with_one_delayed_entry_when_received_then_the_other_entry_c
 }
 
 /// AWS behavioural:
-/// check_max_message_size_lowered_spares_already_enqueued_messages.py
+/// check_max_message_size_lowered_spares_already_enqueued_messages.py,
+/// check_default_max_message_size_is_one_mib_boundary.py,
+/// check_max_size_message_body_round_trip.py
 #[tokio::test]
 async fn given_lowered_maximum_message_size_when_sending_then_oversize_is_refused_and_old_message_stays()
  {
     let store = TestStore::new().await;
     let manager = manager(&store);
     let url = create(&manager, &unique("maxsize"), json!({})).await;
-    let old = random_text(4096, 7);
-    send_ok(&manager, &url, &old).await;
+    assert_eq!(
+        attributes(&manager, &url, &["MaximumMessageSize"]).await["MaximumMessageSize"],
+        "1048576"
+    );
+    let old = "x".repeat(1_048_576);
+    let sent = send_ok(&manager, &url, &old).await;
+    send(&manager, &url, &format!("{old}x"), json!({}))
+        .await
+        .assert_refused(
+            INVALID,
+            "One or more parameters are invalid. Reason: Message must be shorter than 1048576 \
+             bytes.",
+        );
 
     set_attributes(&manager, &url, json!({"MaximumMessageSize": "1024"}))
         .await
@@ -1057,11 +967,54 @@ async fn given_lowered_maximum_message_size_when_sending_then_oversize_is_refuse
         .iter()
         .map(|m| m["Body"].as_str().unwrap().len())
         .collect::<Vec<_>>();
-    assert!(
-        got.iter().any(|m| m["Body"] == old.as_str()),
-        "the 4096-byte message was damaged: {bodies:?}"
-    );
+    let previous = got.iter().find(|message| message["Body"] == old).unwrap();
+    assert_eq!(previous["MD5OfBody"], "b561f87202d04959e37588ee05cf5b10");
+    assert_eq!(previous["MD5OfBody"], sent["MD5OfMessageBody"]);
     assert_eq!(got.len(), 2, "{bodies:?}");
+    store.finish().await;
+}
+
+/// Keep accepted and rejected examples in the same queue: the final receive
+/// also proves that rejected requests did not enqueue anything. Fixtures pin
+/// AWS text and wire values, including the exponent's normalized decimal
+/// representation.
+async fn verify_attribute_examples(examples: &str) {
+    let examples: Value = serde_json::from_str(examples).unwrap();
+    let accepted = examples["accepted"].as_array().unwrap();
+    let store = TestStore::new().await;
+    let manager = manager(&store);
+    let url = create(&manager, &unique("attribute_examples"), json!({})).await;
+    for example in accepted {
+        send(
+            &manager,
+            &url,
+            example["body"].as_str().unwrap(),
+            json!({"MessageAttributes": example["attributes"]}),
+        )
+        .await
+        .succeeded();
+    }
+    for example in examples["refused"].as_array().unwrap() {
+        send(
+            &manager,
+            &url,
+            "refused",
+            json!({"MessageAttributes": example["attributes"]}),
+        )
+        .await
+        .assert_refused(INVALID, example["message"].as_str().unwrap());
+    }
+    let got = drain(&manager, &url, json!({"MessageAttributeNames": ["All"]})).await;
+    assert_eq!(got.len(), accepted.len(), "{:?}", sorted_bodies(&got));
+    for example in accepted {
+        let mut matching = got
+            .iter()
+            .filter(|message| message["Body"] == example["body"]);
+        let message = matching.next().unwrap();
+        assert!(matching.next().is_none(), "{}: {got:?}", example["body"]);
+        let expected = example.get("expected").unwrap_or(&example["attributes"]);
+        assert_eq!(message["MessageAttributes"], *expected);
+    }
     store.finish().await;
 }
 
@@ -1069,76 +1022,7 @@ async fn given_lowered_maximum_message_size_when_sending_then_oversize_is_refuse
 #[tokio::test]
 async fn given_message_attribute_names_when_sent_then_rule_violations_are_refused_and_lookalikes_accepted()
  {
-    let store = TestStore::new().await;
-    let manager = manager(&store);
-    let url = create(&manager, &unique("attrname"), json!({})).await;
-    let reserved = "You can't use message attribute names beginning with 'AWS.' or 'Amazon'. \
-                    These strings are reserved for internal use.";
-    let refused = [
-        ("AWS.Trace".to_owned(), reserved.to_owned()),
-        ("aws.trace".to_owned(), reserved.to_owned()),
-        ("Amazon.Route".to_owned(), reserved.to_owned()),
-        (
-            ".leading".to_owned(),
-            "Message (user) attribute name must not begin with character '.'.".to_owned(),
-        ),
-        (
-            "trailing.".to_owned(),
-            "Message (user) attribute name must not end with character '.'.".to_owned(),
-        ),
-        (
-            "two..dots".to_owned(),
-            "Message (user) attribute name must not have successive '.' characters.".to_owned(),
-        ),
-        (
-            "has space".to_owned(),
-            "Message (user) attribute name contains invalid non-alphanumeric character '#x20'. \
-             You can use only alphanumeric characters, hyphens (-), underscores (_), or periods \
-             (.)."
-                .to_owned(),
-        ),
-        (
-            "n".repeat(257),
-            "Message (user) attribute name must be shorter than 256 bytes.".to_owned(),
-        ),
-    ];
-    let accepted = [
-        "Corp.Trace-Id_v2".to_owned(),
-        "AWSRegionHint".to_owned(),
-        "amazonroute".to_owned(),
-        "n".repeat(256),
-    ];
-    for (index, name) in accepted.iter().enumerate() {
-        let extra = json!({"MessageAttributes": {name: string_attribute("v")}});
-        send(&manager, &url, &format!("accepted-{index}"), extra)
-            .await
-            .succeeded();
-    }
-    for (name, message) in &refused {
-        let extra = json!({"MessageAttributes": {name: string_attribute("v")}});
-        send(&manager, &url, "refused", extra)
-            .await
-            .assert_refused(INVALID, message);
-    }
-    let got = drain(&manager, &url, json!({"MessageAttributeNames": ["All"]})).await;
-    assert_eq!(got.len(), accepted.len(), "{:?}", sorted_bodies(&got));
-    for message in &got {
-        let index: usize = message["Body"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("accepted-")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let names = message["MessageAttributes"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(names, [accepted[index].clone()]);
-    }
-    store.finish().await;
+    verify_attribute_examples(include_str!("../fixtures/sqs_message_attribute_names.json")).await;
 }
 
 /// AWS behavioural: check_message_attribute_type_and_number_value_validated.py,
@@ -1146,93 +1030,7 @@ async fn given_message_attribute_names_when_sent_then_rule_violations_are_refuse
 #[tokio::test]
 async fn given_message_attribute_types_and_numbers_when_sent_then_invalid_ones_are_refused_and_valid_ones_round_trip()
  {
-    let store = TestStore::new().await;
-    let manager = manager(&store);
-    let url = create(&manager, &unique("attrtype"), json!({})).await;
-    let not_a_number = "Can't cast the value of message (user) attribute 'N' to a number.";
-    let bad_type = "The type of message (user) attribute 'N' is invalid. You must use only the \
-                    following supported type prefixes: Binary, Number, String.";
-    let too_precise = "4".repeat(39);
-    let too_precise_message = format!(
-        "Message (user) attribute 'N' number value [{too_precise}] must contain fewer than 38 \
-         precision digits."
-    );
-    let refused = [
-        (
-            json!({"DataType": "Number", "StringValue": "abc"}),
-            not_a_number.to_owned(),
-        ),
-        (
-            json!({"DataType": "Number", "StringValue": " 1"}),
-            not_a_number.to_owned(),
-        ),
-        (
-            json!({"DataType": "Number", "StringValue": too_precise}),
-            too_precise_message,
-        ),
-        (
-            json!({"DataType": "Strin", "StringValue": "1"}),
-            bad_type.to_owned(),
-        ),
-        (
-            json!({"DataType": "Number.", "StringValue": "1"}),
-            bad_type.to_owned(),
-        ),
-        (
-            json!({"DataType": format!("String.{}", "s".repeat(250)), "StringValue": "v"}),
-            "Message (user) attribute type must be shorter than 256 bytes.".to_owned(),
-        ),
-    ];
-    let long_type = format!("String.{}", "s".repeat(249));
-    let accepted = [
-        (
-            "negative-decimal",
-            json!({"DataType": "Number", "StringValue": "-12.5"}),
-            json!({"DataType": "Number", "StringValue": "-12.5"}),
-        ),
-        // An exponent reads back in plain notation.
-        (
-            "exponent",
-            json!({"DataType": "Number", "StringValue": "1e3"}),
-            json!({"DataType": "Number", "StringValue": "1000"}),
-        ),
-        (
-            "custom-number",
-            json!({"DataType": "Number.float", "StringValue": "0.000001"}),
-            json!({"DataType": "Number.float", "StringValue": "0.000001"}),
-        ),
-        (
-            "custom-binary",
-            json!({"DataType": "Binary.png", "BinaryValue": STANDARD.encode(b"\x89PNG")}),
-            json!({"DataType": "Binary.png", "BinaryValue": STANDARD.encode(b"\x89PNG")}),
-        ),
-        (
-            "long-type",
-            json!({"DataType": long_type, "StringValue": "v"}),
-            json!({"DataType": long_type, "StringValue": "v"}),
-        ),
-    ];
-    for (body, attribute, _) in &accepted {
-        let extra = json!({"MessageAttributes": {"N": attribute}});
-        send(&manager, &url, body, extra).await.succeeded();
-    }
-    for (attribute, message) in &refused {
-        let extra = json!({"MessageAttributes": {"N": attribute}});
-        send(&manager, &url, "refused", extra)
-            .await
-            .assert_refused(INVALID, message);
-    }
-    let got = drain(&manager, &url, json!({"MessageAttributeNames": ["All"]})).await;
-    assert_eq!(got.len(), accepted.len(), "{:?}", sorted_bodies(&got));
-    for message in &got {
-        let body = message["Body"].as_str().unwrap();
-        let (_, _, want) = accepted.iter().find(|(name, _, _)| *name == body).unwrap();
-        let back = &message["MessageAttributes"]["N"];
-        for field in ["DataType", "StringValue", "BinaryValue"] {
-            assert_eq!(back.get(field), want.get(field), "{body}: {field}");
-        }
-    }
-    store.finish().await;
+    verify_attribute_examples(include_str!("../fixtures/sqs_message_attribute_types.json")).await;
 }
 
 /// AWS behavioural:
@@ -1644,28 +1442,7 @@ async fn given_receive_parameters_out_of_range_when_received_then_invalid_parame
     let url = create(&manager, &unique("recvbounds"), json!({})).await;
     assert!(receive(&manager, &url, json!({})).await.is_empty());
 
-    call(
-        &manager,
-        "ReceiveMessage",
-        json!({"QueueUrl": url, "MaxNumberOfMessages": 11}),
-    )
-    .await
-    .assert_refused(
-        INVALID,
-        "Value 11 for parameter MaxNumberOfMessages is invalid. Reason: Must be between 1 and 10, \
-         if provided.",
-    );
-    call(
-        &manager,
-        "ReceiveMessage",
-        json!({"QueueUrl": url, "WaitTimeSeconds": 21}),
-    )
-    .await
-    .assert_refused(
-        INVALID,
-        "Value 21 for parameter WaitTimeSeconds is invalid. Reason: Must be >= 0 and <= 20, if \
-         provided.",
-    );
+    assert_rejected_requests(&manager, &url, "receive_bounds").await;
     assert!(receive(&manager, &url, json!({})).await.is_empty());
     store.finish().await;
 }
@@ -1756,39 +1533,36 @@ async fn given_invalid_redrive_policy_when_set_then_refused_and_nothing_stored()
         .to_owned();
     let stored = || async { attributes(&manager, &source, &["RedrivePolicy"]).await };
 
-    for bad in [0, 1001] {
-        let document = json!({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": bad}).to_string();
+    let invalid = [
+        (
+            json!({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": 0}),
+            "Invalid value for maxReceiveCount: 0, valid values are from 1 to 1000 both inclusive.",
+        ),
+        (
+            json!({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": 1001}),
+            "Invalid value for maxReceiveCount: 1001, valid values are from 1 to 1000 both \
+             inclusive.",
+        ),
+        (
+            json!({"deadLetterTargetArn": format!("{dlq_arn}-never-created"), "maxReceiveCount": 3}),
+            "Dead letter target does not exist.",
+        ),
+    ];
+    for (document, reason) in invalid {
+        let document = document.to_string();
         set_attributes(&manager, &source, json!({"RedrivePolicy": document}))
             .await
             .assert_refused(
                 INVALID,
                 &format!(
-                    "Value {document} for parameter RedrivePolicy is invalid. Reason: Invalid \
-                     value for maxReceiveCount: {bad}, valid values are from 1 to 1000 both \
-                     inclusive."
+                    "Value {document} for parameter RedrivePolicy is invalid. Reason: {reason}"
                 ),
             );
         assert!(
             stored().await["RedrivePolicy"].is_null(),
-            "maxReceiveCount {bad} was stored"
+            "rejected policy was stored: {document}"
         );
     }
-    let ghost = json!({"deadLetterTargetArn": format!("{dlq_arn}-never-created"),
-        "maxReceiveCount": 3})
-    .to_string();
-    set_attributes(&manager, &source, json!({"RedrivePolicy": ghost}))
-        .await
-        .assert_refused(
-            INVALID,
-            &format!(
-                "Value {ghost} for parameter RedrivePolicy is invalid. Reason: Dead letter target \
-                 does not exist."
-            ),
-        );
-    assert!(
-        stored().await["RedrivePolicy"].is_null(),
-        "the ghost target was stored"
-    );
 
     let boundary = json!({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": 1000}).to_string();
     set_attributes(&manager, &source, json!({"RedrivePolicy": boundary}))
@@ -1965,7 +1739,8 @@ async fn given_policy_that_is_not_json_when_set_then_refused_and_a_valid_policy_
 }
 
 /// AWS behavioural:
-/// check_sqsbatch_send_partial_failure_preserves_survivor_attributes.py
+/// check_sqsbatch_send_partial_failure_preserves_survivor_attributes.py,
+/// check_sqsbatch_send_full_width_one_invalid_entry_rejected.py
 #[tokio::test]
 async fn given_ten_entry_batch_with_one_empty_body_when_sent_then_survivors_keep_their_attributes()
 {
@@ -1974,8 +1749,8 @@ async fn given_ten_entry_batch_with_one_empty_body_when_sent_then_survivors_keep
     let url = create(&manager, &unique("survivors"), json!({})).await;
     let entries = (0..10u8)
         .map(|index| {
-            json!({"Id": format!("e{index}"),
-                "MessageBody": if index == 4 { String::new() } else { format!("body-{index}") },
+            json!({"Id": if index == 4 { "Entry_04-eCHO".to_owned() } else { format!("e{index}") },
+                "MessageBody": if index == 4 { String::new() } else if index == 0 { "hello".to_owned() } else { format!("body-{index}") },
                 "MessageAttributes": {
                     "idx": {"DataType": "Number", "StringValue": index.to_string()},
                     "tag": string_attribute(&format!("tag-{index}")),
@@ -1992,7 +1767,15 @@ async fn given_ten_entry_batch_with_one_empty_body_when_sent_then_survivors_keep
 
     let successful = reply["Successful"].as_array().unwrap();
     assert_eq!(successful.len(), 9, "{reply}");
-    assert!(successful.iter().all(|entry| entry["Id"] != "e4"));
+    assert!(
+        successful
+            .iter()
+            .all(|entry| entry["Id"] != "Entry_04-eCHO")
+    );
+    assert_eq!(
+        successful.iter().find(|entry| entry["Id"] == "e0").unwrap()["MD5OfMessageBody"],
+        "5d41402abc4b2a76b9719d911017c592"
+    );
     let digests = successful
         .iter()
         .map(|entry| entry["MD5OfMessageAttributes"].as_str().unwrap().to_owned())
@@ -2008,22 +1791,35 @@ async fn given_ten_entry_batch_with_one_empty_body_when_sent_then_survivors_keep
             failed[0]["Message"].as_str()
         ),
         (
-            Some("e4"),
+            Some("Entry_04-eCHO"),
             Some("EmptyValue"),
             Some("No Value Found for SendMessageBatchRequestEntry.5.MessageBody.")
         )
     );
 
+    assert_eq!(failed[0]["SenderFault"], true);
+    let counts = attributes(
+        &manager,
+        &url,
+        &[
+            "ApproximateNumberOfMessages",
+            "ApproximateNumberOfMessagesNotVisible",
+            "ApproximateNumberOfMessagesDelayed",
+        ],
+    )
+    .await;
+    assert_eq!(counts["ApproximateNumberOfMessages"], "9");
+    assert_eq!(counts["ApproximateNumberOfMessagesNotVisible"], "0");
+    assert_eq!(counts["ApproximateNumberOfMessagesDelayed"], "0");
     let got = drain(&manager, &url, json!({"MessageAttributeNames": ["All"]})).await;
     assert_eq!(got.len(), 9);
     for message in &got {
-        let index: u8 = message["Body"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("body-")
-            .unwrap()
-            .parse()
-            .unwrap();
+        let body = message["Body"].as_str().unwrap();
+        let index: u8 = if body == "hello" {
+            0
+        } else {
+            body.strip_prefix("body-").unwrap().parse().unwrap()
+        };
         assert_ne!(index, 4);
         let attributes = &message["MessageAttributes"];
         assert_eq!(attributes["idx"]["StringValue"], index.to_string());
@@ -2198,4 +1994,74 @@ async fn given_receive_override_when_visibility_is_shortened_then_message_return
         receive_within_bound(&manager, &url, json!({}), "the default-timeout message").await;
     assert_eq!(sorted_bodies(&default), ["hidden"]);
     store.finish().await;
+}
+
+/// AWS behavioural:
+/// check_same_name_queues_in_two_regions_hold_separate_messages.py,
+/// check_queue_arn_carries_the_creation_region.py
+#[tokio::test]
+async fn given_independent_regional_stores_when_same_queue_name_is_used_then_arns_payloads_and_deletion_remain_regional()
+ {
+    let home_store = TestStore::new().await;
+    let far_store = TestStore::new().await;
+    home_store.use_system_time();
+    far_store.use_system_time();
+    let home =
+        QueueManager::new(home_store.queue_operations.clone()).with_endpoint(QueueEndpoint {
+            public_base_url: "https://sqs.us-east-1.amazonaws.com".to_owned(),
+        });
+    let far = QueueManager::new(far_store.queue_operations.clone())
+        .with_messaging_identity(storage_types::MessagingIdentity {
+            region: "us-west-2".to_owned(),
+            ..Default::default()
+        })
+        .with_endpoint(QueueEndpoint {
+            public_base_url: "https://sqs.us-west-2.amazonaws.com".to_owned(),
+        });
+    let name = unique("regional_identity");
+    let home_url = create(&home, &name, json!({})).await;
+    let far_url = create(&far, &name, json!({})).await;
+    assert_ne!(home_url, far_url);
+    for (manager, url, region) in [
+        (&home, &home_url, "us-east-1"),
+        (&far, &far_url, "us-west-2"),
+    ] {
+        assert_eq!(
+            call(manager, "GetQueueUrl", json!({"QueueName": name}))
+                .await
+                .succeeded()["QueueUrl"],
+            *url
+        );
+        assert_eq!(
+            attributes(manager, url, &["QueueArn"]).await["QueueArn"],
+            format!("arn:aws:sqs:{region}:000000000000:{name}")
+        );
+        send(
+            manager,
+            url,
+            region,
+            json!({"MessageAttributes": {"origin": string_attribute(region)}}),
+        )
+        .await
+        .succeeded();
+    }
+    let received = receive(&far, &far_url, json!({"MessageAttributeNames": ["All"]})).await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0]["Body"], "us-west-2");
+    assert_eq!(
+        received[0]["MessageAttributes"]["origin"]["StringValue"],
+        "us-west-2"
+    );
+    call(&far, "DeleteQueue", json!({"QueueUrl": far_url}))
+        .await
+        .succeeded();
+    let received = receive(&home, &home_url, json!({"MessageAttributeNames": ["All"]})).await;
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0]["Body"], "us-east-1");
+    assert_eq!(
+        received[0]["MessageAttributes"]["origin"]["StringValue"],
+        "us-east-1"
+    );
+    home_store.finish().await;
+    far_store.finish().await;
 }

@@ -235,6 +235,59 @@ async fn given_index_deleted_and_recreated_when_backfilled_then_new_index_serves
     outcome
 }
 
+#[tokio::test]
+async fn given_old_source_page_when_index_is_recreated_before_retry_then_only_new_generation_serves()
+-> anyhow::Result<()> {
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    let (fixture, probe) =
+        storage_rewrite_conformance::transaction_test_support::probed_store().await;
+    let outcome = async {
+        let name = "gsi_paused_recreate";
+        let table = TableName::new(name);
+        let index = storage_types::IndexName::new("by_group");
+        seed_table(&fixture, name, &[("A", "old"), ("B", "old"), ("C", "old")]).await?;
+        create_index(&fixture, name).await?;
+        // Allocation commits separately. The next attempt reads source rows
+        // and stages their projections before this definite abort at commit.
+        fixture.maintenance.advance_gsi_build(build_request(1)).await?;
+        let old = (fixture.catalog_table)(table.clone()).await?;
+        let old_build = old.binding.gsi(&index).unwrap().build.clone();
+        let pause = fixture.pause_next_retry();
+        probe.fail_next_commit.store(true, Ordering::SeqCst);
+        let maintenance = fixture.maintenance.clone();
+        let worker = tokio::spawn(async move {
+            maintenance.advance_gsi_build(build_request(1)).await
+        });
+        tokio::time::timeout(Duration::from_secs(20), pause.arrived.notified()).await?;
+        // No old native write remains open: even serialized writers can now
+        // remove the index and reuse its public name before retry resumes.
+        fixture.operations.update_table(serde_json::from_value(json!({
+            "TableName": name, "GlobalSecondaryIndexUpdates": [{"Delete": {"IndexName": "by_group"}}]
+        }))?).await?;
+        for key in ["A", "B", "C"] {
+            put_group(&fixture, name, key, "new").await?;
+        }
+        fixture.advance_time(Duration::from_secs(30));
+        create_index(&fixture, name).await?;
+        let replacement = (fixture.catalog_table)(table.clone()).await?;
+        anyhow::ensure!(old.history_id == replacement.history_id);
+        anyhow::ensure!(old_build != replacement.binding.gsi(&index).unwrap().build,
+            "replacement reused the retired index generation");
+        pause.released.notify_one();
+        tokio::time::timeout(Duration::from_secs(20), worker).await???;
+        finish_backfill(&fixture, 1).await?;
+        anyhow::ensure!(group_keys(&fixture, name, "old").await?.is_empty(),
+            "old source page published into the replacement index");
+        anyhow::ensure!(group_keys(&fixture, name, "new").await? == ["A", "B", "C"]);
+        let settled = (fixture.catalog_table)(table).await?;
+        anyhow::ensure!(settled.binding.gsi(&index).unwrap().build == replacement.binding.gsi(&index).unwrap().build);
+        Ok(())
+    }.await;
+    fixture.finish().await;
+    outcome
+}
+
 pub(super) async fn put_replay_item(
     fixture: &TestStore,
     key: &str,

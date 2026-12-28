@@ -16,7 +16,8 @@ pub(super) fn qualify_record_protocol(
     let protected_sql = shape
         .sql_bytes
         .checked_add(
-            super::statements::query_protection_suffix(storage_types::ReadProtection::Conflict)
+            crate::SqlEngine::Postgres
+                .query_protection_suffix(storage_types::ReadProtection::Conflict)
                 .len(),
         )
         .ok_or_else(invalid_shape)?;

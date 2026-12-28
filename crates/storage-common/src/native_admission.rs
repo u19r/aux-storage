@@ -1,5 +1,6 @@
 use std::{future::Future, num::NonZeroUsize, pin::Pin, sync::Arc, time::Duration};
 
+use futures::future::{Either, FutureExt as _, TryFutureExt as _};
 use storage_types::{AttemptRequest, StorageError, StorageResult};
 
 /// Physical scheduling reported by the exact initialized store used by admitted
@@ -9,6 +10,10 @@ pub trait NativeAttemptSource: Send + Sync {
     /// Bind enforced work admission before publishing owners on this exact
     /// store.
     fn bind_work_limits(&self, limits: storage_types::NativeWorkLimits) -> StorageResult<()>;
+    /// The single-table manager stamps every item of this store, so index rows
+    /// must return the stamp. A store whose index rows are materialised already
+    /// holds it.
+    fn bind_table_stamps(&self) {}
     /// Whether the store stopped after a failed sync (SQLite, RocksDB).
     fn durability_health(&self) -> Option<crate::durability::DurabilityHealth> {
         None
@@ -82,14 +87,8 @@ impl NativeAdmissionBinding {
             .ok_or_else(|| StorageError::internal("native admission is not bound"))
     }
 
-    pub async fn settle<R, F, Fut>(&self, work: NativeWork, operation: F) -> StorageResult<R>
-    where
-        R: Send + 'static,
-        F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = StorageResult<R>> + Send + 'static,
-    {
-        let permit = self.require()?.acquire(work).await?;
-        settle_native_attempt(permit, async move { operation().await }).await
+    async fn acquire(&self, work: NativeWork) -> StorageResult<Box<dyn NativeAdmissionPermit>> {
+        self.require()?.acquire(work).await
     }
 }
 
@@ -104,22 +103,22 @@ where
     Fut: Future<Output = StorageResult<R>> + Send + 'static,
 {
     use tracing::{Instrument as _, instrument::WithSubscriber as _};
-    let settlement = async move {
+    // Start inside the detached task and keep one copy of the operation
+    // while it is pending. The permit stays with that task until completion.
+    let settlement = futures::future::lazy(move |_| {
         let started = std::time::Instant::now();
-        let result = operation.await;
-        let timed_out = result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.deadline_phase().is_some());
-        permit.complete(
-            NativeAdmissionOutcome {
-                error: result.as_ref().err(),
-                timed_out,
-            },
-            started.elapsed(),
-        );
-        result
-    };
+        operation.inspect(move |result| {
+            let error = result.as_ref().err();
+            permit.complete(
+                NativeAdmissionOutcome {
+                    error,
+                    timed_out: error.is_some_and(|error| error.deadline_phase().is_some()),
+                },
+                started.elapsed(),
+            );
+        })
+    })
+    .flatten();
     match tokio::spawn(
         metrics_facade::inherit_request_cost(settlement)
             .instrument(tracing::Span::current())
@@ -153,13 +152,17 @@ impl AttemptAdmission {
     /// attempt begins and completed after it settles, also when the caller is
     /// dropped. The work comes from the request; the background lane keeps only
     /// `Recovery`.
-    pub async fn settle<R, Fut>(&self, request: AttemptRequest, attempt: Fut) -> StorageResult<R>
+    pub fn settle<R, Fut>(
+        &self,
+        request: AttemptRequest,
+        attempt: Fut,
+    ) -> impl Future<Output = StorageResult<R>>
     where
         R: Send + 'static,
         Fut: Future<Output = StorageResult<R>> + Send + 'static,
     {
         let (binding, work) = match self {
-            Self::Caller => return attempt.await,
+            Self::Caller => return Either::Left(attempt),
             Self::Foreground(binding) => (binding, request.work),
             Self::Background(binding) => (
                 binding,
@@ -169,7 +172,13 @@ impl AttemptAdmission {
                 },
             ),
         };
-        binding.settle(work, move || attempt).await
+        // Transfer the unpolled attempt once, after admission. Capturing and
+        // awaiting it in nested async blocks reserves its full size repeatedly.
+        Either::Right(
+            binding
+                .acquire(work)
+                .and_then(move |permit| settle_native_attempt(permit, attempt)),
+        )
     }
 }
 

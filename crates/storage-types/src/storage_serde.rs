@@ -10,33 +10,46 @@ use crate::{
     },
 };
 
-pub fn to_bytes<T: Serialize>(value: &T) -> StorageResult<Vec<u8>> {
-    let json = serde_json::to_vec(value).map_err(StorageEnum::from)?;
-    let json_len = json.len();
-    if json_len <= STORAGE_SERDE_RAW_JSON_LIMIT_BYTES {
-        return Ok(tagged_json_bytes(RAW_JSON_PREFIX, &json));
+/// Measure the JSON representation without retaining an encoded buffer.
+pub fn json_encoded_len<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<u64> {
+    let mut counter = JsonByteCounter::default();
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+#[derive(Default)]
+struct JsonByteCounter(u64);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len() as u64);
+        Ok(bytes.len())
     }
 
-    let compressed = lz4_flex::compress_prepend_size(&json);
-    if should_keep_compressed(json_len, compressed.len()) {
-        Ok(tagged_json_bytes(LZ4_JSON_PREFIX, &compressed))
-    } else {
-        Ok(tagged_json_bytes(RAW_JSON_PREFIX, &json))
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
+}
+
+pub fn to_bytes<T: Serialize>(value: &T) -> StorageResult<Vec<u8>> {
+    let mut encoded = Vec::with_capacity(128);
+    encoded.extend_from_slice(&RAW_JSON_PREFIX);
+    serde_json::to_writer(&mut encoded, value).map_err(StorageEnum::from)?;
+    Ok(compressed_json(&encoded[STORAGE_SERDE_ENCODED_PREFIX_LEN..]).unwrap_or(encoded))
 }
 
 #[must_use]
 pub fn compress_json_bytes(json: &[u8]) -> Vec<u8> {
-    if should_store_raw_without_compression(json) {
-        return tagged_json_bytes(RAW_JSON_PREFIX, json);
-    }
+    compressed_json(json).unwrap_or_else(|| tagged_json_bytes(RAW_JSON_PREFIX, json))
+}
 
-    let compressed = lz4_flex::compress_prepend_size(json);
-    if should_keep_compressed(json.len(), compressed.len()) {
-        tagged_json_bytes(LZ4_JSON_PREFIX, &compressed)
-    } else {
-        tagged_json_bytes(RAW_JSON_PREFIX, json)
+fn compressed_json(json: &[u8]) -> Option<Vec<u8>> {
+    if json.len() <= STORAGE_SERDE_RAW_JSON_LIMIT_BYTES {
+        return None;
     }
+    let compressed = lz4_flex::compress_prepend_size(json);
+    should_keep_compressed(json.len(), compressed.len())
+        .then(|| tagged_json_bytes(LZ4_JSON_PREFIX, &compressed))
 }
 
 pub fn decompress_bytes(bytes: &[u8]) -> StorageResult<Vec<u8>> {
@@ -85,10 +98,6 @@ fn tagged_json_bytes(prefix: [u8; STORAGE_SERDE_ENCODED_PREFIX_LEN], json: &[u8]
     bytes
 }
 
-fn should_store_raw_without_compression(json: &[u8]) -> bool {
-    json.len() <= STORAGE_SERDE_RAW_JSON_LIMIT_BYTES
-}
-
 fn should_keep_compressed(original_len: usize, compressed_len: usize) -> bool {
     compressed_len + STORAGE_SERDE_ENCODED_PREFIX_LEN < original_len
         && original_len.saturating_sub(compressed_len)
@@ -100,4 +109,20 @@ fn should_keep_compressed(original_len: usize, compressed_len: usize) -> bool {
 fn decompress_lz4_json_bytes(bytes: &[u8]) -> StorageResult<Vec<u8>> {
     lz4_flex::decompress_size_prepended(bytes)
         .map_err(|e| StorageError::internal(&format!("lz4 decompress failed: {e}")))
+}
+
+/// Deterministic alphanumeric body of `len` characters that does not compress.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn incompressible_body(len: usize, seed: u64) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(ALPHABET[(state % 62) as usize])
+        })
+        .collect()
 }

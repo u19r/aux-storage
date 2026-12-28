@@ -9,9 +9,12 @@ use storage_types::{
     KeySchemaElement, KeyType, Projection, ProjectionType, TableName,
 };
 #[cfg(feature = "sqlite")]
-use storage_types::{CreateReplicaAction, ReplicaUpdate, UpdateTableRequest};
-use storage_types::{StorageEnum, StorageError, context::WrappedError};
+use storage_types::{
+    CreateReplicaAction, ReplicaUpdate, UpdateTableRequest, context::WrappedError,
+};
+use storage_types::{StorageEnum, StorageError};
 
+#[cfg(feature = "sqlite")]
 use super::core::DatabaseManager;
 use crate::admission::is_admission_pressure;
 
@@ -152,6 +155,7 @@ async fn control_lane_releases_its_reservation_after_pressure() {
     )
     .await
     .expect("test database");
+    database.stop_database_jobs_for_test().await.unwrap();
     let before = database.default_admission_controller().snapshot();
     let result = database
         .run_dynamo_control("default", |_provider| async {
@@ -254,6 +258,7 @@ async fn control_metadata_waits_behind_reserved_slots_without_foreground_admissi
         .await
         .expect("create metadata test table");
 
+    database.stop_database_jobs_for_test().await.unwrap();
     let controller = database.default_admission_controller();
     let control_config = controller.config();
     let mut control_permits = (0..control_config.control_reserve_concurrency)

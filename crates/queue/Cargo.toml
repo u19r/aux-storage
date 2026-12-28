@@ -15,13 +15,14 @@ default = ["sqlite"]
 sqlite = ["sql-backend/sqlite", "storage-types/sqlite"]
 turso = ["sql-backend/turso", "storage-types/turso"]
 postgres = ["sql-backend/postgres", "storage-types/postgres"]
-rocksdb = ["kv-backend/rocksdb", "storage-types/rocksdb"]
-foundationdb = ["kv-backend/foundationdb"]
+rocksdb = ["dep:kv-backend", "kv-backend/rocksdb", "storage-types/rocksdb"]
+foundationdb = ["dep:kv-backend", "kv-backend/foundationdb"]
 opt-loop-profiling = ["dep:opt-loop-probe"]
 
 [dependencies]
 async-trait = { workspace = true }
 bg-jobs-tokio = { workspace = true }
+kv-backend = { path = "../kv-backend", default-features = false, optional = true }
 md5 = { workspace = true }
 metrics-facade = { workspace = true }
 opt-loop-probe = { workspace = true, optional = true }
@@ -34,7 +35,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-kv-backend = { path = "../kv-backend", default-features = false }
 queue-provider = { path = "../queue-provider", features = ["test-support"] }
 quint-connect = { workspace = true }
 serde = { workspace = true }

@@ -6,19 +6,16 @@ use storage_common::{MAX_QUERY_LIMIT, MAX_SCAN_LIMIT};
 use storage_types::{
     AttributeProjection, BoundTableInfo, ConsumedCapacity, DynamoRequestValidate as _,
     ExclusiveStartKey, IndexName, ItemKey, KeyAttributes, QueryRequest, QueryResponse,
-    QueryTableRequest, ReturnConsumedCapacity, ScanRequest, ScanResponse, ScanTableRequest,
-    StorageError, StorageResult, StoredTableInfo, TableName, WireItem,
-    condition::{
-        CompiledCondition, Condition, evaluate_condition, validate_key_condition_operand_types,
-    },
-    subset_expression_attribute_names_for_expression,
-    subset_expression_attribute_values_for_expression, validate_gsi_filter_attributes,
-    validate_gsi_projection, validate_gsi_select,
+    QueryTableRequest, ReturnConsumedCapacity, ScanRequest, ScanResponse, StorageError,
+    StorageResult, StoredTableInfo, TableName, WireItem,
+    condition::{CompiledCondition, Condition, KeyConditionOperandTypes, evaluate_condition},
+    validate_gsi_filter_attributes, validate_gsi_projection, validate_gsi_select,
 };
 
 use crate::{
     BoundRangeReadPage, BoundRangeReadPlan, CachePublication, ItemReadAttempt, RangeReadItem,
     RangeReadPage, RangeReadPlan, RangeReadTarget, RangeReadiness, TableMetadataCache,
+    dynamo_pipelined_authority::{begin_pipelined_authority, observe_catalog_authority},
 };
 
 /// Ordinary engines retain their existing authority observation and physical
@@ -28,85 +25,24 @@ pub async fn read_range_observation_default<A: ItemReadAttempt + ?Sized>(
     candidate: crate::TableReadCandidate<'_>,
     range: Option<(&BoundRangeReadPlan<'_>, &BoundRangeReadPage<'_>)>,
 ) -> StorageResult<crate::ReadObservationResult<Option<RangeReadPage<RangeReadItem>>>> {
-    // A GSI Query keeps the version-first order: a stale GSI binding never
-    // scans (B6).
-    if matches!(range, Some((bound, _)) if bound.index_name.is_none())
-        && crate::dynamo_pipelined_authority::begin_pipelined_authority(
-            attempt,
-            std::iter::once(candidate.catalog_version),
-        )?
-    {
-        let page = match range {
-            Some((bound, page)) => attempt
-                .read_range_page(candidate.table, bound, page)
-                .await
-                .map(Some),
-            None => Ok(None),
-        };
-        let authority = crate::dynamo_pipelined_authority::finish_pipelined_authority(
-            attempt,
-            std::iter::once((&candidate.table.info.table_name, Some(candidate))),
-            page.is_ok(),
-        )
-        .await?;
-        return Ok(match authority {
-            crate::dynamo_pipelined_authority::PipelinedAuthority::Observed {
-                version,
-                stamps,
-                confirmed,
-            } => crate::ReadObservationResult {
-                catalog_version: version,
-                stamps: Some(stamps),
-                // As the old path: an unconfirmed binding returns no page and
-                // the stamp conflict answers first.
-                result: if confirmed { page } else { Ok(None) },
-            },
-            crate::dynamo_pipelined_authority::PipelinedAuthority::ReadAgain {
-                version,
-                stamps,
-            } => crate::ReadObservationResult {
-                catalog_version: version,
-                stamps: Some(stamps),
-                result: match range {
-                    Some((bound, page)) => attempt
-                        .read_range_page(candidate.table, bound, page)
-                        .await
-                        .map(Some),
-                    None => Ok(None),
-                },
-            },
-            crate::dynamo_pipelined_authority::PipelinedAuthority::Failed => {
-                crate::ReadObservationResult {
-                    catalog_version: None,
-                    stamps: None,
-                    result: page,
-                }
-            }
-        });
-    }
-    let version = attempt.read_catalog_version().await?;
-    let stamps = crate::dynamo_catalog::observe_catalog_stamps(
-        attempt,
-        [(&candidate.table.info.table_name, Some(candidate))].into_iter(),
-        version,
-    )
-    .await?;
-    let result = if stamps == [Some(candidate.stamp)] {
-        match range {
-            Some((bound, page)) => attempt
-                .read_range_page(candidate.table, bound, page)
-                .await
-                .map(Some),
-            None => Ok(None),
-        }
-    } else {
-        Ok(None)
+    let read = async |attempt: &mut A| match range {
+        Some((bound, page)) => attempt
+            .read_range_page(candidate.table, bound, page)
+            .await
+            .map(Some),
+        None => Ok(None),
     };
-    Ok(crate::ReadObservationResult {
-        catalog_version: version,
-        stamps: Some(stamps),
-        result,
-    })
+    // A stale GSI binding must be rejected before scanning (B6).
+    let initial = if matches!(range, Some((bound, _)) if bound.index_name.is_none())
+        && begin_pipelined_authority(attempt, std::iter::once(candidate.catalog_version))?
+    {
+        Some(read(attempt).await)
+    } else {
+        None
+    };
+    let candidates = std::iter::once((&candidate.table.info.table_name, Some(candidate)));
+    let observation = observe_catalog_authority(attempt, candidates, initial).await?;
+    Ok(observation.read(|| read(attempt), || Ok(None)).await)
 }
 
 /// Query and Scan have one range lifecycle but distinct response types.
@@ -127,7 +63,12 @@ pub enum DynamoRangeRequest {
 /// per-attempt parse returned it, so the error order is unchanged.
 pub struct CompiledRangeConditions {
     pub(crate) filter: Result<Option<CompiledCondition>, StorageError>,
-    pub(crate) key_condition: Option<Result<Arc<CompiledCondition>, StorageError>>,
+    pub(crate) key_condition: Option<Result<CompiledQueryKey, StorageError>>,
+}
+
+pub(crate) struct CompiledQueryKey {
+    condition: Arc<CompiledCondition>,
+    operand_types: KeyConditionOperandTypes,
 }
 
 impl CompiledRangeConditions {
@@ -412,6 +353,11 @@ impl DynamoRangeRequest {
         // Stored Scan corruption retains precedence over a malformed filter.
         // A Scan filter on an unprojected index attribute sees it missing.
         let filter = conditions.filter()?;
+        if matches!(self, Self::Scan(_))
+            && let Some(filter) = filter
+        {
+            validate_filter_key_paths(&info.key_schema, filter.condition(), false)?;
+        }
         self.finish_page(
             info,
             filter.map(CompiledCondition::condition),
@@ -438,33 +384,34 @@ impl DynamoRangeRequest {
             self.expression_attribute_names(),
         )?;
         validate_gsi_select(table, self.index_name(), self.select())?;
-        if let Self::Query(request) = self
-            && let Some(Ok(_)) = &conditions.key_condition
+        if matches!(self, Self::Query(_))
+            && let Some(Ok(key)) = &conditions.key_condition
         {
-            validate_key_condition_operand_types(
-                request
-                    .key_condition_expression
-                    .as_deref()
-                    .unwrap_or_default(),
-                request.expression_attribute_names.as_ref(),
-                request.expression_attribute_values.as_ref(),
-                |attribute| {
-                    table
-                        .attribute_definitions
-                        .iter()
-                        .find(|definition| definition.attribute_name == attribute)
-                        .map(|definition| definition.attribute_type)
-                },
-            )?;
+            key.operand_types.validate(|attribute| {
+                table
+                    .attribute_definitions
+                    .iter()
+                    .find(|definition| definition.attribute_name == attribute)
+                    .map(|definition| definition.attribute_type)
+            })?;
         }
         if matches!(self, DynamoRangeRequest::Query(_)) {
             let filter = conditions.filter()?;
             self.validate_query_filter_projection(table, filter.map(CompiledCondition::condition))?;
-            validate_query_filter_excludes_primary_key(
-                table,
-                self.index_name(),
-                filter.map(CompiledCondition::condition),
-            )?;
+            if let Some(filter) = filter {
+                let schema = match self.index_name() {
+                    None => Some(table.key_schema.as_slice()),
+                    Some(name) => table
+                        .global_secondary_indexes
+                        .iter()
+                        .flatten()
+                        .find(|index| &index.index_name == name)
+                        .map(|index| index.key_schema.as_slice()),
+                };
+                if let Some(schema) = schema {
+                    validate_filter_key_paths(schema, filter.condition(), true)?;
+                }
+            }
         }
         self.plan(table, conditions)
     }
@@ -562,17 +509,16 @@ impl DynamoRangeRequest {
                     .key_condition_expression
                     .as_deref()
                     .unwrap_or_default();
-                let names = subset_expression_attribute_names_for_expression(
-                    key,
-                    request.expression_attribute_names.as_ref(),
-                );
-                let values = subset_expression_attribute_values_for_expression(
-                    key,
-                    request.expression_attribute_values.as_ref(),
-                );
                 Some(
-                    CompiledCondition::compile_key_condition(key, names.as_ref(), values.as_ref())
-                        .map(Arc::new),
+                    CompiledCondition::prepare_query_key(
+                        key,
+                        request.expression_attribute_names.as_ref(),
+                        request.expression_attribute_values.as_ref(),
+                    )
+                    .map(|(condition, operand_types)| CompiledQueryKey {
+                        condition: Arc::new(condition),
+                        operand_types,
+                    }),
                 )
             }
             Self::Scan(_) => None,
@@ -588,45 +534,62 @@ impl DynamoRangeRequest {
         table: &StoredTableInfo,
         conditions: &CompiledRangeConditions,
     ) -> StorageResult<RangeReadPlan> {
+        let (start, limit, consistent_read) = match self {
+            Self::Query(request) => (
+                &request.exclusive_start_key,
+                request.limit,
+                request.consistent_read,
+            ),
+            Self::Scan(request) => (
+                &request.exclusive_start_key,
+                request.limit,
+                request.consistent_read,
+            ),
+        };
+        let index = self.index_name();
+        let start_token = page_start(start.as_ref(), table, index).map_err(|error| match self {
+            Self::Query(_) => ExclusiveStartKey::query_error(error),
+            Self::Scan(request)
+                if request.select.as_deref() == Some("COUNT")
+                    && index.is_none()
+                    && let Some(ExclusiveStartKey::Key(key)) = start.as_ref()
+                    && table
+                        .key_schema
+                        .iter()
+                        .any(|part| key.get(&part.attribute_name).is_none()) =>
+            {
+                StorageError::validation(storage_types::INVALID_STARTING_KEY)
+            }
+            Self::Scan(_) => ExclusiveStartKey::scan_error(error, table, index),
+        })?;
+        let target = RangeReadTarget {
+            table_name: self.table_name().clone(),
+            index_name: index.cloned(),
+            limit,
+            start_token,
+            consistent_read: consistent_read.unwrap_or(false),
+        };
         match self {
             Self::Query(request) => {
-                let target = RangeReadTarget {
-                    table_name: request.table_name.clone(),
-                    index_name: request.index_name.clone(),
-                    limit: request.limit,
-                    start_token: page_start(
-                        request.exclusive_start_key.as_ref(),
-                        table,
-                        request.index_name.as_ref(),
-                    )
-                    .map_err(ExclusiveStartKey::query_error)?,
-                    consistent_read: request.consistent_read.unwrap_or(false),
-                };
-                let key_condition = conditions.key_condition.clone().unwrap_or_else(|| {
-                    Err(StorageError::internal(
-                        "query has no compiled key condition",
-                    ))
-                });
+                let key_condition = conditions.key_condition.as_ref().map_or_else(
+                    || {
+                        Err(StorageError::internal(
+                            "query has no compiled key condition",
+                        ))
+                    },
+                    |key| {
+                        key.as_ref()
+                            .map(|key| Arc::clone(&key.condition))
+                            .map_err(Clone::clone)
+                    },
+                );
                 RangeReadPlan::query(
                     target,
                     request.scan_index_forward.unwrap_or(true),
                     key_condition,
                 )
             }
-            Self::Scan(request) => RangeReadPlan::try_from_scan(ScanTableRequest {
-                table_name: request.table_name.clone(),
-                index_name: request.index_name.clone(),
-                limit: request.limit,
-                exclusive_start_key: page_start(
-                    request.exclusive_start_key.as_ref(),
-                    table,
-                    request.index_name.as_ref(),
-                )
-                .map_err(|error| {
-                    ExclusiveStartKey::scan_error(error, table, request.index_name.as_ref())
-                })?,
-                consistent_read: request.consistent_read.unwrap_or(false),
-            }),
+            Self::Scan(_) => RangeReadPlan::scan(target),
         }
     }
 
@@ -642,49 +605,39 @@ impl DynamoRangeRequest {
             self.attributes_to_get(),
             self.expression_attribute_names(),
         );
-        let roots = (filter.is_some() || projection.is_some()).then(|| {
+        let returns_items = self.select() != Some("COUNT");
+        let filter = filter.map(|condition| {
             let mut roots: Vec<&str> = Vec::new();
-            let mut push = |root| {
+            condition.visit_root_names(&mut |root| {
                 if !roots.contains(&root) {
                     roots.push(root);
                 }
-            };
-            if let Some(condition) = filter {
-                condition.visit_root_names(&mut push);
-            }
-            if let Some(rule) = projection.as_ref() {
-                rule.visit_root_names(&mut push);
-            }
-            roots
+            });
+            (condition, roots)
         });
         let mut items = Vec::with_capacity(source.items.len());
-        let mut item_cursors = (include_item_cursors && self.select() != Some("COUNT"))
-            .then(|| Vec::with_capacity(source.items.len()));
+        let mut item_cursors =
+            (include_item_cursors && returns_items).then(|| Vec::with_capacity(source.items.len()));
         let mut count = 0_u32;
         for source_item in source.items {
             let RangeReadItem { key, item } = source_item;
-            let item = match roots.as_deref() {
-                Some(roots) => {
-                    let attributes = item.project_attributes(roots)?;
-                    if let Some(condition) = filter
-                        && !evaluate_condition(&attributes, condition)
-                    {
-                        continue;
-                    }
-                    match projection.as_ref() {
-                        Some(rule) => WireItem::try_from(rule.project(&attributes))?,
-                        None => item,
-                    }
-                }
-                None => item,
-            };
+            if let Some((condition, roots)) = filter.as_ref()
+                && !evaluate_condition(&item.project_attributes(roots)?, condition)
+            {
+                continue;
+            }
             if let Some(cursors) = item_cursors.as_mut() {
                 cursors.push(key.key_attributes(table)?);
             }
             count = count
                 .checked_add(1)
                 .ok_or_else(|| StorageError::internal("range result count overflow"))?;
-            if self.select() != Some("COUNT") {
+            if returns_items {
+                // Only a returned row pays for its projection.
+                let item = match projection.as_ref() {
+                    Some(rule) => rule.project_wire(&item)?,
+                    None => item,
+                };
                 items.push(RangeReadItem { key, item });
             }
         }
@@ -701,7 +654,7 @@ impl DynamoRangeRequest {
             None => None,
         };
         Ok(DynamoRangeOutput {
-            items: (self.select() != Some("COUNT")).then_some(items),
+            items: returns_items.then_some(items),
             count,
             progress: source.progress,
             continuation: source.continuation,
@@ -739,33 +692,37 @@ impl DynamoRangeRequest {
     }
 }
 
-/// A base-table Query filter cannot name the table's own key attributes.
-fn validate_query_filter_excludes_primary_key(
-    table: &StoredTableInfo,
-    index: Option<&IndexName>,
-    filter: Option<&Condition>,
+/// Query reserves the selected key for its key condition. Scan permits testing
+/// a scalar primary key directly, while document paths below it are invalid.
+fn validate_filter_key_paths(
+    schema: &[storage_types::KeySchemaElement],
+    filter: &Condition,
+    query: bool,
 ) -> StorageResult<()> {
-    let Some(filter) = filter.filter(|_| index.is_none()) else {
-        return Ok(());
-    };
-    let mut key_attribute = None;
+    let mut invalid = None;
     filter.visit_attribute_paths(&mut |path| {
-        if key_attribute.is_none()
-            && table
-                .key_schema
-                .iter()
-                .any(|key| key.attribute_name == path.root())
+        if invalid.is_none()
+            && (query || path.top_level().is_none())
+            && schema.iter().any(|key| key.attribute_name == path.root())
         {
-            key_attribute = Some(path.root().to_owned());
+            invalid = Some(path.root());
         }
     });
-    match key_attribute {
-        Some(name) => Err(StorageError::validation(format!(
-            "Filter Expression can only contain non-primary key attributes: Primary key \
-             attribute: {name}"
-        ))),
-        None => Ok(()),
+    if let Some(name) = invalid {
+        let message = if query {
+            format!(
+                "Filter Expression can only contain non-primary key attributes: Primary key \
+                 attribute: {name}"
+            )
+        } else {
+            format!(
+                "Key attributes must be scalars; list random access '[]' and map lookup '.' are \
+                 not allowed: Key: {name}"
+            )
+        };
+        return Err(StorageError::validation(message));
     }
+    Ok(())
 }
 
 fn page_start(

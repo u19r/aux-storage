@@ -3,3 +3,9 @@ mod lineage_rows;
 mod native;
 #[cfg(feature = "rocksdb")]
 mod rocks;
+
+#[cfg(any(
+    feature = "rocksdb",
+    all(feature = "foundationdb", feature = "fault-injection")
+))]
+pub(crate) mod user_stream;

@@ -30,10 +30,7 @@ impl<A: SqlAttempt, L: SqlLayout> PhysicalRecordAttempt for SqlCatalogAttempt<'_
         namespace: &str,
         protection: ReadProtection,
     ) -> StorageResult<bool> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async {
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
             let statement = super::sql_statements::existing_namespace_record(
                 catalog.engine.engine(),
                 namespace,
@@ -43,9 +40,7 @@ impl<A: SqlAttempt, L: SqlLayout> PhysicalRecordAttempt for SqlCatalogAttempt<'_
                 .query(statement, protection, std::num::NonZeroUsize::MIN)
                 .await?;
             Ok(!page.rows.is_empty() || page.more)
-        }
-        .await;
-        operation.complete(result)
+        })
     }
 
     async fn find_record_generation(
@@ -54,12 +49,11 @@ impl<A: SqlAttempt, L: SqlLayout> PhysicalRecordAttempt for SqlCatalogAttempt<'_
         minimum: u64,
         protection: ReadProtection,
     ) -> StorageResult<Option<u64>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let result =
-            read::find_record_generation(operation.as_mut(), resource_of, minimum, protection)
-                .await;
-        operation.complete(result)
+        infrastructure_provider::with_physical_record_attempt!(
+            self,
+            catalog,
+            await read::find_record_generation(catalog, resource_of, minimum, protection)
+        )
     }
 
     async fn load_records(
@@ -68,11 +62,9 @@ impl<A: SqlAttempt, L: SqlLayout> PhysicalRecordAttempt for SqlCatalogAttempt<'_
         protection: ReadProtection,
         limits: InfrastructureLimits,
     ) -> StorageResult<Vec<Option<DurableRecord>>> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async { read::load_records(catalog, keys, protection, limits).await }.await;
-        operation.complete(result)
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            read::load_records(catalog, keys, protection, limits).await
+        })
     }
 
     async fn scan_records(
@@ -80,21 +72,17 @@ impl<A: SqlAttempt, L: SqlLayout> PhysicalRecordAttempt for SqlCatalogAttempt<'_
         request: RecordPageRequest,
         limits: InfrastructureLimits,
     ) -> StorageResult<RecordPage> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async { read::scan_records(catalog, limits, request).await }.await;
-        operation.complete(result)
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            read::scan_records(catalog, limits, request).await
+        })
     }
 
     async fn store_records(
         &mut self,
         batch: &RecordBatch<'_>,
     ) -> StorageResult<ConditionalWriteResult> {
-        let mut operation =
-            infrastructure_provider::physical_attempt::PhysicalRecordOperation::new(self);
-        let catalog = operation.as_mut();
-        let result = async { write::store_records(catalog, batch).await }.await;
-        operation.complete(result)
+        infrastructure_provider::with_physical_record_attempt!(self, catalog, {
+            write::store_records(catalog, batch).await
+        })
     }
 }

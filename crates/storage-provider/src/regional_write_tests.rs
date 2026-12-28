@@ -259,3 +259,14 @@ fn given_deleted_when_observed_write_then_no_item_and_marker() {
     assert!(live.item.is_some() && live.marker.is_none());
     assert_eq!(live.provenance, Some(provenance(5, 1)));
 }
+
+#[test]
+fn given_marker_hit_and_miss_when_attached_then_only_the_hit_changes() {
+    let mut hit = ItemWriteObservation::Absent;
+    let mut miss = live();
+    hit.attach_marker(Some(marker(9))).unwrap();
+    miss.attach_marker(None).unwrap();
+    assert!(matches!(hit, ItemWriteObservation::Deleted { marker: found } if found == marker(9)));
+    assert!(matches!(miss, ItemWriteObservation::Live { .. }));
+    assert!(miss.attach_marker(Some(marker(9))).is_err());
+}

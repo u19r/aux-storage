@@ -101,24 +101,13 @@ async fn transition_statements<A: SqlAttempt, L: SqlLayout>(
         ttl_activation,
     } = transition;
     let statement = sql_statements::transition_state_statement(engine, &expected, &next_state)?;
-    // User GSI fills already changed primary columns. TTL metadata below joins
-    // this transition batch; no SQL projection relation remains to mutate.
-    if projections
-        .into_iter()
-        .any(|write| !write.key.index_name.is_ttl_index())
-    {
-        return Err(StorageError::internal(
-            "SQL projection rows are only valid for TTL",
-        ));
-    }
+    let ordered = crate::ordered_index::projection_writes(table, projections)?;
+    crate::ordered_index::write_rows(catalog.attempt, engine, ordered).await?;
     let count = primary_ttl_metadata
         .len()
         .checked_add(2 + usize::from(ttl_activation.is_some()))
         .ok_or(storage_types::AttemptFailure::CAPACITY)?;
-    let mut writes = Vec::new();
-    writes
-        .try_reserve_exact(count)
-        .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
+    let mut writes = storage_types::try_vec_with_capacity(count)?;
     writes.push((statement, 1..=1));
     for row in primary_ttl_metadata {
         writes.push((

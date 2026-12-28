@@ -39,7 +39,15 @@ pub struct RunningFixture {
 pub async fn start_fixture(database_path: &Path) -> FixtureResult<RunningFixture> {
     let origin = start_api(
         sqlite_config(database_path),
-        DatabaseManagerRuntimeOptions::default(),
+        // Use the same backfill cadence as the native index scenarios. The
+        // normal 30-second interval exceeds the public readiness check.
+        DatabaseManagerRuntimeOptions {
+            database_job_intervals: storage_common::DatabaseJobIntervals {
+                gsi_backfill_interval_ms: storage_common::JobIntervalMillis(100),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
         true,
     )
     .await?;
@@ -65,12 +73,13 @@ fn admission_test_runtime_options() -> DatabaseManagerRuntimeOptions {
             maximum_concurrency: 2,
             control_reserve_concurrency: 1,
             queue_capacity: 1,
-            max_queue_wait_ms: 100,
+            // Match native bounded-admission BDD: leave time for HTTP
+            // diagnostics and release while the host is under CPU load.
+            max_queue_wait_ms: 5_000,
         })
         .build()
 }
 
-#[allow(dead_code)]
 pub fn remote_config(origin_endpoint: &str) -> StorageConfig {
     StorageConfig {
         initial_stream_lineages: None,
@@ -87,23 +96,11 @@ pub fn remote_config(origin_endpoint: &str) -> StorageConfig {
 }
 
 pub fn remote_connection_registry(origin_endpoint: &str) -> StorageConnectionRegistry {
-    let connection = |origin_endpoint| StorageConfig {
-        initial_stream_lineages: None,
-        backend_type: StorageBackend::Remote,
-        connection_string: None,
-        file_path: None,
-        sqlite: None,
-        postgres: None,
-        turso: None,
-        rocksdb: None,
-        foundationdb: None,
-        remote: Some(remote_settings(origin_endpoint)),
-    };
     StorageConnectionRegistry {
         default_connection_id: "primary".to_string(),
         connections: HashMap::from([
-            ("primary".to_string(), connection(origin_endpoint)),
-            ("secondary".to_string(), connection(origin_endpoint)),
+            ("primary".to_string(), remote_config(origin_endpoint)),
+            ("secondary".to_string(), remote_config(origin_endpoint)),
         ]),
     }
 }

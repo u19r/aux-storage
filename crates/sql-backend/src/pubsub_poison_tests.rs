@@ -28,7 +28,6 @@ async fn given_undecodable_state_and_payload_when_claimed_then_due_moves_and_lat
     )
     .await
     .unwrap();
-    PubsubProvider::initialize(&store).await.unwrap();
     let identity = MessagingIdentity::default();
     let topic = store
         .create_topic(
@@ -46,15 +45,18 @@ async fn given_undecodable_state_and_payload_when_claimed_then_due_moves_and_lat
         .unwrap();
     let subscription = store
         .create_subscription(
-            Subscription::try_new(
-                SubscribeRequest {
-                    topic_arn: topic.topic_arn.clone(),
-                    protocol: SubscriptionProtocol::Queue,
-                    endpoint: "arn:aws:sqs:us-east-1:000000000000:poison".to_owned(),
-                    attributes: HashMap::new(),
-                    extra_json: serde_json::Value::Null,
-                },
-                &identity,
+            pubsub_provider::SubscriptionAcceptanceInput::capture(
+                Subscription::try_new(
+                    SubscribeRequest {
+                        topic_arn: topic.topic_arn.clone(),
+                        protocol: SubscriptionProtocol::Queue,
+                        endpoint: "arn:aws:sqs:us-east-1:000000000000:poison".to_owned(),
+                        attributes: HashMap::new(),
+                        extra_json: serde_json::Value::Null,
+                    },
+                    &identity,
+                )
+                .unwrap(),
             )
             .unwrap(),
         )
@@ -66,6 +68,7 @@ async fn given_undecodable_state_and_payload_when_claimed_then_due_moves_and_lat
         store
             .accept_publish(
                 PublishRequest {
+                    message_group_id: None,
                     topic_arn: topic.topic_arn.clone(),
                     message: message.to_owned(),
                     subject: None,
@@ -77,6 +80,76 @@ async fn given_undecodable_state_and_payload_when_claimed_then_due_moves_and_lat
             .await
             .unwrap();
         ids.push(format!("{}:{id}", subscription.subscription_arn));
+    }
+    // Damaged cursor bytes defer the intent without discarding its message.
+    for id in &ids {
+        let message = id.rsplit(':').next().unwrap();
+        execute(
+            &store,
+            "UPDATE sys_pubsub_publish_intents SET after_position = {2} WHERE message_id = {1}",
+            message,
+            Some(vec![0]),
+        )
+        .await;
+    }
+    assert_eq!(
+        store.materialize_publish_intents(32).await.unwrap().records,
+        0
+    );
+    for id in &ids {
+        let message = id.rsplit(':').next().unwrap();
+        execute(
+            &store,
+            "UPDATE sys_pubsub_publish_intents SET after_position = {2}, due_at = due_at - \
+             3600000 WHERE message_id = {1}",
+            message,
+            Some(0_u64.to_be_bytes().to_vec()),
+        )
+        .await;
+    }
+    // The audience page is shared by both accepted messages. Damage defers
+    // both; restoring its bytes lets the original intents finish.
+    let message = ids[0].rsplit(':').next().unwrap();
+    let good_audience = execute(
+        &store,
+        "SELECT row_blob FROM sys_pubsub_audience_members WHERE incarnation = (SELECT incarnation \
+         FROM sys_pubsub_publish_intents WHERE message_id = {1})",
+        message,
+        None,
+    )
+    .await;
+    execute(
+        &store,
+        "UPDATE sys_pubsub_audience_members SET row_blob = {2} WHERE incarnation = (SELECT \
+         incarnation FROM sys_pubsub_publish_intents WHERE message_id = {1})",
+        message,
+        Some(vec![0]),
+    )
+    .await;
+    assert_eq!(
+        store.materialize_publish_intents(32).await.unwrap().records,
+        0
+    );
+    let Some(SqlValue::Blob(bytes)) = good_audience else {
+        panic!("audience")
+    };
+    execute(
+        &store,
+        "UPDATE sys_pubsub_audience_members SET row_blob = {2} WHERE incarnation = (SELECT \
+         incarnation FROM sys_pubsub_publish_intents WHERE message_id = {1})",
+        message,
+        Some(bytes),
+    )
+    .await;
+    for id in &ids {
+        execute(
+            &store,
+            "UPDATE sys_pubsub_publish_intents SET due_at = due_at - 3600000 WHERE message_id = \
+             {1}",
+            id.rsplit(':').next().unwrap(),
+            None,
+        )
+        .await;
     }
     // Finding 2: an intent whose `due_at` column disagrees with its blob is
     // decoded (the column is the only due source), not set aside.
@@ -399,7 +472,6 @@ async fn given_admitted_store_when_pubsub_operations_run_then_each_attempt_takes
     )
     .await
     .unwrap();
-    PubsubProvider::initialize(&store).await.unwrap();
     let topic = Topic::try_new(
         CreateTopicRequest {
             name: TopicName::new("lanes").unwrap(),
@@ -432,4 +504,280 @@ async fn given_admitted_store_when_pubsub_operations_run_then_each_attempt_takes
         ["point_read", "range_read", "write"]
     );
     assert_eq!(read, Some(created));
+}
+
+type SqliteStore = crate::SqlStore<crate::sqlite::SqliteBackend>;
+
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+
+struct ManualClock(std::sync::atomic::AtomicI64);
+
+impl ManualClock {
+    fn advance(&self, millis: i64) {
+        self.0
+            .fetch_add(millis, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> storage_types::TimestampMillis {
+        storage_types::TimestampMillis::from_timestamp(
+            self.0.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+}
+
+async fn sqlite_store() -> SqliteStore {
+    let backend = crate::sqlite::SqliteBackend::initialize(
+        ":memory:",
+        storage_types::AttemptDeadlines::default(),
+    )
+    .await
+    .unwrap();
+    crate::SqlStore::initialize_schema(backend, storage_types::InitialStreamLineages::ONE, true)
+        .await
+        .unwrap()
+}
+
+/// A topic with one queue subscription.
+async fn subscribed_topic(store: &SqliteStore) -> (Topic, Subscription) {
+    let identity = MessagingIdentity::default();
+    let topic = store
+        .create_topic(
+            Topic::try_new(
+                CreateTopicRequest {
+                    name: TopicName::new("damaged").unwrap(),
+                    attributes: HashMap::new(),
+                    tags: BTreeMap::new(),
+                },
+                &identity,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let subscription = Subscription::try_new(
+        SubscribeRequest {
+            topic_arn: topic.topic_arn.clone(),
+            protocol: SubscriptionProtocol::Queue,
+            endpoint: "arn:aws:sqs:us-east-1:000000000000:damaged".to_owned(),
+            attributes: HashMap::new(),
+            extra_json: serde_json::Value::Null,
+        },
+        &identity,
+    )
+    .unwrap();
+    let subscription = store
+        .create_subscription(
+            pubsub_provider::SubscriptionAcceptanceInput::capture(subscription).unwrap(),
+        )
+        .await
+        .unwrap();
+    (topic, subscription)
+}
+
+async fn accept(store: &SqliteStore, topic: &Topic) -> PubsubMessageId {
+    let id = PubsubMessageId::new();
+    store
+        .accept_publish(
+            PublishRequest {
+                message_group_id: None,
+                topic_arn: topic.topic_arn.clone(),
+                message: "damaged".to_owned(),
+                subject: None,
+                message_attributes: HashMap::new(),
+            },
+            id.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+    id
+}
+
+/// `count` materialized deliveries of one queue subscription, in due order.
+async fn delivery_store(
+    count: usize,
+) -> (
+    SqliteStore,
+    std::sync::Arc<ManualClock>,
+    Vec<DeliveryRecordId>,
+    DestinationKey,
+) {
+    let clock = std::sync::Arc::new(ManualClock(
+        storage_types::TimestampMillis::now()
+            .timestamp_millis()
+            .into(),
+    ));
+    let store = sqlite_store().await.with_clock(clock.clone());
+    let (topic, subscription) = subscribed_topic(&store).await;
+    for _ in 0..count {
+        accept(&store, &topic).await;
+    }
+    let mut written = 0;
+    while written < count {
+        written += store.materialize_publish_intents(32).await.unwrap().records;
+    }
+    let destination = DestinationKey::of_endpoint(subscription.protocol, &subscription.endpoint);
+    let mut ids = Vec::new();
+    for skipped in 0..count {
+        let id = execute(
+            &store,
+            match skipped {
+                0 => {
+                    "SELECT record_id FROM {state} WHERE record_id > {1} ORDER BY due_at, record_id"
+                }
+                _ => {
+                    "SELECT record_id FROM {state} WHERE (due_at, record_id) > (SELECT due_at, \
+                     record_id FROM {state} WHERE record_id = {1}) ORDER BY due_at, record_id"
+                }
+            },
+            ids.last().map_or("", |id: &DeliveryRecordId| id.0.as_str()),
+            None,
+        )
+        .await;
+        let Some(SqlValue::Text(id)) = id else {
+            panic!("record id")
+        };
+        ids.push(DeliveryRecordId(id));
+    }
+    (store, clock, ids, destination)
+}
+
+async fn due_at(store: &SqliteStore, id: &DeliveryRecordId) -> Option<i64> {
+    let due = execute(
+        store,
+        "SELECT due_at FROM {state} WHERE record_id = {1}",
+        &id.0,
+        None,
+    )
+    .await;
+    match due {
+        Some(SqlValue::Integer(due)) => Some(due),
+        _ => None,
+    }
+}
+
+/// Specular MC-12 and CR-D-27: with neither value readable, the time in the
+/// message id bounds how long the row is kept.
+#[tokio::test]
+async fn given_state_and_payload_undecodable_when_lifetime_ends_then_the_row_is_dropped() {
+    let (store, _, ids, destination) = delivery_store(1).await;
+    let id = &ids[0];
+    execute(
+        &store,
+        "UPDATE {state} SET last_failure = 'future_code' WHERE record_id = {1}",
+        &id.0,
+        None,
+    )
+    .await;
+    execute(
+        &store,
+        "UPDATE {payload} SET row_blob = {2} WHERE record_id = {1}",
+        &id.0,
+        Some(vec![0]),
+    )
+    .await;
+    let start = Clock::now(&store);
+    assert!(
+        claim(&store, &destination, start + 22 * DAY)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        due_at(&store, id).await,
+        Some((start + 22 * DAY + HOUR).timestamp_millis()),
+        "set aside before the longest lifetime ends"
+    );
+    assert!(
+        claim(&store, &destination, start + 24 * DAY)
+            .await
+            .is_empty()
+    );
+    assert_eq!(due_at(&store, id).await, None, "dropped after it");
+}
+
+/// Specular CR-D-18: rows whose destination key is damaged do not hide the
+/// valid delivery behind them from the sweep, and are not kept forever.
+#[tokio::test]
+async fn given_damaged_destination_keys_when_swept_then_valid_delivery_behind_them_is_found() {
+    let (store, clock, ids, destination) = delivery_store(18).await;
+    let (damaged, valid) = ids.split_at(17);
+    for id in damaged {
+        execute(
+            &store,
+            "UPDATE {state} SET destination_key = 'bad' || destination_key WHERE record_id = {1}",
+            &id.0,
+            None,
+        )
+        .await;
+        execute(
+            &store,
+            "UPDATE {payload} SET row_blob = {2} WHERE record_id = {1}",
+            &id.0,
+            Some(vec![0]),
+        )
+        .await;
+    }
+    let mut passes = 0;
+    while sweep_destinations(&store).await != vec![destination.clone()] {
+        passes += 1;
+        assert!(passes <= damaged.len(), "the sweep makes no progress");
+    }
+    assert!(passes > 0, "the damage hid the destination at first");
+    // Each claim sets the damaged rows that it reads aside.
+    let mut claimed = Vec::new();
+    for _ in 0..ids.len() {
+        claimed.extend(claim(&store, &destination, Clock::now(&store)).await);
+    }
+    let [claimed] = claimed.as_slice() else {
+        panic!("{} deliveries were claimed", claimed.len());
+    };
+    assert_eq!(claimed.state.id, valid[0]);
+
+    clock.advance(24 * DAY);
+    for _ in 0..=damaged.len() {
+        claim(&store, &destination, Clock::now(&store)).await;
+    }
+    for id in damaged {
+        assert_eq!(due_at(&store, id).await, None, "a damaged row was kept");
+    }
+}
+
+/// Specular CR-D-19: a due move that was decided on a damaged row leaves the
+/// row alone once it is repaired.
+#[tokio::test]
+async fn given_intent_repaired_after_the_read_when_moved_then_it_stays_due() {
+    let store = sqlite_store().await;
+    let (topic, _) = subscribed_topic(&store).await;
+    let id = accept(&store, &topic).await;
+    let due = store.next_publish_due().await.unwrap().unwrap();
+    for (is_decodable, expected) in [(false, due), (true, due + HOUR)] {
+        let row = pubsub_provider::UndecodableRow {
+            key: id.to_string(),
+            due_at: due,
+            reason: "test",
+            is_decodable,
+        };
+        PubsubPort::with_attempt(
+            &store,
+            AttemptPlan::new(AttemptMode::ReadWrite, DeadlineClass::Write).start(
+                storage_types::AttemptDeadlineSource::attempt_deadlines(&store),
+            ),
+            move |attempt| {
+                Box::pin(async move {
+                    pubsub_provider::PubsubAttempt::move_publish_due(attempt, &row, due + HOUR)
+                        .await
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.next_publish_due().await.unwrap(),
+            Some(expected),
+            "is_decodable {is_decodable}"
+        );
+    }
 }

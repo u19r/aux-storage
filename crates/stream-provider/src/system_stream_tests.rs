@@ -73,6 +73,80 @@ fn split_request_accepts_exactly_two_new_children_against_active_parent() {
     assert_eq!(request.parent().lineage_id().as_str(), "lineage-parent");
 }
 
+fn build_split_history_with_roots(count: usize) -> crate::SystemStreamHistory {
+    let mut entries = vec![parent()];
+    entries.extend((1..count).map(|index| {
+        lineage(
+            &format!("root-{index}"),
+            &format!("lineage-root-{index}"),
+            None,
+            false,
+        )
+    }));
+    build_split_history(entries)
+}
+
+fn build_split_history(entries: Vec<SystemStreamLineage>) -> crate::SystemStreamHistory {
+    let next_sequence = std::num::NonZeroU64::new(7).unwrap();
+    let bounds = entries
+        .iter()
+        .map(|entry| crate::SystemStreamHistoryBounds {
+            lineage_id: entry.lineage_id().clone(),
+            initial_sequence: std::num::NonZeroU64::MIN,
+            next_sequence,
+            sealed_after: entry.sealed().then_some(next_sequence),
+        })
+        .collect();
+    crate::SystemStreamHistory::try_new(
+        SystemStreamLineageCatalog::try_new(scope(), entries).unwrap(),
+        bounds,
+    )
+    .unwrap()
+}
+
+#[test]
+fn given_full_lineage_catalog_when_split_is_planned_then_rejection_preserves_history() {
+    for count in [127, 128] {
+        let history = build_split_history_with_roots(count);
+        let before = history.capture_high().unwrap();
+        assert!(matches!(
+            history.plan_split(&request()),
+            Err(SystemStreamContractError::BackendContract)
+        ));
+        assert_eq!(history.as_ref().len(), count);
+        assert_eq!(history.capture_high().unwrap(), before);
+        history.plan_page(&before, &before, 50).unwrap();
+        history.as_ref().writer_lineage(b"existing-item").unwrap();
+    }
+}
+
+#[test]
+fn given_two_catalog_slots_when_split_fills_catalog_then_receipt_replay_still_succeeds() {
+    let history = build_split_history_with_roots(126);
+    let request = request();
+    let crate::SystemStreamSplitPlan::KnownEnd(receipt) = history.plan_split(&request).unwrap()
+    else {
+        panic!("numeric history must use a known end");
+    };
+    let mut entries = history.as_ref().entries().to_vec();
+    entries[0] = receipt.split.sealed_parent().clone();
+    entries.extend(
+        request
+            .children()
+            .iter()
+            .map(|child| child.lineage().clone()),
+    );
+    let after = build_split_history(entries);
+    assert_eq!(after.as_ref().len(), 128);
+    for _ in 0..2 {
+        let replay = after.replay_split(&request, &receipt).unwrap();
+        assert_eq!(replay.disposition(), SystemStreamSplitDisposition::Replayed);
+    }
+    let checkpoint = after.capture_high().unwrap();
+    after.plan_page(&checkpoint, &checkpoint, 50).unwrap();
+    after.as_ref().writer_lineage(b"existing-item").unwrap();
+}
+
 #[test]
 fn split_request_rejects_stale_scope_parent_and_partial_retry_before_effects() {
     let request = request();

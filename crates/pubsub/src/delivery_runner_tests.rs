@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::FutureExt;
 use pubsub_provider::{
     ConfirmSubscriptionRequest, PublishRequest, PubsubProvider, SubscribeRequest, Subscription,
     SubscriptionProtocol, TopicArn,
@@ -37,7 +38,6 @@ async fn store() -> Arc<Store> {
         SqlStore::initialize_schema(driver, storage_types::InitialStreamLineages::ONE, true)
             .await
             .unwrap();
-    PubsubProvider::initialize(&store).await.unwrap();
     Arc::new(store)
 }
 
@@ -134,15 +134,18 @@ impl SubscriptionMessageSender for HostSender {
 async fn confirmed_https(store: &Store, topic_arn: &TopicArn, host: &str) {
     let subscription = store
         .create_subscription(
-            Subscription::try_new(
-                SubscribeRequest {
-                    topic_arn: topic_arn.clone(),
-                    protocol: SubscriptionProtocol::Https,
-                    endpoint: format!("https://{host}/hook"),
-                    attributes: HashMap::new(),
-                    extra_json: serde_json::Value::Null,
-                },
-                &MessagingIdentity::default(),
+            pubsub_provider::SubscriptionAcceptanceInput::capture(
+                Subscription::try_new(
+                    SubscribeRequest {
+                        topic_arn: topic_arn.clone(),
+                        protocol: SubscriptionProtocol::Https,
+                        endpoint: format!("https://{host}/hook"),
+                        attributes: HashMap::new(),
+                        extra_json: serde_json::Value::Null,
+                    },
+                    &MessagingIdentity::default(),
+                )
+                .unwrap(),
             )
             .unwrap(),
         )
@@ -159,6 +162,7 @@ async fn confirmed_https(store: &Store, topic_arn: &TopicArn, host: &str) {
 
 fn publish(topic_arn: &TopicArn, index: usize) -> PublishRequest {
     PublishRequest {
+        message_group_id: None,
         topic_arn: topic_arn.clone(),
         message: format!("message-{index}"),
         subject: None,
@@ -240,6 +244,7 @@ async fn given_idle_runner_when_published_then_wake_delivers_without_waiting_for
     assert_eq!(received, "message-1");
     runner.shutdown().await.unwrap();
     assert_eq!(stats.delivered.load(Ordering::SeqCst), 1);
+    assert_eq!(stats.claimed_records.load(Ordering::SeqCst), 0);
 }
 
 /// Tests 18 and 21: destination A blocks, B answers at once. B completes
@@ -289,4 +294,55 @@ async fn given_blocked_destination_when_runner_delivers_then_other_destination_c
         14,
         "12 notifications and 2 confirmations, each settled once"
     );
+}
+
+#[tokio::test]
+async fn given_publish_and_batch_when_no_intent_commits_then_the_worker_is_not_woken() {
+    let store = store().await;
+    let manager = PubsubManager::new(store.clone());
+    let wake = manager.delivery_wake();
+    let topic = manager.create_topic("audience").await.unwrap();
+    let arn = topic.topic_arn;
+    let entry = |message: &str| pubsub_provider::PublishBatchEntry {
+        id: "entry".into(),
+        request: PublishRequest {
+            message: message.into(),
+            ..publish(&arn, 1)
+        },
+        message_structure: None,
+        message_group_id: None,
+        message_deduplication_id: None,
+    };
+
+    manager.publish(publish(&arn, 1)).await.unwrap();
+    assert!(wake.notified().now_or_never().is_none());
+    let results = manager
+        .publish_batch(arn.clone(), vec![entry("ok")])
+        .await
+        .unwrap();
+    assert!(matches!(
+        results[..],
+        [pubsub_provider::PublishBatchResult::Successful { .. }]
+    ));
+    assert!(wake.notified().now_or_never().is_none());
+    assert!(store.next_publish_due().await.unwrap().is_none());
+
+    confirmed_https(&store, &arn, "subscriber.example").await;
+    let results = manager
+        .publish_batch(arn.clone(), vec![entry("")])
+        .await
+        .unwrap();
+    assert!(matches!(
+        results[..],
+        [pubsub_provider::PublishBatchResult::Failed { .. }]
+    ));
+    assert!(wake.notified().now_or_never().is_none());
+    manager
+        .publish_batch(arn.clone(), vec![entry("ok")])
+        .await
+        .unwrap();
+    assert!(wake.notified().now_or_never().is_some());
+    assert!(store.next_publish_due().await.unwrap().is_some());
+    manager.publish(publish(&arn, 2)).await.unwrap();
+    assert!(wake.notified().now_or_never().is_some());
 }

@@ -36,7 +36,7 @@ const ONE_ONLINE_INDEX: &str = "Subscriber limit exceeded: Only 1 online index c
 const POLL_BOUND: Duration = Duration::from_secs(10);
 
 /// Run `body` and release the store even when an assertion fails.
-async fn with_store(body: impl for<'a> FnOnce(&'a TestStore) -> BoxFuture<'a, ()>) {
+pub(super) async fn with_store(body: impl for<'a> FnOnce(&'a TestStore) -> BoxFuture<'a, ()>) {
     let store = TestStore::new().await;
     let outcome = AssertUnwindSafe(body(&store)).catch_unwind().await;
     store.finish().await;
@@ -305,90 +305,93 @@ async fn finish_backfill(store: &TestStore, page_limit: usize) {
 // Table lifecycle
 // ---------------------------------------------------------------------------
 
-const FANOUT_TABLES: usize = 8;
+async fn table_names_in_pages_of_ten(store: &TestStore) -> (BTreeSet<String>, usize) {
+    let mut names = BTreeSet::new();
+    let mut pages = 0;
+    let mut start = None;
+    loop {
+        let reply = ok(
+            store
+                .operations
+                .list_tables(storage_types::ListTablesRequest {
+                    exclusive_start_table_name: start,
+                    limit: Some(10),
+                })
+                .await,
+            "list tables",
+        );
+        pages += 1;
+        assert!(reply.table_names.len() <= 10);
+        for name in reply.table_names {
+            assert!(names.insert(name.as_ref().to_owned()));
+        }
+        start = reply.last_evaluated_table_name;
+        if start.is_none() {
+            return (names, pages);
+        }
+    }
+}
 
 /// AWS behavioural: check_50_table_fanout_item_isolation_and_scan_exactness.py
-///
-/// The script's 50 tables and wall-clock budgets are reduced to a bounded
-/// count.
 #[tokio::test]
 async fn given_tables_with_identical_item_keys_when_written_concurrently_then_each_scan_holds_one_item_and_duplicate_creates_fail()
  {
-    with_store(|store| {
-        Box::pin(async move {
-            let tables: Vec<TableName> = (0..FANOUT_TABLES).map(|_| unique_table_name()).collect();
-            let created = futures::future::join_all(tables.iter().map(|table| {
-                store
-                    .operations
-                    .create_table(super::test_support::hash_table_request(table.clone()))
-            }))
-            .await;
-            for result in created {
-                ok(result, "concurrent create");
+    with_store(|store| Box::pin(async move {
+        use base64::{Engine as _,engine::general_purpose::STANDARD};
+        let sentinel=store.create_standard_table().await;
+        let sentinel_item=json!({"pk":{"S":"shared-key"},"blob":{"B":STANDARD.encode(b"SENTINEL")}});
+        put(store,&sentinel,sentinel_item.clone()).await;
+        let tables: Vec<TableName>=(0..50).map(|_|unique_table_name()).collect();
+        let rows:Vec<_>=(0_u8..50).map(|i|json!({"pk":{"S":"shared-key"},"idx":{"N":i.to_string()},"blob":{"B":STANDARD.encode([i;256])}})).collect();
+        let mut arns=BTreeSet::new();
+        for wave in tables.chunks(25) {
+            let created=futures::future::join_all(wave.iter().map(|name|store.operations.create_table(super::test_support::hash_table_request(name.clone())))).await;
+            for (table,response) in wave.iter().zip(created) {
+                let arn=ok(response,"concurrent create").table_description.table_arn;
+                assert!(arn.ends_with(&format!("/{table}")));
+                assert!(arns.insert(arn));
             }
-            let written = futures::future::join_all(tables.iter().map(|table| {
-                let request = tf(json!({
-                    "TableName": table.as_ref(),
-                    "Item": {"pk": {"S": "shared-key"}, "owner": {"S": table.as_ref()}},
-                }));
-                store.operations.put_item(request)
-            }))
-            .await;
-            for result in written {
-                ok(result, "concurrent put");
-            }
-            for table in &tables {
-                let scanned = scan(store, table, None, json!({"ConsistentRead": true})).await;
-                assert_eq!(scanned["Count"], 1);
-                assert_eq!(scanned["ScannedCount"], 1);
-                assert_eq!(items(&scanned)[0]["owner"], json!({"S": table.as_ref()}));
-            }
-
-            let duplicates = futures::future::join_all(tables.iter().map(|table| {
-                store
-                    .operations
-                    .create_table(super::test_support::hash_table_request(table.clone()))
-            }))
-            .await;
-            for (table, result) in tables.iter().zip(duplicates) {
-                assert_error(
-                    expect_err(result),
-                    IN_USE,
-                    &format!("Table already exists: {table}"),
-                );
-            }
-
-            for table in &tables {
-                ok(
-                    store
-                        .operations
-                        .delete_table(tf(json!({"TableName": table.as_ref()})))
-                        .await,
-                    "delete table",
-                );
-                let error = expect_err(
-                    store
-                        .operations
-                        .describe_table(DescribeTableRequest {
-                            table_name: table.clone(),
-                        })
-                        .await,
-                );
-                assert_error(error, NOT_FOUND, &table_not_found(table));
-                let error = expect_err(
-                    store
-                        .operations
-                        .put_item(tf(json!({
-                            "TableName": table.as_ref(),
-                            "Item": {"pk": {"S": "shared-key"}},
-                        })))
-                        .await,
-                );
-                assert_error(error, NOT_FOUND, &data_plane_not_found(table));
-            }
-        })
-    })
-    .await;
+        }
+        for (wave,items) in tables.chunks(25).zip(rows.chunks(25)) {
+            futures::future::join_all(wave.iter().zip(items).map(|(name,item)|put(store,name,item.clone()))).await;
+        }
+        for (table,row) in tables.iter().zip(&rows) {
+            assert_eq!(describe(store,table).await["TableStatus"], "ACTIVE");
+            let read=ok(store.operations.get_item(tf(json!({"TableName":table,"Key":{"pk":{"S":"shared-key"}},"ConsistentRead":true}))).await,"get item");
+            assert_eq!(serde_json::to_value(read).unwrap()["Item"],*row);
+            let page=scan(store,table,None,json!({"ConsistentRead":true})).await;
+            assert_eq!(page["Count"],1);
+            assert_eq!(page["ScannedCount"],1);
+            assert_eq!(items(&page),std::slice::from_ref(row));
+        }
+        let page=scan(store,&sentinel,None,json!({"ConsistentRead":true})).await;
+        assert_eq!(page["Count"],1);
+        assert_eq!(page["ScannedCount"],1);
+        assert_eq!(items(&page),[sentinel_item]);
+        let (names,pages)=table_names_in_pages_of_ten(store).await;
+        assert!(pages>=5 && names.contains(sentinel.as_ref()));
+        assert!(tables.iter().all(|name|names.contains(name.as_ref())));
+        let results=futures::future::join_all(tables[..10].iter().map(|name|store.operations.create_table(super::test_support::hash_table_request(name.clone())))).await;
+        for ((table,row),result) in tables.iter().zip(&rows).zip(results) {
+            assert_error(expect_err(result),IN_USE,&format!("Table already exists: {table}"));
+            let page=scan(store,table,None,json!({"ConsistentRead":true})).await;
+            assert_eq!(page["Count"],1);
+            assert_eq!(items(&page),std::slice::from_ref(row));
+        }
+        for wave in tables.chunks(25) {
+            for result in futures::future::join_all(wave.iter().map(|table|store.operations.delete_table(tf(json!({"TableName":table}))))).await {ok(result,"concurrent delete");}
+        }
+        for table in &tables {
+            let missing=expect_err(store.operations.describe_table(DescribeTableRequest{table_name:table.clone()}).await);
+            assert_error(missing,NOT_FOUND,&table_not_found(table));
+        }
+        let (names,_)=table_names_in_pages_of_ten(store).await;
+        assert!(names.contains(sentinel.as_ref()));
+        assert!(tables.iter().all(|name|!names.contains(name.as_ref())));
+        let dead=&tables[0];
+        let missing=expect_err(store.operations.put_item(tf(json!({"TableName":dead,"Item":{"pk":{"S":"shared-key"}}}))).await);
+        assert_error(missing,NOT_FOUND,&data_plane_not_found(dead));
+    })).await;
 }
 
 /// AWS behavioural: check_concurrent_create_table_single_winner.py
@@ -401,7 +404,7 @@ async fn given_eight_concurrent_creates_of_one_name_when_resolved_then_one_wins_
             let results = futures::future::join_all((0..8).map(|_| {
                 store
                     .operations
-                    .create_table(super::test_support::hash_table_request(table.clone()))
+                    .create_table_endpoint(super::test_support::hash_table_request(table.clone()))
             }))
             .await;
             let mut winners = 0;
@@ -411,15 +414,24 @@ async fn given_eight_concurrent_creates_of_one_name_when_resolved_then_one_wins_
                         winners += 1;
                         assert_eq!(created.table_description.table_name, table);
                     }
-                    // Aux creates synchronously, so a loser always finds an
-                    // existing table (AWS may instead report "Table is being
-                    // created").
                     Err(error) => {
-                        assert_error(error, IN_USE, &format!("Table already exists: {table}"));
+                        assert_error(
+                            error,
+                            IN_USE,
+                            &format!(
+                                "Attempt to change a resource which is still in use: Table is \
+                                 being created: {table}"
+                            ),
+                        );
                     }
                 }
             }
             assert_eq!(winners, 1);
+            assert_eq!(describe(store, &table).await["TableStatus"], "CREATING");
+            store.advance_time(Duration::from_secs(1));
+            assert!(store.maintenance.advance_table_lifecycle().await.unwrap());
+            assert_eq!(describe(store, &table).await["TableStatus"], "ACTIVE");
+            assert_eq!(describe(store, &table).await["TableName"], table.as_ref());
             let listed = ok(
                 store
                     .operations
@@ -613,7 +625,10 @@ async fn given_protected_table_when_items_are_deleted_and_stream_enabled_then_ta
                 "DeletionProtectionEnabled": true,
             }));
             ok(store.operations.create_table(request).await, "create table");
-            for ordinal in 0..2 {
+            assert_eq!(describe(store, &table).await["DeletionProtectionEnabled"], true);
+            let listed = ok(store.operations.list_tables(tf(json!({}))).await, "list protected table");
+            assert!(listed.table_names.contains(&table));
+            for ordinal in 0..4 {
                 put(
                     store,
                     &table,
@@ -640,7 +655,10 @@ async fn given_protected_table_when_items_are_deleted_and_stream_enabled_then_ta
                 store
                     .operations
                     .batch_write_item(tf(json!({"RequestItems": {
-                        table.as_ref(): [{"DeleteRequest": {"Key": {"pk": {"S": "key1"}}}}]
+                        table.as_ref(): [
+                            {"DeleteRequest": {"Key": {"pk": {"S": "key1"}}}},
+                            {"DeleteRequest": {"Key": {"pk": {"S": "key2"}}}}
+                        ]
                     }})))
                     .await,
                 "batch delete",
@@ -649,6 +667,11 @@ async fn given_protected_table_when_items_are_deleted_and_stream_enabled_then_ta
                 serde_json::to_value(batch).unwrap()["UnprocessedItems"],
                 json!({})
             );
+            let remaining = json!({"pk": {"S": "key3"}, "v": {"S": "ROW-3"}});
+            let scanned = ok(store.operations.scan(tf(json!({
+                "TableName": table.as_ref(), "ConsistentRead": true
+            }))).await, "scan protected table after item deletes");
+            assert_eq!(serde_json::to_value(scanned).unwrap()["Items"], json!([remaining]));
 
             let streamed = update(
                 store,
@@ -664,6 +687,9 @@ async fn given_protected_table_when_items_are_deleted_and_stream_enabled_then_ta
                 streamed["StreamSpecification"],
                 json!({"StreamEnabled": true, "StreamViewType": "KEYS_ONLY"})
             );
+            assert!(streamed["LatestStreamArn"].as_str().unwrap().starts_with(
+                &format!("{}/stream/", streamed["TableArn"].as_str().unwrap())
+            ));
 
             assert_error(
                 expect_err(
@@ -675,6 +701,8 @@ async fn given_protected_table_when_items_are_deleted_and_stream_enabled_then_ta
                 VALIDATION,
                 "Resource cannot be deleted as it is currently protected against deletion. Disable deletion protection first.",
             );
+            assert_eq!(get(store, &table, json!({"pk": {"S": "key3"}})).await["Item"], remaining);
+            assert_eq!(describe(store, &table).await["TableStatus"], "ACTIVE");
             update(
                 store,
                 json!({"TableName": table.as_ref(), "DeletionProtectionEnabled": false}),
@@ -710,6 +738,15 @@ async fn given_protected_table_when_items_are_deleted_and_stream_enabled_then_ta
                         })))
                         .await,
                 ),
+                NOT_FOUND,
+                &data_plane_not_found(&table),
+            );
+            let listed = ok(store.operations.list_tables(tf(json!({}))).await, "list deleted protected table");
+            assert!(!listed.table_names.contains(&table));
+            assert_error(
+                expect_err(store.operations.put_item(tf(json!({
+                    "TableName": table.as_ref(), "Item": {"pk": {"S": "after-delete"}}
+                }))).await),
                 NOT_FOUND,
                 &data_plane_not_found(&table),
             );
@@ -835,6 +872,10 @@ async fn given_two_items_in_one_bucket_when_one_is_deleted_then_index_holds_exac
                 vec![index("by_bucket", &[("gsi1pk", "HASH")], all())],
             )
             .await;
+            assert_eq!(
+                describe(store, &table).await["GlobalSecondaryIndexes"][0]["IndexStatus"],
+                "ACTIVE"
+            );
             for (pk, body) in [
                 ("ITEM#DOOMED", "doomed-payload"),
                 ("ITEM#SIBLING", "sibling-payload"),
@@ -890,11 +931,9 @@ async fn given_two_items_in_one_bucket_when_one_is_deleted_then_index_holds_exac
                     .get("Item")
                     .is_none()
             );
-            assert!(
-                get(store, &table, json!({"pk": {"S": "ITEM#SIBLING"}}))
-                    .await
-                    .get("Item")
-                    .is_some()
+            assert_eq!(
+                get(store, &table, json!({"pk": {"S": "ITEM#SIBLING"}})).await["Item"]["body"],
+                json!({"S": "sibling-payload"})
             );
         })
     })
@@ -917,6 +956,7 @@ async fn given_rejected_conditional_put_when_accepted_update_follows_then_index_
                 vec![index("by_bucket", &[("gsi1pk", "HASH")], all())],
             )
             .await;
+            assert_eq!(describe(store, &table).await["GlobalSecondaryIndexes"][0]["IndexStatus"], "ACTIVE");
             put(
                 store,
                 &table,
@@ -939,6 +979,9 @@ async fn given_rejected_conditional_put_when_accepted_update_follows_then_index_
             assert_eq!(base["Item"]["body"], json!({"S": "original"}));
             let refused = query(store, &table, Some("by_bucket"), "gsi1pk = :g", json!({":g": {"S": "BUCKET#REFUSED"}}), json!({})).await;
             assert_eq!(refused["Count"], 0);
+            assert_eq!(refused["Items"], json!([]));
+            let original = query(store, &table, Some("by_bucket"), "gsi1pk = :g", json!({":g": {"S": "BUCKET#ORIGINAL"}}), json!({})).await;
+            assert_eq!(strings(&items(&original), "pk"), ["ITEM#SUBJECT"]);
 
             // The barrier write separates a refused key from an unprocessed one.
             put(
@@ -997,6 +1040,10 @@ async fn given_include_projection_when_label_and_notes_are_updated_then_index_en
                 )],
             )
             .await;
+            assert_eq!(
+                describe(store, &table).await["GlobalSecondaryIndexes"][0]["IndexStatus"],
+                "ACTIVE"
+            );
             put(
                 store,
                 &table,
@@ -1025,6 +1072,9 @@ async fn given_include_projection_when_label_and_notes_are_updated_then_index_en
             assert_eq!(first.len(), 1);
             assert_eq!(field_names(&first[0]), expected_names);
             assert_eq!(first[0]["label"], json!({"S": "v1"}));
+            let base = get(store, &table, json!({"pk": {"S": "p"}, "sk": {"S": "s"}})).await;
+            assert_eq!(base["Item"]["notes"], json!({"S": "n1"}));
+            assert_eq!(base["Item"]["label"], json!({"S": "v1"}));
 
             ok(
                 store
@@ -1092,6 +1142,10 @@ async fn given_items_sharing_an_index_key_pair_when_one_is_deleted_or_moved_then
             }
             let slot = |sort: &'static str| json!({":p": {"S": "SHARED"}, ":s": {"S": sort}});
             let condition = "gsi_pk = :p AND gsi_sk = :s";
+            assert_eq!(
+                scan(store, &table, Some("by_pair"), json!({})).await["Count"],
+                3
+            );
             let all_rows = query(
                 store,
                 &table,
@@ -1104,6 +1158,10 @@ async fn given_items_sharing_an_index_key_pair_when_one_is_deleted_or_moved_then
             assert_eq!(
                 sorted(strings(&items(&all_rows), "pk")),
                 ["base-0", "base-1", "base-2"]
+            );
+            assert_eq!(
+                sorted(strings(&items(&all_rows), "body")),
+                ["payload-0", "payload-1", "payload-2"]
             );
             ok(
                 store
@@ -1175,40 +1233,45 @@ async fn given_items_tied_on_the_index_key_when_paged_with_a_limit_then_pages_eq
     with_store(|store| {
         Box::pin(async move {
             let table = unique_table_name();
-            create(
-                store,
-                &table,
-                &[("pk", "S"), ("gsi_pk", "S")],
-                &[("pk", "HASH")],
-                vec![index("by_tie", &[("gsi_pk", "HASH")], all())],
-            )
-            .await;
-            for ordinal in 0..7 {
-                put(
-                    store,
-                    &table,
-                    json!({"pk": {"S": format!("t-{ordinal}")}, "gsi_pk": {"S": "TIE"}}),
-                )
-                .await;
+            create(store,&table,&[("pk","S"),("sk","S"),("gk","S"),("gs","S")],
+                &[("pk","HASH"),("sk","RANGE")],vec![
+                    index("by_group",&[("gk","HASH")],all()),
+                    index("by_rank",&[("gk","HASH"),("gs","RANGE")],all()),
+                ]).await;
+            let mut expected=BTreeSet::new();
+            for partition in ["p0","p1","p2","p3"] {
+                for (sort_key,rank) in [("s0","x"),("s1","X"),("s2","_x")] {
+                    put(store,&table,json!({"pk":{"S":partition},"sk":{"S":sort_key},"gk":{"S":"G"},"gs":{"S":rank}})).await;
+                    expected.insert((partition.to_string(),sort_key.to_string()));
+                }
             }
-            let values = json!({":g": {"S": "TIE"}});
-            let unpaged = query(
-                store,
-                &table,
-                Some("by_tie"),
-                "gsi_pk = :g",
-                values.clone(),
-                json!({}),
-            )
-            .await;
-            let unpaged = strings(&items(&unpaged), "pk");
-            assert_eq!(unpaged.len(), 7);
-            let pages = query_pages(store, &table, "by_tie", "gsi_pk = :g", values, true, 2).await;
-            let paged: Vec<String> = pages
-                .iter()
-                .flat_map(|page| strings(&items(page), "pk"))
-                .collect();
-            assert_eq!(paged, unpaged);
+            put(store,&table,json!({"pk":{"S":"p9"},"sk":{"S":"s0"},"gk":{"S":"H"},"gs":{"S":"x"}})).await;
+            let values=json!({":g":{"S":"G"}});
+            for index_name in ["by_group","by_rank"] {
+                let run=|direction|query(store,&table,Some(index_name),"gk = :g",values.clone(),json!({"ScanIndexForward":direction}));
+                let forward=items(&run(true).await);
+                let keys:BTreeSet<_>=forward.iter().map(|item|(
+                    item["pk"]["S"].as_str().unwrap().to_string(),
+                    item["sk"]["S"].as_str().unwrap().to_string()
+                )).collect();
+                assert_eq!(forward.len(),12);
+                assert_eq!(keys,expected);
+                assert_eq!(items(&run(true).await),forward);
+                if index_name=="by_rank" {
+                    assert_eq!(strings(&forward,"gs"),["X","X","X","X","_x","_x","_x","_x","x","x","x","x"]);
+                }
+                let backward=items(&run(false).await);
+                assert!(backward.iter().eq(forward.iter().rev()));
+                for limit in [1,2,3,5] {
+                    for (direction,unpaged) in [(true,&forward),(false,&backward)] {
+                        let pages=query_pages(store,&table,index_name,"gk = :g",values.clone(),direction,limit).await;
+                        assert!((2..=40).contains(&pages.len()));
+                        assert!(pages[1]["Count"].as_u64().unwrap()>0);
+                        assert!(pages.iter().all(|page|items(page).len()<=limit as usize));
+                        assert_eq!(&pages.iter().flat_map(items).collect::<Vec<_>>(),unpaged);
+                    }
+                }
+            }
         })
     })
     .await;
@@ -1218,66 +1281,27 @@ async fn given_items_tied_on_the_index_key_when_paged_with_a_limit_then_pages_eq
 #[tokio::test]
 async fn given_keys_only_index_with_string_sort_key_when_paged_both_ways_then_utf8_byte_order_holds()
  {
-    with_store(|store| {
-        Box::pin(async move {
-            let table = unique_table_name();
-            create(
-                store,
-                &table,
-                &[("id", "N"), ("grp", "N"), ("label", "S")],
-                &[("id", "HASH")],
-                vec![index(
-                    "by_label",
-                    &[("grp", "HASH"), ("label", "RANGE")],
-                    keys_only(),
-                )],
-            )
-            .await;
-            let labels = [
-                "b",
-                "B",
-                "_x",
-                "a.b",
-                "a-b",
-                "aa",
-                "Z",
-                "\u{e9}t\u{e9}",
-                "a",
-                "10",
-                "9",
-            ];
-            for (ordinal, label) in labels.iter().enumerate() {
-                put(
-                    store,
-                    &table,
-                    json!({
-                        "id": {"N": ordinal.to_string()}, "grp": {"N": "1"},
-                        "label": {"S": label}, "extra": {"S": "not projected"}
-                    }),
-                )
-                .await;
+    with_store(|store| Box::pin(async move {
+        let table = unique_table_name();
+        create(store, &table, &[("id", "S"), ("grp", "N"), ("label", "S")],
+            &[("id", "HASH")], vec![index("by_label", &[("grp", "HASH"), ("label", "RANGE")], keys_only())]).await;
+        let labels = ["10", "9", "B", "a", "é", "a b", "Z", "~", "A", "a\u{301}"];
+        for (ordinal, label) in labels.iter().enumerate() {
+            for group in ["7", "-1"] {
+                put(store, &table, json!({"id": {"S": format!("{group}/{ordinal:02}")},
+                    "grp": {"N": group}, "label": {"S": label}, "payload": {"S": format!("p{ordinal}")}})).await;
             }
-            // An item without the sort key is not indexed.
-            put(store, &table, json!({"id": {"N": "99"}, "grp": {"N": "1"}})).await;
-
-            let expected_names: BTreeSet<String> = ["id", "grp", "label"]
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect();
-            let mut forward_labels: Vec<String> =
-                labels.iter().map(|label| (*label).to_owned()).collect();
-            forward_labels.sort();
+            put(store, &table, json!({"id": {"S": format!("sparse-{ordinal}")}, "grp": {"N": "7"}})).await;
+        }
+        let expected_names: BTreeSet<String> = ["id", "grp", "label"].into_iter().map(str::to_owned).collect();
+        for group in ["7", "-1"] {
+            let mut expected: Vec<_> = labels.iter().enumerate().map(|(ordinal,label)|
+                (format!("{group}/{ordinal:02}"), (*label).to_owned())).collect();
+            expected.sort_by(|left,right| left.1.cmp(&right.1));
             for forward in [true, false] {
-                let pages = query_pages(
-                    store,
-                    &table,
-                    "by_label",
-                    "grp = :g",
-                    json!({":g": {"N": "1"}}),
-                    forward,
-                    3,
-                )
-                .await;
+                let pages = query_pages(store, &table, "by_label", "grp = :g",
+                    json!({":g": {"N": group}}), forward, 3).await;
+                assert!(pages.len() <= 20);
                 let mut seen = Vec::new();
                 for page in &pages {
                     let page_items = items(page);
@@ -1285,21 +1309,17 @@ async fn given_keys_only_index_with_string_sort_key_when_paged_both_ways_then_ut
                     assert!(page_items.len() <= 3);
                     for item in &page_items {
                         assert_eq!(field_names(item), expected_names);
+                        assert_eq!(item["grp"], json!({"N": group}));
+                        seen.push((item["id"]["S"].as_str().unwrap().to_owned(), item["label"]["S"].as_str().unwrap().to_owned()));
                     }
-                    if let Some(last) = page.get("LastEvaluatedKey") {
-                        assert_eq!(field_names(last), expected_names);
-                    }
-                    seen.extend(strings(&page_items, "label"));
+                    if let Some(last) = page.get("LastEvaluatedKey") { assert_eq!(field_names(last), expected_names); }
                 }
-                let mut expected = forward_labels.clone();
-                if !forward {
-                    expected.reverse();
-                }
-                assert_eq!(seen, expected, "forward={forward}");
+                let mut want = expected.clone();
+                if !forward { want.reverse(); }
+                assert_eq!(seen, want, "group={group}, forward={forward}");
             }
-        })
-    })
-    .await;
+        }
+    })).await;
 }
 
 /// AWS behavioural:
@@ -1396,20 +1416,39 @@ async fn given_indexed_item_when_its_index_key_is_updated_then_old_entry_is_gone
                 vec![index("gsi1", &[("gsi1pk", "HASH")], all())],
             )
             .await;
+            assert_eq!(describe(store, &table).await["GlobalSecondaryIndexes"][0]["IndexStatus"], "ACTIVE");
+            let base_key = json!({"pk":{"S":"BASE"}});
+            put(store, &table, json!({"pk":{"S":"BASE"},"lsisk":{"S":"A"},"payload":{"S":"p1"}})).await;
+            ok(store.operations.update_item(tf(json!({"TableName":table.as_ref(),"Key":base_key,
+                "UpdateExpression":"SET lsisk = :new","ExpressionAttributeValues":{":new":{"S":"B"}}}))).await,"update ordinary sparse item");
+            let ordinary = get(store, &table, base_key).await;
+            assert_eq!(ordinary["Item"]["lsisk"],json!({"S":"B"}));
+            assert_eq!(ordinary["Item"]["payload"],json!({"S":"p1"}));
             put(
                 store,
                 &table,
-                json!({"pk": {"S": "P"}, "gsi1pk": {"S": "X"}, "payload": {"S": "payload-31"}}),
+                json!({"pk": {"S": "P"}, "gsi1pk": {"S": "X"}, "lsisk": {"S": "C"}, "payload": {"S": "payload-31"}}),
             )
             .await;
+            let before = query(
+                store,
+                &table,
+                Some("gsi1"),
+                "gsi1pk = :g",
+                json!({":g": {"S": "X"}}),
+                json!({}),
+            )
+            .await;
+            assert_eq!(strings(&items(&before), "pk"), ["P"]);
+            assert!(before["ScannedCount"].as_u64().unwrap() >= 1);
             ok(
                 store
                     .operations
                     .update_item(tf(json!({
                         "TableName": table.as_ref(),
                         "Key": {"pk": {"S": "P"}},
-                        "UpdateExpression": "SET gsi1pk = :y",
-                        "ExpressionAttributeValues": {":y": {"S": "Y"}},
+                        "UpdateExpression": "SET gsi1pk = :y, lsisk = :d",
+                        "ExpressionAttributeValues": {":y": {"S": "Y"}, ":d": {"S": "D"}},
                     })))
                     .await,
                 "update item",
@@ -1423,7 +1462,7 @@ async fn given_indexed_item_when_its_index_key_is_updated_then_old_entry_is_gone
                 json!({}),
             )
             .await;
-            assert_eq!(old["Count"], 0);
+            assert_eq!(old["Items"], json!([]));
             let new = query(
                 store,
                 &table,
@@ -1437,6 +1476,8 @@ async fn given_indexed_item_when_its_index_key_is_updated_then_old_entry_is_gone
             assert_eq!(strings(&items(&new), "payload"), ["payload-31"]);
             let base = get(store, &table, json!({"pk": {"S": "P"}})).await;
             assert_eq!(base["Item"]["payload"], json!({"S": "payload-31"}));
+            assert_eq!(base["Item"]["gsi1pk"], json!({"S": "Y"}));
+            assert_eq!(base["Item"]["lsisk"], json!({"S": "D"}));
         })
     })
     .await;
@@ -1483,6 +1524,11 @@ async fn given_two_indexes_sharing_an_attribute_when_one_is_deleted_then_attribu
                 "gsi_only": {"S": "g"}, "shared_attr": {"S": "x"}
             });
             put(store, &table, item.clone()).await;
+            let before = query(store, &table, Some("gsi-main"),
+                "gsi_only = :g AND shared_attr = :s",
+                json!({":g":{"S":"g"},":s":{"S":"x"}}), json!({})).await;
+            assert_eq!(before["Count"], 1);
+            assert_eq!(before["Items"][0]["pk"], json!({"S":"p"}));
             update(store, delete_index_request(&table, &["gsi-main"]))
                 .await
                 .unwrap();
@@ -1506,6 +1552,13 @@ async fn given_two_indexes_sharing_an_attribute_when_one_is_deleted_then_attribu
             .await;
             assert_eq!(queried["Count"], 1);
             assert_eq!(items(&queried)[0], item);
+            let second = json!({"pk":{"S":"item-b"},"sk":{"S":"sort-b"},"shared_attr":{"S":"shared-value-2"}});
+            put(store, &table, second.clone()).await;
+            assert_eq!(get(store, &table, json!({"pk":{"S":"item-b"},"sk":{"S":"sort-b"}})).await["Item"], second);
+            let queried = query(store, &table, None, "pk = :p AND sk = :s",
+                json!({":p":{"S":"item-b"},":s":{"S":"sort-b"}}), json!({"ConsistentRead":true})).await;
+            assert_eq!(queried["Count"], 1);
+            assert_eq!(queried["Items"], json!([second]));
         })
     })
     .await;
@@ -1576,13 +1629,26 @@ async fn given_populated_table_when_index_is_added_then_backfill_indexes_every_i
     with_store(|store| {
         Box::pin(async move {
             let table = store.create_standard_table().await;
-            for ordinal in 0..50 {
-                put(
-                    store,
-                    &table,
-                    json!({"pk": {"S": format!("k-{ordinal:02}")}, "gpk": {"S": format!("g{}", ordinal % 5)}}),
-                )
-                .await;
+            for group in 0..5 {
+                let requests: Vec<Value> = (0..10).map(|offset| {
+                    let ordinal = group * 10 + offset;
+                    json!({"PutRequest": {"Item": {
+                        "pk": {"S": format!("k-{ordinal:02}")}, "gpk": {"S": format!("g{group}")}
+                    }}})
+                }).collect();
+                let written = ok(
+                    store
+                        .operations
+                        .batch_write_item(tf(json!({
+                            "RequestItems": {table.as_ref(): requests}
+                        })))
+                        .await,
+                    "batch seed before GSI backfill",
+                );
+                assert_eq!(
+                    serde_json::to_value(written).unwrap()["UnprocessedItems"],
+                    json!({})
+                );
             }
             enable_stream(store, &table).await;
             update(store, create_index_request(&table, "by_group", "gpk"))
@@ -1593,7 +1659,10 @@ async fn given_populated_table_when_index_is_added_then_backfill_indexes_every_i
             let described = describe(store, &table).await;
             let index = &described["GlobalSecondaryIndexes"][0];
             assert_eq!(index["IndexStatus"], "ACTIVE");
-            assert!(matches!(index.get("Backfilling"), None | Some(Value::Bool(false))));
+            assert!(matches!(
+                index.get("Backfilling"),
+                None | Some(Value::Bool(false))
+            ));
             let mut indexed = Vec::new();
             for group in 0..5 {
                 let rows = query(
@@ -1679,7 +1748,7 @@ async fn given_item_with_a_mistyped_index_key_when_index_is_added_then_it_is_ski
 /// AWS behavioural:
 /// check_gsi_creating_blocks_other_index_but_accepts_self_delete.py
 ///
-/// The self-delete half is the next test.
+/// Native maintenance starts backfill explicitly before self-deletion.
 #[tokio::test]
 async fn given_index_still_creating_when_another_is_added_then_limit_applies() {
     with_store(|store| {
@@ -1693,15 +1762,34 @@ async fn given_index_still_creating_when_another_is_added_then_limit_applies() {
                 )
                 .await;
             }
+            assert_eq!(scan(store, &table, None, json!({})).await["Count"], 40);
             enable_stream(store, &table).await;
             let creating = update(store, create_index_request(&table, "idx-a", "a_attr"))
                 .await
                 .unwrap();
+            assert_eq!(index_names(&creating), ["idx-a"]);
             assert_eq!(creating["GlobalSecondaryIndexes"][0]["IndexStatus"], "CREATING");
 
             let second = expect_err(update(store, create_index_request(&table, "idx-b", "b_attr")).await);
             assert_error(second, LIMIT, ONE_ONLINE_INDEX);
             assert_eq!(index_names(&describe(store, &table).await), ["idx-a"]);
+            let step = store.maintenance.advance_gsi_build(super::gsi_workflow_tests::build_request(1))
+                .await.expect("start GSI backfill");
+            assert!(matches!(step, storage_types::maintenance::StepResult::Advanced(())));
+            let building = describe(store, &table).await;
+            assert_eq!(building["GlobalSecondaryIndexes"][0]["IndexStatus"], "CREATING");
+            assert_eq!(building["GlobalSecondaryIndexes"][0]["Backfilling"], true);
+            let deleted = update(store, delete_index_request(&table, &["idx-a"]))
+                .await.expect("cancel backfilling index");
+            assert_eq!(index_names(&deleted), ["idx-a"]);
+            assert_eq!(deleted["GlobalSecondaryIndexes"][0]["IndexStatus"], "DELETING");
+            assert!(index_names(&describe(store, &table).await).is_empty());
+            let error = store.operations.query(tf(json!({
+                "TableName": table.as_ref(), "IndexName": "idx-a", "KeyConditionExpression": "a_attr = :a",
+                "ExpressionAttributeValues": {":a": {"S": "a"}}
+            }))).await.expect_err("cancelled index cannot be queried");
+            assert_error(error, VALIDATION, "The table does not have the specified index: idx-a");
+            assert_eq!(scan(store, &table, None, json!({})).await["Count"], 40);
         })
     })
     .await;
@@ -1734,6 +1822,20 @@ async fn given_two_index_creates_in_one_call_when_updated_then_limit_applies_and
             });
             update(store, lone).await.unwrap();
             assert_eq!(index_names(&describe(store, &table).await), ["gsi-pos"]);
+            finish_backfill(store, 100).await;
+            let additions = json!({
+                "TableName": table.as_ref(),
+                "AttributeDefinitions": attrs(&[("gsiA", "S"), ("gsiB", "S")]),
+                "GlobalSecondaryIndexUpdates": [
+                    {"Create": index("gsi-a", &[("gsiA", "HASH")], keys_only())},
+                    {"Create": index("gsi-b", &[("gsiB", "HASH")], keys_only())}
+                ]
+            });
+            assert_error(expect_err(update(store, additions).await), LIMIT, ONE_ONLINE_INDEX);
+            let after = describe(store, &table).await;
+            assert!(matches!(after["TableStatus"].as_str(), Some("ACTIVE" | "UPDATING")));
+            assert_eq!(index_names(&after), ["gsi-pos"]);
+
         })
     })
     .await;
@@ -1838,35 +1940,38 @@ async fn given_index_creates_and_deletes_when_updated_then_attribute_definitions
         Box::pin(async move {
             let table = store.create_standard_table().await;
             enable_stream(store, &table).await;
-            let undeclared = json!({
-                "TableName": table.as_ref(),
-                "GlobalSecondaryIndexUpdates": [{"Create": index("gsi-bad", &[("undeclared_attr", "HASH")], all())}],
-            });
-            assert_error(
-                expect_err(update(store, undeclared).await),
-                VALIDATION,
-                "One or more parameter values were invalid: Some index key attributes are not defined in AttributeDefinitions. Keys: [undeclared_attr], AttributeDefinitions: [pk]",
-            );
-
             let declared = json!({
                 "TableName": table.as_ref(),
-                "AttributeDefinitions": attrs(&[("gk", "S"), ("unused", "S")]),
-                "GlobalSecondaryIndexUpdates": [{"Create": index("gsi-live", &[("gk", "HASH")], all())}],
+                "AttributeDefinitions": attrs(&[("g1", "S"), ("unused", "S")]),
+                "GlobalSecondaryIndexUpdates": [{"Create": index("gsi-main", &[("g1", "HASH")], all())}],
             });
             update(store, declared).await.unwrap();
-            assert_eq!(attribute_definitions(&describe(store, &table).await), ["gk", "pk"]);
-
             finish_backfill(store, 8).await;
-            update(store, delete_index_request(&table, &["gsi-live"]))
-                .await
-                .unwrap();
-            // The script sees `gk` pruned once the index is gone; recorded AWS (ddbpar5b
-            // `gsi_delete_deleting`) still lists it right after the delete, and aux has no
-            // completion step, so aux keeps it.
-            assert_eq!(attribute_definitions(&describe(store, &table).await), ["gk", "pk"]);
+            let definitions = |table: &Value| -> Value {
+                Value::Object(table["AttributeDefinitions"].as_array().unwrap().iter()
+                    .map(|definition| (definition["AttributeName"].as_str().unwrap().to_owned(), definition["AttributeType"].clone()))
+                    .collect())
+            };
+            let expected_definitions = json!({"pk":"S", "g1":"S"});
+            assert_eq!(definitions(&describe(store, &table).await), expected_definitions);
+            let undeclared = json!({
+                "TableName": table.as_ref(),
+                "AttributeDefinitions": attrs(&[("pk", "S")]),
+                "GlobalSecondaryIndexUpdates": [{"Create": index("gsi-undeclared", &[("undeclared_attr", "HASH")], all())}],
+            });
+            assert_error(expect_err(update(store, undeclared).await), VALIDATION,
+                "One or more parameter values were invalid: Some index key attributes are not defined in AttributeDefinitions. Keys: [undeclared_attr], AttributeDefinitions: [pk]");
+            let after = describe(store, &table).await;
+            assert_eq!(index_names(&after), ["gsi-main"]);
+            assert_eq!(definitions(&after), expected_definitions);
+            update(store, delete_index_request(&table, &["gsi-main"])).await.unwrap();
+            let deleted = describe(store, &table).await;
+            assert!(index_names(&deleted).is_empty());
+            // The authored settled-delete source prunes g1. The captured immediate
+            // delete response retains it; the service has no later cleanup transition.
+            assert_eq!(definitions(&deleted), expected_definitions);
         })
-    })
-    .await;
+    }).await;
 }
 
 /// AWS behavioural: check_update_table_rejects_a_duplicate_index_name.py
@@ -1925,7 +2030,12 @@ async fn ttl_update(
         .operations
         .update_time_to_live(request)
         .await
-        .map(|_| ())
+        .map(|response| {
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                json!({"TimeToLiveSpecification":{"AttributeName":attribute,"Enabled":enabled}})
+            )
+        })
 }
 
 async fn ttl_state(store: &TestStore, table: &TableName) -> (TimeToLiveStatus, Option<String>) {
@@ -1957,7 +2067,27 @@ async fn given_ttl_enabled_on_one_attribute_when_another_is_enabled_then_rejecte
     with_store(|store| {
         Box::pin(async move {
             let table = store.create_standard_table().await;
+            assert_eq!(
+                ttl_state(store, &table).await,
+                (TimeToLiveStatus::Disabled, None)
+            );
             ttl_update(store, &table, "expires_at", true).await.unwrap();
+            super::gsi_lifecycle_tests::finish_backfill(store, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                ttl_state(store, &table).await,
+                (TimeToLiveStatus::Enabled, Some("expires_at".to_owned()))
+            );
+            assert_error(
+                expect_err(ttl_update(store, &table, "expires_at", false).await),
+                VALIDATION,
+                "Time to live has been modified multiple times within a fixed interval",
+            );
+            assert_eq!(
+                ttl_state(store, &table).await,
+                (TimeToLiveStatus::Enabled, Some("expires_at".to_owned()))
+            );
             let error = expect_err(ttl_update(store, &table, "purge_after", true).await);
             assert_error(
                 error,
@@ -1972,6 +2102,67 @@ async fn given_ttl_enabled_on_one_attribute_when_another_is_enabled_then_rejecte
                 .await
                 .unwrap();
             assert_ttl_enabled(ttl_state(store, &control).await, "purge_after");
+            ok(
+                store
+                    .operations
+                    .delete_table(tf(json!({"TableName":table})))
+                    .await,
+                "delete TTL table",
+            );
+            let missing = expect_err(
+                store
+                    .operations
+                    .describe_time_to_live(DescribeTimeToLiveRequest {
+                        table_name: table.clone(),
+                    })
+                    .await,
+            );
+            assert_error(missing, NOT_FOUND, &table_not_found(&table));
+            let missing = expect_err(
+                store
+                    .operations
+                    .describe_table(DescribeTableRequest {
+                        table_name: table.clone(),
+                    })
+                    .await,
+            );
+            assert_error(missing, NOT_FOUND, &table_not_found(&table));
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn given_competing_ttl_updates_when_the_table_changes_then_only_one_can_commit() {
+    with_store(|store| {
+        Box::pin(async move {
+            let table = store.create_standard_table().await;
+            let (first, second) = tokio::join!(
+                ttl_update(store, &table, "expiry", true),
+                ttl_update(store, &table, "expiry", true),
+            );
+            assert_ne!(first.is_ok(), second.is_ok());
+            assert_error(
+                first.err().or_else(|| second.err()).unwrap(),
+                VALIDATION,
+                "Time to live has been modified multiple times within a fixed interval",
+            );
+            assert_ttl_enabled(ttl_state(store, &table).await, "expiry");
+            store.advance_time(std::time::Duration::from_secs(3600));
+            assert_error(
+                expect_err(ttl_update(store, &table, "other", false).await),
+                VALIDATION,
+                "TimeToLive is active on a different AttributeName: current AttributeName is \
+                 expiry",
+            );
+            assert_ttl_enabled(ttl_state(store, &table).await, "expiry");
+            ttl_update(store, &table, "expiry", false).await.unwrap();
+            assert_eq!(ttl_state(store, &table).await.0, TimeToLiveStatus::Disabled);
+            assert_error(
+                expect_err(ttl_update(store, &table, "other", true).await),
+                VALIDATION,
+                "Time to live has been modified multiple times within a fixed interval",
+            );
         })
     })
     .await;
@@ -2000,8 +2191,20 @@ async fn given_ttl_attribute_name_outside_one_to_255_characters_when_enabled_the
                          Member must have length {bound}"
                     ),
                 );
-                assert_eq!(ttl_state(store, &table).await.0, TimeToLiveStatus::Disabled);
+                assert_eq!(
+                    ttl_state(store, &table).await,
+                    (TimeToLiveStatus::Disabled, None)
+                );
             }
+            let single = store.create_standard_table().await;
+            ttl_update(store, &single, "e", true).await.unwrap();
+            super::gsi_lifecycle_tests::finish_backfill(store, 10)
+                .await
+                .unwrap();
+            assert_eq!(
+                ttl_state(store, &single).await,
+                (TimeToLiveStatus::Enabled, Some("e".to_owned()))
+            );
             let longest = "a".repeat(255);
             ttl_update(store, &table, &longest, true).await.unwrap();
             assert_ttl_enabled(ttl_state(store, &table).await, &longest);
@@ -2124,16 +2327,21 @@ async fn given_records_read_two_at_a_time_when_every_shard_is_walked_then_each_k
  {
     with_store(|store| {
         Box::pin(async move {
-            let (table, arn) = create_stream_table(store, "NEW_AND_OLD_IMAGES").await;
-            let expected: Vec<String> = (0..7).map(|ordinal| format!("walk-{ordinal}")).collect();
+            let (table, arn) = create_stream_table(store, "KEYS_ONLY").await;
+            let expected: Vec<String> = (0..8).map(|ordinal| format!("walk-{ordinal}")).collect();
             for key in &expected {
                 put_value(store, &table, key, "v").await;
             }
-            let (sizes, records) = drain_stream(store, &arn, 2, 7).await;
+            let (sizes, records) = drain_stream(store, &arn, 2, expected.len()).await;
             assert!(sizes.iter().all(|size| *size <= 2), "page sizes {sizes:?}");
             assert!(records.iter().all(|record| record["eventName"] == "INSERT"));
             assert_eq!(sorted(records.iter().map(record_key).collect()), expected);
 
+            let event_ids: std::collections::BTreeSet<_> = records
+                .iter()
+                .map(|record| record["eventID"].as_str().expect("eventID"))
+                .collect();
+            assert_eq!(event_ids.len(), expected.len());
             let error = expect_err(
                 store
                     .operations
@@ -2233,9 +2441,7 @@ async fn update_stream(store: &TestStore, table: &TableName, specification: Valu
 /// AWS behavioural:
 /// check_disable_closes_shards_and_reenable_mints_new_stream.py
 ///
-/// Documented aux difference (writing/dynamodb_parity.md, table streams): a
-/// disabled stream is unreadable, so the reads of the disabled stream and the
-/// both-ARNs ListStreams step are dropped.
+/// Closed reads and the two-ARN listing are covered by closed_stream_tests.
 #[tokio::test]
 async fn given_stream_disabled_and_reenabled_with_another_view_then_new_stream_is_open_and_table_delete_reports_not_found()
  {
@@ -2573,4 +2779,101 @@ async fn given_writes_at_known_clock_times_when_records_are_read_then_creation_t
         })
     })
     .await;
+}
+
+/// check_create_table_exceeds_limit_rejected.py
+#[tokio::test]
+async fn given_twenty_active_indexes_when_adding_another_then_quota_error_preserves_schema() {
+    with_store(|store| Box::pin(async move {
+        let table = unique_table_name();
+        let names = (0..20).map(|i| format!("index_key_{i}")).collect::<Vec<_>>();
+        let mut definitions = vec![("pk","S")];
+        definitions.extend(names.iter().map(|name| (name.as_str(),"S")));
+        let indexes = names.iter().enumerate().map(|(i,name)| index(&format!("index_{i}"),&[(name,"HASH")],keys_only())).collect();
+        create(store,&table,&definitions,&[("pk","HASH")],indexes).await;
+        let before = describe(store,&table).await;
+        let err = expect_err(update(store,json!({"TableName":table,"AttributeDefinitions":attrs(&[("extra_key","S")]),
+            "GlobalSecondaryIndexUpdates":[{"Create":index("extra_index",&[("extra_key","HASH")],keys_only())}]})).await);
+        assert_error(err,LIMIT,"Subscriber limit exceeded: Number of global secondary indexes exceeds per-table limit of 20");
+        let after = describe(store,&table).await;
+        assert_eq!(after["GlobalSecondaryIndexes"],before["GlobalSecondaryIndexes"]);
+        assert_eq!(after["AttributeDefinitions"],before["AttributeDefinitions"]);
+    })).await;
+}
+
+#[tokio::test]
+async fn given_case_distinct_tables_when_seeded_cleared_and_reseeded_then_each_keeps_its_own_identity_and_rows()
+ {
+    use super::aws_behavioral_item_a_tests::{
+        assert_error as assert_reply_error, assert_ok, call, put,
+    };
+    let store = TestStore::new().await;
+    let prefix = unique_table_name();
+    let lower = format!("{prefix}-estate");
+    let upper = format!("{prefix}-ESTATE");
+    let missing = format!("{prefix}-Estate");
+    let create = |name: &str| {
+        call(
+            &store,
+            "CreateTable",
+            json!({"TableName":name,"BillingMode":"PAY_PER_REQUEST",
+        "KeySchema":[{"AttributeName":"id","KeyType":"HASH"},{"AttributeName":"timestamp","KeyType":"RANGE"}],
+        "AttributeDefinitions":[{"AttributeName":"id","AttributeType":"S"},{"AttributeName":"timestamp","AttributeType":"S"}]}),
+        )
+    };
+    let describe = |name: &str| call(&store, "DescribeTable", json!({"TableName":name}));
+    let scan = |name: &str| {
+        call(
+            &store,
+            "Scan",
+            json!({"TableName":name,"ConsistentRead":true}),
+        )
+    };
+    assert_ok(create(&lower).await);
+    let items=[
+        ("web-001","2024-01-15T10:00:00Z","wf-alpha","completed"),
+        ("web-002","2024-01-15T11:30:00Z","wf-beta","processing"),
+        ("web-003","2024-01-15T12:45:00Z","wf-alpha","completed"),
+    ].map(|(id,t,w,s)|json!({"id":{"S":id},"timestamp":{"S":t},"workflowId":{"S":w},"status":{"S":s}}));
+    for pass in 0..3 {
+        if pass == 2 {
+            for item in &items {
+                assert_ok(call(&store,"DeleteItem",json!({"TableName":lower,"Key":{"id":item["id"],"timestamp":item["timestamp"]}})).await);
+            }
+            assert_eq!(assert_ok(scan(&lower).await)["Items"], json!([]));
+        }
+        for item in &items {
+            assert_ok(put(&store, &lower, item.clone()).await);
+        }
+        let page = assert_ok(scan(&lower).await);
+        let mut rows = page["Items"].as_array().unwrap().clone();
+        rows.sort_by_key(|item| item["id"]["S"].as_str().unwrap().to_owned());
+        assert_eq!(rows, items);
+    }
+    let lower_id = assert_ok(describe(&lower).await)["Table"]["TableId"].clone();
+    assert!(lower_id.is_string());
+    assert_reply_error(
+        &describe(&missing).await,
+        "ResourceNotFoundException",
+        &format!("Requested resource not found: Table: {missing} not found"),
+    );
+    assert_ok(create(&upper).await);
+    let description = assert_ok(describe(&upper).await);
+    assert_eq!(description["Table"]["TableName"], upper);
+    assert_ne!(description["Table"]["TableId"], lower_id);
+    assert_eq!(assert_ok(scan(&upper).await)["Items"], json!([]));
+    let extra = json!({"id":{"S":"web-009"},"timestamp":{"S":"t"},"workflowId":{"S":"wf-upper"},"status":{"S":"new"}});
+    assert_ok(put(&store, &upper, extra.clone()).await);
+    assert_reply_error(
+        &create(&upper).await,
+        "ResourceInUseException",
+        &format!("Table already exists: {upper}"),
+    );
+    assert_eq!(assert_ok(scan(&upper).await)["Items"], json!([extra]));
+    let page = assert_ok(scan(&lower).await);
+    assert_eq!(page["Items"].as_array().unwrap().len(), items.len());
+    for item in items {
+        assert!(page["Items"].as_array().unwrap().contains(&item));
+    }
+    store.finish().await;
 }

@@ -410,13 +410,18 @@ async fn given_expanded_native_oversize_transact_when_replayed_then_validation_h
         let before = read_events(&store, &table).await?;
         let writes = (0..10).map(|ordinal| json!({"Put": {"TableName": table, "Item": make_expanded_image(ordinal, 1)}})).collect::<Vec<_>>();
         let request: TransactWriteItemsRequest = serde_json::from_value(json!({"TransactItems": writes, "ClientRequestToken": "native-capacity-aborted-replay"}))?;
+        // The second store has an empty metadata cache and must prepare the
+        // table in a separate read-only attempt before its write attempt.
+        let cold_store = store.open_same_database_with_census(Arc::clone(&census)).await;
         for replay in 0..2 {
+            let writer = if replay == 0 { &store } else { &cold_store };
             census.reset();
-            let error = store.operations.transact_write_items(request.clone()).await.err().ok_or_else(|| anyhow::anyhow!("oversized transaction unexpectedly committed"))?;
+            let error = writer.operations.transact_write_items(request.clone()).await.err().ok_or_else(|| anyhow::anyhow!("oversized transaction unexpectedly committed"))?;
             let counts = census.snapshot();
             eprintln!("transact_capacity replay={replay} {counts} durable={}", counts.durable_summary());
             anyhow::ensure!(matches!(error.as_ref(), StorageEnum::Validation { message, .. } | StorageEnum::RawValidation { message } if message == "Transaction size exceeds the provider limit"), "expected provider capacity validation");
-            anyhow::ensure!(counts.commits == 0 && counts.begins == 1, "known byte abort must settle once without commit");
+            anyhow::ensure!(counts.commits == 0 && counts.write_begins == 1, "known byte abort must settle once without commit");
+            anyhow::ensure!(replay == 0 || counts.begins >= 2, "cold table metadata must be prepared separately");
             assert_images(&store, &table, &old, true).await?;
             let after = read_events(&store, &table).await?;
             anyhow::ensure!(serde_json::to_value(&after)? == serde_json::to_value(&before)?, "aborted transaction changed stream effects");
@@ -1342,4 +1347,101 @@ async fn given_batch_committed_prefix_when_original_deadline_expires_then_exact_
 async fn given_batch_committed_prefix_when_current_group_ack_is_unknown_after_expiry_then_unknown_wins_without_replay()
 -> anyhow::Result<()> {
     verify_unknown_after_prefix(ReadVersionPolicy::Fresh, BatchPrefixFault::DeadlineUnknown).await
+}
+
+/// Rejects a write statement for transaction bytes, as FoundationDB does with
+/// its native limit, once the armed number of commits has succeeded.
+#[cfg(feature = "sqlite")]
+#[derive(Default)]
+struct ByteRejectProbe {
+    commits: std::sync::atomic::AtomicUsize,
+    reject_after_commits: std::sync::Mutex<std::collections::VecDeque<usize>>,
+}
+
+#[cfg(feature = "sqlite")]
+impl ByteRejectProbe {
+    fn arm(&self, after_commits: &[usize]) {
+        self.commits.store(0, std::sync::atomic::Ordering::SeqCst);
+        *self.reject_after_commits.lock().unwrap() = after_commits.iter().copied().collect();
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl sql_backend::SqlFaultProbe for ByteRejectProbe {
+    fn fail(&self, call: sql_backend::SqlFaultCall<'_>) -> Option<storage_types::StorageError> {
+        if call.operation != sql_backend::SqlFaultOperation::Execute {
+            return None;
+        }
+        let commits = self.commits.load(std::sync::atomic::Ordering::SeqCst);
+        let mut armed = self.reject_after_commits.lock().unwrap();
+        if armed.front() != Some(&commits) {
+            return None;
+        }
+        armed.pop_front();
+        Some(storage_types::AttemptFailure::TRANSACTION_BYTES.into())
+    }
+
+    fn at_commit_boundary(
+        &self,
+        boundary: sql_backend::SqlCommitBoundary,
+        mode: storage_types::AttemptMode,
+    ) -> futures::future::BoxFuture<'_, storage_types::StorageResult<()>> {
+        if boundary == sql_backend::SqlCommitBoundary::AfterDurableAcknowledgement
+            && mode != storage_types::AttemptMode::ReadOnly
+        {
+            self.commits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn given_committed_batch_prefix_when_a_lone_member_exceeds_native_bytes_then_it_is_unprocessed()
+-> anyhow::Result<()> {
+    use storage_types::context::WrappedError as _;
+
+    if TestStore::selected_backend() != "sqlite" {
+        return Ok(());
+    }
+    let probe = Arc::new(ByteRejectProbe::default());
+    let store = TestStore::new_sql_with_fault_probe(probe.clone()).await;
+    let table = store.create_standard_table().await;
+    let name = table.as_ref();
+    let request = |keys: &[&str]| {
+        let writes = keys
+            .iter()
+            .map(|key| json!({"PutRequest": {"Item": {"pk": {"S": key}}}}))
+            .collect::<Vec<_>>();
+        serde_json::from_value::<BatchWriteItemRequest>(json!({"RequestItems": {name: writes}}))
+    };
+
+    // The whole group is rejected, its first half commits, the lone rest is
+    // rejected again.
+    probe.arm(&[0, 1]);
+    let response = store
+        .operations
+        .batch_write_item(request(&["small", "large"])?)
+        .await?;
+    let unprocessed = serde_json::to_value(response.unprocessed_items)?;
+    assert_eq!(
+        unprocessed,
+        json!({name: [{"PutRequest": {"Item": {"pk": {"S": "large"}}}}]})
+    );
+
+    // Nothing committed yet: the request cannot succeed.
+    probe.arm(&[0]);
+    let error = store
+        .operations
+        .batch_write_item(request(&["alone"])?)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.to_enum(), StorageEnum::Validation { message, .. }
+            if message == "Transaction size exceeds the provider limit"),
+        "{error}"
+    );
+    store.finish().await;
+    Ok(())
 }

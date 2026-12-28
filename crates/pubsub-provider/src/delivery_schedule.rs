@@ -23,6 +23,10 @@ pub const DEADLINE_HEAD_WINDOW: NonZeroU32 = NonZeroU32::MIN.saturating_add(256 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
 pub struct DeliveryPayload {
+    #[serde(default)]
+    pub message_group_id: Option<queue_provider::MessageGroupId>,
+    #[serde(default)]
+    pub publication_bytes: usize,
     pub id: DeliveryRecordId,
     pub kind: DeliveryRecordKind,
     pub message_id: PubsubMessageId,
@@ -39,6 +43,24 @@ pub struct DeliveryPayload {
 
 /// A new delivery: the payload and its first state, due at `accepted_at`.
 pub type NewDelivery = (DeliveryPayload, DeliveryState);
+
+/// Encode before choosing a page boundary so escaping and compression
+/// count exactly once and a native attempt receives the measured bytes.
+pub struct EncodedDelivery {
+    pub payload: Vec<u8>,
+    pub state: DeliveryState,
+}
+
+impl TryFrom<NewDelivery> for EncodedDelivery {
+    type Error = StorageError;
+
+    fn try_from((payload, state): NewDelivery) -> StorageResult<Self> {
+        Ok(Self {
+            payload: payload.encode_for_state(&state)?,
+            state,
+        })
+    }
+}
 
 impl DeliveryPayload {
     /// The first state of this payload: due at creation, never attempted.
@@ -65,8 +87,26 @@ impl DeliveryPayload {
         storage_serde::to_bytes(self)
     }
 
+    pub fn encode_for_state(&self, state: &DeliveryState) -> StorageResult<Vec<u8>> {
+        if self.id != state.id {
+            return Err(StorageError::internal("delivery payload and state differ"));
+        }
+        self.encode()
+    }
+
     pub fn decode(bytes: &[u8], id: &DeliveryRecordId) -> StorageResult<Self> {
         let payload: Self = storage_serde::from_bytes(bytes)?;
+        if payload
+            .subscription
+            .as_ref()
+            .and_then(|subscription| subscription.effective_http_policy.as_ref())
+            .and_then(|policy| policy.retry.as_ref())
+            .is_some_and(|policy| policy.validate().is_err())
+        {
+            return Err(StorageError::internal(
+                "stored HTTP delivery retry policy is invalid",
+            ));
+        }
         if &payload.id != id {
             return Err(StorageError::internal("delivery payload has another id"));
         }
@@ -98,17 +138,43 @@ pub struct DeliveryState {
     pub last_failure: Option<DeliveryFailureCode>,
 }
 
-/// The KV state value: every field except the id and the due time, which
-/// are in the key (R2).
+/// Storage fields shared by SQL column decoding and the KV value codec.
+/// The locator supplies the record id and due time.
 #[derive(Serialize, Deserialize)]
-struct StoredStateValue {
-    destination: String,
-    subscription_arn: SubscriptionArn,
-    retry_deadline: TimestampMillis,
-    attempts: u32,
-    generation: u64,
-    lease: Option<DeliveryLease>,
-    last_failure: Option<String>,
+#[serde(rename = "StoredStateValue")]
+pub struct DeliveryStateFields {
+    pub destination: String,
+    pub subscription_arn: SubscriptionArn,
+    pub retry_deadline: TimestampMillis,
+    pub attempts: u32,
+    pub generation: u64,
+    pub lease: Option<DeliveryLease>,
+    pub last_failure: Option<String>,
+}
+
+impl DeliveryStateFields {
+    pub fn into_state(self, locator: &DeliveryLocator) -> StorageResult<DeliveryState> {
+        let destination: DestinationKey = self.destination.parse()?;
+        if destination.id() != locator.destination {
+            return Err(StorageError::internal(
+                "delivery state has another partition",
+            ));
+        }
+        Ok(DeliveryState {
+            id: locator.id.clone(),
+            destination,
+            due_at: locator.due_at,
+            subscription_arn: self.subscription_arn,
+            retry_deadline: self.retry_deadline,
+            attempts: self.attempts,
+            generation: self.generation,
+            lease: self.lease,
+            last_failure: self
+                .last_failure
+                .map(|failure| failure.parse())
+                .transpose()?,
+        })
+    }
 }
 
 impl DeliveryState {
@@ -162,7 +228,7 @@ impl DeliveryState {
     }
 
     pub fn encode_value(&self) -> StorageResult<Vec<u8>> {
-        storage_serde::to_bytes(&StoredStateValue {
+        storage_serde::to_bytes(&DeliveryStateFields {
             destination: self.destination.as_str().to_owned(),
             subscription_arn: self.subscription_arn.clone(),
             retry_deadline: self.retry_deadline,
@@ -175,27 +241,7 @@ impl DeliveryState {
 
     /// Decode a KV value; the id and the due time come from its key.
     pub fn decode_value(locator: &DeliveryLocator, bytes: &[u8]) -> StorageResult<Self> {
-        let value: StoredStateValue = storage_serde::from_bytes(bytes)?;
-        let destination: DestinationKey = value.destination.parse()?;
-        if destination.id() != locator.destination {
-            return Err(StorageError::internal(
-                "delivery state has another partition",
-            ));
-        }
-        Ok(Self {
-            id: locator.id.clone(),
-            destination,
-            due_at: locator.due_at,
-            subscription_arn: value.subscription_arn,
-            retry_deadline: value.retry_deadline,
-            attempts: value.attempts,
-            generation: value.generation,
-            lease: value.lease,
-            last_failure: value
-                .last_failure
-                .map(|failure| failure.parse())
-                .transpose()?,
-        })
+        storage_serde::from_bytes::<DeliveryStateFields>(bytes)?.into_state(locator)
     }
 }
 
@@ -274,13 +320,13 @@ impl DeliveryClaimRequest {
     /// At least one ask, distinct destinations, and at most
     /// `CLAIM_BATCH_LIMIT` records in all.
     pub fn validate(&self) -> PubsubResult<()> {
-        let total: u32 = self.asks.iter().map(|ask| ask.take.get()).sum();
+        let total: u64 = self.asks.iter().map(|ask| u64::from(ask.take.get())).sum();
         let is_distinct = self.asks.iter().enumerate().all(|(index, ask)| {
             self.asks[..index]
                 .iter()
                 .all(|other| other.destination != ask.destination)
         });
-        if self.asks.is_empty() || total > CLAIM_BATCH_LIMIT || !is_distinct {
+        if self.asks.is_empty() || total > u64::from(CLAIM_BATCH_LIMIT) || !is_distinct {
             return Err(PubsubError::storage("delivery claim asks are invalid"));
         }
         Ok(())
@@ -294,7 +340,6 @@ impl DeliveryClaimRequest {
 pub struct ClaimScan {
     pub now: TimestampMillis,
     pub asks: Vec<DestinationAsk>,
-    pub first_attempt: bool,
     pub rotation: u32,
 }
 
@@ -303,7 +348,6 @@ impl ClaimScan {
     pub fn slot(&self, ask: &DestinationAsk) -> ClaimSlot {
         ClaimSlot {
             limit: ask.take,
-            first_attempt: self.first_attempt,
             rotation: self.rotation,
         }
     }
@@ -326,6 +370,18 @@ pub enum PayloadRow {
     /// No payload is stored: the record can never be delivered (R1 writes
     /// a payload once).
     Missing,
+}
+
+impl PayloadRow {
+    pub fn decode(bytes: Option<&[u8]>, id: &DeliveryRecordId) -> Self {
+        match bytes {
+            Some(bytes) => DeliveryPayload::decode(bytes, id)
+                .map_or(Self::Undecodable, |payload| {
+                    Self::Decoded(Box::new(payload))
+                }),
+            None => Self::Missing,
+        }
+    }
 }
 
 /// The rows that one ask read, and the due time of the first record after
@@ -397,6 +453,8 @@ impl SweepCursor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SweepPage {
     pub heads: Vec<DestinationHead>,
+    /// Heads that do not decode and whose destination no other row names.
+    pub unnamed: Vec<DeliveryLocator>,
     /// `None`: the pass is complete.
     pub next: Option<SweepCursor>,
 }

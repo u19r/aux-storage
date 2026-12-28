@@ -1,5 +1,7 @@
 //! Physical response lengths are admitted before owned value copies.
 
+use std::borrow::Cow;
+
 use storage_types::{StorageError, StorageResult};
 
 use crate::constants::{KV_CHUNK_BYTES, KV_CHUNK_HEADER_BYTES};
@@ -43,17 +45,16 @@ impl KvValueAllowance {
         Self::new(KV_CHUNK_BYTES, maximum_batch_bytes)
     }
 
-    pub(crate) fn copy_value(&mut self, value: Option<&[u8]>) -> StorageResult<Option<Vec<u8>>> {
+    /// Admit a value, then copy it unless the decoder already owns it.
+    pub(crate) fn own_value(
+        &mut self,
+        value: Option<Cow<'_, [u8]>>,
+    ) -> StorageResult<Option<Vec<u8>>> {
         let Some(value) = value else {
             return Ok(None);
         };
         self.require_value_bytes(value.len())?;
-        let mut copied = Vec::new();
-        copied
-            .try_reserve_exact(value.len())
-            .map_err(|_| storage_types::AttemptFailure::CAPACITY)?;
-        copied.extend_from_slice(value);
-        Ok(Some(copied))
+        try_into_owned(value).map(Some)
     }
 
     pub(crate) fn require_value_bytes(&mut self, bytes: usize) -> StorageResult<()> {
@@ -65,6 +66,18 @@ impl KvValueAllowance {
             .checked_sub(bytes)
             .ok_or_else(invalid_allowance)?;
         Ok(())
+    }
+}
+
+/// `Cow::into_owned` with a fallible allocation.
+pub(crate) fn try_into_owned(value: Cow<'_, [u8]>) -> StorageResult<Vec<u8>> {
+    match value {
+        Cow::Owned(value) => Ok(value),
+        Cow::Borrowed(value) => {
+            let mut copied = storage_types::try_vec_with_capacity(value.len())?;
+            copied.extend_from_slice(value);
+            Ok(copied)
+        }
     }
 }
 

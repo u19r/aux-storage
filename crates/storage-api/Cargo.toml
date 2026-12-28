@@ -17,10 +17,17 @@ required-features = ["foundationdb"]
 default = ["sqlite"]
 sqlite = ["storage/sqlite", "storage-types/sqlite"]
 turso = ["storage/turso", "storage-types/turso"]
-postgres = ["storage/postgres", "storage-types/postgres"]
+postgres = ["dep:tokio-postgres", "storage/postgres", "storage-types/postgres"]
 rocksdb = ["storage/rocksdb", "storage-types/rocksdb"]
 foundationdb = ["storage/foundationdb", "dep:kv-backend"]
 remote = ["storage/remote"]
+openapi = ["dep:utoipa", "http-error/openapi", "storage-types/openapi"]
+sdk-tests = [
+    "dep:aws-config",
+    "dep:aws-sdk-dynamodb",
+    "dep:aws-sdk-sns",
+    "dep:aws-sdk-sqs",
+]
 test-support = [
     "http-error/test-support",
     "pubsub/test-support",
@@ -34,21 +41,39 @@ tokio-console = ["dep:console-subscriber"]
 internal-test-routes = []
 
 [dependencies]
+aws-config = { workspace = true, optional = true }
+aws-sdk-dynamodb = { workspace = true, optional = true }
+aws-sdk-sns = { workspace = true, optional = true }
+aws-sdk-sqs = { workspace = true, optional = true }
 axum = { workspace = true }
+bytes.workspace = true
 clap = { workspace = true }
 config = { path = "../config" }
 console-subscriber = { version = "0.5.0", optional = true }
+crc32fast = { workspace = true }
+execution = { path = "../execution" }
+execution-provider = { path = "../execution-provider" }
+futures-util.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+hex = { workspace = true }
+http-body-util.workspace = true
 http-error = { path = "../http-error" }
 http-request = { workspace = true }
+hyper = { workspace = true }
 jiff = { workspace = true }
 kv-backend = { path = "../kv-backend", features = ["foundationdb"], optional = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 metrics-facade = { workspace = true }
 notify = { workspace = true, default-features = true }
+percent-encoding.workspace = true
 pubsub = { path = "../pubsub", default-features = false }
 queue = { path = "../queue", default-features = false }
 queue-provider = { path = "../queue-provider" }
+quinn.workspace = true
+rand = { workspace = true }
+rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -58,42 +83,45 @@ storage-provider = { path = "../storage-provider" }
 storage-types = { path = "../storage-types", default-features = false }
 stream-provider = { path = "../stream-provider" }
 tokio = { workspace = true }
+tokio-postgres = { workspace = true, optional = true }
+tower = { version = "0.5.3", features = ["util"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
-utoipa = { workspace = true }
+utoipa = { workspace = true, optional = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
 alloc-counter = { workspace = true }
-aws-config = { workspace = true }
-aws-sdk-sqs = { workspace = true }
-bytes = { workspace = true }
+execution-sdk = { path = "../execution-sdk", features = ["test-support"] }
 http-error = { path = "../http-error", features = ["test-support"] }
-httpmock = { workspace = true }
 pubsub = { path = "../pubsub", default-features = false, features = ["test-support"] }
 queue-provider = { path = "../queue-provider", features = ["test-support"] }
 queue-remote = { path = "../queue-remote" }
+rcgen.workspace = true
 reqwest = { workspace = true }
 scheduled-bg-jobs = { workspace = true }
 scheduled-bg-jobs-conformance = { workspace = true }
 sql-backend = { path = "../sql-backend", features = ["fault-injection"] }
-storage = { path = "../storage", default-features = false, features = ["test-support"] }
+# Router fixtures open in-memory SQLite even in single-provider test builds.
+storage = { path = "../storage", default-features = false, features = ["execution", "remote", "sqlite", "test-support"] }
 storage-observability-test-support = { path = "../storage-observability-test-support" }
 storage-provider = { path = "../storage-provider", features = ["test-support"] }
 storage-types = { path = "../storage-types", features = ["test-support"] }
 stream-provider = { path = "../stream-provider", features = ["test-support"] }
 tempfile = { workspace = true }
-tokio-postgres = { workspace = true }
-tower = { version = "0.5.3", features = ["util"] }
 xmlparser = { workspace = true }
 yaml_serde = "0.10.7"
+
+[[example]]
+name = "generate_openapi"
+required-features = ["openapi"]
 
 [[test]]
 name = "aws_sqs_parity"
 path = "tests/aws_sqs_parity_tests/mod.rs"
-required-features = ["sqlite"]
+required-features = ["sqlite", "sdk-tests"]
 
 [[test]]
 name = "scheduled_job_store_remote"
@@ -104,7 +132,7 @@ required-features = ["remote", "sqlite"]
 name = "remote_canary_fixture"
 path = "tests/remote_canary_fixture_tests/mod.rs"
 harness = false
-required-features = ["remote", "sqlite"]
+required-features = ["internal-test-routes", "remote", "sqlite"]
 
 [[test]]
 name = "remote_canary_lifecycle"

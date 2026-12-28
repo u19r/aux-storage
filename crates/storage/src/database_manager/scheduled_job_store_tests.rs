@@ -115,7 +115,8 @@ async fn given_sqlite_manager_when_reading_missing_key_then_bootstrapped_store_r
 }
 
 #[tokio::test]
-async fn given_sqlite_runtime_toggle_when_manager_starts_then_driver_lifetime_matches_toggle() {
+async fn given_sqlite_runtime_toggle_when_manager_starts_then_only_optional_driver_depends_on_toggle()
+ {
     let disabled = DatabaseManager::new_with_config_and_runtime_options(
         sqlite_config(":memory:"),
         runtime_options(false),
@@ -128,7 +129,8 @@ async fn given_sqlite_runtime_toggle_when_manager_starts_then_driver_lifetime_ma
     else {
         panic!("disabled manager state");
     };
-    assert!(services.maintenance.is_empty());
+    assert_eq!(services.maintenance.len(), 1);
+    assert!(services.maintenance[0].is_running());
 
     let enabled = DatabaseManager::new_with_config_and_runtime_options(
         sqlite_config(":memory:"),
@@ -142,7 +144,13 @@ async fn given_sqlite_runtime_toggle_when_manager_starts_then_driver_lifetime_ma
     else {
         panic!("enabled manager state");
     };
-    assert!(!services.maintenance.is_empty());
+    assert_eq!(services.maintenance.len(), 2);
+    assert!(
+        services
+            .maintenance
+            .iter()
+            .all(|driver| driver.is_running())
+    );
 }
 
 #[tokio::test]
