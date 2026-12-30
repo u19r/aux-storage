@@ -48,6 +48,14 @@ impl TryFrom<String> for SystemStreamSourceTableName {
     }
 }
 
+impl std::str::FromStr for SystemStreamSourceTableName {
+    type Err = SystemStreamContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for SystemStreamSourceTableName {
     type Error = SystemStreamContractError;
 

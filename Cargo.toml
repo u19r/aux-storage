@@ -144,17 +144,17 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 ############################################
 # Shared crates are pinned to a public aux-common revision.
-alloc-counter = { package = "alloc-counter", git = "https://github.com/u19r/aux-common", rev = "99366a907227f51d1a6c2bfc2a2f058e7aaf17a3" }
-aws-sigv4-signing = { package = "aws-sigv4-signing", git = "https://github.com/u19r/aux-common", rev = "99366a907227f51d1a6c2bfc2a2f058e7aaf17a3" }
-http-request = { package = "http-request", git = "https://github.com/u19r/aux-common", rev = "99366a907227f51d1a6c2bfc2a2f058e7aaf17a3" }
-lru-ttl-cache = { package = "lru-ttl-cache", git = "https://github.com/u19r/aux-common", rev = "99366a907227f51d1a6c2bfc2a2f058e7aaf17a3" }
-metrics-facade = { package = "metrics-facade", default-features = false, features = ["request-cost"], git = "https://github.com/u19r/aux-common", rev = "99366a907227f51d1a6c2bfc2a2f058e7aaf17a3" }
-opt-loop-probe = { package = "opt-loop-probe", git = "https://github.com/u19r/aux-common", rev = "99366a907227f51d1a6c2bfc2a2f058e7aaf17a3" }
+alloc-counter = { package = "alloc-counter",   git = "https://github.com/u19r/aux-common",rev = "5fbcae28dad308e60ca9a28fe76b55126ec4bc48"}
+aws-sigv4-signing = { package = "aws-sigv4-signing",   git = "https://github.com/u19r/aux-common",rev = "5fbcae28dad308e60ca9a28fe76b55126ec4bc48"}
+http-request = { package = "http-request",   git = "https://github.com/u19r/aux-common",rev = "5fbcae28dad308e60ca9a28fe76b55126ec4bc48"}
+lru-ttl-cache = { package = "lru-ttl-cache",   git = "https://github.com/u19r/aux-common",rev = "5fbcae28dad308e60ca9a28fe76b55126ec4bc48"}
+metrics-facade = { package = "metrics-facade", default-features = false, features = ["request-cost"],   git = "https://github.com/u19r/aux-common",rev = "5fbcae28dad308e60ca9a28fe76b55126ec4bc48"}
+opt-loop-probe = { package = "opt-loop-probe",   git = "https://github.com/u19r/aux-common",rev = "5fbcae28dad308e60ca9a28fe76b55126ec4bc48"}
 
 # Scheduled jobs use the shared aux-common contract; storage owns provider adapters.
-bg-jobs-tokio = { package = "bg-jobs-tokio", git = "https://github.com/u19r/aux-common", rev = "99366a907227f51d1a6c2bfc2a2f058e7aaf17a3" }
-scheduled-bg-jobs = { package = "bg-jobs", git = "https://github.com/u19r/aux-common", rev = "99366a907227f51d1a6c2bfc2a2f058e7aaf17a3" }
-scheduled-bg-jobs-conformance = { package = "bg-jobs-conformance", git = "https://github.com/u19r/aux-common", rev = "99366a907227f51d1a6c2bfc2a2f058e7aaf17a3" }
+bg-jobs-tokio = { package = "bg-jobs-tokio",   git = "https://github.com/u19r/aux-common",rev = "5fbcae28dad308e60ca9a28fe76b55126ec4bc48"}
+scheduled-bg-jobs = { package = "bg-jobs",   git = "https://github.com/u19r/aux-common",rev = "5fbcae28dad308e60ca9a28fe76b55126ec4bc48"}
+scheduled-bg-jobs-conformance = { package = "bg-jobs-conformance",   git = "https://github.com/u19r/aux-common",rev = "5fbcae28dad308e60ca9a28fe76b55126ec4bc48"}
 
 ############################################
 # Local path dependencies

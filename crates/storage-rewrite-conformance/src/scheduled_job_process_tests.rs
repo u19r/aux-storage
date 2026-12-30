@@ -18,15 +18,12 @@ use scheduled_bg_jobs::{
     EffectMode, EnqueueOptions, ExecutionContext, FairnessClass, FairnessPolicy, HandlerFuture,
     JobCatalog, JobHandler, JobId, JobKind, JobOutcome, JobSpec, LifecycleObservation, Namespace,
     OutcomeCode, OwnerId, QueueName, RetryPreset, RetrySelection, Timestamp,
-    runtime::{JobSystem, JobSystemBuilder},
+    runtime::{JobSystem, JobSystemBuilder, WakeFuture, WakeScheduler, WakeSchedulerError},
     store::{
         CommitOutcome, JobStore, Mutation, RangePage, RangeRequest, StoreCapabilities, StoreKey,
         StoreTransaction,
     },
-    test_support::{
-        TestProfile,
-        codec::{KeyCodec, KeyTag},
-    },
+    test_support::codec::{KeyCodec, KeyTag},
 };
 
 use super::test_support::TestStore;
@@ -113,6 +110,16 @@ fn namespace() -> Namespace {
     Namespace::try_new("sqlite-process-recovery").unwrap()
 }
 
+// Recovery waits for the previous producer's takeover grace period. A virtual
+// clock that nobody advances would leave the reopened store waiting forever.
+struct ProcessScheduler;
+
+impl WakeScheduler for ProcessScheduler {
+    fn sleep(&self, delay: Duration) -> Result<WakeFuture, WakeSchedulerError> {
+        Ok(Box::pin(tokio::time::sleep(delay)))
+    }
+}
+
 fn system<S: JobStore>(store: S) -> JobSystem<S> {
     let mut catalog = JobCatalog::new();
     catalog
@@ -135,7 +142,7 @@ fn system<S: JobStore>(store: S) -> JobSystem<S> {
         .catalog(catalog)
         .namespace(namespace())
         .owner(OwnerId::generate().unwrap())
-        .scheduler(Arc::new(TestProfile::new()))
+        .scheduler(Arc::new(ProcessScheduler))
         .build()
         .unwrap()
 }

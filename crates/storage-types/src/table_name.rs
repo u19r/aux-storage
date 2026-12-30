@@ -156,6 +156,14 @@ impl TryFrom<String> for TableName {
     }
 }
 
+impl std::str::FromStr for TableName {
+    type Err = TableNameParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for TableName {
     type Error = TableNameParseError;
 

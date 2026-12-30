@@ -38,6 +38,14 @@ impl From<StoredPhase> for GsiBuildPhase {
     }
 }
 
+impl std::str::FromStr for GsiBuildPhase {
+    type Err = GsiRecordError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for GsiBuildPhase {
     type Error = GsiRecordError;
 

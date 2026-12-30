@@ -74,7 +74,7 @@ impl ProjectionPartitionProbe {
             pending.push((prefix, 1_u64 << position));
         }
         // Consume the smallest physical prefix from the back on each seek.
-        pending.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        pending.sort_unstable_by_key(|(prefix, _)| std::cmp::Reverse(*prefix));
         let (last, _) = pending
             .first()
             .ok_or_else(|| StorageError::internal("empty index probe"))?;

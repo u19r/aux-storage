@@ -77,6 +77,14 @@ impl TryFrom<String> for TtlMaintenanceCursor {
     }
 }
 
+impl std::str::FromStr for TtlMaintenanceCursor {
+    type Err = StorageError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for TtlMaintenanceCursor {
     type Error = StorageError;
 
